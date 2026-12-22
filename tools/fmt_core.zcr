@@ -1,0 +1,1754 @@
+// fmt_core.zcr — scanner and deterministic line-layout formatter for Zincar source.
+//
+// The formatter is deliberately conservative:
+//   * it only inserts, removes or normalises whitespace bytes outside strings,
+//     comments and f-strings;
+//   * every token, comment, directive, string and f-string is emitted from its
+//     original source slice in order;
+//   * existing line breaks are preserved, because Zincar statements may omit
+//     their semicolon when a newline terminates them. Additional breaks are
+//     introduced after statement semicolons and around block braces;
+//   * strings, escapes and f-string placeholders are validated, and all
+//     delimiters must balance before any output is produced.
+//
+// Token records are 64 bytes:
+//   +0 kind, +8 start, +16 len, +24 line, +32 col, +40 nl_before,
+//   +48 matching delimiter token index, +56 flags.
+include "../rt/zcr.zcr";
+
+const TK_IDENT = 1;
+const TK_NUMBER = 2;
+const TK_KEYWORD = 3;
+const TK_STRING = 4;
+const TK_OP = 5;
+const TK_LINE_COMMENT = 6;
+const TK_BLOCK_COMMENT = 7;
+
+const TOK_BYTES = 64;
+const TOK_KIND = 0;
+const TOK_START = 8;
+const TOK_LEN = 16;
+const TOK_LINE = 24;
+const TOK_COL = 32;
+const TOK_NL = 40;
+const TOK_MATCH = 48;
+const TOK_FLAGS = 56;
+const TF_GENERIC = 1;
+
+const BR_BLOCK = 1;
+const BR_STRUCT = 2;
+const BR_ENUM = 3;
+const BR_RECORD = 4;
+
+const EOL_LF = 1;
+const EOL_CRLF = 2;
+
+const FMT_NONE = 0;
+const FMT_STRING = 1;
+const FMT_STRING_NL = 2;
+const FMT_STRING_ESC = 3;
+const FMT_STRING_HEX = 4;
+const FMT_FSTR = 5;
+const FMT_FSTR_NL = 6;
+const FMT_FSTR_EXPR = 7;
+const FMT_FSTR_STRAY = 8;
+const FMT_FSTR_NEST = 9;
+const FMT_COMMENT = 10;
+const FMT_CHAR = 11;
+const FMT_NUMBER = 12;
+const FMT_UNMATCH = 13;
+const FMT_UNCLOSED = 14;
+const FMT_TOKEN_CHANGE = 15;
+
+const MAX_IO = 4611686018427387903;
+
+// ---------------------------------------------------------------------------
+// Growable byte buffer header: +0 base, +8 len, +16 cap.
+
+unsafe fn hb_init(b) i64 {
+    put64(b + 0, 0);
+    put64(b + 8, 0);
+    put64(b + 16, 0);
+    return 0;
+}
+
+unsafe fn hb_free(b) i64 {
+    if (get64(b + 0) != 0) {
+        sys_mem_free(get64(b + 0), get64(b + 16));
+    }
+    hb_init(b);
+    return 0;
+}
+
+unsafe fn hb_reserve(b, need) i64 {
+    var cap = get64(b + 16);
+    if (need <= cap) {
+        return 0;
+    }
+    var next = cap;
+    if (next < 256) {
+        next = 256;
+    }
+    while (next < need) {
+        if (next > MAX_IO / 2) {
+            return -1;
+        }
+        next = next * 2;
+    }
+    var fresh = sys_mem_alloc(next);
+    if (fresh <= 0) {
+        return -1;
+    }
+    if (cap != 0) {
+        zcr_memcpy(fresh, get64(b + 0), get64(b + 8));
+        sys_mem_free(get64(b + 0), cap);
+    }
+    put64(b + 0, fresh);
+    put64(b + 16, next);
+    return 0;
+}
+
+unsafe fn hb_append(b, src, n) i64 {
+    if (n < 0) {
+        return -1;
+    }
+    let cur = get64(b + 8);
+    if (cur > MAX_IO - n) {
+        return -1;
+    }
+    if (hb_reserve(b, cur + n) != 0) {
+        return -1;
+    }
+    if (n > 0) {
+        zcr_memcpy(get64(b + 0) + cur, src, n);
+    }
+    put64(b + 8, cur + n);
+    return 0;
+}
+
+unsafe fn hb_putc(b, c) i64 {
+    let cur = get64(b + 8);
+    if (hb_reserve(b, cur + 1) != 0) {
+        return -1;
+    }
+    put8(get64(b + 0) + cur, c & 255);
+    put64(b + 8, cur + 1);
+    return 0;
+}
+
+// Token list header: +0 base, +8 count, +16 cap (in token records).
+
+unsafe fn tl_init(l) i64 {
+    put64(l + 0, 0);
+    put64(l + 8, 0);
+    put64(l + 16, 0);
+    return 0;
+}
+
+unsafe fn tl_release(l) i64 {
+    if (get64(l + 0) != 0) {
+        sys_mem_free(get64(l + 0), get64(l + 16) * TOK_BYTES);
+    }
+    tl_init(l);
+    return 0;
+}
+
+unsafe fn tl_reserve(l, need) i64 {
+    let cap = get64(l + 16);
+    if (need <= cap) {
+        return 0;
+    }
+    var next = cap;
+    if (next < 64) {
+        next = 64;
+    }
+    while (next < need) {
+        if (next > 1152921504606846975) {
+            return -1;
+        }
+        next = next * 2;
+    }
+    let fresh = sys_mem_alloc(next * TOK_BYTES);
+    if (fresh <= 0) {
+        return -1;
+    }
+    if (cap != 0) {
+        zcr_memcpy(fresh, get64(l + 0), get64(l + 8) * TOK_BYTES);
+        sys_mem_free(get64(l + 0), cap * TOK_BYTES);
+    }
+    put64(l + 0, fresh);
+    put64(l + 16, next);
+    return 0;
+}
+
+unsafe fn tok_at(l, i) i64 {
+    return get64(l + 0) + i * TOK_BYTES;
+}
+
+// Returns the new token count, or -1 on allocation failure.
+unsafe fn tl_add(l, kind, start, len, line, col, nl) i64 {
+    let count = get64(l + 8);
+    if (tl_reserve(l, count + 1) != 0) {
+        return -1;
+    }
+    let t = tok_at(l, count);
+    put64(t + TOK_KIND, kind);
+    put64(t + TOK_START, start);
+    put64(t + TOK_LEN, len);
+    put64(t + TOK_LINE, line);
+    put64(t + TOK_COL, col);
+    put64(t + TOK_NL, nl);
+    put64(t + TOK_MATCH, -1);
+    put64(t + TOK_FLAGS, 0);
+    put64(l + 8, count + 1);
+    return count + 1;
+}
+
+unsafe fn err_set(err, code, line, col) i64 {
+    put64(err + 0, code);
+    put64(err + 8, line);
+    put64(err + 16, col);
+    return 0;
+}
+
+unsafe fn err_message(code) str {
+    if (code == FMT_STRING) {
+        return "unterminated string literal";
+    }
+    if (code == FMT_STRING_NL) {
+        return "raw newline in string literal";
+    }
+    if (code == FMT_STRING_ESC) {
+        return "invalid escape in string literal";
+    }
+    if (code == FMT_STRING_HEX) {
+        return "\\x escape needs two hexadecimal digits";
+    }
+    if (code == FMT_FSTR) {
+        return "unterminated f-string";
+    }
+    if (code == FMT_FSTR_NL) {
+        return "raw newline in f-string";
+    }
+    if (code == FMT_FSTR_EXPR) {
+        return "unterminated f-string expression";
+    }
+    if (code == FMT_FSTR_STRAY) {
+        return "single '}' in f-string (use '}}')";
+    }
+    if (code == FMT_FSTR_NEST) {
+        return "nested f-strings are not supported";
+    }
+    if (code == FMT_COMMENT) {
+        return "unterminated block comment";
+    }
+    if (code == FMT_CHAR) {
+        return "unexpected character";
+    }
+    if (code == FMT_NUMBER) {
+        return "invalid integer literal or suffix";
+    }
+    if (code == FMT_UNMATCH) {
+        return "unmatched closing delimiter";
+    }
+    if (code == FMT_TOKEN_CHANGE) {
+        return "formatting would change the token stream";
+    }
+    if (code == FMT_UNCLOSED) {
+        return "unclosed delimiter";
+    }
+    return "malformed input";
+}
+
+// ---------------------------------------------------------------------------
+// Byte classification and token text helpers.
+
+unsafe fn is_alpha(b) i64 {
+    if (b >= 65 && b <= 90) {
+        return 1;
+    }
+    if (b >= 97 && b <= 122) {
+        return 1;
+    }
+    if (b == 95) {
+        return 1;
+    }
+    return 0;
+}
+
+unsafe fn is_digit(b) i64 {
+    return b >= 48 && b <= 57;
+}
+
+unsafe fn is_alnum(b) i64 {
+    if (is_alpha(b) != 0) {
+        return 1;
+    }
+    return is_digit(b);
+}
+
+unsafe fn is_hex(b) i64 {
+    if (is_digit(b) != 0) {
+        return 1;
+    }
+    if (b >= 97 && b <= 102) {
+        return 1;
+    }
+    if (b >= 65 && b <= 70) {
+        return 1;
+    }
+    return 0;
+}
+
+unsafe fn byte_eq(p, lit: str) i64 {
+    let n = zcr_strlen(lit);
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) != get8(lit + i)) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+unsafe fn lit_len(lit: str) i64 {
+    return zcr_strlen(lit);
+}
+
+unsafe fn is_kw(p, n) i64 {
+    if (n == 2) {
+        if (byte_eq(p, "fn") != 0 || byte_eq(p, "if") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (n == 3) {
+        if (byte_eq(p, "let") != 0 || byte_eq(p, "var") != 0 || byte_eq(p, "for") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (n == 4) {
+        if (byte_eq(p, "else") != 0 || byte_eq(p, "case") != 0 ||
+            byte_eq(p, "enum") != 0 || byte_eq(p, "true") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (n == 5) {
+        if (byte_eq(p, "while") != 0 || byte_eq(p, "match") != 0 ||
+            byte_eq(p, "break") != 0 || byte_eq(p, "const") != 0 ||
+            byte_eq(p, "false") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (n == 6) {
+        if (byte_eq(p, "return") != 0 || byte_eq(p, "struct") != 0 ||
+            byte_eq(p, "switch") != 0 || byte_eq(p, "sizeof") != 0 ||
+            byte_eq(p, "unsafe") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (n == 7) {
+        return byte_eq(p, "default");
+    }
+    if (n == 8) {
+        return byte_eq(p, "continue");
+    }
+    return 0;
+}
+
+unsafe fn valid_int_suffix(p, n) i64 {
+    if (n == 2) {
+        if (byte_eq(p, "i8") != 0 || byte_eq(p, "u8") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (n == 3) {
+        if (byte_eq(p, "i16") != 0 || byte_eq(p, "i32") != 0 ||
+            byte_eq(p, "i64") != 0 || byte_eq(p, "u16") != 0 ||
+            byte_eq(p, "u32") != 0 || byte_eq(p, "u64") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+unsafe fn tok_eq(src, t, lit: str) i64 {
+    let n = zcr_strlen(lit);
+    if (get64(t + TOK_LEN) != n) {
+        return 0;
+    }
+    let p = src + get64(t + TOK_START);
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) != get8(lit + i)) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+unsafe fn tok_is_op(src, t, lit: str) i64 {
+    if (get64(t + TOK_KIND) != TK_OP) {
+        return 0;
+    }
+    return tok_eq(src, t, lit);
+}
+
+unsafe fn tok_is_word(src, t) i64 {
+    let k = get64(t + TOK_KIND);
+    return k == TK_IDENT || k == TK_KEYWORD;
+}
+
+unsafe fn comment_kind(k) i64 {
+    return k == TK_LINE_COMMENT || k == TK_BLOCK_COMMENT;
+}
+
+unsafe fn prev_code(ts, src, i) i64 {
+    var j = i - 1;
+    while (j >= 0) {
+        let t = tok_at(ts, j);
+        if (comment_kind(get64(t + TOK_KIND)) == 0) {
+            return j;
+        }
+        j = j - 1;
+    }
+    return -1;
+}
+
+unsafe fn next_code(ts, src, i) i64 {
+    let count = get64(ts + 8);
+    var j = i + 1;
+    while (j < count) {
+        let t = tok_at(ts, j);
+        if (comment_kind(get64(t + TOK_KIND)) == 0) {
+            return j;
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Strings and f-strings. No raw newline is allowed in either.
+
+unsafe fn scan_plain_string(src, n, start, err, line, col) i64 {
+    var i = start + 1;
+    while (i < n) {
+        let b = get8(src + i);
+        if (b == 34) {
+            return i + 1;
+        }
+        if (b == 10 || b == 13) {
+            err_set(err, FMT_STRING_NL, line, col);
+            return -1;
+        }
+        if (b == 92) {
+            if (i + 1 >= n) {
+                err_set(err, FMT_STRING, line, col);
+                return -1;
+            }
+            let d = get8(src + i + 1);
+            if (d == 10 || d == 13) {
+                err_set(err, FMT_STRING_NL, line, col);
+                return -1;
+            }
+            if (d == 120) {
+                if (i + 3 >= n || is_hex(get8(src + i + 2)) == 0 || is_hex(get8(src + i + 3)) == 0) {
+                    err_set(err, FMT_STRING_HEX, line, col);
+                    return -1;
+                }
+                i = i + 4;
+                continue;
+            }
+            if (!(d == 110 || d == 116 || d == 114 || d == 48 || d == 92 || d == 34)) {
+                err_set(err, FMT_STRING_ESC, line, col);
+                return -1;
+            }
+            i = i + 2;
+            continue;
+        }
+        i = i + 1;
+    }
+    err_set(err, FMT_STRING, line, col);
+    return -1;
+}
+
+// Scan an f-string placeholder expression starting just after '{'. Returns
+// the offset after its closing '}', or -1 on error.
+unsafe fn scan_fstr_expr(src, n, pos, err, line, col) i64 {
+    var i = pos;
+    var depth = 0;
+    while (i < n) {
+        let b = get8(src + i);
+        if (b == 10 || b == 13) {
+            err_set(err, FMT_FSTR_NL, line, col);
+            return -1;
+        }
+        if (b == 34) {
+            let q = scan_plain_string(src, n, i, err, line, col);
+            if (q < 0) {
+                return -1;
+            }
+            i = q;
+            continue;
+        }
+        if (b == 102 && i + 1 < n && get8(src + i + 1) == 34) {
+            err_set(err, FMT_FSTR_NEST, line, col);
+            return -1;
+        }
+        if (b == 123) {
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if (b == 125) {
+            if (depth == 0) {
+                return i + 1;
+            }
+            depth = depth - 1;
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    err_set(err, FMT_FSTR_EXPR, line, col);
+    return -1;
+}
+
+unsafe fn scan_fstring(src, n, start, err, line, col) i64 {
+    var i = start + 2; // skip f"
+    while (i < n) {
+        let b = get8(src + i);
+        if (b == 34) {
+            return i + 1;
+        }
+        if (b == 10 || b == 13) {
+            err_set(err, FMT_FSTR_NL, line, col);
+            return -1;
+        }
+        if (b == 92) {
+            if (i + 1 >= n) {
+                err_set(err, FMT_FSTR, line, col);
+                return -1;
+            }
+            let d = get8(src + i + 1);
+            if (d == 10 || d == 13) {
+                err_set(err, FMT_FSTR_NL, line, col);
+                return -1;
+            }
+            if (d == 120) {
+                if (i + 3 >= n || is_hex(get8(src + i + 2)) == 0 || is_hex(get8(src + i + 3)) == 0) {
+                    err_set(err, FMT_STRING_HEX, line, col);
+                    return -1;
+                }
+                i = i + 4;
+                continue;
+            }
+            if (!(d == 110 || d == 116 || d == 114 || d == 48 || d == 92 || d == 34)) {
+                err_set(err, FMT_STRING_ESC, line, col);
+                return -1;
+            }
+            i = i + 2;
+            continue;
+        }
+        if (b == 123) {
+            if (i + 1 < n && get8(src + i + 1) == 123) {
+                i = i + 2;
+                continue;
+            }
+            if (i + 1 < n && get8(src + i + 1) == 125) {
+                err_set(err, FMT_FSTR_STRAY, line, col);
+                return -1;
+            }
+            i = scan_fstr_expr(src, n, i + 1, err, line, col);
+            if (i < 0) {
+                return -1;
+            }
+            continue;
+        }
+        if (b == 125) {
+            if (i + 1 < n && get8(src + i + 1) == 125) {
+                i = i + 2;
+                continue;
+            }
+            err_set(err, FMT_FSTR_STRAY, line, col);
+            return -1;
+        }
+        i = i + 1;
+    }
+    err_set(err, FMT_FSTR, line, col);
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Scanner. Stores exact raw slices for every token (including comments and the
+// whole f-string), validates lexical structure, and records newline gaps.
+
+unsafe fn scan_two_op(src, i, n) i64 {
+    if (i + 1 >= n) {
+        return 0;
+    }
+    let a = get8(src + i);
+    let b = get8(src + i + 1);
+    if (a == 61 && b == 61) {
+        return 2;
+    } // ==
+    if (a == 33 && b == 61) {
+        return 2;
+    } // !=
+    if (a == 60 && b == 61) {
+        return 2;
+    } // <=
+    if (a == 62 && b == 61) {
+        return 2;
+    } // >=
+    if (a == 60 && b == 60) {
+        return 2;
+    } // <<
+    if (a == 62 && b == 62) {
+        return 2;
+    } // >>
+    if (a == 38 && b == 38) {
+        return 2;
+    } // &&
+    if (a == 124 && b == 124) {
+        return 2;
+    } // ||
+    if (a == 43 && b == 61) {
+        return 2;
+    } // +=
+    if (a == 45 && b == 61) {
+        return 2;
+    } // -=
+    if (a == 42 && b == 61) {
+        return 2;
+    } // *=
+    if (a == 47 && b == 61) {
+        return 2;
+    } // /=
+    if (a == 58 && b == 61) {
+        return 2;
+    } // :=
+    if (a == 58 && b == 58) {
+        return 2;
+    } // ::
+    if (a == 46 && b == 46) {
+        return 2;
+    } // ..
+    return 0;
+}
+
+unsafe fn scan_one_op(b) i64 {
+    if (b == 43 || b == 45 || b == 42 || b == 47 || b == 37) {
+        return 1;
+    }
+    if (b == 60 || b == 62 || b == 61 || b == 33) {
+        return 1;
+    }
+    if (b == 38 || b == 124 || b == 94 || b == 126) {
+        return 1;
+    }
+    if (b == 40 || b == 41 || b == 123 || b == 125) {
+        return 1;
+    }
+    if (b == 91 || b == 93 || b == 44 || b == 59 || b == 58) {
+        return 1;
+    }
+    if (b == 63 || b == 46) {
+        return 1;
+    }
+    return 0;
+}
+
+// Returns 1 on success, 0 on failure. eol_out receives EOL_LF or EOL_CRLF.
+unsafe fn scan_tokens(src, n, ts, err, eol_out) i64 {
+    tl_init(ts);
+    put64(err + 0, 0);
+    var i = 0;
+    var line = 1;
+    var col = 1;
+    var pending_nl = 0;
+    var crlf = 0;
+    var lf = 0;
+    while (i < n) {
+        // Whitespace between tokens.
+        while (i < n) {
+            let b = get8(src + i);
+            if (b == 32 || b == 9) {
+                i = i + 1;
+                col = col + 1;
+            } else if (b == 13 && i + 1 < n && get8(src + i + 1) == 10) {
+                i = i + 2;
+                line = line + 1;
+                col = 1;
+                pending_nl = pending_nl + 1;
+                crlf = crlf + 1;
+            } else if (b == 10) {
+                i = i + 1;
+                line = line + 1;
+                col = 1;
+                pending_nl = pending_nl + 1;
+                lf = lf + 1;
+            } else if (b == 13) {
+                // A lone CR is ordinary whitespace (Zincar lines end in LF/CRLF).
+                i = i + 1;
+                col = col + 1;
+            } else {
+                break;
+            }
+        }
+        if (i >= n) {
+            break;
+        }
+
+        let start = i;
+        let tline = line;
+        let tcol = col;
+        let nl = pending_nl;
+        pending_nl = 0;
+        let b = get8(src + i);
+        var kind = TK_OP;
+        var tlen = 0;
+
+        if (b == 47 && i + 1 < n && get8(src + i + 1) == 47) {
+            // Line comment, excluding a trailing CR of a CRLF line ending.
+            var j = i + 2;
+            var end = n;
+            while (j < n) {
+                let c = get8(src + j);
+                if (c == 10) {
+                    end = j;
+                    break;
+                }
+                if (c == 13 && j + 1 < n && get8(src + j + 1) == 10) {
+                    end = j;
+                    break;
+                }
+                j = j + 1;
+            }
+            tlen = end - i;
+            col = col + tlen;
+            i = end;
+            kind = TK_LINE_COMMENT;
+        } else if (b == 47 && i + 1 < n && get8(src + i + 1) == 42) {
+            // Block comment; raw bytes spanning lines are preserved.
+            var j = i + 2;
+            col = col + 2;
+            var closed = 0;
+            while (j < n) {
+                let c = get8(src + j);
+                if (c == 42 && j + 1 < n && get8(src + j + 1) == 47) {
+                    j = j + 2;
+                    col = col + 2;
+                    closed = 1;
+                    break;
+                }
+                if (c == 13 && j + 1 < n && get8(src + j + 1) == 10) {
+                    j = j + 2;
+                    line = line + 1;
+                    col = 1;
+                } else if (c == 10) {
+                    j = j + 1;
+                    line = line + 1;
+                    col = 1;
+                } else {
+                    j = j + 1;
+                    col = col + 1;
+                }
+            }
+            if (closed == 0) {
+                err_set(err, FMT_COMMENT, tline, tcol);
+                return 0;
+            }
+            tlen = j - i;
+            i = j;
+            kind = TK_BLOCK_COMMENT;
+        } else if (b == 34 || (b == 102 && i + 1 < n && get8(src + i + 1) == 34)) {
+            var end = 0;
+            if (b == 102) {
+                end = scan_fstring(src, n, i, err, tline, tcol);
+            } else {
+                end = scan_plain_string(src, n, i, err, tline, tcol);
+            }
+            if (end < 0) {
+                return 0;
+            }
+            tlen = end - i;
+            col = col + tlen;
+            i = end;
+            kind = TK_STRING;
+        } else if (is_digit(b) != 0) {
+            var j = i;
+            if (b == 48 && j + 1 < n && (get8(src + j + 1) == 120 || get8(src + j + 1) == 88)) {
+                j = j + 2;
+                if (j >= n || is_hex(get8(src + j)) == 0) {
+                    err_set(err, FMT_NUMBER, tline, tcol);
+                    return 0;
+                }
+                while (j < n && is_hex(get8(src + j)) != 0) {
+                    j = j + 1;
+                }
+            } else {
+                while (j < n && is_digit(get8(src + j)) != 0) {
+                    j = j + 1;
+                }
+            }
+            if (j < n && is_alpha(get8(src + j)) != 0) {
+                let ss = j;
+                while (j < n && is_alnum(get8(src + j)) != 0) {
+                    j = j + 1;
+                }
+                if (valid_int_suffix(src + ss, j - ss) == 0) {
+                    err_set(err, FMT_NUMBER, tline, tcol);
+                    return 0;
+                }
+            }
+            tlen = j - i;
+            col = col + tlen;
+            i = j;
+            kind = TK_NUMBER;
+        } else if (is_alpha(b) != 0) {
+            var j = i + 1;
+            while (j < n && is_alnum(get8(src + j)) != 0) {
+                j = j + 1;
+            }
+            tlen = j - i;
+            if (is_kw(src + i, tlen) != 0) {
+                kind = TK_KEYWORD;
+            } else {
+                kind = TK_IDENT;
+            }
+            col = col + tlen;
+            i = j;
+        } else {
+            let two = scan_two_op(src, i, n);
+            if (two != 0) {
+                tlen = 2;
+                col = col + 2;
+                i = i + 2;
+                kind = TK_OP;
+            } else if (scan_one_op(b) != 0) {
+                tlen = 1;
+                col = col + 1;
+                i = i + 1;
+                kind = TK_OP;
+            } else {
+                err_set(err, FMT_CHAR, tline, tcol);
+                return 0;
+            }
+        }
+        if (tl_add(ts, kind, start, tlen, tline, tcol, nl) < 0) {
+            err_set(err, FMT_CHAR, tline, tcol);
+            return 0;
+        }
+    }
+    if (crlf > lf) {
+        put64(eol_out, EOL_CRLF);
+    } else {
+        put64(eol_out, EOL_LF);
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Delimiter balance and matching. Every opener/closer pair gets its partner
+// token index in TOK_MATCH.
+
+unsafe fn delim_pair(src, open_t, close_t) i64 {
+    if (tok_eq(src, open_t, "(") != 0 && tok_eq(src, close_t, ")") != 0) {
+        return 1;
+    }
+    if (tok_eq(src, open_t, "[") != 0 && tok_eq(src, close_t, "]") != 0) {
+        return 1;
+    }
+    if (tok_eq(src, open_t, "{") != 0 && tok_eq(src, close_t, "}") != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+unsafe fn validate_delims(src, ts, err) i64 {
+    let count = get64(ts + 8);
+    let stack = sys_mem_alloc((count + 1) * 8);
+    if (stack <= 0) {
+        err_set(err, FMT_CHAR, 1, 1);
+        return 0;
+    }
+    var sp = 0;
+    var i = 0;
+    while (i < count) {
+        let t = tok_at(ts, i);
+        if (get64(t + TOK_KIND) == TK_OP) {
+            if (tok_eq(src, t, "(") != 0 || tok_eq(src, t, "[") != 0 || tok_eq(src, t, "{") != 0) {
+                put64(stack + sp * 8, i);
+                sp = sp + 1;
+            } else if (tok_eq(src, t, ")") != 0 || tok_eq(src, t, "]") != 0 || tok_eq(src, t, "}") != 0) {
+                if (sp == 0) {
+                    err_set(err, FMT_UNMATCH, get64(t + TOK_LINE), get64(t + TOK_COL));
+                    sys_mem_free(stack, (count + 1) * 8);
+                    return 0;
+                }
+                let oi = get64(stack + (sp - 1) * 8);
+                let ot = tok_at(ts, oi);
+                if (delim_pair(src, ot, t) == 0) {
+                    err_set(err, FMT_UNMATCH, get64(t + TOK_LINE), get64(t + TOK_COL));
+                    sys_mem_free(stack, (count + 1) * 8);
+                    return 0;
+                }
+                put64(ot + TOK_MATCH, i);
+                put64(t + TOK_MATCH, oi);
+                sp = sp - 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (sp > 0) {
+        let oi = get64(stack + (sp - 1) * 8);
+        let ot = tok_at(ts, oi);
+        err_set(err, FMT_UNCLOSED, get64(ot + TOK_LINE), get64(ot + TOK_COL));
+        sys_mem_free(stack, (count + 1) * 8);
+        return 0;
+    }
+    sys_mem_free(stack, (count + 1) * 8);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Generic type/function arguments: mark simple `<...>` groups so they format
+// as Option<T> instead of Option < T >. Misclassification can never change
+// tokens or semantics; it only affects spacing around < and >.
+
+unsafe fn generic_after_ok(src, ts, idx) i64 {
+    if (idx < 0) {
+        return 1;
+    }
+    let t = tok_at(ts, idx);
+    if (get64(t + TOK_KIND) != TK_OP) {
+        return 0;
+    }
+    if (tok_eq(src, t, "(") != 0 || tok_eq(src, t, ".") != 0 ||
+        tok_eq(src, t, ",") != 0 || tok_eq(src, t, ")") != 0 ||
+        tok_eq(src, t, "]") != 0 || tok_eq(src, t, ";") != 0 ||
+        tok_eq(src, t, "{") != 0 || tok_eq(src, t, "=") != 0 ||
+        tok_eq(src, t, ":") != 0 || tok_eq(src, t, "[") != 0 ||
+        tok_eq(src, t, "::") != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+unsafe fn mark_generic_angles(src, ts) i64 {
+    let count = get64(ts + 8);
+    var i = 0;
+    while (i < count) {
+        let t = tok_at(ts, i);
+        if (tok_eq(src, t, "<") != 0 && (get64(t + TOK_FLAGS) & TF_GENERIC) == 0) {
+            let pi = prev_code(ts, src, i);
+            var can_start = 0;
+            if (pi >= 0) {
+                let pt = tok_at(ts, pi);
+                let pk = get64(pt + TOK_KIND);
+                if (pk == TK_IDENT || pk == TK_KEYWORD) {
+                    can_start = 1;
+                }
+            }
+            if (can_start != 0) {
+                var j = i + 1;
+                var depth = 1;
+                var saw = 0;
+                var close = -1;
+                var good = 1;
+                while (j < count && depth > 0) {
+                    let tj = tok_at(ts, j);
+                    let kj = get64(tj + TOK_KIND);
+                    if (comment_kind(kj) != 0) {
+                        j = j + 1;
+                        continue;
+                    }
+                    if (kj == TK_OP) {
+                        if (tok_eq(src, tj, "<") != 0) {
+                            depth = depth + 1;
+                        } else if (tok_eq(src, tj, ">") != 0) {
+                            depth = depth - 1;
+                            if (depth == 0) {
+                                close = j;
+                                break;
+                            }
+                        } else if (tok_eq(src, tj, ",") != 0) {
+                            // allowed type-argument separator
+                        } else {
+                            good = 0;
+                            break;
+                        }
+                    } else if (kj == TK_IDENT || kj == TK_KEYWORD) {
+                        saw = 1;
+                    } else {
+                        good = 0;
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if (good != 0 && close >= 0 && saw != 0) {
+                    let ni = next_code(ts, src, close);
+                    if (generic_after_ok(src, ts, ni) != 0) {
+                        put64(t + TOK_FLAGS, get64(t + TOK_FLAGS) | TF_GENERIC);
+                        let ct = tok_at(ts, close);
+                        put64(ct + TOK_FLAGS, get64(ct + TOK_FLAGS) | TF_GENERIC);
+                        i = close;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Context helpers for spacing and brace classification.
+
+unsafe fn can_end_expr(src, ts, idx) i64 {
+    if (idx < 0) {
+        return 0;
+    }
+    let t = tok_at(ts, idx);
+    let k = get64(t + TOK_KIND);
+    if (k == TK_IDENT) {
+        if (tok_eq(src, t, "in") != 0 || tok_eq(src, t, "mut") != 0 ||
+            tok_eq(src, t, "defer") != 0 || tok_eq(src, t, "include") != 0 ||
+            tok_eq(src, t, "module") != 0 || tok_eq(src, t, "use") != 0 ||
+            tok_eq(src, t, "pub") != 0 || tok_eq(src, t, "scoped") != 0 ||
+            tok_eq(src, t, "extern") != 0 || tok_eq(src, t, "export") != 0 ||
+            tok_eq(src, t, "as") != 0) {
+            return 0;
+        }
+        return 1;
+    }
+    if (k == TK_NUMBER || k == TK_STRING) {
+        return 1;
+    }
+    if (k == TK_KEYWORD) {
+        if (tok_eq(src, t, "true") != 0 || tok_eq(src, t, "false") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (k == TK_OP) {
+        if (tok_eq(src, t, ")") != 0 || tok_eq(src, t, "]") != 0 ||
+            tok_eq(src, t, "}") != 0 || tok_eq(src, t, "?") != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+unsafe fn fn_param_close(src, ts, close_idx) i64 {
+    let t = tok_at(ts, close_idx);
+    if (tok_eq(src, t, ")") == 0) {
+        return 0;
+    }
+    let oi = get64(t + TOK_MATCH);
+    if (oi < 0) {
+        return 0;
+    }
+    var j = oi - 1;
+    var steps = 0;
+    while (j >= 0 && steps < 24) {
+        let tj = tok_at(ts, j);
+        let k = get64(tj + TOK_KIND);
+        if (comment_kind(k) != 0) {
+            j = j - 1;
+            continue;
+        }
+        if (k == TK_KEYWORD) {
+            if (tok_eq(src, tj, "fn") != 0) {
+                return 1;
+            }
+            if (tok_eq(src, tj, "if") != 0 || tok_eq(src, tj, "while") != 0 ||
+                tok_eq(src, tj, "for") != 0 || tok_eq(src, tj, "switch") != 0 ||
+                tok_eq(src, tj, "match") != 0 || tok_eq(src, tj, "else") != 0 ||
+                tok_eq(src, tj, "case") != 0 || tok_eq(src, tj, "default") != 0 ||
+                tok_eq(src, tj, "return") != 0 || tok_eq(src, tj, "unsafe") != 0) {
+                return 0;
+            }
+        }
+        if (k == TK_OP) {
+            if (tok_eq(src, tj, ";") != 0 || tok_eq(src, tj, "{") != 0 ||
+                tok_eq(src, tj, "}") != 0 || tok_eq(src, tj, "=") != 0 ||
+                tok_eq(src, tj, ":=") != 0 || tok_eq(src, tj, "(") != 0) {
+                return 0;
+            }
+        }
+        j = j - 1;
+        steps = steps + 1;
+    }
+    return 0;
+}
+
+unsafe fn is_unary_op(src, ts, idx) i64 {
+    let t = tok_at(ts, idx);
+    if (get64(t + TOK_KIND) != TK_OP) {
+        return 0;
+    }
+    if (tok_eq(src, t, "!") != 0 || tok_eq(src, t, "~") != 0) {
+        return 1;
+    }
+    if (tok_eq(src, t, "-") != 0 || tok_eq(src, t, "&") != 0 || tok_eq(src, t, "*") != 0) {
+        let pi = prev_code(ts, src, idx);
+        if (can_end_expr(src, ts, pi) == 0) {
+            return 1;
+        }
+        if (tok_eq(src, t, "*") != 0) {
+            if (pi >= 0 && fn_param_close(src, ts, pi) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+unsafe fn brace_kind(src, ts, ti) i64 {
+    // Look back for a declaration keyword in the current header.
+    var kind = BR_BLOCK;
+    var j = ti - 1;
+    var steps = 0;
+    while (j >= 0 && steps < 96) {
+        let t = tok_at(ts, j);
+        let k = get64(t + TOK_KIND);
+        if (comment_kind(k) != 0) {
+            j = j - 1;
+            continue;
+        }
+        if (k == TK_KEYWORD) {
+            if (tok_eq(src, t, "struct") != 0) {
+                kind = BR_STRUCT;
+                break;
+            }
+            if (tok_eq(src, t, "enum") != 0) {
+                kind = BR_ENUM;
+                break;
+            }
+            if (tok_eq(src, t, "fn") != 0 || tok_eq(src, t, "if") != 0 ||
+                tok_eq(src, t, "while") != 0 || tok_eq(src, t, "for") != 0 ||
+                tok_eq(src, t, "switch") != 0 || tok_eq(src, t, "match") != 0 ||
+                tok_eq(src, t, "else") != 0 || tok_eq(src, t, "unsafe") != 0 ||
+                tok_eq(src, t, "case") != 0 || tok_eq(src, t, "default") != 0 ||
+                tok_eq(src, t, "return") != 0 || tok_eq(src, t, "const") != 0 ||
+                tok_eq(src, t, "var") != 0) {
+                break;
+            }
+        }
+        if (k == TK_OP) {
+            if (tok_eq(src, t, ";") != 0 || tok_eq(src, t, "{") != 0 ||
+                tok_eq(src, t, "}") != 0 || tok_eq(src, t, "=") != 0 ||
+                tok_eq(src, t, ":=") != 0) {
+                break;
+            }
+        }
+        j = j - 1;
+        steps = steps + 1;
+    }
+    if (kind == BR_STRUCT || kind == BR_ENUM) {
+        return kind;
+    }
+    // A nonempty brace whose first code token is `field:` is a record value.
+    let nc = next_code(ts, src, ti);
+    if (nc >= 0) {
+        let nt = tok_at(ts, nc);
+        if (get64(nt + TOK_KIND) == TK_IDENT) {
+            let nc2 = next_code(ts, src, nc);
+            if (nc2 >= 0) {
+                let n2 = tok_at(ts, nc2);
+                if (tok_is_op(src, n2, ":") != 0) {
+                    return BR_RECORD;
+                }
+            }
+        }
+    }
+    return BR_BLOCK;
+}
+
+unsafe fn contains_byte(p, n, c) i64 {
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) == c) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+unsafe fn needs_space(src, ts, pi, ci, prev_unary, cur_unary, closed_kind, prev_open_kind) i64 {
+    let tp = tok_at(ts, pi);
+    let tc = tok_at(ts, ci);
+    let kp = get64(tp + TOK_KIND);
+    let kc = get64(tc + TOK_KIND);
+    if (comment_kind(kc) != 0) {
+        if (kp == TK_OP && (tok_eq(src, tp, "(") != 0 || tok_eq(src, tp, "[") != 0)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (kp == TK_LINE_COMMENT) {
+        return 0;
+    }
+    if (kp == TK_BLOCK_COMMENT) {
+        if (kc == TK_OP && (tok_eq(src, tc, ",") != 0 || tok_eq(src, tc, ";") != 0 ||
+            tok_eq(src, tc, ")") != 0 || tok_eq(src, tc, "]") != 0 ||
+            tok_eq(src, tc, ".") != 0)) {
+            return 0;
+        }
+        return 1;
+    }
+    let pf = get64(tp + TOK_FLAGS);
+    let cf = get64(tc + TOK_FLAGS);
+    if (kc == TK_OP && tok_eq(src, tc, "<") != 0 && (cf & TF_GENERIC) != 0) {
+        return 0;
+    }
+    if (kp == TK_OP && tok_eq(src, tp, "<") != 0 && (pf & TF_GENERIC) != 0) {
+        return 0;
+    }
+    if (kc == TK_OP && tok_eq(src, tc, ">") != 0 && (cf & TF_GENERIC) != 0) {
+        return 0;
+    }
+    if (kp == TK_OP && tok_eq(src, tp, ">") != 0 && (pf & TF_GENERIC) != 0) {
+        if (kc == TK_OP && (tok_eq(src, tc, ".") != 0 || tok_eq(src, tc, "(") != 0 ||
+            tok_eq(src, tc, "[") != 0 || tok_eq(src, tc, "::") != 0 ||
+            tok_eq(src, tc, ",") != 0 || tok_eq(src, tc, ")") != 0 ||
+            tok_eq(src, tc, "]") != 0 || tok_eq(src, tc, ";") != 0 ||
+            tok_eq(src, tc, "?") != 0)) {
+            return 0;
+        }
+        return 1;
+    }
+
+    // Current token is an operator or punctuation.
+    if (kc == TK_OP) {
+        if (tok_eq(src, tc, ",") != 0 || tok_eq(src, tc, ";") != 0 ||
+            tok_eq(src, tc, ")") != 0 || tok_eq(src, tc, "]") != 0 ||
+            tok_eq(src, tc, ":") != 0 || tok_eq(src, tc, ".") != 0 ||
+            tok_eq(src, tc, "::") != 0 || tok_eq(src, tc, "..") != 0 ||
+            tok_eq(src, tc, "?") != 0) {
+            return 0;
+        }
+        if (tok_eq(src, tc, "}") != 0) {
+            if (kp == TK_OP && tok_eq(src, tp, "{") != 0) {
+                return 0;
+            }
+            if (closed_kind == BR_RECORD) {
+                return 1;
+            }
+            return 0;
+        }
+        if (tok_eq(src, tc, "{")) {
+            if (kp == TK_OP && (tok_eq(src, tp, "(") != 0 || tok_eq(src, tp, "[") != 0 ||
+                tok_eq(src, tp, "{") != 0 || tok_eq(src, tp, ".") != 0 ||
+                tok_eq(src, tp, "::") != 0)) {
+                return 0;
+            }
+            return 1;
+        }
+        if (tok_eq(src, tc, "[")) {
+            if (kp == TK_OP) {
+                if (tok_eq(src, tp, ")") != 0) {
+                    if (fn_param_close(src, ts, pi) != 0) {
+                        return 1;
+                    }
+                    return 0;
+                }
+                if (tok_eq(src, tp, "]") != 0 || tok_eq(src, tp, "}") != 0) {
+                    return 0;
+                }
+                if (tok_eq(src, tp, "(") != 0 || tok_eq(src, tp, "[") != 0 ||
+                    tok_eq(src, tp, ".") != 0 || tok_eq(src, tp, "::") != 0 ||
+                    tok_eq(src, tp, "?") != 0) {
+                    return 0;
+                }
+                if (prev_unary != 0) {
+                    return 0;
+                }
+                return 1;
+            }
+            if (kp == TK_IDENT || kp == TK_KEYWORD || kp == TK_NUMBER || kp == TK_STRING) {
+                if (can_end_expr(src, ts, pi) != 0) {
+                    return 0;
+                }
+                return 1;
+            }
+            return 1;
+        }
+        if (tok_eq(src, tc, "(")) {
+            if (kp == TK_OP) {
+                if (tok_eq(src, tp, ")") != 0 || tok_eq(src, tp, "]") != 0 ||
+                    tok_eq(src, tp, "}") != 0 || tok_eq(src, tp, "(") != 0 ||
+                    tok_eq(src, tp, "[") != 0 || tok_eq(src, tp, ".") != 0 ||
+                    tok_eq(src, tp, "::") != 0) {
+                    return 0;
+                }
+                if (prev_unary != 0) {
+                    return 0;
+                }
+                if (tok_eq(src, tp, "?") != 0) {
+                    return 0;
+                }
+                return 1;
+            }
+            if (kp == TK_IDENT || kp == TK_KEYWORD || kp == TK_NUMBER || kp == TK_STRING) {
+                if (tok_eq(src, tp, "sizeof") != 0) {
+                    return 0;
+                }
+                if (can_end_expr(src, ts, pi) != 0) {
+                    return 0;
+                }
+                return 1;
+            }
+            return 1;
+        }
+        if (cur_unary != 0) {
+            if (prev_unary != 0) {
+                return 0;
+            }
+            if (kp == TK_OP) {
+                if (tok_eq(src, tp, "(") != 0 || tok_eq(src, tp, "[") != 0 ||
+                    tok_eq(src, tp, "{") != 0 || tok_eq(src, tp, ".") != 0 ||
+                    tok_eq(src, tp, "::") != 0 || tok_eq(src, tp, "..") != 0) {
+                    return 0;
+                }
+                return 1;
+            }
+            if (kp == TK_BLOCK_COMMENT || kp == TK_LINE_COMMENT) {
+                return 1;
+            }
+            return 1;
+        }
+        // Binary and assignment operators.
+        if (prev_unary != 0) {
+            return 0;
+        }
+        return 1;
+    }
+
+    // Current token is a word, number or string.
+    if (kp == TK_OP) {
+        if (tok_eq(src, tp, "(") != 0 || tok_eq(src, tp, "[") != 0 ||
+            tok_eq(src, tp, ".") != 0 || tok_eq(src, tp, "::") != 0 ||
+            tok_eq(src, tp, "..") != 0) {
+            return 0;
+        }
+        if (tok_eq(src, tp, "?")) {
+            return 1;
+        }
+        if (tok_eq(src, tp, ",") != 0 || tok_eq(src, tp, ":") != 0 ||
+            tok_eq(src, tp, ";") != 0) {
+            return 1;
+        }
+        if (tok_eq(src, tp, "{")) {
+            if (prev_open_kind == BR_RECORD) {
+                return 1;
+            }
+            return 0;
+        }
+        if (tok_eq(src, tp, "[") != 0) {
+            return 0;
+        }
+        if (tok_eq(src, tp, "]") != 0) {
+            return 0;
+        }
+        if (tok_eq(src, tp, ")") != 0) {
+            return 1;
+        }
+        if (tok_eq(src, tp, "}") != 0) {
+            return 1;
+        }
+        if (prev_unary != 0) {
+            return 0;
+        }
+        return 1;
+    }
+    if (kp == TK_IDENT || kp == TK_KEYWORD || kp == TK_NUMBER || kp == TK_STRING) {
+        return 1;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Printer.
+
+unsafe fn append_eol(out, eol) i64 {
+    if (eol == EOL_CRLF) {
+        if (hb_putc(out, 13) != 0) {
+            return -1;
+        }
+    }
+    return hb_putc(out, 10);
+}
+
+unsafe fn append_indent(out, spaces) i64 {
+    var i = 0;
+    while (i < spaces) {
+        if (hb_putc(out, 32) != 0) {
+            return -1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+unsafe fn bytes_equal(p, pn, q, qn) i64 {
+    if (pn != qn) {
+        return 0;
+    }
+    var i = 0;
+    while (i < pn) {
+        if (get8(p + i) != get8(q + i)) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+unsafe fn format_tokens(src, n, ts, eol, out, err) i64 {
+    hb_init(out);
+    let count = get64(ts + 8);
+    if (count == 0) {
+        return 1;
+    }
+    let bstack = sys_mem_alloc((count + 1) * 8);
+    if (bstack <= 0) {
+        err_set(err, FMT_CHAR, 1, 1);
+        return 0;
+    }
+    var blen = 0;
+    var brace_depth = 0;
+    var paren_depth = 0;
+    var bracket_depth = 0;
+    var pending_break = 0;
+    var prev_ti = -1;
+    var prev_unary = 0;
+    var prev_open_kind = 0;
+    var i = 0;
+    while (i < count) {
+        let t = tok_at(ts, i);
+        let kind = get64(t + TOK_KIND);
+        let nl = get64(t + TOK_NL);
+        let trailing = (i > 0 && comment_kind(kind) != 0 && nl == 0);
+
+        var cur_unary = 0;
+        var cur_brace_kind = 0;
+        var closed_kind = 0;
+        if (kind == TK_OP) {
+            if (tok_eq(src, t, "{") != 0) {
+                cur_brace_kind = brace_kind(src, ts, i);
+            }
+            if (tok_eq(src, t, "}") != 0) {
+                if (blen > 0) {
+                    blen = blen - 1;
+                    closed_kind = get64(bstack + blen * 8);
+                }
+                if (brace_depth > 0) {
+                    brace_depth = brace_depth - 1;
+                }
+            } else if (tok_eq(src, t, ")") != 0) {
+                if (paren_depth > 0) {
+                    paren_depth = paren_depth - 1;
+                }
+            } else if (tok_eq(src, t, "]") != 0) {
+                if (bracket_depth > 0) {
+                    bracket_depth = bracket_depth - 1;
+                }
+            } else {
+                cur_unary = is_unary_op(src, ts, i);
+            }
+        }
+
+        var want = 0;
+        if (i > 0 && trailing == 0) {
+            if (pending_break != 0) {
+                want = 1;
+            }
+            if (nl > 0) {
+                if (want < 1) {
+                    want = 1;
+                }
+                if (nl >= 2 && want < 2) {
+                    want = 2;
+                }
+            }
+            // `} else` and `else if` stay on one line.
+            if (get64(t + TOK_KIND) == TK_IDENT || get64(t + TOK_KIND) == TK_KEYWORD) {
+                let pt = tok_at(ts, prev_ti);
+                if (tok_eq(src, t, "else") != 0 && tok_eq(src, pt, "}") != 0) {
+                    want = 0;
+                }
+                if (tok_eq(src, t, "if") != 0 && tok_eq(src, pt, "else") != 0) {
+                    want = 0;
+                }
+            }
+            // A non-record closing brace goes on its own line unless it closes `{}`
+            // or the source already placed it on a line.
+            if (kind == TK_OP && tok_eq(src, t, "}") != 0 && closed_kind != BR_RECORD) {
+                let pt = tok_at(ts, prev_ti);
+                if (!(get64(pt + TOK_KIND) == TK_OP && tok_eq(src, pt, "{") != 0)) {
+                    if (want < 1) {
+                        want = 1;
+                    }
+                }
+            }
+            pending_break = 0;
+        } else if (i == 0) {
+            pending_break = 0;
+        }
+
+        var broke = 0;
+        if (want > 0) {
+            var k = 0;
+            while (k < want) {
+                if (append_eol(out, eol) != 0) {
+                    sys_mem_free(bstack, (count + 1) * 8);
+                    hb_free(out);
+                    return 0;
+                }
+                k = k + 1;
+            }
+            broke = 1;
+        }
+
+        var line_start = 0;
+        if (broke != 0 || i == 0) {
+            line_start = 1;
+            let total_len = get64(out + 8);
+            if (total_len == 0) {
+                line_start = 1;
+            } else {
+                let lastb = get8(get64(out + 0) + total_len - 1);
+                if (lastb == 10) {
+                    line_start = 1;
+                } else {
+                    line_start = 0;
+                }
+            }
+        } else {
+            let total_len = get64(out + 8);
+            if (total_len == 0) {
+                line_start = 1;
+            } else if (get8(get64(out + 0) + total_len - 1) == 10) {
+                line_start = 1;
+            }
+        }
+
+        if (line_start != 0) {
+            var ind = brace_depth * 4;
+            if (paren_depth + bracket_depth > 0) {
+                ind = ind + 4;
+            }
+            if (append_indent(out, ind) != 0) {
+                sys_mem_free(bstack, (count + 1) * 8);
+                hb_free(out);
+                return 0;
+            }
+        } else if (trailing == 0 && prev_ti >= 0) {
+            if (needs_space(src, ts, prev_ti, i, prev_unary, cur_unary, closed_kind, prev_open_kind) != 0) {
+                if (hb_putc(out, 32) != 0) {
+                    sys_mem_free(bstack, (count + 1) * 8);
+                    hb_free(out);
+                    return 0;
+                }
+            }
+        } else if (trailing != 0 && prev_ti >= 0) {
+            if (needs_space(src, ts, prev_ti, i, prev_unary, cur_unary, closed_kind, prev_open_kind) != 0) {
+                if (hb_putc(out, 32) != 0) {
+                    sys_mem_free(bstack, (count + 1) * 8);
+                    hb_free(out);
+                    return 0;
+                }
+            }
+        }
+
+        let raw = src + get64(t + TOK_START);
+        if (hb_append(out, raw, get64(t + TOK_LEN)) != 0) {
+            sys_mem_free(bstack, (count + 1) * 8);
+            hb_free(out);
+            return 0;
+        }
+
+        // Post-token depth and layout state.
+        if (kind == TK_OP) {
+            if (tok_eq(src, t, "{") != 0) {
+                put64(bstack + blen * 8, cur_brace_kind);
+                blen = blen + 1;
+                brace_depth = brace_depth + 1;
+            } else if (tok_eq(src, t, "(") != 0) {
+                paren_depth = paren_depth + 1;
+            } else if (tok_eq(src, t, "[") != 0) {
+                bracket_depth = bracket_depth + 1;
+            }
+            if (tok_eq(src, t, ";") != 0 && paren_depth == 0) {
+                pending_break = 1;
+            } else if (tok_eq(src, t, "{") != 0) {
+                if (cur_brace_kind != BR_RECORD) {
+                    let nc = i + 1;
+                    var empty = 0;
+                    if (nc < count) {
+                        let nt = tok_at(ts, nc);
+                        if (tok_is_op(src, nt, "}") != 0) {
+                            empty = 1;
+                        }
+                    }
+                    if (empty == 0) {
+                        pending_break = 1;
+                    }
+                }
+            } else if (tok_eq(src, t, "}") != 0) {
+                if (closed_kind == BR_RECORD) {
+                    pending_break = 0;
+                } else {
+                    var keep = 0;
+                    let ni = i + 1;
+                    if (ni < count) {
+                        let nt = tok_at(ts, ni);
+                        let nk = get64(nt + TOK_KIND);
+                        if (comment_kind(nk) != 0) {
+                            keep = 1;
+                        } else if (nk == TK_OP) {
+                            if (tok_eq(src, nt, "else") != 0) {
+                                keep = 0;
+                            } else if (tok_eq(src, nt, ";") != 0 || tok_eq(src, nt, ",") != 0 ||
+                                tok_eq(src, nt, ")") != 0 || tok_eq(src, nt, "]") != 0 ||
+                                tok_eq(src, nt, ".") != 0 || tok_eq(src, nt, "::") != 0 ||
+                                tok_eq(src, nt, "+") != 0 || tok_eq(src, nt, "-") != 0 ||
+                                tok_eq(src, nt, "*") != 0 || tok_eq(src, nt, "/") != 0 ||
+                                tok_eq(src, nt, "%") != 0 || tok_eq(src, nt, "==") != 0 ||
+                                tok_eq(src, nt, "!=") != 0 || tok_eq(src, nt, "<") != 0 ||
+                                tok_eq(src, nt, "<=") != 0 || tok_eq(src, nt, ">") != 0 ||
+                                tok_eq(src, nt, ">=") != 0 || tok_eq(src, nt, "&&") != 0 ||
+                                tok_eq(src, nt, "||") != 0 || tok_eq(src, nt, "&") != 0 ||
+                                tok_eq(src, nt, "|") != 0 || tok_eq(src, nt, "^") != 0 ||
+                                tok_eq(src, nt, "<<") != 0 || tok_eq(src, nt, ">>") != 0 ||
+                                tok_eq(src, nt, "=") != 0 || tok_eq(src, nt, ":=") != 0 ||
+                                tok_eq(src, nt, "+=") != 0 || tok_eq(src, nt, "-=") != 0 ||
+                                tok_eq(src, nt, "*=") != 0 || tok_eq(src, nt, "/=") != 0) {
+                                keep = 0;
+                            } else {
+                                keep = 1;
+                            }
+                        } else if (nk == TK_IDENT || nk == TK_KEYWORD) {
+                            if (tok_eq(src, nt, "else") != 0) {
+                                keep = 0;
+                            } else {
+                                keep = 1;
+                            }
+                        } else {
+                            keep = 1;
+                        }
+                    }
+                    pending_break = keep;
+                }
+            } else if (tok_eq(src, t, ",") != 0 && paren_depth == 0 && bracket_depth == 0 && blen > 0) {
+                let top = get64(bstack + (blen - 1) * 8);
+                if (top == BR_STRUCT || top == BR_ENUM) {
+                    pending_break = 1;
+                }
+            }
+        }
+
+        if (kind == TK_OP) {
+            prev_unary = cur_unary;
+        } else {
+            prev_unary = 0;
+        }
+        prev_open_kind = 0;
+        if (kind == TK_OP && tok_eq(src, t, "{") != 0) {
+            prev_open_kind = cur_brace_kind;
+        }
+        prev_ti = i;
+        i = i + 1;
+    }
+    sys_mem_free(bstack, (count + 1) * 8);
+    if (get64(out + 8) > 0) {
+        if (append_eol(out, eol) != 0) {
+            hb_free(out);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Re-scan the result so a spacing rule cannot silently join or split tokens.
+unsafe fn tokens_preserved(src, ts, out, err, eol) i64 {
+    var formatted: [3]i64 = [];
+    let ft = ptr(formatted);
+    let result = get64(out);
+    var ok = scan_tokens(result, get64(out + 8), ft, err, eol);
+    let count = get64(ts + 8);
+    if (ok != 0 && count != get64(ft + 8)) {
+        ok = 0;
+    }
+    var i = 0;
+    while (ok != 0 && i < count) {
+        let a = tok_at(ts, i);
+        let b = tok_at(ft, i);
+        if (get64(a + TOK_KIND) != get64(b + TOK_KIND) ||
+            bytes_equal(src + get64(a + TOK_START), get64(a + TOK_LEN),
+                        result + get64(b + TOK_START), get64(b + TOK_LEN)) == 0) {
+            ok = 0;
+        }
+        i = i + 1;
+    }
+    tl_release(ft);
+    if (ok == 0) {
+        err_set(err, FMT_TOKEN_CHANGE, 1, 1);
+    }
+    return ok;
+}
+
+// Format src[0..n) into out (a 24-byte hb header). Returns 1 on success, 0 on
+// malformed input (err holds code/line/col). On failure out is left empty.
+unsafe fn format_source(src, n, out, err) i64 {
+    hb_init(out);
+    put64(err + 0, 0);
+    let ts = sys_mem_alloc(24);
+    if (ts <= 0) {
+        err_set(err, FMT_CHAR, 1, 1);
+        return 0;
+    }
+    tl_init(ts);
+    let eol = sys_mem_alloc(8);
+    if (eol <= 0) {
+        sys_mem_free(ts, 24);
+        err_set(err, FMT_CHAR, 1, 1);
+        return 0;
+    }
+    put64(eol, EOL_LF);
+    var ok = scan_tokens(src, n, ts, err, eol);
+    if (ok != 0) {
+        ok = validate_delims(src, ts, err);
+    }
+    if (ok != 0) {
+        mark_generic_angles(src, ts);
+    }
+    if (ok != 0) {
+        ok = format_tokens(src, n, ts, get64(eol), out, err);
+    }
+    if (ok != 0) {
+        ok = tokens_preserved(src, ts, out, err, eol);
+    }
+    tl_release(ts);
+    sys_mem_free(ts, 24);
+    sys_mem_free(eol, 8);
+    if (ok == 0) {
+        hb_free(out);
+        return 0;
+    }
+    return 1;
+}
