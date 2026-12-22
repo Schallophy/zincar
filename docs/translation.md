@@ -74,7 +74,7 @@ unrelated upstream code is not translated unless the entries reference it.
 Every unsupported construct that is reached produces a diagnostic and a
 non-zero exit status; no output file is written on failure.
 
-### Experimental neutral-dump translator (initial rewrite)
+### Experimental neutral-dump translator
 
 An additive rewrite splits the frontend and translation policy:
 
@@ -92,22 +92,25 @@ Build and invoke it:
 
 ```sh
 cmake --build .build/translate        # zincartr + zincar-cdump
-./bin/zincar build translate/zcr/main.zcr -o .build/translate/zincar-ztr
+./bin/zincar build translate/zcr/main.zcr --module-source lib/bytes.zcr -o .build/translate/zincar-ztr
 .build/translate/zincar-cdump input.c --target x86_64-unknown-linux-gnu -o input.dump
 .build/translate/zincar-ztr input.dump --entry main --module mymod -o mymod.zcr
 translate/tests/ztr.sh
 ```
 
 The legacy `zincartr`, its tests, source handoff and vendor workflows remain
-unchanged and authoritative until parity. The initial rewrite passes the integer, boolean,
-pointer, array, struct, enum, control-flow, function/global, memory-operation
-and unsupported-diagnostic subset; scalar float/double and `--source-handoff`
-remain on the roadmap. The full invocation, schema 1 format, coverage matrix,
-side-by-side LOC measurement and evidence-backed list of missing language/
-library capabilities (and minimal API proposals) are in
-[`translate/zcr/README.md`](../translate/zcr/README.md). The translator tests
-are wired into `translate/tests/run.sh` when `zincar-ztr` is built and the
-binary is built in `.github/workflows/translation.yml` before the suite.
+unchanged and authoritative until parity. The neutral-dump rewrite now passes
+all 29 positive fixtures, including scalar float/double with bit-exact
+differential checks across native/LLVM default/`--opt`, shares the
+`--source-handoff` metadata protocol with the renderer, and translates the
+pinned xxHash and FastLZ upstreams with matching 768/1298 differential cases on
+the same four configurations; all 29 unsupported fixtures stay rejected. The
+full invocation, schema 1 format, coverage matrix, side-by-side LOC measurement
+and evidence-backed list of missing language/library capabilities (and minimal
+API proposals) are in [`translate/zcr/README.md`](../translate/zcr/README.md).
+The translator tests are wired into `translate/tests/run.sh` when `zincar-ztr`
+is built, and `.github/workflows/translation.yml` builds the binary with the
+`lib/bytes.zcr` module source before running the suite.
 
 ## Architecture
 
@@ -549,7 +552,11 @@ to match byte for byte, then compiles and differentially tests them with the
 current compiler; `update-flow.sh` repeats this for two real releases.
 `vendor/fastlz/tests/run.sh` likewise reconverts FastLZ and requires baseline
 and `src/` to match before compiling and differentially testing all four
-Zincar configurations. Thus a compiler syntax/semantic change is caught whether
+Zincar configurations. `translate/tests/ztr.sh` also translates both pinned
+upstreams directly through the neutral dump and checks the same 768/1298
+differential cases across all four configurations; the committed vendor
+baselines and lock remain tied to the legacy `zincartr` conversion path until
+cutover. Thus a compiler syntax/semantic change is caught whether
 it breaks compiled output or leaves committed vendored source stale relative
 to the current translator. When a language change alters generated syntax or
 compiler rules, update the translator, its tests, the vendored baseline/src and
@@ -625,7 +632,10 @@ immediate/zero-extension forms, including the self-bootstrap chain
 CI runs these in `.github/workflows/translation.yml` on `ubuntu-24.04` with the
 pinned Clang 18.1.3 packages, bootstrap install, translator build, sync check,
 translator tests (including the scalar float cases and bit-exact
-differential checksum across native/LLVM default/`--opt`), patch/merge tests, xxHash lock/build + 768 differential cases
+differential checksum across native/LLVM default/`--opt`), the neutral-dump
+translator suite (same scalar float/double differential coverage, source
+handoff renderer integration and direct xxHash/FastLZ differential parity on
+all four configurations), patch/merge tests, xxHash lock/build + 768 differential cases
 and two-revision update flow, FastLZ lock/build + 1298 differential/edge cases
 across native and LLVM default/`--opt` builds, plus small xxHash and FastLZ
 benchmark checksum smoke tests. The workflow pins the `clang` command used by
@@ -1296,6 +1306,8 @@ translate/materialize.sh result.zcr input.c --entry main --module translated
 The pipeline asks the unchanged C converter to emit portable assignments
 with opt-in v1 metadata. For example, the markup for a discarded signed
 `i64` update accompanies the portable statement `total = (total + delta);`.
+The Zincar neutral-dump translator accepts the same `--source-handoff` flag and
+emits equivalent v1 metadata for eligible signed 64-bit local updates.
 The Zincar renderer alone owns the choice to write `total += delta;`. Its
 `--portable` mode strips consumed metadata while preserving the assignment
 notation. The renderer can also omit the final semicolon on a validated

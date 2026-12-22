@@ -1,4 +1,4 @@
-# Neutral-dump C → Zincar translator (initial rewrite)
+# Neutral-dump C → Zincar translator
 
 This directory contains the experimental, additive rewrite of the C → Zincar
 translator in Zincar itself. The legacy C++ translator (`zincartr`) and all of
@@ -47,7 +47,7 @@ Build the legacy translator and the new adapter (requires the pinned Clang
 cmake -S translate -B .build/translate -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build .build/translate                  # builds zincartr and zincar-cdump
 python3 tools/bootstrap.py --install            # builds ./bin/zincar
-./bin/zincar build translate/zcr/main.zcr -o .build/translate/zincar-ztr
+./bin/zincar build translate/zcr/main.zcr --module-source lib/bytes.zcr -o .build/translate/zincar-ztr
 ```
 
 Translate a C file through the two-stage pipeline:
@@ -64,7 +64,8 @@ Adapter options: `-o FILE` (required), `--target TRIPLE`, `-D NAME[=VALUE]`,
 
 Translator options: `-o FILE` (required), `--module NAME` (default
 `translated`), `--entry NAME` (repeatable, required), `--license-file FILE`,
-`--list-features`, `--version`, `-h`/`--help`. The translator does not invoke
+`--source-handoff`, `--list-features`, `--version`, `-h`/`--help`. The
+translator does not invoke
 Clang and does not accept preprocessor/target options; those belong to the
 adapter. Exit codes match `zincartr`: `0` success, `1` translation failure
 (including malformed/unsupported dumps), `2` command-line usage error. No
@@ -266,14 +267,18 @@ by canonical `Type*` plus top-level volatile and emitted in id order.
 The Zincar translator sizes its arena from the dump length (16× plus 16 MiB)
 and reports failure rather than truncating when exhausted.
 
-## Coverage matrix (initial rewrite)
+## Coverage matrix
 
 `translate/tests/ztr.sh` verifies semantic equivalence against the C reference
 (compile with `clang-18 -std=c99 --target=x86_64-unknown-linux-gnu -O0`, run
 both programs, compare exit status), deterministic output, no translator-
 invented `ztr_` identifiers, readable source shape for representative cases,
-license/comment preservation, optimized/LLVM representative builds, and
-fail-loud behavior for all unsupported fixtures.
+license/comment preservation, optimized/LLVM representative builds, scalar
+float/double reference runs on native and LLVM default/`--opt`, the bit-exact
+`f32_to_bits`/`f64_to_bits` differential checksum, `--source-handoff`
+metadata and renderer integration, direct neutral-dump translation of the
+pinned xxHash and FastLZ upstreams against their 768/1298 differential cases on
+all four configurations, and fail-loud behavior for all unsupported fixtures.
 
 | Area | Cases | Status |
 | --- | --- | --- |
@@ -283,69 +288,76 @@ fail-loud behavior for all unsupported fixtures.
 | Arrays, pointers, strings, memops | `pointers_arrays`, `array_initializers`, `strings_misc`, `memops` | PASS |
 | Structs and enums | `structs_enums` | PASS |
 | Readability fixture | `readable` | PASS |
-| Scalar floating point | `float_arith`, `float_casts`, `float_control` | Not yet implemented (clean diagnostic) |
+| Scalar floating point | `float_arith`, `float_casts`, `float_control`; differential checksum over literals, arithmetic, casts, NaN flavor, signed zero, subnormals and control flow | PASS (native/LLVM default and `--opt`) |
+| Source handoff | `native_compound` metadata plus renderer portable/modern modes | PASS |
+| Vendored libraries | pinned upstream xxHash 768 cases and FastLZ 1298 cases via neutral dump | PASS (all four configurations) |
 | Unsupported C fixtures | all 29 under `translate/tests/unsupported/` | PASS (rejected with `error:`, no output) |
 
-The legacy C++ translator still owns all existing workflows, including the
-`zincartr` test suite, float coverage, source handoff, and vendor xxHash/FastLZ
-validation; the new translator is additive until parity. Remaining work:
-scalar float/double mapping and differential coverage, `--source-handoff`
-renderer integration, and vendor-library validation/wiring; the new pipeline
-is expected to shrink further as the missing capabilities below land.
+The legacy C++ translator still owns all existing workflows and committed
+vendor baselines/locks; the new translator is additive until cutover. The
+neutral-dump pipeline now covers all 29 positive fixtures, shares the
+`--source-handoff` v1 metadata protocol with the renderer, and reaches
+differential parity on both vendored libraries. Remaining gaps are the wider C
+subset and the language/library ergonomics below; the implementation has
+already shrunk by using the general capabilities landed in PR #206.
 
 ## Missing language/library capabilities encountered
 
-Each item lists concrete translator code it currently works around and a
-minimal general API proposal. These are candidates for follow-up changes; no
+Each item lists the concrete translator code it worked around and a minimal
+general API proposal. Items resolved by PR #206 are marked with the replacement
+used; the remaining proposals are candidates for follow-up changes, and no
 compiler code was modified in this PR.
 
-1. **Mutable formatted builder into bytes/Text, usable across helpers.**
-   - Current `Text` supports only direct owner operations in one function
-     (`tests/text_value.py` rejects `fn f(t: mut Text)` with
-     `Text parameters require ordinary safe non-entry function and read-only
-     access`). `owned_bytes` accepts `mut` borrows but has no formatted append.
-   - Workarounds: `translate/zcr/emit_core.zcr` (`out_add`, `out_i64`,
-     `out_handle`) hand-rolls a writer; `translate/zcr/buf.zcr` (`buf_add_i64`,
-     `buf_add_hex64`, `buf_add_u64_bits`, `buf_need`) hand-rolls decimal/hex
-     formatting and growth; `emit_stmt.zcr:emit_header` line-buffers license
-     bytes manually; direct `bytes_append(out, "literal")` is rejected
-     (`bytes_append requires a byte view or byte array`, so `out_add` loops
-     `mstr_byte`).
-   - Proposal: allow `out: mut Text`/`out: mut Builder` (or a unified binary
-     byte builder) parameters and formatted sink methods, e.g.
-     `app::str(out, "text")`, `app::i64(out, n)`, `app::hex(out, n, width)`,
-     `app::bytes(out, view)`, plus f-string templating into the builder. Keep
-     UTF-8 validation opt-in/separate from binary source emission. The
-     translator's append operations are already centralized in `buf.zcr` and
-     `out_add/out_i64/out_handle` so they can be replaced mechanically.
+1. **Mutable formatted builder into bytes/Text, usable across helpers —
+   RESOLVED (PR #206).**
+   - `bytes_append(owner, f"...")` now formats `str`, integers, `u64`, and
+     handles directly into a borrowed `owned_bytes` builder. All translator
+     output, expression formatting and diagnostics use it; `buf.zcr` only
+     holds small arena-handle formatting helpers over `owned_bytes`.
+   - Removed workarounds: `out_add`, `out_i64`, `out_nl`, `out_add_view`, the
+     custom `Buf` struct/growth (`buf_new`, `buf_need`, `buf_putc`, `buf_add`,
+     `buf_add_handle`, `buf_finish`), `buf_add_i64`, `buf_add_hex64`,
+     `buf_add_u64_bits` and `buf_lit`. `nm_sanitize`, dump string decoding, the
+     license line buffer and all expression/statement builders now use
+     `owned_bytes` directly.
+   - Remaining small helpers: `out_handle` copies an arena handle in chunks
+     because a handle cannot yet be passed as a scoped byte view (item 2), and
+     fixed-width hex literals use a 3-line `hex_digit` helper because f-strings
+     have no width/hex format specifier.
 
-2. **Safe length-carrying text/byte scanning, indexing, slicing, ordering.**
-   - `s[i]` on `str` in `--safe` is `raw pointer subscript requires an unsafe
-     context`; `str` has no slice/range, no ordering operator and no length-
-     carrying view usable outside immediate literal/arg positions.
-   - Workarounds: `translate/zcr/mem.zcr:mstr_byte`/`ar_eq_lit`/`ar_cmp_lit`
-     wrap unsafe string indexing; `dump.zcr:cur_word` compares literal tokens
-     byte by byte via `mstr_byte`; `main.zcr` cannot parse `-oFILE` via
-     `a[2..len(a)]` and rejects it; diagnostics use `ar_str`/`ar_len`.
-   - Proposal: a safe `Bytes`/`Text` view type with `len`, `get(i)`,
-     `slice(lo, hi)`, `starts_with`, `find`, content equality/ordering, and
-     `str_bytes(s)` for borrowed/process/owned strings; make `scoped []u8`
-     local aliases or a general read-only byte view available beyond the
-     immediate-call restriction. This would remove `mstr_byte`, `ar_eq_lit`,
-     `ar_cmp_lit` and much of `cur_*` token comparison.
+2. **Safe length-carrying text/byte scanning, indexing, slicing, ordering —
+   PARTIALLY RESOLVED (PR #206).**
+   - `lib/bytes.zcr` is linked as a module source and used for dump token
+     scanning (`starts_with`, `find_byte_from`); the manual escape fast-path
+     copy now uses `ar_from_view`, and comment trimming uses `ar_slice_h`.
+     Dead `ar_cmp_lit`/`ar_from_str`/`ar_eq_str` helpers were removed and
+     `ar_eq_lit` compares lengths before bytes.
+   - Remaining gap: arena string handles and `str` values still cannot be
+     passed as `scoped []u8` views, so `mstr_byte` remains for literal/arena
+     strings (`main.zcr`, `mem.zcr`, `comment_find`), `main.zcr` still rejects
+     `-oFILE`, and `out_handle`/`escape_c_string` cannot use the slice-based
+     quote helpers directly.
+   - Proposal: expose a safe `Bytes`/`Text` view over arena/owned handles with
+     `len`, `get(i)`, `slice(lo, hi)`, `starts_with`, `find`, content
+     equality/ordering, and `str_bytes(s)` for process/owned strings. This
+     would remove `mstr_byte`, `ar_eq_lit`, `out_handle`'s chunk loop and the
+     remaining literal scans.
 
-3. **Typed growable collections and arena ergonomics.**
-   - `lib/region.zcr` needs a caller-owned fixed `[N]u8` backing block;
-     `lib/vec.zcr` is a fixed-capacity `i64` vector; `lib/map.zcr` is a fixed
-     capacity `str -> i64` map; `lib/strbuf.zcr` needs a preallocated
-     `[]mut u8`. There is no safe `Arena` that owns/grows memory and returns
-     slices, nor typed `Vec<T>` for records/strings.
+3. **Typed growable collections and arena ergonomics — PARTIALLY RESOLVED.**
+   - `owned_bytes` now handles all translator growth, and `region_alloc_zero`
+     plus `strbuf_append_bytes` are available; the translator's old
+     `buf.zcr` chunk-growth code is gone.
+   - Remaining gap: `lib/region.zcr` still needs a caller-owned fixed `[N]u8`
+     block, `lib/vec.zcr` is a fixed `i64` vector, `lib/map.zcr` is a fixed
+     `str -> i64` map, and `lib/strbuf.zcr` needs caller storage. There is no
+     safe `Arena` that owns/grows memory and returns slices, nor typed `Vec<T>`
+     for records/strings.
    - Workarounds: `translate/zcr/mem.zcr` isolates `sys_mem_alloc` and raw
      `get64/put64/get8/put8` in a hand-written bump arena; `dump.zcr` stores
      every table as parallel `i64` word records (`tw`/`tws`, `ND_W=16`, etc.);
      `names.zcr` encodes candidates in `CAND_W=7` word records and manual
      index chains; `emit_stmt.zcr` encodes switch groups as manually indexed
-     words; `buf.zcr` grows chunks manually.
+     words.
    - Proposal: `Arena` handle owning OS allocation with `alloc<T>(n)`/reset,
      and `Vec<T>` (generic over scalar and eligible value record/enum types)
      with `push/get/set/len/clear`; typed slices over arena memory. This would
@@ -385,7 +397,8 @@ compiler code was modified in this PR.
      segment like string literals. Useful for version strings and keyword
      tables (`names.zcr:nm_reserved` currently tests ~70 string literals).
 
-7. **Owned File/bytes ergonomics in helper scopes and checked close.**
+7. **Owned File/bytes ergonomics in helper scopes and checked close —
+   PARTIALLY RESOLVED.**
    - File owners must be declared as direct statements of an ordinary safe
      function body and `file_close`/`file_close_checked` must be direct
      statements; conditional owners are rejected (`owned resource
@@ -395,21 +408,24 @@ compiler code was modified in this PR.
      `scoped []u8` helper parameter, not stored or returned.
    - Workarounds: `emit_stmt.zcr:emit_header`, `read_file_into`, and
      `write_output_file` rely on automatic cleanup (no explicit close on error
-     paths), stream license bytes through a manual line buffer, and pass
-     `bytes_view(out)` immediately to `append_view`/`write_output_file`.
+     paths), stream license bytes through an `owned_bytes` line buffer (the
+     old manual `Buf` was removed), and pass `bytes_view(out)` immediately to
+     `append_view`/`write_output_file`.
    - Proposal: allow owned files/byte buffers in helper/conditional scopes with
      deterministic cleanup, a moveable `File`/`Bytes` value, safe checked
      close returning `Result`/status, and a named read-only view over an
      owner that can be passed to multiple helpers while the owner is borrowed.
      Combine with item 1 so `Text`/bytes builders can be used for CLI/file I/O.
 
-8. **Formatted diagnostics / error-carrying flow.**
-   - `translate/zcr/diag.zcr` builds every message with manual `buf_new` /
-     `buf_add_handle` / `err_h` calls and propagates failure through a mutable
-     header slot (`H_ERR`, `tr_failed(ctx)` checks after each phase in
-     `main.zcr`, `names.zcr`, `emit_stmt.zcr`); format strings cannot capture
-     dynamic byte handles/formatted numbers into one value.
-   - Proposal: formatted diagnostic writer built on item 1 (e.g.
+8. **Formatted diagnostics / error-carrying flow — PARTIALLY RESOLVED.**
+   - Diagnostics and layout messages now use `fmt1_h`/`fmt2_h` and
+     `bytes_append` directly instead of building every message with manual
+     `buf_new`/`buf_add_handle` calls.
+   - Remaining gap: failure still propagates through a mutable header slot
+     (`H_ERR`, `tr_failed(ctx)` checks after each phase in `main.zcr`,
+     `names.zcr`, `emit_stmt.zcr`); format strings cannot capture dynamic byte
+     handles/formatted numbers into one value.
+   - Proposal: a formatted diagnostic writer built on item 1 (e.g.
      `diag::error(ctx, loc, "message {}", value)` or a small `Writer` borrowed
      by `mut` parameter) and standard `Result<T, E>`/`?` for translator phases
      where the error payload is just a status/diagnostic count. This would
@@ -417,19 +433,24 @@ compiler code was modified in this PR.
 
 ## LOC comparison
 
-Measured with `wc -l` at the initial implementation:
+Measured with `wc -l` after Phase 1 and after Phase 2 (PR #206 capability
+adoption plus scalar float/double, source handoff and vendor differential
+coverage):
 
-| Component | Files | Lines |
-| --- | --- | ---: |
-| Legacy C++ translator sources | `translate/src/{main,options,translator,expr,prelude}.cpp` | 5,138 |
-| Legacy headers + CMake | `translate/include/ztr/*.h`, `translate/CMakeLists.txt` | 480 |
-| New thin Clang adapter | `translate/src/cdump.cpp` | 1,629 |
-| New Zincar translator | `translate/zcr/*.zcr` | 6,728 |
+| Component | Files | Phase 1 | Phase 2 |
+| --- | --- | ---: | ---: |
+| Legacy C++ translator sources | `translate/src/{main,options,translator,expr,prelude}.cpp` | 5,138 | 5,138 |
+| Legacy headers + CMake | `translate/include/ztr/*.h`, `translate/CMakeLists.txt` | 480 | 480 |
+| New thin Clang adapter | `translate/src/cdump.cpp` | 1,629 | 1,651 |
+| New Zincar translator | `translate/zcr/*.zcr` | 6,728 | 6,390 |
+| New policy-bearing total | adapter + Zincar translator | 8,357 | 8,041 |
 
-The new total is intentionally reported honestly: The initial rewrite is larger than the
-legacy translator because it carries its own arena/tables/dump parser and
-hand-rolled string/number building (items 1–5 above), while adding the
-versioned adapter boundary and a full non-float subset. The policy-bearing
-C++ code shrinks from 5,138 lines to a policy-free adapter, and the Zincar
-side is structured for the missing-capability workarounds to be replaced by
-general library primitives without changing the translation pipeline.
+The Zincar translator is 338 lines smaller (-5.0%) than Phase 1 while adding
+scalar float/double lowering, `--source-handoff` metadata, exact float
+helpers and direct vendor differential coverage: the PR #206 formatted owners
+and `lib/bytes.zcr` helpers removed the custom `Buf` implementation, digit/hex
+formatters and token byte loops. The new total remains larger than the legacy
+translator because it carries its own versioned dump parser, arena/tables and
+explicit target-source normalization (items 2–7 above); the policy-bearing
+C++ code is still replaced by a policy-free adapter plus the readable Zincar
+translator.
