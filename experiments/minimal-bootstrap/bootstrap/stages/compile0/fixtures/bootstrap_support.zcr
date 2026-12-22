@@ -1,0 +1,32 @@
+module bootstrap_support;
+
+// The scalar runtime loops are the typed, explicitly unsafe forms of
+// the production rt/zcr.zcr strlen, write_n, memset and eprintln.
+unsafe fn strlen(s: i64) i64 {
+    if s == 0 { return 0 }
+    var i = 0
+    while get8(s + i) != 0 { i = i + 1 }
+    return i
+}
+pub unsafe fn write_n(fd: i64, p: i64, n: i64) i64 {
+    var done = 0
+    while done < n {
+        let w = sys_write(fd, p + done, n - done)
+        if w <= 0 { return done }
+        done = done + w
+    }
+    return done
+}
+pub unsafe fn memset(dst: i64, byte: i64, n: i64) i64 {
+    var i = 0
+    while i < n {
+        put8(dst + i, byte)
+        i = i + 1
+    }
+    return 0
+}
+pub unsafe fn eprintln(s: i64) i64 {
+    self::write_n(2, s, self::strlen(s))
+    self::write_n(2, "\n", 1)
+    return 0
+}

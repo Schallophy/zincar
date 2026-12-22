@@ -1,0 +1,89 @@
+// Native bootstrap source-set driver. The parser still owns module and
+// visibility semantics; the driver only reads explicit source paths.
+use compile1
+use asm_input
+use bootstrap_support
+
+fn append_magic() i64 {
+    if bootstrap_io::append_byte(90) < 0 { return 3 }
+    if bootstrap_io::append_byte(67) < 0 { return 3 }
+    if bootstrap_io::append_byte(82) < 0 { return 3 }
+    if bootstrap_io::append_byte(49) < 0 { return 3 }
+    if bootstrap_io::append_byte(10) < 0 { return 3 }
+    return 0
+}
+
+fn append_decimal(n: i64) i64 {
+    if n >= 10 {
+        if append_decimal(n / 10) != 0 { return 3 }
+    }
+    if bootstrap_io::append_byte(n % 10 + 48) < 0 { return 3 }
+    return 0
+}
+
+unsafe fn append_payload(base: i64, size: i64) i64 {
+    var pos = 0
+    while pos < size {
+        if bootstrap_io::append_byte(get8(base + pos)) < 0 { return 3 }
+        pos = pos + 1
+    }
+    return 0
+}
+
+unsafe fn append_unit(path: i64) i64 {
+    let input = alloc(24)
+    bootstrap_support::memset(input, 0, 24)
+    let rc = asm_input::asm_input_file(input, path, 0)
+    if rc != 0 { return asm_input::asm_input_error(input, rc, 0) }
+    let size = get64(input + 8)
+    let status = append_unit_bytes(get64(input), size)
+    let release = asm_input::asm_input_release(input)
+    if status != 0 { return status }
+    if release != 0 { return 3 }
+    return 0
+}
+
+unsafe fn append_unit_bytes(base: i64, size: i64) i64 {
+    if size <= 0 { return 1 }
+    if append_decimal(size) != 0 { return 3 }
+    if bootstrap_io::append_byte(10) < 0 { return 3 }
+    return append_payload(base, size)
+}
+
+unsafe fn str_equal(a: i64, b: i64) i64 {
+    var pos = 0
+    while 1 {
+        let left = get8(a + pos)
+        let right = get8(b + pos)
+        if left != right { return 0 }
+        if left == 0 { return 1 }
+        pos = pos + 1
+    }
+    return 0
+}
+
+unsafe fn argv(sp: i64, index: i64) i64 {
+    return get64(sp + 8 + index * 8)
+}
+
+unsafe fn main(h: i64, sp: i64) i64 {
+    let argc = get64(sp)
+    if argc == 1 { return compile1::compile() }
+    if append_magic() != 0 { return 3 }
+    let entry = argv(sp, 1)
+    var index = 2
+    while index < argc {
+        if str_equal(argv(sp, index), "--module-source") == 0 {
+            bootstrap_support::eprintln("usage: zincar-minimal ENTRY [--module-source PATH ...]")
+            return 1
+        }
+        index = index + 1
+        if index >= argc { return 1 }
+        let status = append_unit(argv(sp, index))
+        if status != 0 { return status }
+        index = index + 1
+    }
+    let status = append_unit(entry)
+    if status != 0 { return status }
+    return compile1::compile_buffer()
+}

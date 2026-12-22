@@ -1,0 +1,2098 @@
+# compile0 compiles modern Zincar entry and optional helper functions from stdin.
+# The emitted ELF executes a signed 64-bit additive expression through Linux exit.
+# Raw encodings are annotated; as1 resolves every named branch.
+.byte 72 .byte 139 .byte 4 .byte 36                 # mov rax, qword ptr [rsp]
+.byte 72 .byte 139 .byte 84 .byte 36 .byte 16       # mov rdx, qword ptr [rsp+16]
+.byte 72 .byte 129 .byte 236 .byte 0 .byte 2 .byte 0 .byte 0 # sub rsp, 512
+# [r15] byte input scratch; [r15+8] name compare cursor; [r15+16] helper flag.
+# 24: argument count, 32: bound parameters, 40: final helper offset,
+# 48: temporary helper offset, 56: current identifier start.
+# 64: pending SETcc opcode, 72: conjunction flag.
+# 304: expression phase (0 final return, 1 guard condition, 2 early
+# return, 3 initializer, 4 while condition, 5 assignment in while).
+# 360: local mutability, 368: loop condition's image offset.
+# 312: most recent condition false-branch displacement offset.
+# 80..175: six pairs of parameter-name offsets (the SysV GPR argument set).
+.byte 73 .byte 137 .byte 231                        # mov r15, rsp
+# 176: module path or zero; 184: current source fd; 192: function end;
+# 200: name start; 208: module end; 216: current name end.
+.byte 73 .byte 199 .byte 135 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+176], 0
+.byte 73 .byte 199 .byte 135 .byte 184 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+184], 0
+.byte 72 .byte 131 .byte 248 .byte 1                # cmp rax, 1
+jz cli_ok
+.byte 72 .byte 131 .byte 248 .byte 2                # cmp rax, 2
+jnz cli_fail
+.byte 73 .byte 137 .byte 151 .byte 176 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+176], rdx
+cli_ok:
+.byte 73 .byte 199 .byte 71 .byte 16 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+16], 0
+.byte 73 .byte 199 .byte 135 .byte 152 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+408], 0
+.byte 73 .byte 199 .byte 135 .byte 224 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+480], 0
+# Reserve an output image before parsing; only publish after validating EOF.
+mov eax, 9
+xor edi, edi
+mov esi, 4096
+mov edx, 3
+.byte 65 .byte 186 .byte 34 .byte 0 .byte 0 .byte 0 # mov r10d, 34
+.byte 73 .byte 199 .byte 192 .byte 255 .byte 255 .byte 255 .byte 255 # mov r8, -1
+.byte 69 .byte 49 .byte 201                         # xor r9d, r9d
+syscall
+.byte 72 .byte 137 .byte 194                        # mov rdx, rax
+.byte 72 .byte 193 .byte 234 .byte 63               # shr rdx, 63
+jnz alloc_fail
+.byte 73 .byte 137 .byte 196                        # mov r12, rax
+.byte 65 .byte 189 .byte 120 .byte 0 .byte 0 .byte 0 # mov r13d, 120
+mov ebp, 4096
+call skip_space
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jz entry_prefix
+mov ebx, use_token
+call match_text
+call skip_current
+.byte 65 .byte 189 .byte 195 .byte 0 .byte 0 .byte 0 # mov r13d, 195
+call copy_name
+.byte 77 .byte 137 .byte 175 .byte 208 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+208], r13
+.byte 77 .byte 137 .byte 175 .byte 216 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+216], r13
+.byte 73 .byte 199 .byte 135 .byte 200 .byte 0 .byte 0 .byte 0 .byte 195 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+200], 195
+# The use declaration is newline-terminated; no textual file inclusion.
+call end_use
+call skip_space
+entry_prefix:
+mov ebx, prefix
+call match_text
+call skip_current
+call name_start
+.byte 133 .byte 201                                 # test ecx, ecx
+jnz named_call
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jnz fail
+xor ebx, ebx
+next_term:
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jz literal_term
+.byte 131 .byte 248 .byte 33                        # cmp eax, 33
+jnz atom_begin
+.byte 133 .byte 219                                 # test ebx, ebx
+jnz fail
+.byte 73 .byte 199 .byte 135 .byte 208 .byte 1 .byte 0 .byte 0 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+464], 1
+call skip_space
+atom_begin:
+call name_start
+.byte 133 .byte 201                                 # test ecx, ecx
+jnz param_term
+literal_term:
+call read_literal
+call append_value
+jmp after_term
+
+read_literal:
+.byte 69 .byte 49 .byte 192                         # xor r8d, r8d
+.byte 69 .byte 49 .byte 201                         # xor r9d, r9d
+.byte 69 .byte 49 .byte 246                         # xor r14d, r14d
+.byte 131 .byte 248 .byte 45                        # cmp eax, 45
+jnz digits
+.byte 65 .byte 255 .byte 193                        # inc r9d
+call read_byte
+
+digits:
+.byte 131 .byte 232 .byte 48                        # sub eax, 48
+.byte 131 .byte 248 .byte 9                         # cmp eax, 9
+.byte 15 .byte 151 .byte 194                        # seta dl
+.byte 132 .byte 210                                 # test dl, dl
+jnz literal_end
+# r8 holds the unsigned magnitude; limit the last decimal step before multiply.
+.byte 72 .byte 185 .byte 204 .byte 204 .byte 204 .byte 204 .byte 204 .byte 204 .byte 204 .byte 12 # movabs rcx, 922337203685477580
+.byte 73 .byte 57 .byte 200                         # cmp r8, rcx
+.byte 15 .byte 151 .byte 194                        # seta dl
+.byte 132 .byte 210                                 # test dl, dl
+jnz fail
+.byte 73 .byte 57 .byte 200                         # cmp r8, rcx
+jnz append
+.byte 65 .byte 141 .byte 81 .byte 7                 # lea edx, [r9+7]
+.byte 57 .byte 208                                  # cmp eax, edx
+.byte 15 .byte 151 .byte 194                        # seta dl
+.byte 132 .byte 210                                 # test dl, dl
+jnz fail
+append:
+.byte 77 .byte 107 .byte 192 .byte 10               # imul r8, r8, 10
+.byte 73 .byte 1 .byte 192                          # add r8, rax
+.byte 65 .byte 190 .byte 1 .byte 0 .byte 0 .byte 0  # mov r14d, 1
+call read_byte
+jmp digits
+
+literal_end:
+.byte 131 .byte 192 .byte 48                        # add eax, 48
+.byte 69 .byte 133 .byte 246                        # test r14d, r14d
+jz fail
+.byte 69 .byte 133 .byte 201                        # test r9d, r9d
+jz literal_done
+.byte 73 .byte 247 .byte 216                        # neg r8
+literal_done:
+ret
+after_term:
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jz term_space
+.byte 73 .byte 131 .byte 191 .byte 208 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+464], 0
+jz term_phase
+.byte 73 .byte 199 .byte 135 .byte 208 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+464], 0
+call invert_bool
+term_phase:
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 3 # cmp qword ptr [r15+304], 3
+jz term_hspace
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 5 # cmp qword ptr [r15+304], 5
+jz term_hspace
+term_space:
+call skip_current
+jmp term_checked
+term_hspace:
+call skip_hspace
+term_checked:
+.byte 131 .byte 248 .byte 43                        # cmp eax, 43
+jz binary_op
+.byte 131 .byte 248 .byte 45                        # cmp eax, 45
+jz binary_op
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jnz non_additive
+jmp check_brace
+binary_op:
+.byte 137 .byte 195                                 # mov ebx, eax
+call skip_space
+jmp next_term
+# Precedence: additive terms, then one signed comparison, then &&.
+non_additive:
+.byte 131 .byte 248 .byte 60                        # cmp eax, 60
+jz cmp_lt
+.byte 131 .byte 248 .byte 62                        # cmp eax, 62
+jz cmp_gt
+.byte 131 .byte 248 .byte 61                        # cmp eax, 61
+jz cmp_eq
+.byte 131 .byte 248 .byte 33                        # cmp eax, 33
+jz cmp_ne
+# Finalize any pending comparison before testing a conjunction or closing.
+call complete_cmp
+.byte 131 .byte 248 .byte 38                        # cmp eax, 38
+jz start_and
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 1 # cmp qword ptr [r15+304], 1
+jz guard_open
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 4 # cmp qword ptr [r15+304], 4
+jz loop_open
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 6 # cmp qword ptr [r15+304], 6
+jz guard_open
+.byte 73 .byte 131 .byte 127 .byte 72 .byte 0       # cmp qword ptr [r15+72], 0
+jz check_brace
+mov edx, 149
+call normalize
+jmp check_brace
+
+cmp_lt:
+mov ebx, 156
+jmp cmp_order
+cmp_gt:
+mov ebx, 159
+cmp_order:
+call read_byte
+.byte 131 .byte 248 .byte 61                        # cmp eax, 61
+jnz start_cmp
+# 9c to 9e for <=; 9f to 9d for >=.
+.byte 131 .byte 243 .byte 2                         # xor ebx, 2
+call read_byte
+jmp start_cmp
+cmp_eq:
+mov ebx, 148
+jmp cmp_required
+cmp_ne:
+mov ebx, 149
+cmp_required:
+call read_byte
+.byte 131 .byte 248 .byte 61                        # cmp eax, 61
+jnz fail
+call read_byte
+start_cmp:
+.byte 73 .byte 131 .byte 127 .byte 64 .byte 0       # cmp qword ptr [r15+64], 0
+jnz fail
+.byte 65 .byte 137 .byte 95 .byte 64                # mov dword ptr [r15+64], ebx
+call ensure_space
+# mov r10, r11: save the lhs without disturbing any SysV argument register.
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 77 .byte 137 # mov word ptr [r12+r13], 0x894d
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 2 .byte 218 # mov byte ptr [r12+r13+2], 0xda
+.byte 73 .byte 131 .byte 197 .byte 3                # add r13, 3
+jmp next_clause
+
+complete_cmp:
+.byte 73 .byte 131 .byte 127 .byte 64 .byte 0       # cmp qword ptr [r15+64], 0
+jz cmp_done
+call ensure_space
+# cmp r10, r11; setcc r11b; movzx r11d, r11b.
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 77 .byte 57 # mov word ptr [r12+r13], 0x394d
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 2 .byte 218 # mov byte ptr [r12+r13+2], 0xda
+.byte 73 .byte 131 .byte 197 .byte 3                # add r13, 3
+.byte 65 .byte 139 .byte 87 .byte 64                # mov edx, dword ptr [r15+64]
+call set_bool
+.byte 73 .byte 199 .byte 71 .byte 64 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+64], 0
+cmp_done:
+ret
+
+invert_bool:
+call ensure_space
+mov edx, 148
+jmp bool_test
+normalize:
+call ensure_space
+mov edx, 149
+bool_test:
+# test r11,r11; setcc r11b; movzx r11d,r11b.
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 77 .byte 133 # mov word ptr [r12+r13], 0x854d
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 2 .byte 219 # mov byte ptr [r12+r13+2], 0xdb
+.byte 73 .byte 131 .byte 197 .byte 3                # add r13, 3
+jmp set_bool
+
+set_bool:
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 65 .byte 15 # mov word ptr [r12+r13], 0x0f41
+.byte 67 .byte 136 .byte 84 .byte 44 .byte 2        # mov byte ptr [r12+r13+2], dl
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 3 .byte 195 # mov byte ptr [r12+r13+3], 0xc3
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 4 .byte 69 .byte 15 .byte 182 .byte 219 # mov dword ptr [r12+r13+4], 0xdbb60f45
+.byte 73 .byte 131 .byte 197 .byte 8                # add r13, 8
+ret
+
+start_and:
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 3 # cmp qword ptr [r15+304], 3
+jz fail
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 5 # cmp qword ptr [r15+304], 5
+jz fail
+call read_byte
+.byte 131 .byte 248 .byte 38                        # cmp eax, 38
+jnz fail
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 1 # cmp qword ptr [r15+304], 1
+jz guard_and
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 4 # cmp qword ptr [r15+304], 4
+jz guard_and
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 6 # cmp qword ptr [r15+304], 6
+jz guard_and
+call ensure_space
+# test r11,r11; jnz; xor eax,eax; [leave]; ret.
+.byte 67 .byte 199 .byte 4 .byte 44 .byte 77 .byte 133 .byte 219 .byte 117 # mov dword ptr [r12+r13], 0x75db854d
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 4 .byte 3 .byte 49 .byte 192 .byte 195 # mov dword ptr [r12+r13+4], 0xc3c03103
+.byte 73 .byte 131 .byte 197 .byte 8                # add r13, 8
+.byte 73 .byte 131 .byte 191 .byte 144 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+400], 0
+jz and_emitted
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 252 .byte 4 # mov byte ptr [r12+r13-4], 4
+.byte 102 .byte 67 .byte 199 .byte 68 .byte 44 .byte 255 .byte 201 .byte 195 # mov word ptr [r12+r13-1], 0xc3c9
+.byte 73 .byte 255 .byte 197                        # inc r13
+and_emitted:
+.byte 73 .byte 199 .byte 71 .byte 72 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+72], 1
+call read_byte
+next_clause:
+call skip_current
+xor ebx, ebx
+jmp next_term
+
+guard_and:
+call guard_false
+call read_byte
+jmp next_clause
+
+guard_open:
+call condition_end
+.byte 131 .byte 248 .byte 123                       # cmp eax, 123
+jnz fail
+call guard_false
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 6 # cmp qword ptr [r15+304], 6
+jz loop_return
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 2 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 2
+jmp guard_return
+loop_return:
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 7 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 7
+guard_return:
+call skip_space
+jmp helper_return
+
+guard_false:
+# test r11,r11; jz rel32. Until the fallback is known, use the displacement
+# field to link back to the previous fixup in this condition.
+call ensure_space
+.byte 67 .byte 199 .byte 4 .byte 44 .byte 77 .byte 133 .byte 219 .byte 15 # mov dword ptr [r12+r13], 0x0fdb854d
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 4 .byte 132 # mov byte ptr [r12+r13+4], 0x84
+.byte 73 .byte 131 .byte 197 .byte 5                # add r13, 5
+.byte 73 .byte 139 .byte 143 .byte 56 .byte 1 .byte 0 .byte 0 # mov rcx, qword ptr [r15+312]
+.byte 72 .byte 133 .byte 201                        # test rcx, rcx
+jz first_guard
+.byte 76 .byte 41 .byte 233                         # sub rcx, r13
+.byte 72 .byte 99 .byte 209                         # movsxd rdx, ecx
+.byte 72 .byte 57 .byte 202                         # cmp rdx, rcx
+jnz alloc_fail
+first_guard:
+.byte 67 .byte 137 .byte 12 .byte 44                # mov dword ptr [r12+r13], ecx
+.byte 77 .byte 137 .byte 175 .byte 56 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+312], r13
+.byte 73 .byte 131 .byte 197 .byte 4                # add r13, 4
+ret
+
+check_brace:
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jz require_brace
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 3 # cmp qword ptr [r15+304], 3
+jz finish_let
+require_brace:
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jz require_close
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 5 # cmp qword ptr [r15+304], 5
+jnz require_close
+.byte 131 .byte 248 .byte 10                        # cmp eax, 10
+jz loop_more
+require_close:
+call stmt_end
+.byte 131 .byte 248 .byte 125                       # cmp eax, 125
+jnz fail
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jz final_brace
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 2 # cmp qword ptr [r15+304], 2
+jz finish_guard
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 7 # cmp qword ptr [r15+304], 7
+jz finish_inner
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 5 # cmp qword ptr [r15+304], 5
+jz loop_close
+final_brace:
+call skip_space
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jnz finish_helper
+.byte 131 .byte 248 .byte 255                       # cmp eax, -1
+jnz fail
+
+# Finish main with exit; the helper returns its i64 through rax.
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jnz finish_helper
+.byte 67 .byte 199 .byte 4 .byte 44 .byte 184 .byte 60 .byte 0 .byte 0 # mov dword ptr [r12+r13], 0x00003cb8
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 4 .byte 0 # mov byte ptr [r12+r13+4], 0
+.byte 102 .byte 67 .byte 199 .byte 68 .byte 44 .byte 5 .byte 15 .byte 5 # mov word ptr [r12+r13+5], 0x050f
+.byte 73 .byte 131 .byte 197 .byte 7                # add r13, 7
+jmp finish_image
+finish_guard:
+call emit_return
+call patch_false
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 0
+call skip_space
+jmp helper_body
+
+finish_inner:
+call emit_return
+call patch_false
+.byte 73 .byte 139 .byte 151 .byte 120 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+376]
+.byte 73 .byte 137 .byte 151 .byte 56 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+312], rdx
+call skip_space
+jmp loop_stmt
+
+patch_false:
+.byte 73 .byte 139 .byte 191 .byte 56 .byte 1 .byte 0 .byte 0 # mov rdi, qword ptr [r15+312]
+patch_guard:
+.byte 73 .byte 99 .byte 52 .byte 60                 # movsxd rsi, dword ptr [r12+rdi]
+.byte 76 .byte 137 .byte 234                        # mov rdx, r13
+.byte 72 .byte 41 .byte 250                         # sub rdx, rdi
+.byte 72 .byte 131 .byte 234 .byte 4                # sub rdx, 4
+.byte 72 .byte 99 .byte 202                         # movsxd rcx, edx
+.byte 72 .byte 57 .byte 209                         # cmp rcx, rdx
+jnz alloc_fail
+.byte 65 .byte 137 .byte 20 .byte 60                # mov dword ptr [r12+rdi], edx
+.byte 72 .byte 1 .byte 247                          # add rdi, rsi
+.byte 72 .byte 133 .byte 246                        # test rsi, rsi
+jnz patch_guard
+.byte 73 .byte 199 .byte 135 .byte 56 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+312], 0
+ret
+
+loop_open:
+call condition_end
+.byte 131 .byte 248 .byte 123                       # cmp eax, 123
+jnz fail
+call guard_false
+call skip_space
+loop_stmt:
+.byte 131 .byte 248 .byte 105                       # cmp eax, 105
+jnz loop_assign
+mov ebx, guard_token
+call match_text
+call skip_current
+.byte 73 .byte 139 .byte 151 .byte 56 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+312]
+.byte 73 .byte 137 .byte 151 .byte 120 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+376], rdx
+.byte 73 .byte 199 .byte 135 .byte 56 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+312], 0
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 6 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 6
+jmp helper_expr
+loop_assign:
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 5 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 5
+call copy_name
+call lookup_local
+.byte 73 .byte 131 .byte 248 .byte 255              # cmp r8, -1
+jz fail
+.byte 73 .byte 131 .byte 191 .byte 184 .byte 1 .byte 0 .byte 0 .byte 1 # cmp qword ptr [r15+440], 1
+jnz fail
+.byte 77 .byte 137 .byte 135 .byte 160 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+416], r8
+.byte 77 .byte 139 .byte 111 .byte 56               # mov r13, qword ptr [r15+56]
+call skip_current
+.byte 131 .byte 248 .byte 61                        # cmp eax, 61
+jnz fail
+call skip_space
+jmp helper_expr
+
+loop_more:
+call store_local
+call skip_space
+.byte 131 .byte 248 .byte 125                       # cmp eax, 125
+jnz loop_stmt
+jmp loop_tail
+loop_close:
+call store_local
+loop_tail:
+call ensure_space
+.byte 67 .byte 198 .byte 4 .byte 44 .byte 233       # mov byte ptr [r12+r13], 0xe9
+.byte 73 .byte 139 .byte 151 .byte 112 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+368]
+.byte 76 .byte 41 .byte 234                         # sub rdx, r13
+.byte 72 .byte 131 .byte 234 .byte 5                # sub rdx, 5
+.byte 72 .byte 99 .byte 202                         # movsxd rcx, edx
+.byte 72 .byte 57 .byte 209                         # cmp rcx, rdx
+jnz alloc_fail
+.byte 67 .byte 137 .byte 84 .byte 44 .byte 1        # mov dword ptr [r12+r13+1], edx
+.byte 73 .byte 131 .byte 197 .byte 5                # add r13, 5
+call patch_false
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 0
+call skip_space
+jmp helper_body
+
+emit_return:
+call ensure_space
+.byte 67 .byte 199 .byte 4 .byte 44 .byte 76 .byte 137 .byte 216 .byte 195 # mov dword ptr [r12+r13], 0xc3d8894c
+.byte 73 .byte 131 .byte 197 .byte 4                # add r13, 4
+.byte 73 .byte 131 .byte 191 .byte 144 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+400], 0
+jz emitted_return
+.byte 102 .byte 67 .byte 199 .byte 68 .byte 44 .byte 255 .byte 201 .byte 195 # mov word ptr [r12+r13-1], 0xc3c9
+.byte 73 .byte 255 .byte 197                        # inc r13
+emitted_return:
+ret
+
+finish_helper:
+.byte 73 .byte 137 .byte 135 .byte 32 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+288], rax
+call emit_return
+.byte 73 .byte 131 .byte 191 .byte 144 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+400], 0
+jz frame_patched
+.byte 73 .byte 139 .byte 151 .byte 168 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+424]
+.byte 72 .byte 141 .byte 12 .byte 213 .byte 15 .byte 0 .byte 0 .byte 0 # lea rcx, [rdx*8+15]
+.byte 72 .byte 131 .byte 225 .byte 240              # and rcx, -16
+.byte 72 .byte 131 .byte 193 .byte 8                # add rcx, 8
+.byte 72 .byte 99 .byte 209                         # movsxd rdx, ecx
+.byte 72 .byte 57 .byte 209                         # cmp rcx, rdx
+jnz alloc_fail
+.byte 73 .byte 139 .byte 87 .byte 48                # mov rdx, qword ptr [r15+48]
+.byte 65 .byte 137 .byte 76 .byte 20 .byte 7        # mov dword ptr [r12+rdx+7], ecx
+frame_patched:
+# Local jumps move with the body. Calls leaving it use final image offsets.
+# Remove transient symbol bytes by copying down from the arena tail.
+.byte 73 .byte 139 .byte 87 .byte 40                # mov rdx, qword ptr [r15+40]
+.byte 73 .byte 139 .byte 71 .byte 48                # mov rax, qword ptr [r15+48]
+.byte 73 .byte 41 .byte 197                         # sub r13, rax
+.byte 76 .byte 137 .byte 233                        # mov rcx, r13
+.byte 73 .byte 141 .byte 52 .byte 4                 # lea rsi, [r12+rax]
+.byte 73 .byte 141 .byte 60 .byte 20                # lea rdi, [r12+rdx]
+.byte 252                                           # cld
+.byte 243 .byte 164                                 # rep movsb
+.byte 73 .byte 1 .byte 213                          # add r13, rdx
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jz finish_image
+.byte 77 .byte 137 .byte 111 .byte 40               # mov qword ptr [r15+40], r13
+.byte 73 .byte 139 .byte 135 .byte 32 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+288]
+jmp module_func
+finish_image:
+# Both executables have entry offset 120 and the same segment layout.
+.byte 76 .byte 137 .byte 231                        # mov rdi, r12
+mov esi, 4194304
+mov ecx, 120
+.byte 252                                           # cld
+.byte 243 .byte 164                                 # rep movsb
+.byte 77 .byte 137 .byte 108 .byte 36 .byte 96      # mov qword ptr [r12+96], r13
+.byte 77 .byte 137 .byte 108 .byte 36 .byte 104     # mov qword ptr [r12+104], r13
+.byte 73 .byte 139 .byte 135 .byte 224 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+480]
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jz image_entry
+.byte 72 .byte 5 .byte 0 .byte 0 .byte 64 .byte 0   # add rax, 4194304
+.byte 73 .byte 137 .byte 68 .byte 36 .byte 24       # mov qword ptr [r12+24], rax
+image_entry:
+.byte 76 .byte 137 .byte 230                        # mov rsi, r12
+.byte 76 .byte 137 .byte 234                        # mov rdx, r13
+jmp write_more
+
+ensure_space:
+# Preserve the pending source byte and literal across optional mremap.
+.byte 80                                            # push rax
+.byte 72 .byte 137 .byte 233                        # mov rcx, rbp
+.byte 76 .byte 41 .byte 233                         # sub rcx, r13
+.byte 72 .byte 131 .byte 249 .byte 20               # cmp rcx, 20
+.byte 15 .byte 146 .byte 193                        # setb cl
+.byte 132 .byte 201                                 # test cl, cl
+jz have_space
+.byte 65 .byte 80                                   # push r8
+.byte 72 .byte 141 .byte 84 .byte 45 .byte 0        # lea rdx, [rbp+rbp]
+.byte 72 .byte 137 .byte 209                        # mov rcx, rdx
+.byte 72 .byte 193 .byte 233 .byte 63               # shr rcx, 63
+jnz alloc_fail
+.byte 76 .byte 137 .byte 231                        # mov rdi, r12
+.byte 72 .byte 137 .byte 238                        # mov rsi, rbp
+.byte 65 .byte 186 .byte 1 .byte 0 .byte 0 .byte 0  # mov r10d, 1
+mov eax, 25
+syscall
+.byte 72 .byte 137 .byte 193                        # mov rcx, rax
+.byte 72 .byte 193 .byte 233 .byte 63               # shr rcx, 63
+jnz alloc_fail
+.byte 73 .byte 137 .byte 196                        # mov r12, rax
+.byte 72 .byte 137 .byte 213                        # mov rbp, rdx
+.byte 65 .byte 88                                   # pop r8
+have_space:
+.byte 88                                            # pop rax
+ret
+append_value:
+call ensure_space
+.byte 75 .byte 141 .byte 60 .byte 44                # lea rdi, [r12+r13]
+.byte 133 .byte 219                                 # test ebx, ebx
+jnz binary_emit
+.byte 102 .byte 199 .byte 7 .byte 72 .byte 191      # mov word ptr [rdi], 0xbf48
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jz first_literal
+.byte 102 .byte 199 .byte 7 .byte 73 .byte 187      # mov word ptr [rdi], 0xbb49
+first_literal:
+.byte 76 .byte 137 .byte 71 .byte 2                 # mov qword ptr [rdi+2], r8
+.byte 73 .byte 131 .byte 197 .byte 10               # add r13, 10
+jmp emitted
+binary_emit:
+.byte 102 .byte 199 .byte 7 .byte 72 .byte 184      # mov word ptr [rdi], 0xb848
+.byte 76 .byte 137 .byte 71 .byte 2                 # mov qword ptr [rdi+2], r8
+.byte 102 .byte 199 .byte 71 .byte 10 .byte 72 .byte 1 # mov word ptr [rdi+10], 0x0148
+.byte 131 .byte 251 .byte 43                        # cmp ebx, 43
+jz add_instruction
+.byte 198 .byte 71 .byte 11 .byte 41                # mov byte ptr [rdi+11], 0x29
+add_instruction:
+.byte 198 .byte 71 .byte 12 .byte 199               # mov byte ptr [rdi+12], 0xc7
+.byte 73 .byte 131 .byte 127 .byte 16 .byte 0       # cmp qword ptr [r15+16], 0
+jz literal_advance
+.byte 198 .byte 71 .byte 10 .byte 73                # mov byte ptr [rdi+10], 0x49
+.byte 198 .byte 71 .byte 12 .byte 195               # mov byte ptr [rdi+12], 0xc3
+literal_advance:
+.byte 73 .byte 131 .byte 197 .byte 13               # add r13, 13
+emitted:
+ret
+
+# Main uses 120 + n*10 through 120 + n*10 + 15. The call displacement
+# is 10 because the exit stub is ten bytes and compaction places its
+# helper immediately after that stub. Name scratch starts at 195, past
+# the largest six-register entry stub.
+named_call:
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jz unqualified
+call match_name
+.byte 131 .byte 248 .byte 58                        # cmp eax, 58
+jnz fail
+call read_byte
+.byte 131 .byte 248 .byte 58                        # cmp eax, 58
+jnz fail
+call read_byte
+.byte 77 .byte 139 .byte 175 .byte 208 .byte 0 .byte 0 .byte 0 # mov r13, qword ptr [r15+208]
+jmp call_name
+unqualified:
+.byte 65 .byte 189 .byte 195 .byte 0 .byte 0 .byte 0 # mov r13d, 195
+call_name:
+.byte 77 .byte 137 .byte 175 .byte 200 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+200], r13
+call copy_name
+.byte 77 .byte 137 .byte 175 .byte 216 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+216], r13
+call skip_current
+.byte 131 .byte 248 .byte 40                        # cmp eax, 40
+jnz fail
+.byte 73 .byte 199 .byte 71 .byte 24 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+24], 0
+call skip_space
+.byte 131 .byte 248 .byte 41                        # cmp eax, 41
+jz end_args
+next_arg:
+.byte 73 .byte 131 .byte 127 .byte 24 .byte 6       # cmp qword ptr [r15+24], 6
+jz fail
+call read_literal
+.byte 73 .byte 139 .byte 79 .byte 24                # mov rcx, qword ptr [r15+24]
+.byte 72 .byte 141 .byte 60 .byte 137               # lea rdi, [rcx+rcx*4]
+.byte 73 .byte 141 .byte 124 .byte 124 .byte 120    # lea rdi, [r12+2*rdi+120]
+mov edx, arg_moves
+.byte 102 .byte 139 .byte 20 .byte 74               # mov dx, word ptr [rdx+rcx*2]
+.byte 102 .byte 137 .byte 23                        # mov word ptr [rdi], dx
+.byte 76 .byte 137 .byte 71 .byte 2                 # mov qword ptr [rdi+2], r8
+.byte 73 .byte 255 .byte 71 .byte 24                # inc qword ptr [r15+24]
+call skip_current
+.byte 131 .byte 248 .byte 44                        # cmp eax, 44
+jnz end_args
+call skip_space
+jmp next_arg
+end_args:
+.byte 131 .byte 248 .byte 41                        # cmp eax, 41
+jnz fail
+.byte 73 .byte 139 .byte 79 .byte 24                # mov rcx, qword ptr [r15+24]
+.byte 72 .byte 141 .byte 60 .byte 137               # lea rdi, [rcx+rcx*4]
+.byte 73 .byte 141 .byte 124 .byte 124 .byte 120    # lea rdi, [r12+2*rdi+120]
+.byte 199 .byte 7 .byte 232 .byte 10 .byte 0 .byte 0 # mov dword ptr [rdi], 0x00000ae8
+.byte 198 .byte 71 .byte 4 .byte 0                  # mov byte ptr [rdi+4], 0
+.byte 199 .byte 71 .byte 5 .byte 72 .byte 137 .byte 199 .byte 184 # mov dword ptr [rdi+5], 0xb8c78948
+.byte 199 .byte 71 .byte 9 .byte 60 .byte 0 .byte 0 .byte 0 # mov dword ptr [rdi+9], 60
+.byte 102 .byte 199 .byte 71 .byte 13 .byte 15 .byte 5 # mov word ptr [rdi+13], 0x050f
+.byte 76 .byte 41 .byte 231                         # sub rdi, r12
+.byte 72 .byte 131 .byte 199 .byte 15               # add rdi, 15
+.byte 73 .byte 137 .byte 127 .byte 40               # mov qword ptr [r15+40], rdi
+call skip_space
+call stmt_end
+.byte 131 .byte 248 .byte 125                       # cmp eax, 125
+jnz fail
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jnz module_entry
+call skip_space
+mov ebx, helper_open
+call match_text
+named_decl:
+call match_name
+call skip_current
+.byte 131 .byte 248 .byte 40                        # cmp eax, 40
+jnz fail
+
+# Reuse the name tail for parameter names; store only offsets across mremap.
+.byte 65 .byte 189 .byte 195 .byte 0 .byte 0 .byte 0 # mov r13d, 195
+params_start:
+.byte 73 .byte 199 .byte 71 .byte 32 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+32], 0
+call skip_space
+.byte 131 .byte 248 .byte 41                        # cmp eax, 41
+jz end_params
+next_param:
+.byte 73 .byte 139 .byte 79 .byte 32                # mov rcx, qword ptr [r15+32]
+.byte 72 .byte 131 .byte 249 .byte 6                # cmp rcx, 6
+jz fail
+call copy_name
+call lookup_param
+.byte 73 .byte 131 .byte 248 .byte 255              # cmp r8, -1
+jnz fail
+.byte 73 .byte 139 .byte 79 .byte 32                # mov rcx, qword ptr [r15+32]
+.byte 72 .byte 193 .byte 225 .byte 4                # shl rcx, 4
+.byte 73 .byte 139 .byte 87 .byte 56                # mov rdx, qword ptr [r15+56]
+.byte 73 .byte 137 .byte 84 .byte 15 .byte 80       # mov qword ptr [r15+rcx+80], rdx
+.byte 77 .byte 137 .byte 108 .byte 15 .byte 88      # mov qword ptr [r15+rcx+88], r13
+.byte 73 .byte 255 .byte 71 .byte 32                # inc qword ptr [r15+32]
+call skip_current
+.byte 131 .byte 248 .byte 58                        # cmp eax, 58
+jnz fail
+call skip_space
+mov ebx, parameter_type
+call match_text
+call skip_current
+.byte 131 .byte 248 .byte 44                        # cmp eax, 44
+jnz end_params
+call skip_space
+jmp next_param
+end_params:
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jz check_arity
+.byte 73 .byte 139 .byte 79 .byte 40                # mov rcx, qword ptr [r15+40]
+.byte 73 .byte 59 .byte 143 .byte 232 .byte 0 .byte 0 .byte 0 # cmp rcx, qword ptr [r15+232]
+jnz params_end
+check_arity:
+.byte 73 .byte 139 .byte 79 .byte 32                # mov rcx, qword ptr [r15+32]
+.byte 73 .byte 59 .byte 79 .byte 24                 # cmp rcx, qword ptr [r15+24]
+jnz fail
+params_end:
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jz helper_sig
+.byte 73 .byte 139 .byte 191 .byte 248 .byte 0 .byte 0 .byte 0 # mov rdi, qword ptr [r15+248]
+.byte 73 .byte 3 .byte 191 .byte 64 .byte 1 .byte 0 .byte 0 # add rdi, qword ptr [r15+320]
+.byte 73 .byte 139 .byte 87 .byte 32                # mov rdx, qword ptr [r15+32]
+.byte 72 .byte 137 .byte 87 .byte 16                # mov qword ptr [rdi+16], rdx
+helper_sig:
+mov ebx, helper_type
+call match_text
+call skip_current
+.byte 77 .byte 137 .byte 111 .byte 48               # mov qword ptr [r15+48], r13
+.byte 73 .byte 199 .byte 71 .byte 16 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+16], 1
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 0
+.byte 73 .byte 199 .byte 135 .byte 56 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+312], 0
+.byte 73 .byte 199 .byte 135 .byte 144 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+400], 0
+.byte 73 .byte 199 .byte 135 .byte 168 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+424], 0
+.byte 73 .byte 199 .byte 135 .byte 176 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+432], 0
+local_prefix:
+.byte 131 .byte 248 .byte 108                       # cmp eax, 108
+jz start_let
+.byte 131 .byte 248 .byte 118                       # cmp eax, 118
+jz start_var
+helper_body:
+.byte 131 .byte 248 .byte 119                       # cmp eax, 119
+jz start_loop
+.byte 131 .byte 248 .byte 105                       # cmp eax, 105
+jnz helper_return
+mov ebx, guard_token
+call match_text
+call skip_current
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 1
+jmp helper_expr
+helper_return:
+mov ebx, return_token
+call match_text
+call skip_current
+helper_expr:
+.byte 73 .byte 199 .byte 135 .byte 208 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+464], 0
+.byte 73 .byte 199 .byte 135 .byte 216 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+472], 0
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 1 # cmp qword ptr [r15+304], 1
+jz cond_prefix
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 4 # cmp qword ptr [r15+304], 4
+jz cond_prefix
+.byte 73 .byte 131 .byte 191 .byte 48 .byte 1 .byte 0 .byte 0 .byte 6 # cmp qword ptr [r15+304], 6
+jnz expr_start
+cond_prefix:
+.byte 131 .byte 248 .byte 40                        # cmp eax, 40
+jnz expr_start
+.byte 73 .byte 199 .byte 135 .byte 216 .byte 1 .byte 0 .byte 0 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+472], 1
+call skip_space
+expr_start:
+.byte 73 .byte 199 .byte 71 .byte 64 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+64], 0
+.byte 73 .byte 199 .byte 71 .byte 72 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+72], 0
+xor ebx, ebx
+jmp next_term
+
+condition_end:
+.byte 73 .byte 131 .byte 191 .byte 216 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+472], 0
+jz condition_done
+.byte 131 .byte 248 .byte 41                        # cmp eax, 41
+jnz fail
+call skip_space
+condition_done:
+ret
+
+start_loop:
+mov ebx, while_token
+call match_text
+call skip_current
+.byte 77 .byte 137 .byte 175 .byte 112 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+368], r13
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 4 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 4
+jmp helper_expr
+
+# Frame-backed bindings grow independently of the SysV register parameters.
+# Assign a slot now but make the binding visible only after its initializer.
+start_var:
+.byte 73 .byte 199 .byte 135 .byte 104 .byte 1 .byte 0 .byte 0 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+360], 1
+mov ebx, var_token
+jmp start_local
+start_let:
+.byte 73 .byte 199 .byte 135 .byte 104 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+360], 0
+mov ebx, let_token
+start_local:
+call match_text
+.byte 73 .byte 131 .byte 191 .byte 144 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+400], 0
+jnz have_frame
+call ensure_space
+# push rbp; mov rbp,rsp; sub rsp,imm32. Align while keeping call-site
+# emission equivalent to the unframed helper (RSP = 8 mod 16).
+.byte 67 .byte 199 .byte 4 .byte 44 .byte 85 .byte 72 .byte 137 .byte 229 # mov dword ptr [r12+r13], 0xe5894855
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 4 .byte 72 .byte 129 .byte 236 .byte 0 # mov dword ptr [r12+r13+4], 0x00ec8148
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 7 .byte 0 .byte 0 .byte 0 .byte 0 # mov dword ptr [r12+r13+7], 0
+.byte 73 .byte 131 .byte 197 .byte 11               # add r13, 11
+.byte 73 .byte 199 .byte 135 .byte 144 .byte 1 .byte 0 .byte 0 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+400], 1
+have_frame:
+call skip_current
+call copy_name
+call lookup_param
+.byte 73 .byte 131 .byte 248 .byte 255              # cmp r8, -1
+jnz fail
+call lookup_local
+.byte 73 .byte 131 .byte 248 .byte 255              # cmp r8, -1
+jnz fail
+call local_add
+.byte 77 .byte 139 .byte 111 .byte 56               # mov r13, qword ptr [r15+56]
+call skip_current
+.byte 131 .byte 248 .byte 58                        # cmp eax, 58
+jnz fail
+call skip_space
+mov ebx, parameter_type
+call match_text
+call skip_current
+.byte 131 .byte 248 .byte 61                        # cmp eax, 61
+jnz fail
+call skip_space
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 3 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 3
+jmp helper_expr
+finish_let:
+.byte 131 .byte 248 .byte 10                        # cmp eax, 10
+jnz fail
+.byte 77 .byte 139 .byte 135 .byte 168 .byte 1 .byte 0 .byte 0 # mov r8, qword ptr [r15+424]
+.byte 73 .byte 255 .byte 192                        # inc r8
+.byte 77 .byte 137 .byte 135 .byte 160 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+416], r8
+call store_local
+.byte 73 .byte 255 .byte 135 .byte 168 .byte 1 .byte 0 .byte 0 # inc qword ptr [r15+424]
+.byte 73 .byte 199 .byte 135 .byte 48 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+304], 0
+call skip_space
+jmp local_prefix
+
+store_local:
+call ensure_space
+.byte 77 .byte 139 .byte 135 .byte 160 .byte 1 .byte 0 .byte 0 # mov r8, qword ptr [r15+416]
+call local_disp
+# mov [rbp+disp32],r11
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 76 .byte 137 # mov word ptr [r12+r13], 0x894c
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 2 .byte 157 # mov byte ptr [r12+r13+2], 0x9d
+.byte 67 .byte 137 .byte 84 .byte 44 .byte 3        # mov dword ptr [r12+r13+3], edx
+.byte 73 .byte 131 .byte 197 .byte 7                # add r13, 7
+ret
+
+local_disp:
+.byte 74 .byte 141 .byte 20 .byte 197 .byte 0 .byte 0 .byte 0 .byte 0 # lea rdx, [r8*8]
+.byte 72 .byte 247 .byte 218                        # neg rdx
+.byte 72 .byte 99 .byte 202                         # movsxd rcx, edx
+.byte 72 .byte 57 .byte 202                         # cmp rdx, rcx
+jnz alloc_fail
+ret
+
+# Reusable name arena: header {name length, mutability}, then name bytes.
+# 408 base, 448 capacity, 424 initialized count, 432 total name bytes.
+local_add:
+.byte 80                                            # push rax
+.byte 73 .byte 131 .byte 191 .byte 152 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+408], 0
+jnz locals_space
+mov eax, 9
+xor edi, edi
+mov esi, 4096
+mov edx, 3
+.byte 65 .byte 186 .byte 34 .byte 0 .byte 0 .byte 0 # mov r10d, 34
+.byte 73 .byte 199 .byte 192 .byte 255 .byte 255 .byte 255 .byte 255 # mov r8, -1
+.byte 69 .byte 49 .byte 201                         # xor r9d, r9d
+syscall
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+.byte 15 .byte 152 .byte 193                        # sets cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz alloc_fail
+.byte 73 .byte 137 .byte 135 .byte 152 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+408], rax
+.byte 73 .byte 199 .byte 135 .byte 192 .byte 1 .byte 0 .byte 0 .byte 0 .byte 16 .byte 0 .byte 0 # mov qword ptr [r15+448], 4096
+locals_space:
+.byte 76 .byte 137 .byte 232                        # mov rax, r13
+.byte 73 .byte 43 .byte 71 .byte 56                 # sub rax, qword ptr [r15+56]
+.byte 72 .byte 131 .byte 192 .byte 16               # add rax, 16
+.byte 73 .byte 3 .byte 135 .byte 176 .byte 1 .byte 0 .byte 0 # add rax, qword ptr [r15+432]
+.byte 73 .byte 139 .byte 151 .byte 192 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+448]
+locals_grow:
+.byte 72 .byte 57 .byte 194                         # cmp rdx, rax
+.byte 15 .byte 147 .byte 193                        # setae cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz locals_resize
+.byte 72 .byte 209 .byte 226                        # shl rdx, 1
+.byte 15 .byte 152 .byte 193                        # sets cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz alloc_fail
+jmp locals_grow
+locals_resize:
+.byte 73 .byte 59 .byte 151 .byte 192 .byte 1 .byte 0 .byte 0 # cmp rdx, qword ptr [r15+448]
+jz locals_append
+.byte 73 .byte 139 .byte 191 .byte 152 .byte 1 .byte 0 .byte 0 # mov rdi, qword ptr [r15+408]
+.byte 73 .byte 139 .byte 183 .byte 192 .byte 1 .byte 0 .byte 0 # mov rsi, qword ptr [r15+448]
+.byte 65 .byte 186 .byte 1 .byte 0 .byte 0 .byte 0  # mov r10d, 1
+mov eax, 25
+syscall
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+.byte 15 .byte 152 .byte 193                        # sets cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz alloc_fail
+.byte 73 .byte 137 .byte 135 .byte 152 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+408], rax
+.byte 73 .byte 137 .byte 151 .byte 192 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+448], rdx
+locals_append:
+.byte 73 .byte 139 .byte 191 .byte 152 .byte 1 .byte 0 .byte 0 # mov rdi, qword ptr [r15+408]
+.byte 73 .byte 3 .byte 191 .byte 176 .byte 1 .byte 0 .byte 0 # add rdi, qword ptr [r15+432]
+.byte 73 .byte 139 .byte 119 .byte 56               # mov rsi, qword ptr [r15+56]
+.byte 76 .byte 137 .byte 233                        # mov rcx, r13
+.byte 72 .byte 41 .byte 241                         # sub rcx, rsi
+.byte 76 .byte 1 .byte 230                          # add rsi, r12
+.byte 72 .byte 137 .byte 15                         # mov qword ptr [rdi], rcx
+.byte 73 .byte 139 .byte 151 .byte 104 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+360]
+.byte 72 .byte 137 .byte 87 .byte 8                 # mov qword ptr [rdi+8], rdx
+.byte 72 .byte 131 .byte 199 .byte 16               # add rdi, 16
+.byte 72 .byte 141 .byte 81 .byte 16                # lea rdx, [rcx+16]
+.byte 243 .byte 164                                 # rep movsb
+.byte 73 .byte 1 .byte 151 .byte 176 .byte 1 .byte 0 .byte 0 # add qword ptr [r15+432], rdx
+.byte 88                                            # pop rax
+ret
+
+lookup_local:
+.byte 80                                            # push rax
+.byte 73 .byte 139 .byte 183 .byte 152 .byte 1 .byte 0 .byte 0 # mov rsi, qword ptr [r15+408]
+.byte 69 .byte 49 .byte 192                         # xor r8d, r8d
+local_next:
+.byte 77 .byte 59 .byte 135 .byte 168 .byte 1 .byte 0 .byte 0 # cmp r8, qword ptr [r15+424]
+jz local_miss
+.byte 73 .byte 255 .byte 192                        # inc r8
+.byte 72 .byte 139 .byte 14                         # mov rcx, qword ptr [rsi]
+.byte 72 .byte 139 .byte 70 .byte 8                 # mov rax, qword ptr [rsi+8]
+.byte 73 .byte 139 .byte 127 .byte 56               # mov rdi, qword ptr [r15+56]
+.byte 76 .byte 137 .byte 234                        # mov rdx, r13
+.byte 72 .byte 41 .byte 250                         # sub rdx, rdi
+.byte 76 .byte 1 .byte 231                          # add rdi, r12
+.byte 76 .byte 141 .byte 76 .byte 14 .byte 16       # lea r9, [rsi+rcx+16]
+.byte 72 .byte 57 .byte 202                         # cmp rdx, rcx
+jnz local_advance
+.byte 72 .byte 131 .byte 198 .byte 16               # add rsi, 16
+.byte 243 .byte 166                                 # repe cmpsb
+jz local_found
+local_advance:
+.byte 76 .byte 137 .byte 206                        # mov rsi, r9
+jmp local_next
+local_found:
+.byte 73 .byte 137 .byte 135 .byte 184 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+440], rax
+.byte 88                                            # pop rax
+ret
+local_miss:
+.byte 73 .byte 199 .byte 192 .byte 255 .byte 255 .byte 255 .byte 255 # mov r8, -1
+.byte 88                                            # pop rax
+ret
+
+module_entry:
+call skip_space
+.byte 131 .byte 248 .byte 255                       # cmp eax, -1
+jnz fail
+jmp open_module
+
+# Only enter the module file after the qualified entry and its EOF validate.
+open_module:
+.byte 73 .byte 199 .byte 135 .byte 200 .byte 0 .byte 0 .byte 0 .byte 195 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+200], 195
+.byte 73 .byte 139 .byte 135 .byte 216 .byte 0 .byte 0 .byte 0 # mov rax, qword ptr [r15+216]
+.byte 73 .byte 137 .byte 135 .byte 192 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+192], rax
+.byte 73 .byte 139 .byte 135 .byte 208 .byte 0 .byte 0 .byte 0 # mov rax, qword ptr [r15+208]
+.byte 73 .byte 137 .byte 135 .byte 216 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+216], rax
+open_again:
+.byte 73 .byte 139 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 # mov rdi, qword ptr [r15+176]
+xor esi, esi
+mov eax, 2
+syscall
+.byte 72 .byte 131 .byte 248 .byte 252              # cmp rax, -4
+jz open_again
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+.byte 15 .byte 156 .byte 193                        # setl cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz io_fail
+.byte 73 .byte 137 .byte 135 .byte 184 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+184], rax
+call skip_space
+mov ebx, module_token
+call match_text
+call skip_current
+call match_name
+call end_use
+call read_byte
+call new_symbols
+call skip_current
+jmp module_func
+
+# Persistent symbol spelling storage is separate from the output arena.
+# Each record has a byte length, image offset, arity and kind, then name.
+# Kind 0 is a declaration; 1 is a call/read fixup; 2 is a write fixup. Record zero is the
+# external entry name, searched separately from the module namespace.
+new_symbols:
+.byte 80                                            # push rax
+mov eax, 9
+xor edi, edi
+.byte 72 .byte 137 .byte 238                        # mov rsi, rbp
+mov edx, 3
+.byte 65 .byte 186 .byte 34 .byte 0 .byte 0 .byte 0 # mov r10d, 34
+.byte 73 .byte 199 .byte 192 .byte 255 .byte 255 .byte 255 .byte 255 # mov r8, -1
+.byte 69 .byte 49 .byte 201                         # xor r9d, r9d
+syscall
+.byte 72 .byte 137 .byte 194                        # mov rdx, rax
+.byte 72 .byte 193 .byte 234 .byte 63               # shr rdx, 63
+jnz alloc_fail
+.byte 73 .byte 137 .byte 135 .byte 248 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+248], rax
+.byte 73 .byte 137 .byte 175 .byte 0 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+256], rbp
+.byte 73 .byte 199 .byte 135 .byte 240 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+240], 0
+.byte 73 .byte 199 .byte 135 .byte 232 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+232], 0
+.byte 73 .byte 199 .byte 135 .byte 88 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+344], 0
+.byte 73 .byte 199 .byte 135 .byte 128 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+384], 0
+.byte 73 .byte 199 .byte 135 .byte 200 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+456], 0
+.byte 73 .byte 139 .byte 87 .byte 40                # mov rdx, qword ptr [r15+40]
+.byte 73 .byte 137 .byte 151 .byte 224 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+224], rdx
+.byte 73 .byte 139 .byte 151 .byte 192 .byte 0 .byte 0 .byte 0 # mov rdx, qword ptr [r15+192]
+.byte 73 .byte 43 .byte 151 .byte 208 .byte 0 .byte 0 .byte 0 # sub rdx, qword ptr [r15+208]
+.byte 73 .byte 137 .byte 151 .byte 8 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+264], rdx
+.byte 73 .byte 137 .byte 151 .byte 16 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+272], rdx
+.byte 73 .byte 139 .byte 151 .byte 208 .byte 0 .byte 0 .byte 0 # mov rdx, qword ptr [r15+208]
+.byte 73 .byte 137 .byte 87 .byte 56                # mov qword ptr [r15+56], rdx
+call symbol_add
+.byte 88                                            # pop rax
+ret
+
+module_func:
+.byte 131 .byte 248 .byte 255                       # cmp eax, -1
+jz module_finish
+.byte 73 .byte 199 .byte 135 .byte 24 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+280], 0
+.byte 131 .byte 248 .byte 112                       # cmp eax, 112
+jnz module_fn
+mov ebx, public_token
+call match_text
+call skip_current
+.byte 73 .byte 199 .byte 135 .byte 24 .byte 1 .byte 0 .byte 0 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+280], 1
+module_fn:
+mov ebx, helper_open
+call match_text
+call skip_current
+call copy_name
+call symbol_new
+call skip_current
+.byte 131 .byte 248 .byte 40                        # cmp eax, 40
+jnz fail
+.byte 77 .byte 139 .byte 111 .byte 40               # mov r13, qword ptr [r15+40]
+jmp params_start
+
+symbol_new:
+.byte 80                                            # push rax
+.byte 76 .byte 137 .byte 234                        # mov rdx, r13
+.byte 73 .byte 43 .byte 87 .byte 56                 # sub rdx, qword ptr [r15+56]
+.byte 73 .byte 137 .byte 151 .byte 16 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+272], rdx
+# Check the requested name, then every existing declaration.
+.byte 73 .byte 59 .byte 151 .byte 8 .byte 1 .byte 0 .byte 0 # cmp rdx, qword ptr [r15+264]
+jnz symbols_begin
+.byte 72 .byte 137 .byte 209                        # mov rcx, rdx
+.byte 73 .byte 139 .byte 183 .byte 248 .byte 0 .byte 0 .byte 0 # mov rsi, qword ptr [r15+248]
+.byte 72 .byte 131 .byte 198 .byte 32               # add rsi, 32
+.byte 73 .byte 139 .byte 127 .byte 56               # mov rdi, qword ptr [r15+56]
+.byte 76 .byte 1 .byte 231                          # add rdi, r12
+.byte 252                                           # cld
+.byte 243 .byte 166                                 # repe cmpsb
+jnz symbols_begin
+.byte 73 .byte 131 .byte 191 .byte 24 .byte 1 .byte 0 .byte 0 .byte 1 # cmp qword ptr [r15+280], 1
+jnz fail
+.byte 73 .byte 131 .byte 191 .byte 232 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+232], 0
+jnz fail
+.byte 73 .byte 139 .byte 71 .byte 40                # mov rax, qword ptr [r15+40]
+.byte 73 .byte 137 .byte 135 .byte 232 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+232], rax
+symbols_begin:
+.byte 73 .byte 139 .byte 127 .byte 56               # mov rdi, qword ptr [r15+56]
+.byte 76 .byte 1 .byte 231                          # add rdi, r12
+.byte 73 .byte 139 .byte 151 .byte 16 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+272]
+call symbol_find
+.byte 77 .byte 133 .byte 192                        # test r8, r8
+jnz fail
+.byte 73 .byte 139 .byte 151 .byte 240 .byte 0 .byte 0 .byte 0 # mov rdx, qword ptr [r15+240]
+.byte 73 .byte 137 .byte 151 .byte 64 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+320], rdx
+call symbol_add
+.byte 73 .byte 139 .byte 191 .byte 248 .byte 0 .byte 0 .byte 0 # mov rdi, qword ptr [r15+248]
+.byte 73 .byte 3 .byte 191 .byte 64 .byte 1 .byte 0 .byte 0 # add rdi, qword ptr [r15+320]
+.byte 73 .byte 139 .byte 87 .byte 40                # mov rdx, qword ptr [r15+40]
+.byte 72 .byte 137 .byte 87 .byte 8                 # mov qword ptr [rdi+8], rdx
+.byte 72 .byte 199 .byte 71 .byte 24 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [rdi+24], 0
+.byte 88                                            # pop rax
+ret
+
+# In: rdi name address, rdx length. Out: r8 declaration address or zero.
+symbol_find:
+.byte 77 .byte 139 .byte 143 .byte 8 .byte 1 .byte 0 .byte 0 # mov r9, qword ptr [r15+264]
+.byte 73 .byte 131 .byte 193 .byte 32               # add r9, 32
+.byte 69 .byte 49 .byte 192                         # xor r8d, r8d
+symbols_loop:
+.byte 77 .byte 59 .byte 143 .byte 240 .byte 0 .byte 0 .byte 0 # cmp r9, qword ptr [r15+240]
+jz symbol_found
+.byte 73 .byte 139 .byte 183 .byte 248 .byte 0 .byte 0 .byte 0 # mov rsi, qword ptr [r15+248]
+.byte 76 .byte 1 .byte 206                          # add rsi, r9
+.byte 72 .byte 139 .byte 14                         # mov rcx, qword ptr [rsi]
+.byte 77 .byte 141 .byte 76 .byte 9 .byte 32        # lea r9, [r9+rcx+32]
+.byte 72 .byte 131 .byte 126 .byte 24 .byte 0       # cmp qword ptr [rsi+24], 0
+jnz symbols_loop
+.byte 72 .byte 57 .byte 209                         # cmp rcx, rdx
+jnz symbols_loop
+.byte 73 .byte 137 .byte 240                        # mov r8, rsi
+.byte 72 .byte 131 .byte 198 .byte 32               # add rsi, 32
+.byte 87                                            # push rdi
+.byte 252                                           # cld
+.byte 243 .byte 166                                 # repe cmpsb
+.byte 95                                            # pop rdi
+jz symbol_found
+.byte 69 .byte 49 .byte 192                         # xor r8d, r8d
+jmp symbols_loop
+symbol_found:
+ret
+
+symbol_add:
+.byte 73 .byte 139 .byte 151 .byte 0 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+256]
+.byte 73 .byte 139 .byte 135 .byte 16 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+272]
+.byte 72 .byte 131 .byte 192 .byte 32               # add rax, 32
+.byte 73 .byte 3 .byte 135 .byte 240 .byte 0 .byte 0 .byte 0 # add rax, qword ptr [r15+240]
+.byte 15 .byte 146 .byte 193                        # setc cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz alloc_fail
+sym_capacity:
+.byte 72 .byte 57 .byte 194                         # cmp rdx, rax
+.byte 15 .byte 147 .byte 193                        # setae cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz sym_fits
+.byte 72 .byte 209 .byte 226                        # shl rdx, 1
+.byte 72 .byte 137 .byte 209                        # mov rcx, rdx
+.byte 72 .byte 193 .byte 233 .byte 63               # shr rcx, 63
+jnz alloc_fail
+jmp sym_capacity
+sym_fits:
+.byte 73 .byte 59 .byte 151 .byte 0 .byte 1 .byte 0 .byte 0 # cmp rdx, qword ptr [r15+256]
+jz sym_store
+.byte 73 .byte 139 .byte 191 .byte 248 .byte 0 .byte 0 .byte 0 # mov rdi, qword ptr [r15+248]
+.byte 73 .byte 139 .byte 183 .byte 0 .byte 1 .byte 0 .byte 0 # mov rsi, qword ptr [r15+256]
+.byte 65 .byte 186 .byte 1 .byte 0 .byte 0 .byte 0  # mov r10d, 1
+mov eax, 25
+syscall
+.byte 72 .byte 137 .byte 193                        # mov rcx, rax
+.byte 72 .byte 193 .byte 233 .byte 63               # shr rcx, 63
+jnz alloc_fail
+.byte 73 .byte 137 .byte 135 .byte 248 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+248], rax
+.byte 73 .byte 137 .byte 151 .byte 0 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+256], rdx
+sym_store:
+.byte 73 .byte 139 .byte 191 .byte 248 .byte 0 .byte 0 .byte 0 # mov rdi, qword ptr [r15+248]
+.byte 73 .byte 3 .byte 191 .byte 240 .byte 0 .byte 0 .byte 0 # add rdi, qword ptr [r15+240]
+.byte 73 .byte 139 .byte 119 .byte 56               # mov rsi, qword ptr [r15+56]
+.byte 76 .byte 1 .byte 230                          # add rsi, r12
+.byte 73 .byte 139 .byte 143 .byte 16 .byte 1 .byte 0 .byte 0 # mov rcx, qword ptr [r15+272]
+.byte 72 .byte 137 .byte 15                         # mov qword ptr [rdi], rcx
+.byte 72 .byte 131 .byte 199 .byte 32               # add rdi, 32
+.byte 72 .byte 141 .byte 81 .byte 32                # lea rdx, [rcx+32]
+.byte 252                                           # cld
+.byte 243 .byte 164                                 # rep movsb
+.byte 73 .byte 1 .byte 151 .byte 240 .byte 0 .byte 0 .byte 0 # add qword ptr [r15+240], rdx
+ret
+
+module_finish:
+.byte 73 .byte 139 .byte 135 .byte 232 .byte 0 .byte 0 .byte 0 # mov rax, qword ptr [r15+232]
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jz fail
+.byte 73 .byte 139 .byte 143 .byte 224 .byte 0 .byte 0 .byte 0 # mov rcx, qword ptr [r15+224]
+# Post-CALL IP is entry end - 10. Validate before truncating to rel32.
+.byte 72 .byte 41 .byte 200                         # sub rax, rcx
+.byte 72 .byte 131 .byte 192 .byte 10               # add rax, 10
+.byte 72 .byte 99 .byte 208                         # movsxd rdx, eax
+.byte 72 .byte 57 .byte 208                         # cmp rax, rdx
+jnz fail
+.byte 65 .byte 137 .byte 68 .byte 12 .byte 242      # mov dword ptr [r12+rcx-14], eax
+.byte 73 .byte 139 .byte 159 .byte 8 .byte 1 .byte 0 .byte 0 # mov rbx, qword ptr [r15+264]
+.byte 72 .byte 131 .byte 195 .byte 32               # add rbx, 32
+fix_calls:
+.byte 73 .byte 59 .byte 159 .byte 240 .byte 0 .byte 0 .byte 0 # cmp rbx, qword ptr [r15+240]
+jz module_close
+.byte 77 .byte 139 .byte 183 .byte 248 .byte 0 .byte 0 .byte 0 # mov r14, qword ptr [r15+248]
+.byte 73 .byte 1 .byte 222                          # add r14, rbx
+.byte 73 .byte 139 .byte 22                         # mov rdx, qword ptr [r14]
+.byte 72 .byte 141 .byte 92 .byte 19 .byte 32       # lea rbx, [rbx+rdx+32]
+.byte 73 .byte 131 .byte 126 .byte 24 .byte 0       # cmp qword ptr [r14+24], 0
+jz fix_calls
+.byte 73 .byte 131 .byte 126 .byte 24 .byte 2       # cmp qword ptr [r14+24], 2
+jz fix_byte_write
+.byte 73 .byte 131 .byte 126 .byte 24 .byte 3       # cmp qword ptr [r14+24], 3
+jz fix_word_write
+.byte 73 .byte 131 .byte 126 .byte 24 .byte 4       # cmp qword ptr [r14+24], 4
+.byte 15 .byte 147 .byte 193                        # setae cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz fix_buffer
+.byte 72 .byte 133 .byte 210                        # test rdx, rdx
+jz fix_byte_read
+.byte 73 .byte 141 .byte 126 .byte 32               # lea rdi, [r14+32]
+call symbol_find
+.byte 77 .byte 133 .byte 192                        # test r8, r8
+jz fail
+.byte 73 .byte 139 .byte 70 .byte 16                # mov rax, qword ptr [r14+16]
+.byte 73 .byte 59 .byte 64 .byte 16                 # cmp rax, qword ptr [r8+16]
+jnz fail
+.byte 73 .byte 139 .byte 64 .byte 8                 # mov rax, qword ptr [r8+8]
+fix_call_addr:
+.byte 73 .byte 139 .byte 78 .byte 8                 # mov rcx, qword ptr [r14+8]
+.byte 72 .byte 41 .byte 200                         # sub rax, rcx
+.byte 72 .byte 131 .byte 232 .byte 4                # sub rax, 4
+.byte 72 .byte 99 .byte 208                         # movsxd rdx, eax
+.byte 72 .byte 57 .byte 194                         # cmp rdx, rax
+jnz fail
+.byte 65 .byte 137 .byte 4 .byte 12                 # mov dword ptr [r12+rcx], eax
+jmp fix_calls
+fix_byte_read:
+.byte 73 .byte 131 .byte 126 .byte 16 .byte 0       # cmp qword ptr [r14+16], 0
+jnz fail
+.byte 73 .byte 139 .byte 135 .byte 88 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+344]
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jnz fix_call_addr
+.byte 77 .byte 137 .byte 175 .byte 88 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+344], r13
+mov esi, native_read
+mov edx, native_read_end
+jmp map_native
+fix_byte_write:
+.byte 73 .byte 131 .byte 126 .byte 16 .byte 1       # cmp qword ptr [r14+16], 1
+jnz fail
+.byte 73 .byte 139 .byte 135 .byte 128 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+384]
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jnz fix_call_addr
+.byte 77 .byte 137 .byte 175 .byte 128 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+384], r13
+mov esi, native_write
+mov edx, n_write_end
+jmp map_native
+fix_word_write:
+.byte 73 .byte 131 .byte 126 .byte 16 .byte 1       # cmp qword ptr [r14+16], 1
+jnz fail
+.byte 73 .byte 139 .byte 135 .byte 200 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+456]
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jnz fix_call_addr
+.byte 77 .byte 137 .byte 175 .byte 200 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+456], r13
+mov esi, native_word
+mov edx, native_word_end
+jmp map_native
+fix_buffer:
+.byte 73 .byte 139 .byte 70 .byte 24                # mov rax, qword ptr [r14+24]
+.byte 72 .byte 131 .byte 232 .byte 4                # sub rax, 4
+.byte 72 .byte 131 .byte 248 .byte 7                # cmp rax, 7
+.byte 15 .byte 147 .byte 193                        # setae cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz fail
+mov ecx, buf_arities
+.byte 15 .byte 182 .byte 12 .byte 1                 # movzx ecx, byte ptr [rcx+rax]
+.byte 73 .byte 59 .byte 78 .byte 16                 # cmp rcx, qword ptr [r14+16]
+jnz fail
+.byte 73 .byte 131 .byte 191 .byte 224 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+480], 0
+jnz buffer_addr
+.byte 77 .byte 137 .byte 175 .byte 224 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+480], r13
+mov esi, buf_start
+mov edx, buf_end
+jmp map_native
+buffer_addr:
+# Both the startup jump and the internal entry offsets are image-relative.
+.byte 73 .byte 139 .byte 135 .byte 224 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+480]
+.byte 72 .byte 137 .byte 193                        # mov rcx, rax
+.byte 72 .byte 131 .byte 193 .byte 14               # add rcx, 14
+.byte 72 .byte 199 .byte 194 .byte 120 .byte 0 .byte 0 .byte 0 # mov rdx, 120
+.byte 72 .byte 41 .byte 202                         # sub rdx, rcx
+.byte 72 .byte 99 .byte 242                         # movsxd rsi, edx
+.byte 72 .byte 57 .byte 242                         # cmp rdx, rsi
+jnz fail
+.byte 65 .byte 137 .byte 84 .byte 4 .byte 10        # mov dword ptr [r12+rax+10], edx
+.byte 73 .byte 139 .byte 78 .byte 24                # mov rcx, qword ptr [r14+24]
+.byte 72 .byte 131 .byte 233 .byte 4                # sub rcx, 4
+mov edx, buf_byte
+.byte 72 .byte 133 .byte 201                        # test rcx, rcx
+jz buf_addr_ok
+mov edx, buf_word
+.byte 72 .byte 131 .byte 249 .byte 1                # cmp rcx, 1
+jz buf_addr_ok
+mov edx, buf_size
+.byte 72 .byte 131 .byte 249 .byte 2                # cmp rcx, 2
+jz buf_addr_ok
+mov edx, buf_flush
+.byte 72 .byte 131 .byte 249 .byte 3                # cmp rcx, 3
+jz buf_addr_ok
+mov edx, buf_at
+.byte 72 .byte 131 .byte 249 .byte 4                # cmp rcx, 4
+jz buf_addr_ok
+mov edx, buf_set
+.byte 72 .byte 131 .byte 249 .byte 5                # cmp rcx, 5
+jz buf_addr_ok
+mov edx, buf_range
+buf_addr_ok:
+mov ecx, buf_start
+.byte 72 .byte 41 .byte 202                         # sub rdx, rcx
+.byte 72 .byte 1 .byte 208                          # add rax, rdx
+jmp fix_call_addr
+map_native:
+# Append each native byte primitive once in final image storage.
+.byte 72 .byte 41 .byte 242                         # sub rdx, rsi
+copy_read_code:
+.byte 72 .byte 133 .byte 210                        # test rdx, rdx
+jz read_code_done
+.byte 82                                            # push rdx
+.byte 86                                            # push rsi
+call ensure_space
+.byte 94                                            # pop rsi
+.byte 90                                            # pop rdx
+.byte 138 .byte 14                                  # mov cl, byte ptr [rsi]
+.byte 67 .byte 136 .byte 12 .byte 44                # mov byte ptr [r12+r13], cl
+.byte 72 .byte 255 .byte 198                        # inc rsi
+.byte 73 .byte 255 .byte 197                        # inc r13
+.byte 72 .byte 255 .byte 202                        # dec rdx
+jmp copy_read_code
+read_code_done:
+.byte 73 .byte 131 .byte 126 .byte 24 .byte 4       # cmp qword ptr [r14+24], 4
+.byte 15 .byte 147 .byte 193                        # setae cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz buffer_addr
+.byte 73 .byte 139 .byte 135 .byte 88 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+344]
+.byte 73 .byte 131 .byte 126 .byte 24 .byte 3       # cmp qword ptr [r14+24], 3
+jz word_addr
+.byte 73 .byte 131 .byte 126 .byte 24 .byte 2       # cmp qword ptr [r14+24], 2
+jnz fix_call_addr
+.byte 73 .byte 139 .byte 135 .byte 128 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+384]
+jmp fix_call_addr
+word_addr:
+.byte 73 .byte 139 .byte 135 .byte 200 .byte 1 .byte 0 .byte 0 # mov rax, qword ptr [r15+456]
+jmp fix_call_addr
+module_close:
+mov eax, 3
+.byte 73 .byte 139 .byte 191 .byte 184 .byte 0 .byte 0 .byte 0 # mov rdi, qword ptr [r15+184]
+syscall
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jnz io_fail
+jmp finish_image
+
+param_term:
+call copy_name
+.byte 131 .byte 248 .byte 58                        # cmp eax, 58
+jz internal_call
+call lookup_local
+.byte 73 .byte 131 .byte 248 .byte 255              # cmp r8, -1
+jnz local_term
+call lookup_param
+.byte 73 .byte 131 .byte 248 .byte 255              # cmp r8, -1
+jz fail
+# Erase the transient use-name and emit a register instruction in its place.
+.byte 77 .byte 139 .byte 111 .byte 56               # mov r13, qword ptr [r15+56]
+call ensure_space
+.byte 80                                            # push rax
+.byte 75 .byte 141 .byte 60 .byte 44                # lea rdi, [r12+r13]
+mov edx, arg_codes
+.byte 66 .byte 138 .byte 20 .byte 2                 # mov dl, byte ptr [rdx+r8]
+.byte 192 .byte 226 .byte 3                         # shl dl, 3
+.byte 128 .byte 202 .byte 195                       # or dl, 0xc3
+.byte 136 .byte 87 .byte 2                          # mov byte ptr [rdi+2], dl
+.byte 198 .byte 7 .byte 73                          # mov byte ptr [rdi], 0x49
+.byte 73 .byte 131 .byte 248 .byte 4                # cmp r8, 4
+.byte 15 .byte 147 .byte 194                        # setae dl
+.byte 192 .byte 226 .byte 2                         # shl dl, 2
+.byte 8 .byte 23                                    # or byte ptr [rdi], dl
+.byte 178 .byte 137                                 # mov dl, 0x89
+.byte 133 .byte 219                                 # test ebx, ebx
+jz param_opcode
+.byte 178 .byte 1                                   # mov dl, 0x01
+.byte 131 .byte 251 .byte 43                        # cmp ebx, 43
+jz param_opcode
+.byte 178 .byte 41                                  # mov dl, 0x29
+param_opcode:
+.byte 136 .byte 87 .byte 1                          # mov byte ptr [rdi+1], dl
+.byte 73 .byte 131 .byte 197 .byte 3                # add r13, 3
+.byte 88                                            # pop rax
+jmp after_term
+
+local_term:
+.byte 77 .byte 139 .byte 111 .byte 56               # mov r13, qword ptr [r15+56]
+call ensure_space
+call local_disp
+# mov/add/sub r11,[rbp+disp32]
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 76 .byte 139 # mov word ptr [r12+r13], 0x8b4c
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 2 .byte 157 # mov byte ptr [r12+r13+2], 0x9d
+.byte 67 .byte 137 .byte 84 .byte 44 .byte 3        # mov dword ptr [r12+r13+3], edx
+.byte 133 .byte 219                                 # test ebx, ebx
+jz local_op_end
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 1 .byte 3 # mov byte ptr [r12+r13+1], 0x03
+.byte 131 .byte 251 .byte 43                        # cmp ebx, 43
+jz local_op_end
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 1 .byte 43 # mov byte ptr [r12+r13+1], 0x2b
+local_op_end:
+.byte 73 .byte 131 .byte 197 .byte 7                # add r13, 7
+jmp after_term
+
+# A module may call self::name with literal, parameter or local arguments.
+internal_call:
+.byte 73 .byte 131 .byte 191 .byte 176 .byte 0 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+176], 0
+jz fail
+.byte 73 .byte 139 .byte 127 .byte 56               # mov rdi, qword ptr [r15+56]
+.byte 76 .byte 137 .byte 233                        # mov rcx, r13
+.byte 72 .byte 41 .byte 249                         # sub rcx, rdi
+.byte 72 .byte 131 .byte 249 .byte 12               # cmp rcx, 12
+jz native_io_name
+.byte 72 .byte 131 .byte 249 .byte 4                # cmp rcx, 4
+jnz fail
+.byte 65 .byte 129 .byte 60 .byte 60 .byte 115 .byte 101 .byte 108 .byte 102 # cmp dword ptr [r12+rdi], 0x666c6573
+jnz fail
+.byte 73 .byte 199 .byte 135 .byte 96 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+352], 0
+jmp call_qualified
+native_io_name:
+.byte 72 .byte 185 .byte 98 .byte 111 .byte 111 .byte 116 .byte 115 .byte 116 .byte 114 .byte 97 # movabs rcx, 0x61727473746f6f62
+.byte 73 .byte 57 .byte 12 .byte 60                 # cmp qword ptr [r12+rdi], rcx
+jnz fail
+.byte 65 .byte 129 .byte 124 .byte 60 .byte 8 .byte 112 .byte 95 .byte 105 .byte 111 # cmp dword ptr [r12+rdi+8], 0x6f695f70
+jnz fail
+.byte 73 .byte 199 .byte 135 .byte 96 .byte 1 .byte 0 .byte 0 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+352], 1
+call_qualified:
+.byte 73 .byte 137 .byte 253                        # mov r13, rdi
+call read_byte
+.byte 131 .byte 248 .byte 58                        # cmp eax, 58
+jnz fail
+call read_byte
+call copy_name
+.byte 76 .byte 137 .byte 234                        # mov rdx, r13
+.byte 73 .byte 43 .byte 87 .byte 56                 # sub rdx, qword ptr [r15+56]
+.byte 73 .byte 131 .byte 191 .byte 96 .byte 1 .byte 0 .byte 0 .byte 0 # cmp qword ptr [r15+352], 0
+jz call_name_ok
+# Compare the whole intrinsic name against an ordered table. Numeric
+# kinds are internal fixup records, not source-level function names.
+.byte 80                                            # push rax
+.byte 73 .byte 139 .byte 127 .byte 56               # mov rdi, qword ptr [r15+56]
+.byte 76 .byte 1 .byte 231                          # add rdi, r12
+.byte 65 .byte 184 .byte 1 .byte 0 .byte 0 .byte 0  # mov r8d, 1
+mov esi, io_names
+io_name_next:
+.byte 128 .byte 62 .byte 0                          # cmp byte ptr [rsi], 0
+jz fail
+.byte 49 .byte 201                                  # xor ecx, ecx
+io_name_byte:
+.byte 138 .byte 4 .byte 14                          # mov al, byte ptr [rsi+rcx]
+.byte 132 .byte 192                                 # test al, al
+jz io_name_end
+.byte 72 .byte 57 .byte 209                         # cmp rcx, rdx
+jz io_name_skip
+.byte 58 .byte 4 .byte 15                           # cmp al, byte ptr [rdi+rcx]
+jnz io_name_skip
+.byte 72 .byte 255 .byte 193                        # inc rcx
+jmp io_name_byte
+io_name_end:
+.byte 72 .byte 57 .byte 209                         # cmp rcx, rdx
+jz io_name_found
+jmp io_name_advance
+io_name_skip:
+.byte 128 .byte 60 .byte 14 .byte 0                 # cmp byte ptr [rsi+rcx], 0
+jz io_name_advance
+.byte 72 .byte 255 .byte 193                        # inc rcx
+jmp io_name_skip
+io_name_advance:
+.byte 72 .byte 141 .byte 116 .byte 14 .byte 1       # lea rsi, [rsi+rcx+1]
+.byte 73 .byte 255 .byte 192                        # inc r8
+jmp io_name_next
+io_name_found:
+.byte 77 .byte 137 .byte 135 .byte 96 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+352], r8
+.byte 49 .byte 210                                  # xor edx, edx
+.byte 88                                            # pop rax
+call_name_ok:
+.byte 73 .byte 137 .byte 151 .byte 16 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+272], rdx
+
+.byte 73 .byte 139 .byte 151 .byte 240 .byte 0 .byte 0 .byte 0 # mov rdx, qword ptr [r15+240]
+.byte 73 .byte 137 .byte 151 .byte 72 .byte 1 .byte 0 .byte 0 # mov qword ptr [r15+328], rdx
+.byte 80                                            # push rax
+call symbol_add
+.byte 88                                            # pop rax
+.byte 77 .byte 139 .byte 111 .byte 56               # mov r13, qword ptr [r15+56]
+call skip_current
+.byte 131 .byte 248 .byte 40                        # cmp eax, 40
+jnz fail
+call ensure_space
+# sub rsp,8; push rdi,rsi,rdx,rcx,r8,r9,r10,r11 (RSP now aligned).
+.byte 67 .byte 199 .byte 4 .byte 44 .byte 72 .byte 131 .byte 236 .byte 8 # mov dword ptr [r12+r13], 0x08ec8348
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 4 .byte 87 .byte 86 .byte 82 .byte 81 # mov dword ptr [r12+r13+4], 0x51525657
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 8 .byte 65 .byte 80 .byte 65 .byte 81 # mov dword ptr [r12+r13+8], 0x51415041
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 12 .byte 65 .byte 82 .byte 65 .byte 83 # mov dword ptr [r12+r13+12], 0x53415241
+.byte 73 .byte 131 .byte 197 .byte 16               # add r13, 16
+.byte 73 .byte 199 .byte 135 .byte 80 .byte 1 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 .byte 0 # mov qword ptr [r15+336], 0
+call skip_space
+.byte 131 .byte 248 .byte 41                        # cmp eax, 41
+jz call_args_end
+call_arg:
+.byte 73 .byte 131 .byte 191 .byte 80 .byte 1 .byte 0 .byte 0 .byte 6 # cmp qword ptr [r15+336], 6
+jz fail
+call name_start
+.byte 133 .byte 201                                 # test ecx, ecx
+jz call_literal
+call copy_name
+call lookup_local
+.byte 73 .byte 131 .byte 248 .byte 255              # cmp r8, -1
+jnz call_push_local
+call lookup_param
+.byte 73 .byte 131 .byte 248 .byte 255              # cmp r8, -1
+jz fail
+.byte 77 .byte 139 .byte 111 .byte 56               # mov r13, qword ptr [r15+56]
+call ensure_space
+.byte 73 .byte 131 .byte 248 .byte 4                # cmp r8, 4
+.byte 15 .byte 147 .byte 193                        # setae cl
+.byte 132 .byte 201                                 # test cl, cl
+jz call_push
+.byte 67 .byte 198 .byte 4 .byte 44 .byte 65        # mov byte ptr [r12+r13], 0x41
+.byte 73 .byte 255 .byte 197                        # inc r13
+call_push:
+mov edx, arg_codes
+.byte 66 .byte 138 .byte 20 .byte 2                 # mov dl, byte ptr [rdx+r8]
+.byte 128 .byte 202 .byte 80                        # or dl, 0x50
+.byte 67 .byte 136 .byte 20 .byte 44                # mov byte ptr [r12+r13], dl
+.byte 73 .byte 255 .byte 197                        # inc r13
+jmp call_arg_done
+call_push_local:
+.byte 77 .byte 139 .byte 111 .byte 56               # mov r13, qword ptr [r15+56]
+call ensure_space
+call local_disp
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 255 .byte 181 # mov word ptr [r12+r13], 0xb5ff
+.byte 67 .byte 137 .byte 84 .byte 44 .byte 2        # mov dword ptr [r12+r13+2], edx
+.byte 73 .byte 131 .byte 197 .byte 6                # add r13, 6
+jmp call_arg_done
+call_literal:
+call read_literal
+call ensure_space
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 72 .byte 184 # mov word ptr [r12+r13], 0xb848
+.byte 79 .byte 137 .byte 68 .byte 44 .byte 2        # mov qword ptr [r12+r13+2], r8
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 10 .byte 80 # mov byte ptr [r12+r13+10], 0x50
+.byte 73 .byte 131 .byte 197 .byte 11               # add r13, 11
+call_arg_done:
+.byte 73 .byte 255 .byte 135 .byte 80 .byte 1 .byte 0 .byte 0 # inc qword ptr [r15+336]
+call skip_current
+.byte 131 .byte 248 .byte 44                        # cmp eax, 44
+jnz call_args_end
+call skip_space
+jmp call_arg
+call_args_end:
+.byte 131 .byte 248 .byte 41                        # cmp eax, 41
+jnz fail
+.byte 77 .byte 139 .byte 135 .byte 80 .byte 1 .byte 0 .byte 0 # mov r8, qword ptr [r15+336]
+pop_arg_loop:
+.byte 77 .byte 133 .byte 192                        # test r8, r8
+jz call_emit
+.byte 73 .byte 255 .byte 200                        # dec r8
+call ensure_space
+.byte 73 .byte 131 .byte 248 .byte 4                # cmp r8, 4
+.byte 15 .byte 147 .byte 193                        # setae cl
+.byte 132 .byte 201                                 # test cl, cl
+jz pop_arg
+.byte 67 .byte 198 .byte 4 .byte 44 .byte 65        # mov byte ptr [r12+r13], 0x41
+.byte 73 .byte 255 .byte 197                        # inc r13
+pop_arg:
+mov edx, arg_codes
+.byte 66 .byte 138 .byte 20 .byte 2                 # mov dl, byte ptr [rdx+r8]
+.byte 128 .byte 202 .byte 88                        # or dl, 0x58
+.byte 67 .byte 136 .byte 20 .byte 44                # mov byte ptr [r12+r13], dl
+.byte 73 .byte 255 .byte 197                        # inc r13
+jmp pop_arg_loop
+call_emit:
+call ensure_space
+.byte 67 .byte 198 .byte 4 .byte 44 .byte 232       # mov byte ptr [r12+r13], 0xe8
+.byte 73 .byte 255 .byte 197                        # inc r13
+.byte 73 .byte 139 .byte 191 .byte 248 .byte 0 .byte 0 .byte 0 # mov rdi, qword ptr [r15+248]
+.byte 73 .byte 3 .byte 191 .byte 72 .byte 1 .byte 0 .byte 0 # add rdi, qword ptr [r15+328]
+# Convert the fixup to its final offset now, before body compaction.
+.byte 76 .byte 137 .byte 234                        # mov rdx, r13
+.byte 73 .byte 43 .byte 87 .byte 48                 # sub rdx, qword ptr [r15+48]
+.byte 73 .byte 3 .byte 87 .byte 40                  # add rdx, qword ptr [r15+40]
+.byte 72 .byte 137 .byte 87 .byte 8                 # mov qword ptr [rdi+8], rdx
+.byte 73 .byte 139 .byte 151 .byte 80 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+336]
+.byte 72 .byte 137 .byte 87 .byte 16                # mov qword ptr [rdi+16], rdx
+.byte 72 .byte 199 .byte 71 .byte 24 .byte 1 .byte 0 .byte 0 .byte 0 # mov qword ptr [rdi+24], 1
+.byte 73 .byte 139 .byte 151 .byte 96 .byte 1 .byte 0 .byte 0 # mov rdx, qword ptr [r15+352]
+.byte 72 .byte 131 .byte 250 .byte 0                # cmp rdx, 0
+jz call_kind_ok
+.byte 72 .byte 137 .byte 87 .byte 24                # mov qword ptr [rdi+24], rdx
+call_kind_ok:
+.byte 67 .byte 199 .byte 4 .byte 44 .byte 0 .byte 0 .byte 0 .byte 0 # mov dword ptr [r12+r13], 0
+# pop r11,r10,r9,r8,rcx,rdx,rsi,rdi; add rsp,8.
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 4 .byte 65 .byte 91 .byte 65 .byte 90 # mov dword ptr [r12+r13+4], 0x5a415b41
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 8 .byte 65 .byte 89 .byte 65 .byte 88 # mov dword ptr [r12+r13+8], 0x58415941
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 12 .byte 89 .byte 90 .byte 94 .byte 95 # mov dword ptr [r12+r13+12], 0x5f5e5a59
+.byte 67 .byte 199 .byte 68 .byte 44 .byte 16 .byte 72 .byte 131 .byte 196 .byte 8 # mov dword ptr [r12+r13+16], 0x08c48348
+.byte 73 .byte 131 .byte 197 .byte 20               # add r13, 20
+call ensure_space
+# mov/add/sub r11,rax, preserving the lhs of pending comparisons.
+.byte 102 .byte 67 .byte 199 .byte 4 .byte 44 .byte 73 .byte 137 # mov word ptr [r12+r13], 0x8949
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 2 .byte 195 # mov byte ptr [r12+r13+2], 0xc3
+.byte 133 .byte 219                                 # test ebx, ebx
+jz call_result
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 1 .byte 1 # mov byte ptr [r12+r13+1], 0x01
+.byte 131 .byte 251 .byte 43                        # cmp ebx, 43
+jz call_result
+.byte 67 .byte 198 .byte 68 .byte 44 .byte 1 .byte 41 # mov byte ptr [r12+r13+1], 0x29
+call_result:
+.byte 73 .byte 131 .byte 197 .byte 3                # add r13, 3
+call read_byte
+jmp after_term
+
+# Compare the current name [saved start, r13) against declared names.
+# Return the register index in r8, or -1, preserving EAX and the operator.
+lookup_param:
+.byte 80                                            # push rax
+.byte 69 .byte 49 .byte 192                         # xor r8d, r8d
+lookup_next:
+.byte 77 .byte 59 .byte 71 .byte 32                 # cmp r8, qword ptr [r15+32]
+jz lookup_miss
+.byte 76 .byte 137 .byte 193                        # mov rcx, r8
+.byte 72 .byte 193 .byte 225 .byte 4                # shl rcx, 4
+.byte 73 .byte 139 .byte 116 .byte 15 .byte 80      # mov rsi, qword ptr [r15+rcx+80]
+.byte 73 .byte 139 .byte 84 .byte 15 .byte 88       # mov rdx, qword ptr [r15+rcx+88]
+.byte 72 .byte 41 .byte 242                         # sub rdx, rsi
+.byte 73 .byte 139 .byte 127 .byte 56               # mov rdi, qword ptr [r15+56]
+.byte 76 .byte 137 .byte 233                        # mov rcx, r13
+.byte 72 .byte 41 .byte 249                         # sub rcx, rdi
+.byte 72 .byte 57 .byte 209                         # cmp rcx, rdx
+jnz lookup_skip
+.byte 76 .byte 1 .byte 231                          # add rdi, r12
+.byte 76 .byte 1 .byte 230                          # add rsi, r12
+.byte 252                                           # cld
+.byte 243 .byte 166                                 # repe cmpsb
+jz lookup_done
+lookup_skip:
+.byte 73 .byte 255 .byte 192                        # inc r8
+jmp lookup_next
+lookup_miss:
+.byte 73 .byte 199 .byte 192 .byte 255 .byte 255 .byte 255 .byte 255 # mov r8, -1
+lookup_done:
+.byte 88                                            # pop rax
+ret
+
+# Match a nonempty identifier without a fixed identifier-size ceiling.
+# EAX is lookahead. r12/r13 remain the image base/used length.
+copy_name:
+.byte 77 .byte 137 .byte 111 .byte 56               # mov qword ptr [r15+56], r13
+call name_start
+.byte 133 .byte 201                                 # test ecx, ecx
+jz fail
+copy_name_byte:
+call ensure_space
+.byte 67 .byte 136 .byte 4 .byte 44                 # mov byte ptr [r12+r13], al
+.byte 73 .byte 255 .byte 197                        # inc r13
+call read_byte
+call name_continue
+.byte 133 .byte 201                                 # test ecx, ecx
+jnz copy_name_byte
+jmp reject_reserved
+
+# Check reserved spellings without allocating or copying source again.
+# Each entry is a NUL-terminated string, followed by one final empty entry.
+reject_reserved:
+.byte 80                                            # push rax
+mov edi, reserved
+reserved_next:
+.byte 128 .byte 63 .byte 0                          # cmp byte ptr [rdi], 0
+jz reserved_done
+.byte 73 .byte 139 .byte 87 .byte 56                # mov rdx, qword ptr [r15+56]
+reserved_byte:
+.byte 15 .byte 182 .byte 15                         # movzx ecx, byte ptr [rdi]
+.byte 133 .byte 201                                 # test ecx, ecx
+jz reserved_end
+.byte 76 .byte 57 .byte 234                         # cmp rdx, r13
+jz reserved_skip
+.byte 65 .byte 58 .byte 12 .byte 20                 # cmp cl, byte ptr [r12+rdx]
+jnz reserved_skip
+.byte 72 .byte 255 .byte 194                        # inc rdx
+.byte 72 .byte 255 .byte 199                        # inc rdi
+jmp reserved_byte
+reserved_end:
+.byte 76 .byte 57 .byte 234                         # cmp rdx, r13
+jz fail
+jmp reserved_step
+reserved_skip:
+.byte 128 .byte 63 .byte 0                          # cmp byte ptr [rdi], 0
+jz reserved_step
+.byte 72 .byte 255 .byte 199                        # inc rdi
+jmp reserved_skip
+reserved_step:
+.byte 72 .byte 255 .byte 199                        # inc rdi
+jmp reserved_next
+reserved_done:
+.byte 88                                            # pop rax
+ret
+
+match_name:
+.byte 73 .byte 139 .byte 151 .byte 200 .byte 0 .byte 0 .byte 0 # mov rdx, qword ptr [r15+200]
+.byte 73 .byte 137 .byte 87 .byte 8                 # mov qword ptr [r15+8], rdx
+match_name_byte:
+.byte 73 .byte 139 .byte 87 .byte 8                 # mov rdx, qword ptr [r15+8]
+.byte 73 .byte 59 .byte 151 .byte 216 .byte 0 .byte 0 .byte 0 # cmp rdx, qword ptr [r15+216]
+jz name_end
+.byte 65 .byte 58 .byte 4 .byte 20                  # cmp al, byte ptr [r12+rdx]
+jnz fail
+.byte 73 .byte 255 .byte 71 .byte 8                 # inc qword ptr [r15+8]
+call read_byte
+jmp match_name_byte
+name_end:
+call name_continue
+.byte 133 .byte 201                                 # test ecx, ecx
+jnz fail
+ret
+
+# Test the current token byte without changing EAX.
+name_continue:
+.byte 141 .byte 72 .byte 208                        # lea ecx, [rax-48]
+.byte 131 .byte 249 .byte 9                         # cmp ecx, 9
+.byte 15 .byte 150 .byte 193                        # setbe cl
+.byte 15 .byte 182 .byte 201                        # movzx ecx, cl
+.byte 133 .byte 201                                 # test ecx, ecx
+jnz name_done
+name_start:
+.byte 131 .byte 248 .byte 95                        # cmp eax, 95
+jz legal_name
+.byte 137 .byte 193                                 # mov ecx, eax
+.byte 131 .byte 201 .byte 32                        # or ecx, 32
+.byte 131 .byte 233 .byte 97                        # sub ecx, 97
+.byte 131 .byte 249 .byte 25                        # cmp ecx, 25
+.byte 15 .byte 150 .byte 193                        # setbe cl
+.byte 15 .byte 182 .byte 201                        # movzx ecx, cl
+name_done:
+ret
+legal_name:
+mov ecx, 1
+ret
+
+# Match literal text including the already loaded first byte.
+match_text:
+.byte 58 .byte 3                                    # cmp al, byte ptr [rbx]
+jnz fail
+.byte 72 .byte 255 .byte 195                        # inc rbx
+call read_byte
+.byte 128 .byte 59 .byte 0                          # cmp byte ptr [rbx], 0
+jnz match_text
+ret
+
+write_more:
+mov eax, 1
+mov edi, 1
+syscall
+.byte 72 .byte 131 .byte 248 .byte 252              # cmp rax, -4
+jz write_more
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jz io_fail
+.byte 72 .byte 137 .byte 193                        # mov rcx, rax
+.byte 72 .byte 193 .byte 233 .byte 63               # shr rcx, 63
+jnz io_fail
+.byte 72 .byte 1 .byte 198                          # add rsi, rax
+.byte 72 .byte 41 .byte 194                         # sub rdx, rax
+jnz write_more
+xor edi, edi
+jmp exit
+fail:
+mov edi, 1
+jmp exit
+io_fail:
+mov edi, 2
+jmp exit
+cli_fail:
+mov edi, 2
+jmp exit
+alloc_fail:
+mov edi, 3
+exit:
+mov eax, 60
+syscall
+
+skip_hspace:
+.byte 131 .byte 248 .byte 32                        # cmp eax, 32
+jz read_hspace
+.byte 131 .byte 248 .byte 9                         # cmp eax, 9
+jz read_hspace
+.byte 131 .byte 248 .byte 13                        # cmp eax, 13
+jnz skipped
+read_hspace:
+call read_byte
+jmp skip_hspace
+
+skip_space:
+call read_byte
+skip_current:
+.byte 131 .byte 248 .byte 32                        # cmp eax, 32
+jz skip_space
+.byte 131 .byte 248 .byte 9                         # cmp eax, 9
+jz skip_space
+.byte 131 .byte 248 .byte 10                        # cmp eax, 10
+jz skip_space
+.byte 131 .byte 248 .byte 13                        # cmp eax, 13
+jz skip_space
+.byte 131 .byte 248 .byte 47                        # cmp eax, 47
+jnz skipped
+call read_byte
+.byte 131 .byte 248 .byte 47                        # cmp eax, 47
+jnz fail
+line_comment:
+call read_byte
+.byte 131 .byte 248 .byte 255                       # cmp eax, -1
+jz skipped
+.byte 131 .byte 248 .byte 10                        # cmp eax, 10
+jnz line_comment
+jmp skip_space
+skipped:
+ret
+
+stmt_end:
+.byte 131 .byte 248 .byte 59                        # cmp eax, 59
+jnz stmt_done
+call skip_space
+stmt_done:
+ret
+
+end_use:
+.byte 131 .byte 248 .byte 59                        # cmp eax, 59
+jnz use_tail
+call read_byte
+use_tail:
+.byte 131 .byte 248 .byte 10                        # cmp eax, 10
+jz use_done
+.byte 131 .byte 248 .byte 32                        # cmp eax, 32
+jz use_more
+.byte 131 .byte 248 .byte 9                         # cmp eax, 9
+jz use_more
+.byte 131 .byte 248 .byte 13                        # cmp eax, 13
+jz use_more
+.byte 131 .byte 248 .byte 47                        # cmp eax, 47
+jnz fail
+call read_byte
+.byte 131 .byte 248 .byte 47                        # cmp eax, 47
+jnz fail
+use_comment:
+call read_byte
+.byte 131 .byte 248 .byte 255                       # cmp eax, -1
+jz fail
+.byte 131 .byte 248 .byte 10                        # cmp eax, 10
+jnz use_comment
+jmp use_done
+use_more:
+call read_byte
+jmp use_tail
+use_done:
+ret
+
+read_byte:
+xor eax, eax
+.byte 73 .byte 139 .byte 191 .byte 184 .byte 0 .byte 0 .byte 0 # mov rdi, qword ptr [r15+184]
+.byte 76 .byte 137 .byte 254                        # mov rsi, r15
+mov edx, 1
+syscall
+.byte 72 .byte 131 .byte 248 .byte 252              # cmp rax, -4
+jz read_byte
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jz read_eof
+.byte 72 .byte 131 .byte 248 .byte 1                # cmp rax, 1
+jnz io_fail
+.byte 65 .byte 15 .byte 182 .byte 7                 # movzx eax, byte ptr [r15]
+ret
+read_eof:
+mov eax, 4294967295
+ret
+
+# Relocatable in-image helper: read one byte from stdin, retry EINTR.
+# Return 0..255, -1 for EOF, or -2 for an I/O failure.
+native_read:
+.byte 72 .byte 131 .byte 236 .byte 8                # sub rsp, 8
+native_retry:
+xor eax, eax
+xor edi, edi
+.byte 72 .byte 137 .byte 230                        # mov rsi, rsp
+mov edx, 1
+syscall
+.byte 72 .byte 131 .byte 248 .byte 252              # cmp rax, -4
+jz native_retry
+.byte 72 .byte 131 .byte 248 .byte 1                # cmp rax, 1
+jz native_value
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+mov eax, 4294967294
+jnz native_done
+mov eax, 4294967295
+jmp native_done
+native_value:
+.byte 15 .byte 182 .byte 4 .byte 36                 # movzx eax, byte ptr [rsp]
+native_done:
+.byte 72 .byte 152                                  # cdqe
+.byte 72 .byte 131 .byte 196 .byte 8                # add rsp, 8
+ret
+native_read_end:
+# Write one byte to stdout; -2 on invalid input or write failure.
+# A process with a closed pipe retains normal SIGPIPE behavior.
+native_write:
+.byte 72 .byte 129 .byte 255 .byte 255 .byte 0 .byte 0 .byte 0 # cmp rdi, 255
+.byte 15 .byte 151 .byte 192                        # seta al
+.byte 132 .byte 192                                 # test al, al
+jnz write_bad
+.byte 87                                            # push rdi
+write_retry:
+mov eax, 1
+mov edi, 1
+.byte 72 .byte 137 .byte 230                        # mov rsi, rsp
+mov edx, 1
+syscall
+.byte 72 .byte 131 .byte 248 .byte 252              # cmp rax, -4
+jz write_retry
+.byte 72 .byte 131 .byte 196 .byte 8                # add rsp, 8
+.byte 72 .byte 131 .byte 248 .byte 1                # cmp rax, 1
+jnz write_bad
+xor eax, eax
+ret
+write_bad:
+.byte 72 .byte 199 .byte 192 .byte 254 .byte 255 .byte 255 .byte 255 # mov rax, -2
+ret
+n_write_end:
+# Write the little-endian representation of a scalar; honor partial writes.
+native_word:
+.byte 87                                            # push rdi
+.byte 72 .byte 137 .byte 230                        # mov rsi, rsp
+mov edx, 8
+word_retry:
+mov eax, 1
+mov edi, 1
+syscall
+.byte 72 .byte 131 .byte 248 .byte 252              # cmp rax, -4
+jz word_retry
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jz word_bad
+.byte 15 .byte 152 .byte 193                        # sets cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz word_bad
+.byte 72 .byte 1 .byte 198                          # add rsi, rax
+.byte 72 .byte 41 .byte 194                         # sub rdx, rax
+jnz word_retry
+.byte 72 .byte 131 .byte 196 .byte 8                # add rsp, 8
+xor eax, eax
+ret
+word_bad:
+.byte 72 .byte 131 .byte 196 .byte 8                # add rsp, 8
+.byte 72 .byte 199 .byte 192 .byte 254 .byte 255 .byte 255 .byte 255 # mov rax, -2
+ret
+native_word_end:
+# One process-local growable byte buffer. Its private pointer, length and
+# capacity live in reserved r13/r14/r15 in program code. No addresses are
+# exposed to source code. Startup zeroes all three, then jumps to main.
+buf_start:
+.byte 69 .byte 49 .byte 237                         # xor r13d, r13d
+.byte 69 .byte 49 .byte 246                         # xor r14d, r14d
+.byte 69 .byte 49 .byte 255                         # xor r15d, r15d
+.byte 233 .byte 0 .byte 0 .byte 0 .byte 0
+buf_byte:
+.byte 72 .byte 129 .byte 255 .byte 255 .byte 0 .byte 0 .byte 0 # cmp rdi, 255
+.byte 15 .byte 151 .byte 192                        # seta al
+.byte 132 .byte 192                                 # test al, al
+jnz buffer_bad
+mov edx, 1
+jmp buf_append
+buf_word:
+mov edx, 8
+buf_append:
+.byte 87                                            # push rdi
+.byte 82                                            # push rdx
+.byte 76 .byte 137 .byte 248                        # mov rax, r15
+.byte 76 .byte 41 .byte 240                         # sub rax, r14
+.byte 72 .byte 57 .byte 208                         # cmp rax, rdx
+.byte 15 .byte 147 .byte 192                        # setae al
+.byte 132 .byte 192                                 # test al, al
+jnz buf_store
+.byte 77 .byte 133 .byte 255                        # test r15, r15
+jnz buf_grow
+mov eax, 9
+xor edi, edi
+mov esi, 4096
+mov edx, 3
+.byte 65 .byte 186 .byte 34 .byte 0 .byte 0 .byte 0 # mov r10d, 34
+.byte 73 .byte 199 .byte 192 .byte 255 .byte 255 .byte 255 .byte 255 # mov r8, -1
+.byte 69 .byte 49 .byte 201                         # xor r9d, r9d
+syscall
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+.byte 15 .byte 152 .byte 193                        # sets cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz buf_error
+.byte 73 .byte 137 .byte 197                        # mov r13, rax
+.byte 65 .byte 191 .byte 0 .byte 16 .byte 0 .byte 0 # mov r15d, 4096
+jmp buf_store
+buf_grow:
+.byte 75 .byte 141 .byte 20 .byte 63                # lea rdx, [r15+r15]
+.byte 72 .byte 133 .byte 210                        # test rdx, rdx
+.byte 15 .byte 152 .byte 193                        # sets cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz buf_error
+.byte 76 .byte 137 .byte 239                        # mov rdi, r13
+.byte 76 .byte 137 .byte 254                        # mov rsi, r15
+.byte 65 .byte 186 .byte 1 .byte 0 .byte 0 .byte 0  # mov r10d, 1
+mov eax, 25
+syscall
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+.byte 15 .byte 152 .byte 193                        # sets cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz buf_error
+.byte 73 .byte 137 .byte 197                        # mov r13, rax
+.byte 73 .byte 137 .byte 215                        # mov r15, rdx
+buf_store:
+.byte 89                                            # pop rcx
+.byte 88                                            # pop rax
+.byte 72 .byte 131 .byte 249 .byte 1                # cmp rcx, 1
+jz buf_one
+.byte 75 .byte 137 .byte 68 .byte 53 .byte 0        # mov qword ptr [r13+r14], rax
+.byte 73 .byte 131 .byte 198 .byte 8                # add r14, 8
+xor eax, eax
+ret
+buf_one:
+.byte 67 .byte 136 .byte 68 .byte 53 .byte 0        # mov byte ptr [r13+r14], al
+.byte 73 .byte 255 .byte 198                        # inc r14
+xor eax, eax
+ret
+buf_error:
+.byte 72 .byte 131 .byte 196 .byte 16               # add rsp, 16
+buffer_bad:
+.byte 72 .byte 199 .byte 192 .byte 254 .byte 255 .byte 255 .byte 255 # mov rax, -2
+ret
+buf_size:
+.byte 76 .byte 137 .byte 240                        # mov rax, r14
+ret
+buf_at:
+.byte 76 .byte 57 .byte 247                         # cmp rdi, r14
+.byte 15 .byte 147 .byte 192                        # setae al
+.byte 132 .byte 192                                 # test al, al
+jnz buffer_bad
+.byte 65 .byte 15 .byte 182 .byte 68 .byte 61 .byte 0 # movzx eax, byte ptr [r13+rdi]
+ret
+buf_set:
+.byte 76 .byte 57 .byte 247                         # cmp rdi, r14
+.byte 15 .byte 147 .byte 192                        # setae al
+.byte 132 .byte 192                                 # test al, al
+jnz buffer_bad
+.byte 72 .byte 129 .byte 254 .byte 255 .byte 0 .byte 0 .byte 0 # cmp rsi, 255
+.byte 15 .byte 151 .byte 192                        # seta al
+.byte 132 .byte 192                                 # test al, al
+jnz buffer_bad
+.byte 65 .byte 136 .byte 116 .byte 61 .byte 0       # mov byte ptr [r13+rdi], sil
+xor eax, eax
+ret
+buf_range:
+.byte 76 .byte 57 .byte 247                         # cmp rdi, r14
+.byte 15 .byte 151 .byte 192                        # seta al
+.byte 132 .byte 192                                 # test al, al
+jnz buffer_bad
+.byte 76 .byte 137 .byte 240                        # mov rax, r14
+.byte 72 .byte 41 .byte 248                         # sub rax, rdi
+.byte 72 .byte 57 .byte 198                         # cmp rsi, rax
+.byte 15 .byte 151 .byte 192                        # seta al
+.byte 132 .byte 192                                 # test al, al
+jnz buffer_bad
+.byte 72 .byte 137 .byte 242                        # mov rdx, rsi
+.byte 73 .byte 141 .byte 116 .byte 61 .byte 0       # lea rsi, [r13+rdi]
+jmp buf_write
+buf_flush:
+.byte 76 .byte 137 .byte 238                        # mov rsi, r13
+.byte 76 .byte 137 .byte 242                        # mov rdx, r14
+buf_write:
+.byte 72 .byte 133 .byte 210                        # test rdx, rdx
+jz buf_done
+buf_wr:
+mov eax, 1
+mov edi, 1
+syscall
+.byte 72 .byte 131 .byte 248 .byte 252              # cmp rax, -4
+jz buf_wr
+.byte 72 .byte 133 .byte 192                        # test rax, rax
+jz buffer_bad
+.byte 15 .byte 152 .byte 193                        # sets cl
+.byte 132 .byte 201                                 # test cl, cl
+jnz buffer_bad
+.byte 72 .byte 1 .byte 198                          # add rsi, rax
+.byte 72 .byte 41 .byte 194                         # sub rdx, rax
+jnz buf_wr
+buf_done:
+xor eax, eax
+ret
+buf_end:
+.data
+io_names:
+.ascii "read_byte\0write_byte\0write_word\0append_byte\0append_word\0buffer_size\0flush_buffer\0buffer_at\0buffer_set\0flush_range\0\0"
+buf_arities:
+.byte 1 .byte 1 .byte 0 .byte 0 .byte 1 .byte 2 .byte 2
+prefix:
+.ascii "fn main() i64 { return \0"
+use_token:
+.ascii "use \0"
+module_token:
+.ascii "module \0"
+public_token:
+.ascii "pub \0"
+helper_open:
+.ascii "fn \0"
+parameter_type:
+.ascii "i64\0"
+helper_type:
+.ascii ") i64 {\0"
+guard_token:
+.ascii "if \0"
+let_token:
+.ascii "let \0"
+var_token:
+.ascii "var \0"
+while_token:
+.ascii "while \0"
+return_token:
+.ascii "return \0"
+# SysV integer parameter order: rdi, rsi, rdx, rcx, r8, r9.
+arg_moves:
+.byte 72 .byte 191 .byte 72 .byte 190 .byte 72 .byte 186 .byte 72 .byte 185 .byte 73 .byte 184 .byte 73 .byte 185
+arg_codes:
+.byte 7 .byte 6 .byte 2 .byte 1 .byte 0 .byte 1
+reserved:
+.ascii "main\0fn\0let\0var\0if\0else\0while\0for\0switch\0case\0default\0return\0break\0continue\0const\0true\0false\0sizeof\0unsafe\0struct\0enum\0match\0"
+.ascii "use\0module\0pub\0mut\0defer\0import\0include\0i8\0i16\0i32\0i64\0u8\0u16\0u32\0u64\0f32\0f64\0bool\0void\0str\0\0"
