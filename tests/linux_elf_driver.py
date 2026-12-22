@@ -11,8 +11,9 @@ from statistics import median
 from time import perf_counter_ns
 
 
-def run(argv, cwd, expected=0):
-    res = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def run(argv, cwd, expected=0, env=None):
+    res = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=env)
     assert res.returncode == expected, (argv, res.returncode, res.stdout, res.stderr)
     return res
 
@@ -60,12 +61,13 @@ def check(driver, compiler, assembler):
             run(args + ["compute.zcr", outname, *flags], work)
             cc_log = json.loads((work / "cc.log").read_text().splitlines()[-1])
             as_log = json.loads((work / "az.log").read_text().splitlines()[-1])
-            assert cc_log[3].startswith("--source-receipt=") and cc_log[3].endswith(".receipt")
+            assert cc_log[3].startswith("--source-receipt-fd=") and cc_log[3][20:].isdigit(), cc_log
             assert cc_log[:3] + cc_log[4:] == ["compute.zcr", tf, "--source-cwd=" + str(work.resolve())] + (
                 [modes[target]] if shared else []
             ) + flags, cc_log
-            assert as_log[0].endswith(".s" if shared else ".cas") and as_log[1:] == [tf], as_log
-            assert not list(work.glob(outname + ".mkexe.*")), "temporary files leaked"
+            input_arg = "/dev/fd/0" if target == "macos-aarch64" else "--stdin"
+            assert as_log[0] == input_arg and as_log[1:] == [tf], as_log
+            assert not list(work.glob("*.mkexe.*")), "temporary files leaked"
 
             legacy = run([compiler, "compute.zcr", tf, *flags], work).stdout
             (work / "comparison.cas").write_bytes(legacy)
@@ -89,7 +91,7 @@ def check(driver, compiler, assembler):
             failed = run(args + ["bad.zcr", outname, *flags], work, expected=1)
             assert b"undefined variable missing" in failed.stderr
             assert out.read_bytes() == saved and (work / (outname + ".mkexe")).read_bytes() == stamp
-            assert not list(work.glob(outname + ".mkexe.*")), "temporary files leaked on failure"
+            assert not list(work.glob("*.mkexe.*")), "temporary files leaked on failure"
             print("native driver: " + outname + " parity + cache + error preservation")
         if not linux:
             print("ELF execution omitted: host is not Linux x86-64")
@@ -121,9 +123,12 @@ def check_external(driver, compiler, assembler):
         counter = app / "counter.zcr"
         plain = "fn value() i64 { return %d; }\n"
         counter.write_text(plain % 42, encoding="ascii")
-        run([cli, "check", "--safe", "main.zcr"], app)
-        run([cli, "check", "--safe"], app)
-        run([cli, "build", "--safe", "-o", "manifest"], app)
+        # Exercise the POSIX source fallback explicitly, even when this
+        # checkout also has an installed standalone native driver.
+        cli_env = {**os.environ, "ZINCAR_NO_NATIVE_DISPATCH": "1"}
+        run([cli, "check", "--safe", "main.zcr"], app, env=cli_env)
+        run([cli, "check", "--safe"], app, env=cli_env)
+        run([cli, "build", "--safe", "-o", "manifest"], app, env=cli_env)
         run(["./manifest"], app, expected=42)
         args = [driver, compiler, assembler, host, "main.zcr", "app", "--safe"]
         run(args, app)
@@ -139,7 +144,7 @@ def check_external(driver, compiler, assembler):
         assert b"is up to date" not in run(args, app).stdout
         run(["./app"], app, expected=44)
         assert b"is up to date" in run(args, app).stdout
-        run([cli, "build", "--safe", "-o", "manifest"], app)
+        run([cli, "build", "--safe", "-o", "manifest"], app, env=cli_env)
         run(["./manifest"], app, expected=44)
         # A successful compiler can leave an absent or mismatched receipt.
         # The executable is still useful; the next build must not reuse it.
@@ -147,29 +152,68 @@ def check_external(driver, compiler, assembler):
         wrapper.write_text(f"""#!{sys.executable}
 import os, pathlib, subprocess, sys
 mode = os.environ["ZINCAR_TEST_RECEIPT"]
+args = sys.argv[1:]
+fd = None
+for arg in args:
+    if arg.startswith("--source-receipt-fd="):
+        fd = int(arg.split("=", 1)[1])
+        break
+
+def run_child(child_args=args, pass_fd=None, wait=True):
+    kwargs = {{}}
+    if pass_fd is not None:
+        kwargs["pass_fds"] = (pass_fd,)
+    cmd = [{compiler!r}, *child_args]
+    if wait:
+        return subprocess.call(cmd, **kwargs)
+    return subprocess.Popen(cmd, **kwargs)
+
 if mode == "edit-restore":
     source = pathlib.Path("counter.zcr")
     stamp = source.stat()
     original = source.read_bytes()
     try:
         source.write_bytes(original.replace(b"return 44;", b"return 45;"))
-        code = subprocess.call([{compiler!r}, *sys.argv[1:]])
+        code = run_child(pass_fd=fd)
     finally:
         source.write_bytes(original)
         os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-else:
-    code = subprocess.call([{compiler!r}, *sys.argv[1:]])
-if code == 0 and mode in ("missing", "mismatched", "short"):
-    receipt = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--source-receipt="))
-    path = pathlib.Path(receipt)
-    if mode == "missing":
-        path.unlink()
-    else:
-        data = path.read_bytes()
+elif mode == "missing":
+    if fd is not None:
+        os.close(fd)
+        fd = None
+    code = run_child()
+elif mode in ("mismatched", "short") and fd is not None:
+    read_fd, write_fd = os.pipe()
+    child_args = ["--source-receipt-fd=" + str(write_fd) if a.startswith("--source-receipt-fd=") else a
+                  for a in args]
+    child = run_child(child_args, pass_fd=write_fd, wait=False)
+    os.close(write_fd)
+    chunks = []
+    while True:
+        chunk = os.read(read_fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(read_fd)
+    code = child.wait()
+    if code == 0:
+        data = b"".join(chunks)
         if mode == "short":
-            path.write_bytes(data[:40 + 1024 + 32])
+            data = data[:40 + 1024 + 32]
         else:
-            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            data = data[:-1] + bytes([data[-1] ^ 1])
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+else:
+    code = run_child(pass_fd=fd)
+if fd is not None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 raise SystemExit(code)
 """, encoding="utf-8")
         wrapper.chmod(0o755)
@@ -180,7 +224,7 @@ raise SystemExit(code)
                 proc = subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)
                 assert b"is up to date" not in proc.stdout
                 assert not (app / "uncached.mkexe").exists()
-                assert not list(app.glob("uncached.mkexe.*"))
+                assert not list(app.glob("*.mkexe.*"))
                 run(["./uncached"], app, expected=44)
         # Deterministically simulate a normal edit followed by undo while
         # the build runs. The compiler must see the temporary file bytes.
@@ -188,7 +232,7 @@ raise SystemExit(code)
         subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)
         run(["./uncached"], app, expected=45)
         assert not (app / "uncached.mkexe").exists()
-        assert not list(app.glob("uncached.mkexe.*"))
+        assert not list(app.glob("*.mkexe.*"))
         env["ZINCAR_TEST_RECEIPT"] = "normal"
         restored = subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)
         assert b"is up to date" not in restored.stdout
@@ -200,14 +244,14 @@ raise SystemExit(code)
             "fn main() i64 { let storage = alloc(8); return 42; }\n", encoding="ascii")
         (app / "ordinary.zcr").write_text("fn main() i64 { return 42; }\n", encoding="ascii")
         for flags in ([], ["--opt"]):
-            run([cli, "check", "legacy.zcr", "--raw", *flags], app)
+            run([cli, "check", "legacy.zcr", "--raw", *flags], app, env=cli_env)
             for mode in ([], ["--safe"]):
-                bad = run([cli, "check", "legacy.zcr", *mode, *flags], app, expected=1)
+                bad = run([cli, "check", "legacy.zcr", *mode, *flags], app, expected=1, env=cli_env)
                 assert b"requires an unsafe context" in bad.stderr
         (app / "explicit.zcr").write_text(
             "fn main() i64 { unsafe { let storage = alloc(8); } return 42; }\n",
             encoding="ascii")
-        run([cli, "check", "explicit.zcr", "--safe", "--opt"], app)
+        run([cli, "check", "explicit.zcr", "--safe", "--opt"], app, env=cli_env)
         build = [cli, "build", "legacy.zcr", "-o", "legacy"]
         image, receipt = app / "legacy", app / "legacy.mkexe"
 
@@ -215,27 +259,27 @@ raise SystemExit(code)
             st = path.stat()
             return st.st_ino, st.st_mtime_ns
 
-        run([*build, "--raw"], app)
+        run([*build, "--raw"], app, env=cli_env)
         before = identity(image)
-        run([*build, "--raw"], app)
+        run([*build, "--raw"], app, env=cli_env)
         assert identity(image) == before
         saved = (image.read_bytes(), receipt.read_bytes())
         for mode in ([], ["--safe"]):
-            bad = run([*build, *mode], app, expected=1)
+            bad = run([*build, *mode], app, expected=1, env=cli_env)
             assert b"requires an unsafe context" in bad.stderr
             assert (image.read_bytes(), receipt.read_bytes()) == saved
         run(["./legacy"], app, expected=42)
-        run([*build, "--raw", "--opt"], app)
+        run([*build, "--raw", "--opt"], app, env=cli_env)
         before = identity(image)
-        run([*build, "--raw", "--opt"], app)
+        run([*build, "--raw", "--opt"], app, env=cli_env)
         assert identity(image) == before
 
         ordinary = [cli, "build", "ordinary.zcr", "-o", "ordinary"]
         image = app / "ordinary"
-        run(ordinary, app)
+        run(ordinary, app, env=cli_env)
         for mode, hit in (("--safe", True), ("--raw", False), ("--raw", True), ("--safe", False)):
             before = identity(image)
-            run([*ordinary, mode], app)
+            run([*ordinary, mode], app, env=cli_env)
             assert (identity(image) == before) == hit, mode
         print("public safety modes: checked rejection, checked/default receipt parity and raw cache separation")
 
@@ -251,6 +295,7 @@ raise SystemExit(code)
 def check_standard(compiler):
     root = pathlib.Path(__file__).resolve().parents[1]
     cli = str(root / "bin/zincar")
+    cli_env = {**os.environ, "ZINCAR_NO_NATIVE_DISPATCH": "1"}
     if (platform.system(), platform.machine()) not in (("Linux", "x86_64"), ("Darwin", "arm64")):
         return
     with tempfile.TemporaryDirectory(prefix="zincar logical std ! ") as raw:
@@ -263,9 +308,10 @@ def check_standard(compiler):
             'fn main() i64 { return option::get_or(option::some(42), 0); }\n',
             encoding="ascii")
         for _ in range(2):
-            run([cli, "build", "main.zcr", "-o", "app", "--safe"], app)
+            run([cli, "build", "main.zcr", "-o", "app", "--safe"], app, env=cli_env)
             run(["./app"], app, expected=42)
             assert not (app / "app.mkexe").exists()
+            assert not list(app.glob("app.mkexe.*"))
         missing = run([compiler, "main.zcr"], app, expected=1)
         assert b"configured absolute --stdlib-root" in missing.stderr
         entry.write_text(

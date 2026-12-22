@@ -123,22 +123,30 @@ backend/syscall layer, and the language layer must not expose a target-shaped st
    not fit the caller's slice is `-34` (ERANGE), never a silently truncated read, because a
    driver that parses a source file must not read half of it.
 6. **Done: the driver itself (S3j).** `tools/mkexe.zcr` is what these primitives were for:
-   `mkexe <compiler> <assembler> <target> <src> <out>` compares the source's mtime (seconds
-   and nanoseconds) with the artifact's, runs the compiler and the assembler with their stdout
-   redirected into files (`sys_create` + `dup2` + `execve`, the environment inherited through
-   `zcr_envp(sp)`), and only after both succeed does it `chmod` the result and `rename` it
-   onto `<out>`. A failed chain leaves the previous artifact and no temporary file behind; there
-   is no `fsync`, so the atomicity is against a failed build, not against a power cut.
+   `mkexe <compiler> <assembler> <target> <src> <out>` compares a content fingerprint and
+   newest mtime of the include closure with the artifact's stamp, captures compiler output
+   through a pipe into memory, forwards the assembled input through stdin while capturing the
+   image in memory, and only after both stages succeed writes `<out>` and its receipt-gated
+   stamp directly. A normal build creates **no temporary files** beside the output: the
+   compiler's consumed-source receipt travels through a second pipe using
+   `--source-receipt-fd=N` (an inherited descriptor, mutually exclusive with the existing
+   `--source-receipt=PATH` file form). Compile and assemble failures, malformed/empty images,
+   and invalid receipts happen before publication, so the previous executable and stamp stay
+   intact. The direct publish unlinks and recreates `<out>` after the whole chain succeeds
+   (fresh-inode replacement on macOS) instead of staging a temporary file and renaming it; a
+   publish-stage write failure removes the partial file, and concurrent writers to the same
+   output path are not serialized. `-o -` writes the image to stdout with no files at all.
    Staleness covers the whole **include closure**: the driver scans `include "..."` the way
    `compiler/loader.zcr` does (comments stripped first, the keyword at the start of a stripped
-   line, a string is not a comment, `$RT` = `rt/zcr.zcr` from the current directory) and keeps the
-   newest mtime it sees. It is a **second implementation** of that rule — tools must not depend
+   line, a string is not a comment, `$RT` = `rt/zcr.zcr` from the current directory) and hashes
+   every file read. It is a **second implementation** of that rule — tools must not depend
    on `compiler/` — so `tests/mkexe.zcr` pins it from both sides: any included file rebuilds, a
    commented-out or quoted include does not, and a mutual cycle is rejected by the compiler while
    the scan itself terminates. Two disclosed limits: paths are keyed by spelling (no `..`
    normalization), and the closure is capped at 64 files; both degrade to "rebuild every time",
    never to a wrong "up to date".
-   Deliberately not there yet: the `--opt`/`--safe`/`--emit` flags and rebuilding the toolchain —
-   that is still `bin/zincar`'s job. `tests/mkexe.zcr` (S3j) builds the driver with the toolchain and checks
-   the first build, the up-to-date run, the rebuild and the failed build.
+   Deliberately not there yet: rebuilding the toolchain itself — that is still `bin/zincar`'s job.
+   `tests/mkexe.zcr` (S3j) builds the driver with the toolchain and checks the first build,
+   stdout builds, concurrent outputs, the up-to-date run, rebuilds, and failed/malformed builds
+   with no temporary files left behind.
 7. Clock last, if at all: a `__DATA` scratch is proven to work, but the cache only needs mtimes.

@@ -192,6 +192,19 @@ fn bz_tmp_count(prefix, env, buf, cap) i64 {
     return bz_count_lines_prefix(buf, n, prefix);
 }
 
+// 1 when find dir -name pattern produces no output.
+fn bz_find_empty(dir, pattern, env, buf, cap) i64 {
+    let av = alloc(6 * 8);
+    put64(av + 0, "/usr/bin/find");
+    put64(av + 8, dir);
+    put64(av + 16, "-name");
+    put64(av + 24, pattern);
+    put64(av + 32, 0);
+    let r = tst_capture(av, env, buf, cap - 1);
+    if (tst_code(r) != 0) { return 0; }
+    return tst_len(r) == 0;
+}
+
 // Copy /tmp/<new basename> to out (NUL-terminated) for the first entry name in
 // after that is not in before.
 fn bz_new_line(before, bn, after, an, out) i64 {
@@ -427,6 +440,11 @@ fn main(hp, sp) i64 {
     } else {
         bz_baddiag(st, "cold build failed", ebuf, en);
     }
+    if (bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
+        tst_ok(st, "the native fallback build creates no temporary files beside the output");
+    } else {
+        tst_bad(st, "the native fallback build left a temporary file");
+    }
     let h1n = tst_read(h1, obuf, CAP - 1);
     if (h1n <= 0) {
         tst_out("\nS6B FAIL  (cold build produced no output, subsequent steps skipped)\n");
@@ -489,6 +507,11 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "Cache behavior anomaly: zincar1 was rebuilt or the artifact changed");
     }
+    if (bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
+        tst_ok(st, "an up-to-date fallback build creates no temporary files");
+    } else {
+        tst_bad(st, "an up-to-date fallback build left a temporary file");
+    }
 
     tst_out("[5/8] Invalid: rebuild required when compiler source changes\n");
     put64(av + 0, "/bin/sleep");
@@ -536,6 +559,12 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "The output of -o - differs from the file");
     }
+    if (bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0 &&
+        sys_access("-", 0) != 0 && sys_access("-.mkexe", 0) != 0) {
+        tst_ok(st, "-o - writes no temporary file and no literal dash output");
+    } else {
+        tst_bad(st, "-o - left a temporary file or literal dash output");
+    }
 
     // A raw artifact already exists for hello. The --safe build must reach the
     // compiler, reject the raw calls and leave the earlier artifact runnable.
@@ -553,10 +582,10 @@ fn main(hp, sp) i64 {
     if (tst_code(r) == 1 && tst_find(ebuf, get64(stats), "unsafe") >= 0) {
         put64(av + 0, h1);
         put64(av + 8, 0);
-        if (tst_run_quiet(av, env) == 0) {
+        if (tst_run_quiet(av, env) == 0 && bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
             tst_ok(st, "--safe invalidates the raw build and preserves the executable on failure");
         } else {
-            tst_bad(st, "--safe failure changed the previous executable");
+            tst_bad(st, "--safe failure changed the previous executable or left a temp file");
         }
     } else {
         bz_baddiag(st, "--safe reused or rebuilt the unchecked artifact", ebuf, get64(stats));
@@ -595,6 +624,11 @@ fn main(hp, sp) i64 {
     } else {
         bz_baddiag(st, "Syntax error handling incorrect", ebuf, en);
     }
+    if (sys_access(badout, 0) != 0 && bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
+        tst_ok(st, "a failed fallback build publishes no output and leaves no temp files");
+    } else {
+        tst_bad(st, "a failed fallback build created output or a temp file");
+    }
 
     put64(av + 0, build);
     put64(av + 8, 0);
@@ -625,20 +659,20 @@ fn main(hp, sp) i64 {
         tst_bad(st, "-o overwriting the source file was not blocked");
     }
 
-    // Intermediate files are named with the pid; the failed paths must be cleaned up
-    // too, otherwise .build/ grows fuzz.
+    // Native fallback builds no longer stage intermediate files in .build.
+    // Check for both the old .cas names and any new pid-suffixed temporary.
     put64(av + 0, "/usr/bin/find");
     put64(av + 8, ".build");
     put64(av + 16, "-maxdepth");
     put64(av + 24, "1");
     put64(av + 32, "-name");
-    put64(av + 40, "tmp.*.cas");
+    put64(av + 40, "tmp.*");
     put64(av + 48, 0);
     r = tst_capture(av, env, obuf, CAP - 1);
-    if (tst_len(r) == 0) {
-        tst_ok(st, "All intermediate .cas files cleaned");
+    if (tst_len(r) == 0 && bz_find_empty(".build", "*.new.*", env, obuf2, CAP - 1) != 0) {
+        tst_ok(st, "Native fallback builds leave no intermediate .cas or temporary files in .build");
     } else {
-        tst_bad(st, "The intermediate .cas was not cleaned up");
+        tst_bad(st, "The intermediate build files were not cleaned up");
     }
 
     tst_out("[7/8] Subcommand: build / run / check / test + manifest\n");
@@ -710,6 +744,11 @@ fn main(hp, sp) i64 {
         tst_ok(st, "native run --native uses mkexe and preserves arguments, stdout and exit code");
     } else {
         bz_baddiag(st, "native run argv or mkexe stamp mismatch", ebuf, get64(stats));
+    }
+    if (bz_find_empty(".build/run", "*.mkexe.*", env, obuf, CAP - 1) != 0) {
+        tst_ok(st, "native run --native leaves no temporary file beside its cached executable");
+    } else {
+        tst_bad(st, "native run --native left a temporary file beside its cached executable");
     }
 
     if (tst_write_str(projmain, "fn main() { return }\n", env) != 0) {

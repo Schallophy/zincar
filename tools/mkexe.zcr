@@ -2,16 +2,20 @@
 //
 //   mkexe <compiler> <assembler> <target> <src> <out> [--opt] [--safe] [--stack-guard] [--stack=NMiB|compiler|auto]
 //
-// This is what `bin/zincar build` does for one artifact, in Zincar: compare the source's mtime
-// with the artifact's, run the compiler and the assembler with stdout redirected into files,
-// chmod the result, and rename it into place. A failed build never touches <out> and leaves no
-// temporary file behind: the artifact only appears under its final name after the whole chain
-// succeeded.
+// This is what `bin/zincar build` does for one artifact, in Zincar: compare the source's
+// content with the artifact's stamp, capture the compiler's assembly through a pipe, feed
+// the assembler through stdin, capture the image in memory, and only then write <out>.
+// A normal build creates no temporary files beside the output. Compile and assemble
+// failures happen before <out> is touched, so an existing executable stays intact; the
+// final publish is a direct write (unlink + create) rather than a temporary-file rename,
+// which is the tradeoff for producing no temporary path in the output directory.
 //
 // The dependency walk uses the same lexical path and directive helpers as the
 // compiler. A content fingerprint covers every file read, including the root,
 // so restoring an mtime cannot keep an obsolete executable alive. The bounded
 // walk can decline to cache; it never decides whether the source is valid.
+// The compiler's consumed-source receipt travels over a dedicated pipe and is
+// still verified before a reusable stamp is recorded.
 //
 // The children inherit the caller's environment (zcr_envp) — the tools need PATH and whatever
 // the platform put there, and a driver has no reason to filter it.
@@ -31,6 +35,8 @@ const MK_STAT = 32;
 const MK_KEY_HEADER = 136;  // version, tool/output stats, dependency SHA-256
 const MK_KEY_CAP = MK_KEY_HEADER + 5 * MK_PATH + 17;  // plus the optional stack flag
 const MK_BUF = 393216;      // Scan budget; larger sources still compile, but bypass the cache
+const MK_CHUNK = 65536;     // pipe transfer chunk
+const MK_IO_MAX = 4611686018427387903;
 
 // ---------------------------------------------------------------- small helpers
 
@@ -67,31 +73,329 @@ fn mk_cleanup(p) i64 {
     return 0;
 }
 
-// Run prog with argv, stdout redirected to path. Returns the child's exit code, or the negative
-// errno when the redirection file cannot be created. A signalled child arrives as 128+sig
-// (zcr_wait_code), so nothing decodes to 0 by accident.
-fn mk_run(prog, argv, path, env) i64 {
-    var fd = 0;
-    unsafe { fd = sys_create(path, FILE_READ); }
-    if (fd < 0) { return fd; }
+// ---------------------------------------------------------------- in-memory capture
+
+// Growable capture buffer: [base, len, cap], allocated in the caller's frame.
+fn mk_buf_init(b) i64 {
+    put64(b, 0);
+    put64(b + 8, 0);
+    put64(b + 16, 0);
+    return 0;
+}
+
+fn mk_buf_free(b) i64 {
+    let p = get64(b);
+    if (p != 0) {
+        unsafe { sys_mem_free(p, get64(b + 16)); }
+    }
+    put64(b, 0);
+    put64(b + 8, 0);
+    put64(b + 16, 0);
+    return 0;
+}
+
+fn mk_buf_reserve(b, need) i64 {
+    var cap = get64(b + 16);
+    if (need <= cap) { return 0; }
+    var next = cap;
+    if (next < 4096) { next = 4096; }
+    while (next < need) {
+        if (next > MK_IO_MAX) { return 1; }
+        next = next * 2;
+    }
+    var fresh = 0;
+    unsafe { fresh = sys_mem_alloc(next); }
+    if (fresh <= 0) { return 1; }
+    if (cap != 0) {
+        zcr_memcpy(fresh, get64(b), get64(b + 8));
+        unsafe { sys_mem_free(get64(b), cap); }
+    }
+    put64(b, fresh);
+    put64(b + 16, next);
+    return 0;
+}
+
+fn mk_buf_append(b, src, n) i64 {
+    let len = get64(b + 8);
+    if (n < 0 || len > MK_IO_MAX - n) { return 1; }
+    if (mk_buf_reserve(b, len + n) != 0) { return 1; }
+    zcr_memcpy(get64(b) + len, src, n);
+    put64(b + 8, len + n);
+    return 0;
+}
+
+fn mk_write_all(fd, p, n) i64 {
+    var done = 0;
+    while (done < n) {
+        var w = 0;
+        unsafe { w = sys_write(fd, p + done, n - done); }
+        if (w == 0 - 4) { continue; }
+        if (w <= 0) { return 0 - 1; }
+        done = done + w;
+    }
+    return 0;
+}
+
+fn mk_read_pipe(fd, b, keep) i64 {
+    let tmp = alloc(MK_CHUNK);
+    while (1) {
+        var n = 0;
+        unsafe { n = sys_read(fd, tmp, MK_CHUNK); }
+        if (n == 0) { return 0; }
+        if (n == 0 - 4) { continue; }
+        if (n < 0) { return n; }
+        if (keep != 0) {
+            if (mk_buf_append(b, tmp, n) != 0) { return 0 - 5; }
+        }
+    }
+    return 0;
+}
+
+fn mk_read_end(v) i64 {
+    return v & 4294967295;
+}
+
+fn mk_write_end(v) i64 {
+    return (v >> 32) & 4294967295;
+}
+
+fn mk_wait(pid) i64 {
+    let st = alloc(8);
+    put64(st, 0);
+    var r = 0;
+    unsafe { r = sys_wait4(pid, st, 0, 0); }
+    if (r < 0) { return 120; }
+    return zcr_wait_code(get64(st));
+}
+
+// Child-side relay: drain the compiler's receipt pipe into private memory, then
+// forward it to the parent over the transfer pipe. This lets the parent drain
+// compiler stdout at the same time, so neither pipe can fill and block the child.
+fn mk_receipt_relay(rfd, twfd) i64 {
+    let b = alloc(24);
+    mk_buf_init(b);
+    let rr = mk_read_pipe(rfd, b, 1);
+    unsafe { sys_close(rfd); }
+    var code = 0;
+    if (rr != 0) {
+        code = 1;
+    } else if (get64(b + 8) > 0 && mk_write_all(twfd, get64(b), get64(b + 8)) != 0) {
+        code = 1;
+    }
+    unsafe { sys_close(twfd); }
+    mk_buf_free(b);
+    return code;
+}
+
+// Run prog with stdout captured in asm_buf. When rfd >= 0, a second pipe carries
+// the compiler receipt on rwfd; a relay child drains it so both pipes progress
+// concurrently. Returns the compiler's exit code, or 120 for a process/pipe error.
+fn mk_run_compiler(prog, argv, env, asm_buf, receipt_buf, orfd, owfd, rfd, rwfd) i64 {
     var pid = 0;
     unsafe { pid = zcr_fork(); }
+    if (pid < 0) {
+        unsafe {
+            sys_close(orfd);
+            sys_close(owfd);
+            if (rfd >= 0) {
+                sys_close(rfd);
+                sys_close(rwfd);
+            }
+        }
+        return 120;
+    }
     if (pid == 0) {
         unsafe {
-            sys_dup2(fd, 1);
-            sys_close(fd);
-            sys_execve(prog, argv, env);       // only returns when exec itself failed
+            sys_close(orfd);
+            if (rfd >= 0) { sys_close(rfd); }
+            sys_dup2(owfd, 1);
+            if (owfd != 1) { sys_close(owfd); }
+            sys_execve(prog, argv, env);
             sys_exit(127);
         }
     }
-    unsafe { sys_close(fd); }
-    if (pid < 0) { return pid; }
-    let st = alloc(8);
-    put64(st, 0);
-    var w = 0;
-    unsafe { w = sys_wait4(pid, st, 0, 0); }
-    if (w < 0) { return 0 - 1; }
-    return zcr_wait_code(get64(st));
+    unsafe {
+        sys_close(owfd);
+        if (rwfd >= 0) { sys_close(rwfd); }
+    }
+    var hpid = 0 - 1;
+    var trfd = 0 - 1;
+    var twfd = 0 - 1;
+    if (rfd >= 0) {
+        let tfds = alloc(8);
+        put64(tfds, 0);
+        if (sys_pipe(tfds) == 0) {
+            trfd = mk_read_end(get64(tfds));
+            twfd = mk_write_end(get64(tfds));
+            unsafe { hpid = zcr_fork(); }
+            if (hpid == 0) {
+                unsafe {
+                    sys_close(orfd);
+                    sys_close(trfd);
+                }
+                let relay = mk_receipt_relay(rfd, twfd);
+                unsafe { sys_exit(relay); }
+            }
+            unsafe {
+                sys_close(rfd);
+                sys_close(twfd);
+            }
+            if (hpid < 0) {
+                unsafe { sys_close(trfd); }
+                trfd = 0 - 1;
+            }
+        } else {
+            unsafe { sys_close(rfd); }
+        }
+    }
+    let rr = mk_read_pipe(orfd, asm_buf, 1);
+    unsafe { sys_close(orfd); }
+    var hr = 0;
+    if (trfd >= 0) {
+        hr = mk_read_pipe(trfd, receipt_buf, 1);
+        unsafe { sys_close(trfd); }
+    }
+    let code = mk_wait(pid);
+    var hcode = 0;
+    if (hpid > 0) { hcode = mk_wait(hpid); }
+    if (hpid > 0 && (hr != 0 || hcode != 0)) {
+        put64(receipt_buf + 8, 0);
+    }
+    if (code != 0) { return code; }
+    if (rr != 0) { return 120; }
+    return 0;
+}
+
+// Feed src to the assembler's stdin via a writer child while capturing its
+// stdout image concurrently. Returns 0 on success, 1 on assembler failure, and
+// 120 for a process/pipe error.
+fn mk_run_assembler(as, argv, env, src, sn, img_buf) i64 {
+    let infds = alloc(8);
+    let outfds = alloc(8);
+    put64(infds, 0);
+    put64(outfds, 0);
+    if (sys_pipe(infds) != 0) { return 120; }
+    if (sys_pipe(outfds) != 0) {
+        unsafe {
+            sys_close(mk_read_end(get64(infds)));
+            sys_close(mk_write_end(get64(infds)));
+        }
+        return 120;
+    }
+    let in_r = mk_read_end(get64(infds));
+    let in_w = mk_write_end(get64(infds));
+    let out_r = mk_read_end(get64(outfds));
+    let out_w = mk_write_end(get64(outfds));
+
+    var wpid = 0;
+    unsafe { wpid = zcr_fork(); }
+    if (wpid < 0) {
+        unsafe {
+            sys_close(in_r);
+            sys_close(in_w);
+            sys_close(out_r);
+            sys_close(out_w);
+        }
+        return 120;
+    }
+    if (wpid == 0) {
+        unsafe {
+            sys_close(in_r);
+            sys_close(out_r);
+            sys_close(out_w);
+        }
+        let wr = mk_write_all(in_w, src, sn);
+        unsafe { sys_close(in_w); }
+        if (wr != 0) { unsafe { sys_exit(121); } }
+        unsafe { sys_exit(0); }
+    }
+    unsafe { sys_close(in_w); }
+
+    var apid = 0;
+    unsafe { apid = zcr_fork(); }
+    if (apid < 0) {
+        unsafe {
+            sys_close(in_r);
+            sys_close(out_r);
+            sys_close(out_w);
+        }
+        mk_wait(wpid);
+        return 120;
+    }
+    if (apid == 0) {
+        unsafe {
+            sys_close(out_r);
+            sys_dup2(in_r, 0);
+            if (in_r != 0) { sys_close(in_r); }
+            sys_dup2(out_w, 1);
+            if (out_w != 1) { sys_close(out_w); }
+            sys_execve(as, argv, env);
+            sys_exit(127);
+        }
+    }
+    unsafe {
+        sys_close(in_r);
+        sys_close(out_w);
+    }
+    let rr = mk_read_pipe(out_r, img_buf, 1);
+    unsafe { sys_close(out_r); }
+    let acode = mk_wait(apid);
+    let wcode = mk_wait(wpid);
+    if (acode != 0) { return 1; }
+    if (rr != 0 || wcode != 0) { return 120; }
+    return 0;
+}
+
+// Verify the assembled header magic before publishing. A zero-byte or
+// malformed successful assembler result must not replace a valid artifact.
+fn mk_image_ok(target, p, n) i64 {
+    if (n <= 0) { return 0; }
+    if (zcr_strcmp(target, "linux-x86_64") == 0 || zcr_strcmp(target, "linux-aarch64") == 0) {
+        if (n < 4) { return 0; }
+        return get8(p) == 127 && get8(p + 1) == 69 && get8(p + 2) == 76 && get8(p + 3) == 70;
+    }
+    if (zcr_strcmp(target, "macos-aarch64") == 0 || zcr_strcmp(target, "macos-x86_64") == 0) {
+        if (n < 4) { return 0; }
+        return get8(p) == 207 && get8(p + 1) == 250 && get8(p + 2) == 237 && get8(p + 3) == 254;
+    }
+    if (zcr_strcmp(target, "windows-x86_64") == 0) {
+        if (n < 2) { return 0; }
+        return get8(p) == 77 && get8(p + 1) == 90;
+    }
+    return 0;
+}
+
+// Write the completed image to <out> (or stdout for "-"). Removing the old path
+// first keeps replacement semantics and gives macOS a fresh inode every build;
+// no temporary path is created. Publish-stage write failure removes the partial
+// file because the previous executable was already replaced.
+fn mk_publish(out, is_stdout, p, n) i64 {
+    if (is_stdout != 0) {
+        if (mk_write_all(1, p, n) != 0) {
+            return mk_fail("cannot write output to stdout", 0);
+        }
+        return 0;
+    }
+    var un = 0;
+    unsafe { un = sys_unlink(out); }
+    if (un != 0 && un != 0 - 2) { return mk_fail("cannot replace", out); }
+    var fd = 0;
+    unsafe { fd = sys_create(out, FILE_RUN); }
+    if (fd < 0) { return mk_fail("cannot create output", out); }
+    let w = mk_write_all(fd, p, n);
+    var c = 0;
+    unsafe { c = sys_close(fd); }
+    if (w != 0 || c < 0) {
+        mk_cleanup(out);
+        return mk_fail("cannot write output", out);
+    }
+    var ch = 0;
+    unsafe { ch = sys_chmod(out, FILE_RUN); }
+    if (ch != 0) {
+        mk_cleanup(out);
+        return mk_fail("cannot make it executable", out);
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- the include closure
@@ -203,16 +507,20 @@ fn mk_scan(st, src, cwd) i64 {
 }
 
 // The scanner uses breadth-first order and the loader uses depth-first order.
-fn mk_receipt_matches(st, receipt: str) i64 {
-    var got_storage: [SD_RECEIPT_WIRE]u8 = [];
-    let got = view_mut(got_storage);
+// The receipt buffer is the raw wire image written by the compiler.
+fn mk_receipt_matches(st, receipt_ptr, receipt_n) i64 {
     let count = get64(st + 8);
-    if (sd_receipt_size(ptr(got), fl_get(receipt, got)) != count * SD_RECEIPT_RECORD) { return 0; }
+    if (count <= 0) { return 0; }
+    let body = sd_receipt_size(receipt_ptr, receipt_n);
+    if (body != count * SD_RECEIPT_RECORD) { return 0; }
+    let digest = alloc(32);
+    sha256(receipt_ptr + SD_RECEIPT_HEADER, body, digest);
+    if (mk_same_key(receipt_ptr + 8, digest, 32) == 0) { return 0; }
     let seen = alloc(MK_FILES);
     zcr_memset(seen, 0, MK_FILES);
     var i = 0;
     while (i < count) {
-        let record = ptr(got) + SD_RECEIPT_HEADER + i * SD_RECEIPT_RECORD;
+        let record = receipt_ptr + SD_RECEIPT_HEADER + i * SD_RECEIPT_RECORD;
         var j = 0;
         while (j < count) {
             let want = get64(st) + j * MK_PATH;
@@ -254,13 +562,6 @@ fn mk_same_key(a, b, n) i64 {
     return 1;
 }
 
-fn mk_temp(dst, out, pid, suffix) i64 {
-    let start = mk_cat(dst, out, ".mkexe.");
-    let end = zcr_str_put_dec(dst, start, MK_PATH, pid);
-    mk_cat(dst + end, suffix, "");
-    return 0;
-}
-
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6 || argc > 523) { return mk_usage(); }
@@ -286,6 +587,7 @@ fn main(hp, sp) i64 {
     let src = zcr_argv(sp, 4);
     let out = zcr_argv(sp, 5);
     let env = zcr_envp(sp);
+    let is_stdout = zcr_strcmp(out, "-") == 0;
 
     if (zcr_strlen(src) >= MK_PATH || zcr_strlen(out) + 40 >= MK_PATH ||
         zcr_strlen(cc) >= MK_PATH || zcr_strlen(as) >= MK_PATH || zcr_strlen(target) + 10 >= 256) {
@@ -303,7 +605,6 @@ fn main(hp, sp) i64 {
     put64(st + 64, alloc(MK_FILES * 32));
     put64(st, alloc(MK_FILES * MK_PATH));
     var complete = 1;
-    if (listed == 0) { complete = mk_scan(st, src, ptr(cwd)); }
     var key_storage: [MK_KEY_CAP]u8 = [];
     let key = view_mut(key_storage);
     var saved_storage: [MK_KEY_CAP]u8 = [];
@@ -311,40 +612,33 @@ fn main(hp, sp) i64 {
     let keyp = ptr(key);
     let outstat = keyp + 8 + 2 * MK_STAT;
     let stamp = alloc(MK_PATH);
-    mk_cat(stamp, out, ".mkexe");
     var kn = 0;
-    if (have_cwd && complete == 0) {
-        kn = mk_key(keyp, cc, as, target, src, ptr(cwd), flags, stack, st + 32);
-    }
-    if (complete == 0 && kn > 0 && sys_stat(out, outstat) == 0) {
-        let om = get64(outstat + 16);
-        let on = get64(outstat + 24);
-        let sm = get64(st + 16);
-        let sn = get64(st + 24);
-        if ((om > sm || (om == sm && on >= sn)) &&
-            fl_get(stamp, saved) == kn && mk_same_key(keyp, ptr(saved), kn)) {
-            zcr_print(out);
-            zcr_print(" is up to date\n");
-            return 0;
+    if (is_stdout == 0) {
+        if (listed == 0) { complete = mk_scan(st, src, ptr(cwd)); }
+        if (have_cwd && complete == 0) {
+            kn = mk_key(keyp, cc, as, target, src, ptr(cwd), flags, stack, st + 32);
+        }
+        mk_cat(stamp, out, ".mkexe");
+        if (complete == 0 && kn > 0 && sys_stat(out, outstat) == 0) {
+            let om = get64(outstat + 16);
+            let on = get64(outstat + 24);
+            let sm = get64(st + 16);
+            let sn = get64(st + 24);
+            if ((om > sm || (om == sm && on >= sn)) &&
+                fl_get(stamp, saved) == kn && mk_same_key(keyp, ptr(saved), kn)) {
+                zcr_print(out);
+                zcr_print(" is up to date\n");
+                return 0;
+            }
         }
     }
 
-    let pid = sys_getpid();
     let elf_text = zcr_strcmp(target, "linux-x86_64") == 0 || zcr_strcmp(target, "linux-aarch64") == 0;
     let macho_text = zcr_strcmp(target, "macos-aarch64") == 0;
     let coff_text = zcr_strcmp(target, "windows-x86_64") == 0;
-    let asm_text = alloc(MK_PATH);
-    if (elf_text || macho_text || coff_text) { mk_temp(asm_text, out, pid, ".s"); }
-    else { mk_temp(asm_text, out, pid, ".cas"); }
-    let newp = alloc(MK_PATH);
-    mk_temp(newp, out, pid, ".new");
     let tf = alloc(256);
     mk_cat(tf, "--target=", target);
 
-    let receipt = alloc(MK_PATH);
-    mk_temp(receipt, out, pid, ".receipt");
-    let receipt_arg = alloc(MK_PATH + 18);
-    mk_cat(receipt_arg, "--source-receipt=", receipt);
     let cargv = alloc(524 * 8);
     put64(cargv + 0, cc);
     put64(cargv + 8, src);
@@ -355,9 +649,30 @@ fn main(hp, sp) i64 {
         put64(cargv + narg * 8, stdlib);
         narg = narg + 1;
     }
+
+    let outfds = alloc(8);
+    put64(outfds, 0);
+    if (sys_pipe(outfds) != 0) {
+        return mk_fail("compile failed", src);
+    }
+    let orfd = mk_read_end(get64(outfds));
+    let owfd = mk_write_end(get64(outfds));
+    let rfds = alloc(8);
+    put64(rfds, 0);
+    var rfd = 0 - 1;
+    var rwfd = 0 - 1;
     if (kn > 0) {
-        mk_cleanup(receipt);
-        put64(cargv + narg * 8, receipt_arg);
+        if (sys_pipe(rfds) != 0) {
+            unsafe { sys_close(orfd); sys_close(owfd); }
+            return mk_fail("compile failed", src);
+        }
+        rfd = mk_read_end(get64(rfds));
+        rwfd = mk_write_end(get64(rfds));
+        let rarg = alloc(64);
+        mk_cat(rarg, "--source-receipt-fd=", "");
+        let rend = zcr_str_put_dec(rarg, 20, 64, rwfd);
+        put8(rarg + rend, 0);
+        put64(cargv + narg * 8, rarg);
         narg = narg + 1;
     }
     if (elf_text) {
@@ -394,48 +709,55 @@ fn main(hp, sp) i64 {
         }
     }
     put64(cargv + narg * 8, 0);
-    if (mk_run(cc, cargv, asm_text, env) != 0) {
-        mk_cleanup(asm_text);
-        mk_cleanup(receipt);
+
+    let asmbuf = alloc(24);
+    let imgbuf = alloc(24);
+    let recvbuf = alloc(24);
+    mk_buf_init(asmbuf);
+    mk_buf_init(imgbuf);
+    mk_buf_init(recvbuf);
+
+    let cc_rc = mk_run_compiler(cc, cargv, env, asmbuf, recvbuf, orfd, owfd, rfd, rwfd);
+    if (cc_rc != 0) {
+        mk_buf_free(asmbuf);
+        mk_buf_free(recvbuf);
+        mk_buf_free(imgbuf);
         return mk_fail("compile failed", src);
     }
-
-    let consumed = kn > 0 && mk_receipt_matches(st, receipt) != 0;
-    mk_cleanup(receipt);
+    var consumed = 0;
+    if (kn > 0) {
+        consumed = mk_receipt_matches(st, get64(recvbuf), get64(recvbuf + 8));
+    }
+    mk_buf_free(recvbuf);
 
     let aargv = alloc(4 * 8);
     put64(aargv + 0, as);
-    put64(aargv + 8, asm_text);
+    if (zcr_strcmp(target, "macos-aarch64") != 0) {
+        put64(aargv + 8, "--stdin");
+    } else {
+        put64(aargv + 8, "/dev/fd/0");
+    }
     put64(aargv + 16, tf);
     put64(aargv + 24, 0);
-    if (mk_run(as, aargv, newp, env) != 0) {
-        mk_cleanup(asm_text);
-        mk_cleanup(newp);
-        return mk_fail("assemble failed", asm_text);
+    let ar = mk_run_assembler(as, aargv, env, get64(asmbuf), get64(asmbuf + 8), imgbuf);
+    mk_buf_free(asmbuf);
+    let img_n = get64(imgbuf + 8);
+    if (ar != 0 || mk_image_ok(target, get64(imgbuf), img_n) == 0) {
+        mk_buf_free(imgbuf);
+        if (ar == 120) { return mk_fail("assembler process failed", src); }
+        return mk_fail("assemble failed", src);
     }
-    mk_cleanup(asm_text);
 
-    var c = 0;
-    unsafe { c = sys_chmod(newp, FILE_RUN); }
-    if (c != 0) {
-        mk_cleanup(newp);
-        return mk_fail("cannot make it executable", newp);
-    }
-    let stamp_tmp = alloc(MK_PATH);
-    mk_temp(stamp_tmp, out, pid, ".stamp");
-    var recorded = 0;
-    // The receipt is computed from the buffers actually consumed by the loader.
-    if (consumed && sys_stat(newp, outstat) == 0) {
-        recorded = fl_put(stamp_tmp, FILE_READ, key[0..kn]) == 0;
-    }
-    if (fl_move(newp, out) != 0) {
-        mk_cleanup(stamp_tmp);
-        mk_cleanup(newp);
-        return mk_fail("cannot replace", out);
-    }
-    if (recorded == 0 || fl_move(stamp_tmp, stamp) != 0) {
-        mk_cleanup(stamp_tmp);
-        mk_cleanup(stamp);
+    let pr = mk_publish(out, is_stdout, get64(imgbuf), img_n);
+    mk_buf_free(imgbuf);
+    if (pr != 0) { return pr; }
+    if (is_stdout == 0) {
+        var recorded = 0;
+        // The receipt is computed from the buffers actually consumed by the loader.
+        if (consumed != 0 && sys_stat(out, outstat) == 0) {
+            recorded = fl_put(stamp, FILE_READ, key[0..kn]) == 0;
+        }
+        if (recorded == 0) { mk_cleanup(stamp); }
     }
     return 0;
 }

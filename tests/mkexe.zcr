@@ -1,11 +1,12 @@
 // mkexe.zcr — S3j: the native build driver.
 //
 // tools/mkexe.zcr is the first program in the language that does a driver's work end to end:
-// mtimes decide whether to rebuild, the compiler and the assembler run with stdout redirected
-// into files (sys_create + dup2 + execve), and the artifact appears under its final name only
-// after the whole chain succeeded (chmod + rename). The suite builds the driver with the
-// toolchain, then uses it on its own fixtures: first build, up-to-date run, rebuild, and a
-// failed compile that must leave the previous artifact untouched and no temp files behind.
+// content fingerprints decide whether to rebuild, the compiler and the assembler exchange text
+// and image bytes through pipes (no temporary files beside the output), and the artifact is
+// replaced only after the whole chain succeeded. The suite builds the driver with the
+// toolchain, then uses it on its own fixtures: first build, up-to-date run, rebuild, stdout
+// output, concurrent outputs, and a failed compile or assemble that must leave the previous
+// artifact untouched and no temporary files behind.
 //
 // The last two phases are about the staleness *rule*: staleness covers the include closure
 // (transitive and diamond includes, a touched middle file, a self-include that must terminate),
@@ -93,6 +94,35 @@ fn mk_drive(drv, cc, as, target, src, out, env, buf, cap) i64 {
     return mk_drive_mods(drv, cc, as, target, src, out, 0, 0, env, buf, cap);
 }
 
+// Capture only stdout for a `-o -` build; the image is binary, not NUL-terminated.
+fn mk_drive_stdout(drv, cc, as, target, src, env, buf, cap) i64 {
+    let av = alloc(8 * 8);
+    put64(av + 0, drv);
+    put64(av + 8, cc);
+    put64(av + 16, as);
+    put64(av + 24, target);
+    put64(av + 32, src);
+    put64(av + 40, "-");
+    put64(av + 48, 0);
+    return tst_capture(av, env, buf, cap - 1);
+}
+
+// Watch a build stage for transient .mkexe.* files while it runs.
+fn mk_write_wrapper(dst, log, tool, scratch, env) i64 {
+    let s = alloc(4096);
+    var n = tst_cat(s, "#!/bin/sh\n/usr/bin/find '", "");
+    n = tst_append(s, n, scratch);
+    n = tst_append(s, n, "' -maxdepth 1 -name '*.mkexe.*' >> '");
+    n = tst_append(s, n, log);
+    n = tst_append(s, n, "'\nexec '");
+    n = tst_append(s, n, tool);
+    n = tst_append(s, n, "' \"$@\"\n");
+    put8(s + n, 0);
+    if (fl_put_str(log, FILE_READ, "") != 0) { return 1; }
+    if (tst_write_str(dst, s, env) != 0) { return 1; }
+    return tst_chmod_x(dst);
+}
+
 // 1 when needle appears inside the NUL-terminated haystack.
 fn mk_has(hay, needle) i64 {
     var n = 0;
@@ -150,7 +180,7 @@ fn main(hp, sp) i64 {
     put64(find_temp + 0, "/usr/bin/find");
     put64(find_temp + 8, scratch);
     put64(find_temp + 16, "-name");
-    put64(find_temp + 24, "mk_p1.mkexe.*");
+    put64(find_temp + 24, "*.mkexe.*");
     put64(find_temp + 32, 0);
 
     // --- [1/9] the driver itself, and its two refusals ---------------------
@@ -166,7 +196,7 @@ fn main(hp, sp) i64 {
     mk_ok(st, "a missing source is exit 1", tst_code(missing_run) == 1);
 
     // --- [2/9] the first build --------------------------------------------
-    tst_out("[2/9] first build: compile, assemble, chmod, rename\n");
+    tst_out("[2/9] first build: compile, assemble, chmod, publish\n");
     mk_ok(st, "the fixture is written", fl_put_str(p1, FILE_READ, "fn main() i64 { return 42; }\n") == 0);
     let b1 = mk_drive(drv, z1, zas, target, p1, outp, env, buf, CAP - 1);
     mk_ok(st, "the build succeeds", tst_code(b1) == 0);
@@ -178,6 +208,74 @@ fn main(hp, sp) i64 {
     mk_ok(st, "the artifact runs and returns 42", tst_run_quiet(rav, env) == 42);
     mk_ok(st, "no intermediate file survives a successful build",
           tst_capture(find_temp, env, buf, CAP - 1) == 0);
+
+    let outbytes = alloc(CAP);
+    let outn = tst_read(outp, outbytes, CAP - 1);
+    let sr = mk_drive_stdout(drv, z1, zas, target, p1, env, buf, CAP);
+    mk_ok(st, "-o - writes the exact executable to stdout without files",
+          outn > 0 && tst_code(sr) == 0 && tst_len(sr) == outn &&
+          tst_eq(buf, tst_len(sr), outbytes, outn) == 1 &&
+          sys_access("-", 0) != 0 && sys_access("-.mkexe", 0) != 0 &&
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
+
+    let outc1 = alloc(1024);
+    tst_path(outc1, scratch, "mk_conc1");
+    let outc2 = alloc(1024);
+    tst_path(outc2, scratch, "mk_conc2");
+    let avc1 = alloc(8 * 8);
+    put64(avc1 + 0, drv);
+    put64(avc1 + 8, z1);
+    put64(avc1 + 16, zas);
+    put64(avc1 + 24, target);
+    put64(avc1 + 32, p1);
+    put64(avc1 + 40, outc1);
+    put64(avc1 + 48, 0);
+    let avc2 = alloc(8 * 8);
+    put64(avc2 + 0, drv);
+    put64(avc2 + 8, z1);
+    put64(avc2 + 16, zas);
+    put64(avc2 + 24, target);
+    put64(avc2 + 32, p1);
+    put64(avc2 + 40, outc2);
+    put64(avc2 + 48, 0);
+    let cpid1 = zcr_fork();
+    if (cpid1 == 0) { sys_execve(drv, avc1, env); sys_exit(127); }
+    let cpid2 = zcr_fork();
+    if (cpid2 == 0) { sys_execve(drv, avc2, env); sys_exit(127); }
+    let cc1 = tst_wait(cpid1);
+    let cc2 = tst_wait(cpid2);
+    let ravc1 = alloc(2 * 8);
+    put64(ravc1 + 0, outc1);
+    put64(ravc1 + 8, 0);
+    let ravc2 = alloc(2 * 8);
+    put64(ravc2 + 0, outc2);
+    put64(ravc2 + 8, 0);
+    mk_ok(st, "concurrent builds to distinct outputs succeed with no temp files",
+          cc1 == 0 && cc2 == 0 && tst_run_quiet(ravc1, env) == 42 &&
+          tst_run_quiet(ravc2, env) == 42 &&
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
+
+    let watch_cc = alloc(1024);
+    tst_path(watch_cc, scratch, "watch-cc");
+    let watch_as = alloc(1024);
+    tst_path(watch_as, scratch, "watch-as");
+    let watch_cc_log = alloc(1024);
+    tst_path(watch_cc_log, scratch, "watch-cc.log");
+    let watch_as_log = alloc(1024);
+    tst_path(watch_as_log, scratch, "watch-as.log");
+    let watch_out = alloc(1024);
+    tst_path(watch_out, scratch, "mk_watch");
+    let ravw = alloc(2 * 8);
+    put64(ravw + 0, watch_out);
+    put64(ravw + 8, 0);
+    mk_ok(st, "install tools that record any transient .mkexe.* file",
+          mk_write_wrapper(watch_cc, watch_cc_log, z1, scratch, env) == 0 &&
+          mk_write_wrapper(watch_as, watch_as_log, zas, scratch, env) == 0);
+    let watch_run = mk_drive(drv, watch_cc, watch_as, target, p1, watch_out, env, buf, CAP - 1);
+    mk_ok(st, "no temp file appears while the compiler or assembler runs",
+          tst_code(watch_run) == 0 && tst_run_quiet(ravw, env) == 42 &&
+          tst_read(watch_cc_log, buf, CAP - 1) == 0 &&
+          tst_read(watch_as_log, buf, CAP - 1) == 0);
 
     // --- [3/9] a second run does nothing ----------------------------------
     tst_out("[3/9] the second run is up to date and leaves the artifact alone\n");
@@ -207,6 +305,11 @@ fn main(hp, sp) i64 {
     mk_ok(st, "... the previous artifact is untouched and still runs 7", tst_run_quiet(rav, env) == 7);
     mk_ok(st, "... and no intermediate file is left behind",
           tst_capture(find_temp, env, buf, CAP - 1) == 0);
+    let watch_bad = mk_drive(drv, watch_cc, watch_as, target, pbad, outp, env, buf, CAP - 1);
+    mk_ok(st, "a failing compile creates no transient .mkexe.* file either",
+          tst_code(watch_bad) == 1 && tst_run_quiet(rav, env) == 7 &&
+          tst_read(watch_cc_log, buf, CAP - 1) == 0 &&
+          tst_read(watch_as_log, buf, CAP - 1) == 0);
 
     // --- [6/9] the include closure -----------------------------------------
     tst_out("[6/9] staleness covers the include closure, not just the source\n");
@@ -362,12 +465,26 @@ fn main(hp, sp) i64 {
     tst_out("[8/9] changes to tools or target force a build\n");
     let bad_target = mk_drive(drv, z1, zas, "invalid-target", p1, outp, env, buf, CAP - 1);
     mk_ok(st, "a different target is passed to the compiler instead of reusing the artifact",
-          tst_code(bad_target) == 1 && mk_has(buf, "compile failed") == 1);
+          tst_code(bad_target) == 1 && mk_has(buf, "compile failed") == 1 &&
+          tst_run_quiet(rav, env) == 7 &&
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
     let bad_tool = alloc(1024);
     tst_path(bad_tool, scratch, "missing-tool");
     let bad_cc = mk_drive(drv, bad_tool, zas, target, p1, outp, env, buf, CAP - 1);
     mk_ok(st, "a changed compiler path invalidates the stamp",
-          tst_code(bad_cc) == 1 && mk_has(buf, "compile failed") == 1);
+          tst_code(bad_cc) == 1 && mk_has(buf, "compile failed") == 1 &&
+          tst_run_quiet(rav, env) == 7 &&
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
+    let fail_cc = alloc(1024);
+    tst_path(fail_cc, scratch, "fail-cc");
+    mk_ok(st, "install a compiler that exits with a diagnostic",
+          tst_write_str(fail_cc, "#!/bin/sh\necho bad compiler >&2\nexit 1\n", env) == 0 &&
+          tst_chmod_x(fail_cc) == 0);
+    let fail_cc_run = mk_drive(drv, fail_cc, zas, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "a failing compiler keeps the previous artifact and stamp with no temp files",
+          tst_code(fail_cc_run) == 1 && mk_has(buf, "bad compiler") == 1 &&
+          tst_run_quiet(rav, env) == 7 &&
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
     let as_copy = alloc(1024);
     tst_path(as_copy, scratch, "assembler-copy");
     let as_len = tst_read(zas, buf, CAP - 1);
@@ -378,10 +495,25 @@ fn main(hp, sp) i64 {
     let ac_hit = mk_drive(drv, z1, as_copy, target, p1, outp, env, buf, CAP - 1);
     mk_ok(st, "the same tool configuration hits the cache", tst_code(ac_hit) == 0 && mk_has(buf, "is up to date") == 1);
     mk_ok(st, "replace the assembler at the same path",
-          fl_put_str(as_copy, FILE_RUN, "#!/bin/sh\nexit 1\n") == 0);
+          fl_put_str(as_copy, FILE_RUN, "#!/bin/sh\ncat >/dev/null\nexit 1\n") == 0);
     let ac_fail = mk_drive(drv, z1, as_copy, target, p1, outp, env, buf, CAP - 1);
     mk_ok(st, "an in-place tool change misses the cache and preserves the previous artifact",
-          tst_code(ac_fail) == 1 && mk_has(buf, "assemble failed") == 1 && tst_run_quiet(rav, env) == 7);
+          tst_code(ac_fail) == 1 && mk_has(buf, "assemble failed") == 1 && tst_run_quiet(rav, env) == 7 &&
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
+    mk_ok(st, "replace the assembler with one that succeeds with no image",
+          fl_put_str(as_copy, FILE_RUN, "#!/bin/sh\ncat >/dev/null\nexit 0\n") == 0);
+    let empty_as = mk_drive(drv, z1, as_copy, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "an empty assembler image is rejected and preserves the previous artifact",
+          tst_code(empty_as) == 1 && mk_has(buf, "assemble failed") == 1 &&
+          tst_run_quiet(rav, env) == 7 &&
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
+    mk_ok(st, "replace the assembler with one that emits malformed bytes",
+          fl_put_str(as_copy, FILE_RUN, "#!/bin/sh\ncat >/dev/null\nprintf garbage\nexit 0\n") == 0);
+    let bad_image = mk_drive(drv, z1, as_copy, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "a malformed image is rejected and preserves the previous artifact",
+          tst_code(bad_image) == 1 && mk_has(buf, "assemble failed") == 1 &&
+          tst_run_quiet(rav, env) == 7 &&
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
     tst_out("[9/9] modules, visibility and explicit source registration\n");
     let mod_entry = alloc(1024);
     let mod_lib = alloc(1024);
@@ -441,5 +573,7 @@ fn main(hp, sp) i64 {
     let m9 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
     mk_ok(st, "bare use does not search the filesystem",
           tst_code(m9) == 1 && mk_has(buf, "unknown local module") == 1);
+    mk_ok(st, "module builds leave no temporary files beside the output",
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
     return tst_summary(st, "S3j");
 }
