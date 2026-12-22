@@ -72,3 +72,24 @@ if sh tools/package-native.sh verify "$pkg" > "$work/tampered.log" 2>&1; then
 fi
 grep -F 'bootstrap source manifest fingerprint mismatch' "$work/tampered.log"
 echo 'PASS: package from isolated native source root, without historical anchors'
+
+# The direct source install command uses the same package/verification path
+# but must remove the transient package and publish only the executable.
+mkdir -p "$work/direct/bin" "$work/direct-scratch"
+if TMPDIR="$work/direct-scratch" sh tools/package-native.sh install --from-source "$work/missing-directory" > "$work/direct-invalid.log" 2>&1; then
+    echo 'Unexpected direct installation to a missing directory' >&2
+    exit 1
+fi
+grep -F 'installation directory must already exist' "$work/direct-invalid.log"
+test -z "$(ls -A "$work/direct-scratch")"
+TMPDIR="$work/direct-scratch" sh tools/package-native.sh install --from-source "$work/direct/bin"
+test -z "$(ls -A "$work/direct-scratch")"
+test "$(ls -A "$work/direct/bin")" = "$name"
+cmp "$work/install/bin/$name" "$work/direct/bin/$name"
+(
+    cd "$work/installed-run"
+    rc=0; PATH="$work/direct/bin" "$name" run probe.zcr || rc=$?
+    test "$rc" -eq 42
+)
+test ! -e .build && test ! -e bootstrap.lock
+echo 'PASS: direct source install leaves only the verified executable'

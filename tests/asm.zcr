@@ -289,10 +289,10 @@ fn as_wc_output_ok(p, n) i64 {
     return 1;
 }
 
-// Compile one examples/<name>.zcr through the seed frontend, check its IR and
+// Compile one examples/<name>.zcr through the live frontend, check its IR and
 // backend assembly structurally, then run the assembled ELF with the expected
 // result. The IR for fib/sum must remain equal to the frozen examples/*.ir.
-fn as_front_case(st, seed1, be, zas, scratch, name, env, out, outcap, img, imgcap) i64 {
+fn as_front_case(st, compiler, be, zas, scratch, name, env, out, outcap, img, imgcap) i64 {
     let src = alloc(1024);
     tst_path(src, "examples", name);
     let base = alloc(64);
@@ -304,7 +304,7 @@ fn as_front_case(st, seed1, be, zas, scratch, name, env, out, outcap, img, imgca
     put8(base + bq, 0);
 
     let av = alloc(5 * 8);
-    put64(av + 0, seed1);
+    put64(av + 0, compiler);
     put64(av + 8, src);
     put64(av + 16, "--emit=ir");
     put64(av + 24, "--target=linux-x86_64");
@@ -1110,15 +1110,15 @@ fn main(hp, sp) i64 {
     let exeout = alloc(4096);
 
     tst_out("[1/6] Live source-chain tools build zincar-be and zincar-as\n");
-    let s1 = alloc(1024);
-    tst_path(s1, tools, "seed1");
-    let sa = alloc(1024);
-    tst_path(sa, tools, "seed-as");
-    if (sys_access(s1, 0) != 0 || sys_access(sa, 0) != 0) {
-        tst_bad(st, "seed tool build failed");
+    let live = alloc(1024);
+    tst_path(live, tools, "zincar1");
+    let liveas = alloc(1024);
+    tst_path(liveas, tools, "zincar-as");
+    if (sys_access(live, 0) != 0 || sys_access(liveas, 0) != 0) {
+        tst_bad(st, "live toolchain missing");
         return tst_summary(st, "asm");
     }
-    tst_ok(st, "seed1 / seed-as ready");
+    tst_ok(st, "live zincar1 / zincar-as ready");
     // Current backend metadata uses normalized runtime mapping, available
     // from the native source chain, not from the immutable Python seed.
     if (as_tool(st, tools, scratch, "compiler/asmprint.zcr", be, env, tflag) == 0 ||
@@ -1307,8 +1307,6 @@ fn main(hp, sp) i64 {
     }
 
     tst_out("[3/6] frontend IR -> backend assembly -> native execution\n");
-    let seed1 = alloc(1024);
-    tst_path(seed1, tools, "seed1");
     let zcrs = alloc(7 * 8);
     put64(zcrs + 0, "bits.zcr");
     put64(zcrs + 8, "fib.zcr");
@@ -1319,13 +1317,11 @@ fn main(hp, sp) i64 {
     put64(zcrs + 48, "wc.zcr");
     i = 0;
     while (i < 7) {
-        as_front_case(st, seed1, be, zas, scratch, get64(zcrs + i * 8), env, out, OUT_CAP - 1, img, IMG_CAP - 1);
+        as_front_case(st, live, be, zas, scratch, get64(zcrs + i * 8), env, out, OUT_CAP - 1, img, IMG_CAP - 1);
         i = i + 1;
     }
 
     tst_out("[4/6] Scale: real Linux compiler tools, complete assembly and runtime\n");
-    let live = alloc(1024);
-    tst_path(live, tools, "zincar1");
     let scale_first = alloc(CAS_CAP);
     let scale_peer = alloc(CAS_CAP);
     as_scale(st, live, be, zas, "compiler/gen.zcr", "\ncc_front:",

@@ -58,7 +58,16 @@ sh tools/package-native.sh verify dist/zincar-native-<version>-<target>
 
 For hosts with standalone packaging support, the native source bootstrap
 can build the package without installing any predecessor or using a
-historical anchor:
+historical anchor. For direct source installation into an existing directory
+on PATH, use:
+
+```sh
+sh tools/package-native.sh install --from-source <existing-PATH-directory>
+```
+
+The command builds and verifies the same native source package in a private
+temporary directory, publishes only the executable, and discards that package.
+To retain a reproducibility package instead, use the separate commands:
 
 ```sh
 sh tools/package-native.sh build --from-source dist
@@ -78,7 +87,8 @@ no prior Zincar, Python, historical source anchors or installed tool cache.
 The package includes `BOOTSTRAP_SOURCE_SHA256SUMS` and records the full
 source-manifest, compiler and assembler SHA-256 fingerprints. These are
 reproducibility and integrity records, not a signature or proof of upstream
-authenticity. The legacy package command remains available during migration.
+authenticity. The installed-pair package command remains available for
+development and does not claim a fresh source rebuild.
 Standalone driver availability is still limited to the supported packaging
 hosts in the table; native compiler cold verification itself covers four
 hosts.
@@ -264,13 +274,20 @@ tests is an acceptance fixture, not a restriction imposed on user scripts.
 
 `tools/package-native.sh build [OUT_DIR]` (default `OUT_DIR=dist`) builds the
 host driver candidate from the installed tool pair, writes the versioned
-directory layout above, and prints its path. `ZINCAR_NATIVE_VERSION` may set
-an explicit release version; otherwise the version is
-`<compiler-anchor>-g<12-char commit>` (or the anchor alone when Git metadata
-is unavailable). `native-manifest.json` records:
+directory layout above, and prints its path. This mode fingerprints private
+copies of the supplied or installed compiler and assembler, requires no
+`bootstrap.lock`, and records `bootstrap_kind: supplied-pair`. It does not
+assert that these tools came from an independently cold-built source root.
+Use `build --from-source` for that proof. `ZINCAR_NATIVE_VERSION` may set an
+explicit release version; otherwise the version contains the source or
+supplied-pair fingerprint prefix and the 12-character commit when Git
+metadata is available. `native-manifest.json` records:
 
 - schema, name, version, target, full source commit and `compiler_anchor`
-  (the latest frozen chain word from `bootstrap.lock`);
+  (the full source-manifest fingerprint for `native-source` or the full
+  combined tool fingerprint for `supplied-pair`);
+- both tool SHA-256 fingerprints, with a source-manifest fingerprint and
+  `BOOTSTRAP_SOURCE_SHA256SUMS` only for a fresh native source build;
 - the build-time Clang toolchain version line;
 - the executable relative path and each payload file's SHA-256 and size.
 

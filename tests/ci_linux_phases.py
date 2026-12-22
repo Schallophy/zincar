@@ -1,6 +1,7 @@
-"""Run the existing Linux 3.9 and 3.12 cold checks concurrently."""
+"""Compare the Linux historical and native cold paths concurrently."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -42,7 +43,7 @@ def python_env(python, sha):
     return env
 
 
-def workload(root, sha, python, minor):
+def workload(root, sha, python, minor, receipt):
     validate_checkout(root, sha)
     if sys.version_info[:2] != (3, minor) or Path(sys.executable).resolve() != python.resolve():
         raise ValueError(f"incorrect interpreter for lane 3.{minor}: {sys.executable}, {sys.version}")
@@ -51,19 +52,49 @@ def workload(root, sha, python, minor):
     if Path(probe.strip()).resolve() != python.resolve():
         raise ValueError(f"python3 shebang would use a different interpreter: {probe.strip()}")
 
-    def phase(script, *args):
+    def phase(command):
         start = time.monotonic()
-        subprocess.run([python, "-I", "-B", script, *args], cwd=root, check=True)
+        subprocess.run(command, cwd=root, check=True)
         return time.monotonic() - start
 
-    cold = phase("tests/ci_source_install.py", "cold", "linux-x86_64")
+    receipt = receipt.resolve()
+    if receipt.is_relative_to(root) or os.path.lexists(receipt):
+        raise ValueError("cold pair requires a fresh directory outside the checkout")
+    if minor == 9:
+        # Keep the full independent historical oracle (including its policy
+        # gates) on the Python floor. No prebuilt artifact is supplied.
+        absent = receipt.parent / "absent-historical-artifact"
+        if os.path.lexists(absent):
+            raise ValueError("historical comparison must start from source")
+        route = "historical-source"
+        cold = phase([python, "-I", "-B", "tools/anchor_artifact.py",
+                      "verify", absent, "--manifest-sha256", "0" * 64,
+                      "--result", receipt])
+    else:
+        # The modern root builds the current pair without Python or historical
+        # anchors. The lane still independently tests zscan under Python 3.12.
+        route = "native-source"
+        cold = phase(["sh", "tools/bootstrap.sh", "--toolchain", receipt])
     if os.path.lexists(root / ".build"):
         raise ValueError("cold bootstrap kept checkout-local outputs")
-    smoke = phase("tests/zscan_smoke.py") if minor == 12 else None
+    smoke = phase([python, "-I", "-B", "tests/zscan_smoke.py"]) if minor == 12 else None
     cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
-    print(REPORT + json.dumps({"version": sys.version.split()[0], "cold_s": cold,
-                               "smoke_s": smoke, "cpu_s": cpu.ru_utime + cpu.ru_stime}),
-          flush=True)
+    print(REPORT + json.dumps({"version": sys.version.split()[0], "route": route,
+                               "cold_s": cold, "smoke_s": smoke,
+                               "cpu_s": cpu.ru_utime + cpu.ru_stime}), flush=True)
+
+
+def compare_pairs(historical, native):
+    for old_name, new_name in (("compiler", "zincar1"), ("assembler", "zincar-as")):
+        old_path, new_path = historical / old_name, native / new_name
+        if (not old_path.is_file() or not new_path.is_file() or
+                old_path.is_symlink() or new_path.is_symlink()):
+            raise ValueError(f"missing regular cold comparison tool: {old_name}")
+        old_bytes, new_bytes = old_path.read_bytes(), new_path.read_bytes()
+        if not old_bytes or old_bytes != new_bytes:
+            raise ValueError(f"historical/native cold {old_name} mismatch")
+        print(f"LINUX COLD PAIR MATCH {old_name}: {hashlib.sha256(new_bytes).hexdigest()}",
+              flush=True)
 
 
 def signal_groups(active, how):
@@ -125,19 +156,23 @@ def run_lanes(sha, cold39, cold312, py39, py312):
         raise ValueError("Linux Python lanes require separate interpreters")
     with tempfile.TemporaryDirectory(prefix="zincar-linux-cold-") as directory:
         commands = {}
+        receipts = {}
         for minor, root in roots.items():
             python = py[minor]
             scratch = Path(directory) / f"py3{minor}-tmp"
             scratch.mkdir()
+            receipts[minor] = scratch / "verified-pair"
             log = Path(directory) / f"py3{minor}.log"
             env = python_env(python, sha)
             env.update({key: str(scratch) for key in ("TMPDIR", "TEMP", "TMP")})
-            commands[f"Python 3.{minor}"] = (
-                [python, "-I", "-B", SCRIPT, "--worker", root, sha, python, str(minor)],
+            name = "Historical source (Python 3.9)" if minor == 9 else "Native source + Python 3.12 zscan"
+            commands[name] = (
+                [python, "-I", "-B", SCRIPT, "--worker", root, sha, python, str(minor), receipts[minor]],
                 root, env, log,
             )
         try:
             elapsed = supervise(commands, parallel=True, timeout=300)
+            compare_pairs(receipts[9], receipts[12])
         finally:
             for name, (_, _, _, log) in commands.items():
                 if log.exists():
@@ -148,9 +183,9 @@ def run_lanes(sha, cold39, cold312, py39, py312):
 
 
 def main(argv):
-    if len(argv) == 5 and argv[0] == "--worker":
-        work, sha, python, minor = argv[1:]
-        return workload(Path(work), sha, Path(python), int(minor))
+    if len(argv) == 6 and argv[0] == "--worker":
+        work, sha, python, minor, receipt = argv[1:]
+        return workload(Path(work), sha, Path(python), int(minor), Path(receipt))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sha")
     parser.add_argument("cold39", type=Path)
