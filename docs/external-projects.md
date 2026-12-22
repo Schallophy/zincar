@@ -177,7 +177,7 @@ and byte-pointer parameters, and `extern "C" fn(...)` function pointers with
 pointer/value, dynamic-loader typed casts and hosted ordinary float arithmetic
 remain documented future extensions in the same specification.
 
-## Experimental standalone startup arguments
+### Experimental standalone startup arguments
 
 Standalone Linux x86-64 and macOS ARM64/Intel executable paths support
 `use std.args;` with native or LLVM code emission. Windows x64 supports it

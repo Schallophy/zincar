@@ -642,17 +642,6 @@ fn expr_type(g, e) {
         return 0;
     }
     if (k == 16) {                       // binary
-        let hta = expr_type(g, n_kid(e, 0));
-        let htb = expr_type(g, n_kid(e, 1));
-        if (c_handle(hta) || c_handle(htb)) {
-            let hop = op_of(n_name(e), n_namelen(e));
-            if ((hop == 1 || hop == 2) && (hta == C_CSTR || hta == C_CBYTES || htb == C_CSTR || htb == C_CBYTES)) {
-                if (hta == C_CSTR) { return hta; }
-                if (hta == C_CBYTES) { return hta; }
-                return htb;
-            }
-            return 4;
-        }
         if (name_is(n_name(e), n_namelen(e), "+", 1)) {
             let la = n_kid(e, 0);
             let lb = n_kid(e, 1);
@@ -664,11 +653,19 @@ fn expr_type(g, e) {
         if (op >= 11 && op <= 16) { return 4; }
         let ta = expr_type(g, n_kid(e, 0));
         let tb = expr_type(g, n_kid(e, 1));
+        if (c_abi(GH(g)) && (c_handle(ta) || c_handle(tb))) {
+            if ((op == 1 || op == 2) && (ta == C_CSTR || ta == C_CBYTES || tb == C_CSTR || tb == C_CBYTES)) {
+                if (ta == C_CSTR) { return ta; }
+                if (ta == C_CBYTES) { return ta; }
+                return tb;
+            }
+            return 4;
+        }
         if (ta == 8 || tb == 8) { return 8; }
         return 4;
     }
     if (k == 17) {
-        if (name_is(n_name(e), n_namelen(e), "&", 1)) { return c_fnaddr_type(g, e); }
+        if (c_abi(GH(g)) && name_is(n_name(e), n_namelen(e), "&", 1)) { return c_fnaddr_type(g, e); }
         let fpk = fp_kind_of(g, e);
         if (fpk != 0) { return fpk; }
         if (name_is(n_name(e), n_namelen(e), "-", 1) ||
@@ -2959,9 +2956,11 @@ fn gen_load(g, e, width) {
     if (n_kids(e) != 1) {
         g_fail(g, n_line(e), "load requires 1 argument");
     }
-    let bt = expr_type(g, n_kid(e, 0));
-    if (c_opaque(bt) || c_fnptr(bt)) {
-        g_fail(g, n_line(e), "opaque handle and C function pointer values cannot be dereferenced");
+    if (c_abi(GH(g))) {
+        let bt = expr_type(g, n_kid(e, 0));
+        if (c_opaque(bt) || c_fnptr(bt)) {
+            g_fail(g, n_line(e), "opaque handle and C function pointer values cannot be dereferenced");
+        }
     }
     let base = as_temp(g, gen_expr(g, n_kid(e, 0)));
     let t = new_tmp(g);
@@ -2972,9 +2971,11 @@ fn gen_store(g, e, width) {
     if (n_kids(e) != 2) {
         g_fail(g, n_line(e), "store requires 2 arguments");
     }
-    let bt = expr_type(g, n_kid(e, 0));
-    if (c_opaque(bt) || c_fnptr(bt)) {
-        g_fail(g, n_line(e), "opaque handle and C function pointer values cannot be dereferenced");
+    if (c_abi(GH(g))) {
+        let bt = expr_type(g, n_kid(e, 0));
+        if (c_opaque(bt) || c_fnptr(bt)) {
+            g_fail(g, n_line(e), "opaque handle and C function pointer values cannot be dereferenced");
+        }
     }
     let base = as_temp(g, gen_expr(g, n_kid(e, 0)));
     let src = gen_expr(g, n_kid(e, 1));
@@ -4070,8 +4071,10 @@ fn gen_unary(g, e) {
         emit_global(g, t, str_new(GH(g), buf, pl + nl));
         return vnew(g, 1, t);
     }
-    let ct = expr_type(g, n_child(e));
-    if (c_handle(ct)) { g_fail(g, n_line(e), "C handle values do not support unary operators"); }
+    if (c_abi(GH(g))) {
+        let ct = expr_type(g, n_child(e));
+        if (c_handle(ct)) { g_fail(g, n_line(e), "C handle values do not support unary operators"); }
+    }
     let v = gen_unary(g, n_child(e));
     let t = new_tmp(g);
     if (name_is(n_name(e), n_namelen(e), "-", 1)) {
@@ -4199,26 +4202,28 @@ fn gen_expr(g, e) {
 			let b = gen_fp(g, fb);
 			return fp_value(g, 25 + op, a, b);
 		}
-		let hta = expr_type(g, n_kid(e, 0));
-		let htb = expr_type(g, n_kid(e, 1));
-		if (c_handle(hta) || c_handle(htb)) {
-			let hop = op_of(n_name(e), n_namelen(e));
-			if (hop == 15 || hop == 16) {
-				let l = n_kid(e, 0);
-				let r = n_kid(e, 1);
-				var ok = 0;
-				if (is_null_lit(l) && c_handle(htb)) { ok = 1; }
-				else if (is_null_lit(r) && c_handle(hta)) { ok = 1; }
-				else if (c_handle(hta) && c_handle(htb) && hta == htb) { ok = 1; }
-				if (!ok) { g_fail(g, n_line(e), "C handle comparison requires the same handle type or 0"); }
-			} else if ((hop == 1 || hop == 2) && (hta == C_CSTR || hta == C_CBYTES || htb == C_CSTR || htb == C_CBYTES)) {
-				var other = hta;
-				if (hta == C_CSTR || hta == C_CBYTES) { other = htb; }
-				else if (hop == 2) { g_fail(g, n_line(e), "C byte pointer subtraction requires the pointer on the left"); }
-				if (!c_int(other) || other == 9) { g_fail(g, n_line(e), "C byte pointer arithmetic requires an integer offset"); }
-				require_unsafe(g, n_line(e), "C pointer arithmetic");
-			} else {
-				g_fail(g, n_line(e), "C handle values only support ==, != and unsafe byte pointer arithmetic");
+		if (c_abi(GH(g))) {
+			let hta = expr_type(g, n_kid(e, 0));
+			let htb = expr_type(g, n_kid(e, 1));
+			if (c_handle(hta) || c_handle(htb)) {
+				let hop = op_of(n_name(e), n_namelen(e));
+				if (hop == 15 || hop == 16) {
+					let l = n_kid(e, 0);
+					let r = n_kid(e, 1);
+					var ok = 0;
+					if (is_null_lit(l) && c_handle(htb)) { ok = 1; }
+					else if (is_null_lit(r) && c_handle(hta)) { ok = 1; }
+					else if (c_handle(hta) && c_handle(htb) && hta == htb) { ok = 1; }
+					if (!ok) { g_fail(g, n_line(e), "C handle comparison requires the same handle type or 0"); }
+				} else if ((hop == 1 || hop == 2) && (hta == C_CSTR || hta == C_CBYTES || htb == C_CSTR || htb == C_CBYTES)) {
+					var other = hta;
+					if (hta == C_CSTR || hta == C_CBYTES) { other = htb; }
+					else if (hop == 2) { g_fail(g, n_line(e), "C byte pointer subtraction requires the pointer on the left"); }
+					if (!c_int(other) || other == 9) { g_fail(g, n_line(e), "C byte pointer arithmetic requires an integer offset"); }
+					require_unsafe(g, n_line(e), "C pointer arithmetic");
+				} else {
+					g_fail(g, n_line(e), "C handle values only support ==, != and unsafe byte pointer arithmetic");
+				}
 			}
 		}
 		if (name_is(n_name(e), n_namelen(e), "&&", 2)) {
