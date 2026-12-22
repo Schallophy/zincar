@@ -56,6 +56,27 @@ sh tools/package-native.sh build              # writes dist/zincar-native-<versi
 sh tools/package-native.sh verify dist/zincar-native-<version>-<target>
 ```
 
+For hosts with standalone packaging support, the native source bootstrap
+can build the package without installing any predecessor or using a
+historical anchor:
+
+```sh
+sh tools/package-native.sh build --from-source dist
+sh tools/package-native.sh verify dist/zincar-native-<version>-<target>
+```
+
+On Windows, use Git Bash with PowerShell 7 available. The native bootstrap
+rebuilds and checks the compiler and assembler in an isolated directory,
+then the existing packaging stage links the driver using Clang. It requires
+no prior Zincar, Python, historical source anchors or installed tool cache.
+The package includes `BOOTSTRAP_SOURCE_SHA256SUMS` and records the full
+source-manifest, compiler and assembler SHA-256 fingerprints. These are
+reproducibility and integrity records, not a signature or proof of upstream
+authenticity. The legacy package command remains available during migration.
+Standalone driver availability is still limited to the supported packaging
+hosts in the table; native compiler cold verification itself covers four
+hosts.
+
 On Windows run the shell commands from Git Bash; `package-native.sh` uses the
 installed generation under `.build/windows-x86_64/` or explicit
 `ZINCAR_C1`/`ZINCAR_AS` overrides, and Clang/lld from PATH or

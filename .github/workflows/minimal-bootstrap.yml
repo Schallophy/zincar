@@ -6,6 +6,7 @@ on:
       - '.github/workflows/minimal-bootstrap.yml'
       - 'tools/bootstrap.sh'
       - 'tools/bootstrap.ps1'
+      - 'tools/package-native.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,6 +36,10 @@ jobs:
           for artifact in zincar-a64-payloads zincar-intel-payloads zincar-win-images; do
             cp "$ZINCAR_ENTRY_MANIFEST_OUT" "$RUNNER_TEMP/$artifact/SOURCE_SHA256SUMS"
           done
+      - name: Build, verify and install a standalone package from the native source root
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-native-source-manifest
+        run: sh bootstrap/native/tests/package_from_source.sh
       - name: Independently audit Intel Mac listings
         run: sh bootstrap/native/tests/audit_darwin_intel_listings.sh "${{ runner.temp }}/zincar-intel-payloads"
       - name: Independently audit Windows reference listings
@@ -91,6 +96,10 @@ jobs:
         env:
           ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-a64-payloads/SOURCE_SHA256SUMS
         run: sh bootstrap/native/tests/bootstrap_native_entry.sh
+      - name: Build, verify and install a standalone package from the native source root
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-a64-payloads/SOURCE_SHA256SUMS
+        run: sh bootstrap/native/tests/package_from_source.sh
   native-windows-image:
     name: Auditable production root / Windows x64
     needs: native-linux
@@ -119,3 +128,8 @@ jobs:
           ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-win-images/SOURCE_SHA256SUMS
         shell: pwsh
         run: ./bootstrap/native/tests/bootstrap_native_entry.ps1
+      - name: Build, verify and install a standalone package from the native source root
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-win-images/SOURCE_SHA256SUMS
+        shell: bash
+        run: sh bootstrap/native/tests/package_from_source.sh

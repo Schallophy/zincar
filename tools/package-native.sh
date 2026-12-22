@@ -1,7 +1,7 @@
 #!/bin/sh
 # Package and verify the standalone native Zincar driver.
 #
-#   sh tools/package-native.sh build [OUT_DIR]
+#   sh tools/package-native.sh build [--from-source] [OUT_DIR]
 #   sh tools/package-native.sh verify PACKAGE_DIR
 #
 # `build` emits the host C-ABI driver object from the live compiler, links it
@@ -16,13 +16,15 @@
 #
 # The manifest records the target, source commit, compiler anchor, build
 # toolchain line and the SHA-256/size of each payload file. `verify` checks the
-# checksums and manifest, then (on the matching host) copies only the executable
+# checksums and manifest. --from-source builds a fresh native toolchain and
+# records its source and actual tool fingerprints instead of a legacy anchor.
+# verify then (on the matching host) copies only the executable
 # into a clean bin directory and runs embedded-stdlib build/check/run smoke
 # tests with no checkout, Python or Clang on PATH.
 set -eu
 
 usage() {
-    echo 'Usage: sh tools/package-native.sh build [OUT_DIR]' >&2
+    echo 'Usage: sh tools/package-native.sh build [--from-source] [OUT_DIR]' >&2
     echo '       sh tools/package-native.sh verify PACKAGE_DIR' >&2
     exit 2
 }
@@ -38,21 +40,27 @@ case "${1-}" in
     *) usage ;;
 esac
 mode=$1
+shift
+from_source=0
 case "$mode" in
     build)
-        if [ "$#" -gt 2 ]; then usage; fi
-        out_dir=${2:-dist}
+        if [ "${1:-}" = --from-source ]; then from_source=1; shift; fi
+        if [ "$#" -gt 1 ]; then usage; fi
+        out_dir=${1:-dist}
         ;;
     verify)
-        if [ "$#" -ne 2 ]; then usage; fi
-        package_arg=$2
+        if [ "$#" -ne 1 ]; then usage; fi
+        package_arg=$1
         ;;
 esac
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
 cd "$root"
-if [ ! -f compiler/main_core.zcr ] || [ ! -f bootstrap.lock ]; then
+if [ "$mode" = build ] && [ ! -f compiler/main_core.zcr ]; then
     fail 'run from a Zincar source checkout root'
+fi
+if [ "$mode" = build ] && [ "$from_source" -eq 0 ] && [ ! -f bootstrap.lock ]; then
+    fail 'legacy package build requires bootstrap.lock; use build --from-source'
 fi
 
 host_target() {
@@ -117,18 +125,16 @@ repo_commit() {
 }
 
 version_label() {
-    anchor=$(awk '/^chain = / { last = $NF } END { print last }' bootstrap.lock)
-    [ -n "$anchor" ] || anchor=unknown
     if [ -n "${ZINCAR_NATIVE_VERSION:-}" ]; then
         version=$ZINCAR_NATIVE_VERSION
-        commit=override
     else
-        commit=$(repo_commit)
-        if [ "$commit" = unknown ]; then
-            version=$anchor
-        else
+        version=$anchor
+        if [ "$from_source" -eq 1 ]; then
+            version="native-source-$(printf '%s' "$source_digest" | cut -c1-16)"
+        fi
+        if [ "$commit" != unknown ]; then
             short=$(printf '%s' "$commit" | cut -c1-12)
-            version="$anchor-g$short"
+            version="$version-g$short"
         fi
     fi
     case "$version" in
@@ -153,9 +159,39 @@ if [ "$mode" = build ]; then
     # are explicit overrides used by CI scratch roots.
     suffix=
     if [ "$target" = windows-x86_64 ]; then suffix=.exe; fi
+    source_work=
+    source_digest=
+    source_c1=
+    source_as=
     tools_dir=${ZINCAR_TOOLS_DIR:-.build}
     c1=${ZINCAR_C1:-}
     asm=${ZINCAR_AS:-}
+    if [ "$from_source" -eq 1 ]; then
+        if [ -n "${ZINCAR_TOOLS_DIR:-}${ZINCAR_C1:-}${ZINCAR_AS:-}" ]; then
+            fail '--from-source cannot be combined with installed tool overrides'
+        fi
+        source_work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-native-package-source.XXXXXX")
+        trap 'rm -rf -- "$source_work"' EXIT
+        trap 'exit 1' HUP INT TERM
+        tools_dir="$source_work/verified"
+        if [ "$target" = windows-x86_64 ]; then
+            command -v pwsh >/dev/null 2>&1 || fail 'PowerShell is required for native Windows source bootstrap'
+            pwsh -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" -Toolchain "$(cygpath -m "$tools_dir")"
+        else
+            sh tools/bootstrap.sh --toolchain "$tools_dir"
+        fi
+        # Only the three known files belong in the export checksum manifest.
+        expected=$(printf '%s\n' "zincar1$suffix" "zincar-as$suffix" SOURCE_SHA256SUMS | LC_ALL=C sort)
+        names=$(awk 'NF != 2 || length($1)!=64 || $1 ~ /[^0-9a-f]/ { exit 1 } { print $2 }' "$tools_dir/SHA256SUMS") || fail 'invalid source export checksum rows'
+        actual=$(printf '%s\n' "$names" | LC_ALL=C sort)
+        [ "$actual" = "$expected" ] || fail 'invalid source export checksum inventory'
+        sha256_check_dir "$tools_dir" || fail 'native source export checksum mismatch'
+        c1="$tools_dir/zincar1$suffix"
+        asm="$tools_dir/zincar-as$suffix"
+        source_digest=$(sha256_file "$tools_dir/SOURCE_SHA256SUMS")
+        source_c1=$(sha256_file "$c1")
+        source_as=$(sha256_file "$asm")
+    fi
     if [ -z "$c1" ] || [ -z "$asm" ]; then
         if [ "$target" = windows-x86_64 ] && [ -f "$tools_dir/windows-x86_64/current" ]; then
             tag=$(tr -d '\r\n' < "$tools_dir/windows-x86_64/current")
@@ -199,10 +235,14 @@ if [ "$mode" = build ]; then
     toolchain=$("$clang" --version | head -n 1 | tr -d '\r')
     [ -n "$toolchain" ] || toolchain=unknown
 
-    version_label
-    anchor=$(awk '/^chain = / { last = $NF } END { print last }' bootstrap.lock)
-    [ -n "$anchor" ] || anchor=unknown
+    if [ "$from_source" -eq 1 ]; then
+        anchor="native-source-$source_digest"
+    else
+        anchor=$(awk '/^chain = / { last = $NF } END { print last }' bootstrap.lock)
+        [ -n "$anchor" ] || anchor=unknown
+    fi
     commit=$(repo_commit)
+    version_label
 
     case "$target" in
         linux-x86_64)
@@ -235,9 +275,11 @@ if [ "$mode" = build ]; then
     pkg="$out_dir/zincar-native-$version-$target"
     stage=$(mktemp -d "$out_dir/.zincar-native.XXXXXX")
     cleanup() {
-        rm -rf "$stage"
+        rm -rf -- "$stage"
+        if [ -n "$source_work" ]; then rm -rf -- "$source_work"; fi
     }
-    trap cleanup EXIT HUP INT TERM
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
     mkdir -p "$stage/bin" "$stage/work"
     driver_s="$stage/work/driver.s"
 
@@ -281,6 +323,7 @@ if [ "$mode" = build ]; then
     chmod 755 "$out_exe"
     rm -rf "$stage/work"
     cp LICENSE "$stage/LICENSE"
+    if [ "$from_source" -eq 1 ]; then cp "$tools_dir/SOURCE_SHA256SUMS" "$stage/BOOTSTRAP_SOURCE_SHA256SUMS"; fi
 
     manifest="$stage/native-manifest.json"
     exe_rel="bin/$exe_name"
@@ -296,9 +339,19 @@ if [ "$mode" = build ]; then
         printf '  "target": "%s",\n' "$(escape_json "$target")"
         printf '  "commit": "%s",\n' "$(escape_json "$commit")"
         printf '  "compiler_anchor": "%s",\n' "$(escape_json "$anchor")"
+        if [ "$from_source" -eq 1 ]; then
+            printf '  "bootstrap_kind": "native-source",\n'
+            printf '  "bootstrap_source_sha256": "%s",\n' "$source_digest"
+            printf '  "bootstrap_compiler_sha256": "%s",\n' "$source_c1"
+            printf '  "bootstrap_assembler_sha256": "%s",\n' "$source_as"
+        fi
         printf '  "toolchain": "%s",\n' "$(escape_json "$toolchain")"
         printf '  "executable": "%s",\n' "$exe_rel"
         printf '  "files": [\n'
+        if [ "$from_source" -eq 1 ]; then
+            source_size=$(wc -c < "$stage/BOOTSTRAP_SOURCE_SHA256SUMS" | tr -d ' \r\n')
+            printf '    {"path": "BOOTSTRAP_SOURCE_SHA256SUMS", "sha256": "%s", "size": %s},\n' "$source_digest" "$source_size"
+        fi
         printf '    {"path": "LICENSE", "sha256": "%s", "size": %s},\n' "$lic_sha" "$lic_size"
         printf '    {"path": "%s", "sha256": "%s", "size": %s}\n' "$exe_rel" "$exe_sha" "$exe_size"
         printf '  ]\n'
@@ -310,10 +363,12 @@ if [ "$mode" = build ]; then
         printf '%s  %s\n' "$lic_sha" LICENSE
         printf '%s  %s\n' "$exe_sha" "$exe_rel"
         printf '%s  %s\n' "$manifest_sha" native-manifest.json
+        if [ "$from_source" -eq 1 ]; then printf '%s  %s\n' "$source_digest" BOOTSTRAP_SOURCE_SHA256SUMS; fi
     } > "$stage/SHA256SUMS"
 
     rm -rf "$pkg"
     mv "$stage" "$pkg"
+    if [ -n "$source_work" ]; then rm -rf -- "$source_work"; fi
     trap - EXIT HUP INT TERM
     echo "Packaged $pkg"
     echo "  version=$version target=$target commit=$commit anchor=$anchor"
@@ -334,6 +389,21 @@ m_target=$(manifest_field "$manifest" target)
 m_version=$(manifest_field "$manifest" version)
 m_commit=$(manifest_field "$manifest" commit)
 m_anchor=$(manifest_field "$manifest" compiler_anchor)
+m_kind=$(manifest_field "$manifest" bootstrap_kind)
+if [ "$m_kind" = native-source ]; then
+    source_digest=$(manifest_field "$manifest" bootstrap_source_sha256)
+    source_c1=$(manifest_field "$manifest" bootstrap_compiler_sha256)
+    source_as=$(manifest_field "$manifest" bootstrap_assembler_sha256)
+    for digest in "$source_digest" "$source_c1" "$source_as"; do
+        case "$digest" in *[!0-9a-f]*) fail 'invalid bootstrap fingerprint' ;; esac
+        [ "${#digest}" -eq 64 ] || fail 'invalid bootstrap fingerprint'
+    done
+    [ "$m_anchor" = "native-source-$source_digest" ] || fail 'inconsistent native source provenance'
+    [ -f "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS" ] || fail 'missing bootstrap source manifest'
+    [ "$(sha256_file "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS")" = "$source_digest" ] || fail 'bootstrap source manifest fingerprint mismatch'
+elif [ -n "$m_kind" ]; then
+    fail 'unknown bootstrap provenance kind'
+fi
 m_exec=$(manifest_field "$manifest" executable)
 [ -n "$m_target" ] && [ -n "$m_version" ] && [ -n "$m_commit" ] || fail 'manifest is missing required fields'
 [ -n "$m_exec" ] || fail 'manifest has no executable'
