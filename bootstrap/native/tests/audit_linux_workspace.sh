@@ -2,8 +2,8 @@
 # Development listing check; neither assembler nor objcopy is a cold input.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-seed="$root/bootstrap/stages/seed0/linux-x64.hex0"
-listing="$root/bootstrap/stages/linux-x86_64/runtime/workspace.s"
+seed="$root/stages/seed0/linux-x64.hex0"
+listing="$root/stages/linux-x86_64/runtime/workspace.s"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 as --64 -o "$work/workspace.o" "$listing"

@@ -43,17 +43,19 @@ printf '%s\n' '  Checking and staging text sources...'
     # A fixed set of source directories, not a recursive checkout copy.
     # Refuse redirected input directories and symlinks; no installed tools,
     # caches, historical production anchors or generated artifacts enter.
-    for dir in compiler lib rt examples experiments experiments/minimal-bootstrap; do
+    for dir in compiler lib rt examples bootstrap bootstrap/native tools; do
         [ -d "$dir" ] && [ ! -L "$dir" ] || { echo "Expected a source directory: $dir" >&2; exit 1; }
     done
-    find compiler lib rt examples experiments/minimal-bootstrap -type l -print > "$work/symlinks"
+    find compiler lib rt examples bootstrap/native -type l -print > "$work/symlinks"
     if [ -s "$work/symlinks" ]; then
         echo 'Source trees must not contain symbolic links:' >&2
         cat "$work/symlinks" >&2
         exit 1
     fi
     find compiler lib rt examples -type f \( -name '*.zcr' -o -name '*.modules' \) -print > "$work/inputs"
-    find experiments/minimal-bootstrap -type f \( -name '*.zcr' -o -name '*.modules' -o -name '*.hex' -o -name '*.hex0' -o -name '*.hex1' -o -name '*.s' -o -name '*.as1' -o -name '*.sh' -o -name '*.ps1' -o -name '*.md' \) -print >> "$work/inputs"
+    find bootstrap/native -type f \( -name '*.zcr' -o -name '*.modules' -o -name '*.hex' -o -name '*.hex0' -o -name '*.hex1' -o -name '*.s' -o -name '*.as1' -o -name '*.sh' -o -name '*.ps1' -o -name '*.md' \) -print >> "$work/inputs"
+    # Record both orchestrators as source inputs on every native host.
+    printf '%s\n' tools/bootstrap.sh tools/bootstrap.ps1 >> "$work/inputs"
     sort "$work/inputs" > "$work/sorted"
     while IFS= read -r file; do
         [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
@@ -98,7 +100,7 @@ if [ "$verbose" = 1 ]; then
         *) shasum -a 256 "$work/SOURCE_SHA256SUMS" | cut -d' ' -f1 ;;
     esac
 fi
-native="$staged/experiments/minimal-bootstrap"
+native="$staged/bootstrap/native"
 if [ "$mode" = --audit ]; then
     printf '%s\n' '  Replaying two independent cold roots...'
     if ! sh "$native/$audit_script" > "$work/build.log" 2>&1; then

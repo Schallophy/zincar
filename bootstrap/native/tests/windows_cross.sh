@@ -6,8 +6,8 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 one=$1; two=$2; image=$3; work=$4
 mkdir -p "$work"
 cd "$work"
-c1="$root/bootstrap/stages/compile1"
-p="$root/bootstrap/stages/windows-x86_64/image0"
+c1="$root/stages/compile1"
+p="$root/stages/windows-x86_64/image0"
 native() { env -i PATH= "$@"; }
 frame() {
     printf 'ZCRW\n'
@@ -42,7 +42,7 @@ tail -c 637 compiler.raw > runtime-bytes.raw
 tail -c 637 control.raw > control-runtime.raw
 cmp runtime-bytes.raw control-runtime.raw
 echo 'PASS: shared x86-64 source compiler and checked Windows workspace cross output'
-seed="$root/bootstrap/stages/seed0"
+seed="$root/stages/seed0"
 frame "$seed/platform_windows.zcr" "$seed/backend_x86.zcr" "$seed/seed0.zcr" "$p/image0.zcr" "$seed/main_windows.zcr" > seed.frame
 native "$one" < seed.frame > seed.raw
 native "$two" < seed.frame > seed-again.raw

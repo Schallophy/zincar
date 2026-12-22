@@ -31,14 +31,14 @@ replay() (
             print pack("H2", $_) or die "write: $!\n";
         }
         close STDOUT or die "write: $!\n" if eof;
-    ' "$root/bootstrap/root/x86_64-linux/hex0.hex" > hex0
+    ' "$root/root/x86_64-linux/hex0.hex" > hex0
     chmod 755 hex0
     check hex0 a551939f52835132d03f8424a6ad75d9196d7328ebe1c7c02f07910a1869c798
-    native ./hex0 "$root/bootstrap/root/x86_64-linux/hex0.hex" hex0-rebuilt
+    native ./hex0 "$root/root/x86_64-linux/hex0.hex" hex0-rebuilt
     cmp hex0 hex0-rebuilt
-    seed="$root/bootstrap/stages/seed0"
-    c1="$root/bootstrap/stages/compile1"
-    support="$root/bootstrap/stages/production_bridge/bootstrap_support.zcr"
+    seed="$root/stages/seed0"
+    c1="$root/stages/compile1"
+    support="$root/stages/production_bridge/bootstrap_support.zcr"
     # The current route has one restricted seed, not a chain of older tools.
     native ./hex0 "$seed/linux-x64.hex0" seed0-linux
     check seed0-linux 3cdd871f55cfe1208dda1869aabb5a14f212f99415c2e98725da4097c354fa9b
@@ -93,7 +93,7 @@ replay() (
     native ./compile3 < a64-self-set > compiler-a64-rebuilt.raw
     cmp compiler-a64.raw compiler-a64-rebuilt.raw
     # Direct Apple Silicon seed includes the ordinary Mach-O packer.
-    image="$root/bootstrap/stages/darwin/image0"
+    image="$root/stages/darwin/image0"
     frame_target A "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$image/macho_image.zcr" "$seed/main_darwin_arm64.zcr" > packed-arm-set
     native ./compile2 < packed-arm-set > seed0-arm.raw
     native ./compile3 < packed-arm-set > seed0-arm-rebuilt.raw

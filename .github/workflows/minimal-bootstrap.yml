@@ -1,8 +1,8 @@
-name: Minimal bootstrap experiment
+name: Native source bootstrap
 on:
   pull_request:
     paths:
-      - 'experiments/minimal-bootstrap/**'
+      - 'bootstrap/native/**'
       - '.github/workflows/minimal-bootstrap.yml'
       - 'tools/bootstrap.sh'
       - 'tools/bootstrap.ps1'
@@ -24,15 +24,21 @@ jobs:
           ZINCAR_BOOTSTRAP_A64_OUTPUT: ${{ runner.temp }}/zincar-a64-payloads
           ZINCAR_BOOTSTRAP_WIN_OUTPUT: ${{ runner.temp }}/zincar-win-images
           ZINCAR_BOOTSTRAP_INTEL_OUTPUT: ${{ runner.temp }}/zincar-intel-payloads
-        run: sh experiments/minimal-bootstrap/tests/replay.sh
+        run: sh bootstrap/native/tests/replay.sh
       - name: Independently audit Linux workspace listing
-        run: sh experiments/minimal-bootstrap/tests/audit_linux_workspace.sh
-      - name: Verify isolated native source entry
-        run: sh experiments/minimal-bootstrap/tests/bootstrap_native_entry.sh
+        run: sh bootstrap/native/tests/audit_linux_workspace.sh
+      - name: Verify isolated native source entry and publish source identity
+        env:
+          ZINCAR_ENTRY_MANIFEST_OUT: ${{ runner.temp }}/zincar-native-source-manifest
+        run: |
+          sh bootstrap/native/tests/bootstrap_native_entry.sh
+          for artifact in zincar-a64-payloads zincar-intel-payloads zincar-win-images; do
+            cp "$ZINCAR_ENTRY_MANIFEST_OUT" "$RUNNER_TEMP/$artifact/SOURCE_SHA256SUMS"
+          done
       - name: Independently audit Intel Mac listings
-        run: sh experiments/minimal-bootstrap/tests/audit_darwin_intel_listings.sh "${{ runner.temp }}/zincar-intel-payloads"
+        run: sh bootstrap/native/tests/audit_darwin_intel_listings.sh "${{ runner.temp }}/zincar-intel-payloads"
       - name: Independently audit Windows reference listings
-        run: sh experiments/minimal-bootstrap/tests/audit_windows_listings.sh "${{ runner.temp }}/zincar-win-images/shared"
+        run: sh bootstrap/native/tests/audit_windows_listings.sh "${{ runner.temp }}/zincar-win-images/shared"
       - uses: actions/upload-artifact@v4
         with:
           name: zincar-a64-scalar-payloads
@@ -63,11 +69,11 @@ jobs:
           name: zincar-intel-payloads
           path: ${{ runner.temp }}/zincar-intel-payloads
       - name: Replay independent Intel Mac root through live production compiler
-        run: sh experiments/minimal-bootstrap/tests/replay_seed0_macos_x86_64.sh "${{ runner.temp }}/zincar-intel-payloads"
-      - name: Export verified Intel Mac toolchain
-        run: sh experiments/minimal-bootstrap/build-native.sh "${{ runner.temp }}/zincar-intel-export"
-      - name: Verify isolated native source entry
-        run: sh experiments/minimal-bootstrap/tests/bootstrap_native_entry.sh
+        run: sh bootstrap/native/tests/replay_seed0_macos_x86_64.sh "${{ runner.temp }}/zincar-intel-payloads"
+      - name: Verify isolated native source entry and source identity
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-intel-payloads/SOURCE_SHA256SUMS
+        run: sh bootstrap/native/tests/bootstrap_native_entry.sh
   native-macos-cross:
     name: Auditable production root / macOS arm64
     needs: native-linux
@@ -80,9 +86,11 @@ jobs:
           name: zincar-a64-scalar-payloads
           path: ${{ runner.temp }}/zincar-a64-payloads
       - name: Replay independent Apple Silicon root through live production compiler
-        run: sh experiments/minimal-bootstrap/tests/replay_seed0_macos_arm64.sh "${{ runner.temp }}/zincar-a64-payloads"
-      - name: Verify isolated native source entry
-        run: sh experiments/minimal-bootstrap/tests/bootstrap_native_entry.sh
+        run: sh bootstrap/native/tests/replay_seed0_macos_arm64.sh "${{ runner.temp }}/zincar-a64-payloads"
+      - name: Verify isolated native source entry and source identity
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-a64-payloads/SOURCE_SHA256SUMS
+        run: sh bootstrap/native/tests/bootstrap_native_entry.sh
   native-windows-image:
     name: Auditable production root / Windows x64
     needs: native-linux
@@ -99,16 +107,15 @@ jobs:
           path: ${{ runner.temp }}/zincar-win-images
       - name: Execute source-generated PE images natively
         shell: pwsh
-        run: ./experiments/minimal-bootstrap/tests/replay_pe_native.ps1 -Images '${{ runner.temp }}/zincar-win-images'
+        run: ./bootstrap/native/tests/replay_pe_native.ps1 -Images '${{ runner.temp }}/zincar-win-images'
       - name: Replay the independent native Windows hex root
         shell: pwsh
-        run: ./experiments/minimal-bootstrap/tests/replay_windows_hex0.ps1
+        run: ./bootstrap/native/tests/replay_windows_hex0.ps1
       - name: Replay independent Windows root through live production compiler
         shell: pwsh
-        run: ./experiments/minimal-bootstrap/tests/replay_seed0_windows_x64.ps1 -Images '${{ runner.temp }}/zincar-win-images/shared'
-      - name: Export verified Windows toolchain
+        run: ./bootstrap/native/tests/replay_seed0_windows_x64.ps1 -Images '${{ runner.temp }}/zincar-win-images/shared'
+      - name: Verify isolated native source entry and source identity
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-win-images/SOURCE_SHA256SUMS
         shell: pwsh
-        run: ./experiments/minimal-bootstrap/build-native.ps1 -OutputDirectory '${{ runner.temp }}/zincar-win-export'
-      - name: Verify isolated native source entry
-        shell: pwsh
-        run: ./experiments/minimal-bootstrap/tests/bootstrap_native_entry.ps1
+        run: ./bootstrap/native/tests/bootstrap_native_entry.ps1

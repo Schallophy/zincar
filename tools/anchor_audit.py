@@ -122,7 +122,12 @@ def inventory(root):
     names = chain[0].split()
     if not names or len(set(names)) != len(names) or not all(ANCHOR.fullmatch(n) for n in names):
         raise ValueError("invalid or duplicate bootstrap.lock anchors")
-    actual_dirs = {p.name for p in (root / "bootstrap").iterdir() if p.is_dir()}
+    # The independently verified native root is not a historical anchor.
+    native = root / "bootstrap" / "native"
+    if native.exists() or native.is_symlink():
+        if not native.is_dir() or native.resolve() != native:
+            raise ValueError("expected regular native bootstrap directory")
+    actual_dirs = {p.name for p in (root / "bootstrap").iterdir() if p.is_dir() and p != native}
     if actual_dirs != set(names):
         raise ValueError("bootstrap directories must exactly match the lock chain")
     pins = json.loads((root / PINS).read_text(encoding="utf-8"))

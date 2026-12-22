@@ -13,10 +13,10 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 checkout="$work/checkout"
-mkdir -p "$checkout/tools" "$checkout/experiments" "$checkout/.build"
+mkdir -p "$checkout/tools" "$checkout/bootstrap" "$checkout/.build"
 cp -R "$root/compiler" "$root/lib" "$root/rt" "$root/examples" "$checkout/"
-cp -R "$root/experiments/minimal-bootstrap" "$checkout/experiments/"
-cp "$root/tools/bootstrap.sh" "$checkout/tools/"
+cp -R "$root/bootstrap/native" "$checkout/bootstrap/"
+cp "$root/tools/bootstrap.sh" "$root/tools/bootstrap.ps1" "$checkout/tools/"
 printf '%s\n' 'cached tool must not be consumed or changed' > "$checkout/.build/zincar1"
 reject() {
     rc=0; sh "$checkout/tools/bootstrap.sh" > "$work/rejected.log" 2>&1 || rc=$?
@@ -41,6 +41,8 @@ else
 fi
 test -s "$work/verified/SOURCE_SHA256SUMS"
 grep -F '  compiler/main.zcr' "$work/verified/SOURCE_SHA256SUMS" >/dev/null
+grep -F '  tools/bootstrap.sh' "$work/verified/SOURCE_SHA256SUMS" >/dev/null
+grep -F '  tools/bootstrap.ps1' "$work/verified/SOURCE_SHA256SUMS" >/dev/null
 if grep -F '  .build/' "$work/verified/SOURCE_SHA256SUMS" >/dev/null; then
     echo 'Cache file in staged source manifest' >&2
     exit 1
@@ -59,4 +61,12 @@ rc=0; "$work/fib" || rc=$?
 test "$rc" -eq 55
 rc=0; sh "$checkout/tools/bootstrap.sh" --toolchain "$work/verified" > "$work/existing.log" 2>&1 || rc=$?
 test "$rc" -eq 2
+if [ -n "${ZINCAR_ENTRY_EXPECTED_MANIFEST:-}" ]; then
+    cmp "$work/verified/SOURCE_SHA256SUMS" "$ZINCAR_ENTRY_EXPECTED_MANIFEST"
+    echo 'PASS: native source manifest matches independent Linux input inventory'
+fi
+if [ -n "${ZINCAR_ENTRY_MANIFEST_OUT:-}" ]; then
+    test ! -e "$ZINCAR_ENTRY_MANIFEST_OUT"
+    cp "$work/verified/SOURCE_SHA256SUMS" "$ZINCAR_ENTRY_MANIFEST_OUT"
+fi
 echo 'PASS: text-only native entry, existing output protection and actual exported compiler'
