@@ -28,8 +28,12 @@ printf '%s\n' 'Zincar source bootstrap' '  Building and verifying the native too
 ZINCAR_NATIVE_EXPORT="$stage" sh "$root/$replay"
 test -s "$stage/zincar1" && test -x "$stage/zincar1"
 test -s "$stage/zincar-as" && test -x "$stage/zincar-as"
+if [ -n "${ZINCAR_NATIVE_INPUT_MANIFEST:-}" ]; then
+    cp "$ZINCAR_NATIVE_INPUT_MANIFEST" "$stage/SOURCE_SHA256SUMS"
+fi
 if [ "$host" = linux ]; then
-    (cd "$stage"; sha256sum zincar1 zincar-as > SHA256SUMS)
+    (cd "$stage"; sha256sum zincar1 zincar-as > SHA256SUMS
+        if [ -f SOURCE_SHA256SUMS ]; then sha256sum SOURCE_SHA256SUMS >> SHA256SUMS; fi)
     # GNU mv can atomically publish the entire verified pair without replacement.
     mv -T --no-clobber "$stage" "$dest"
     if [ -e "$stage" ]; then
@@ -40,15 +44,17 @@ if [ "$host" = linux ]; then
 else
     /usr/bin/codesign --verify --strict "$stage/zincar1"
     /usr/bin/codesign --verify --strict "$stage/zincar-as"
-    (cd "$stage"; shasum -a 256 zincar1 zincar-as > SHA256SUMS)
+    (cd "$stage"; shasum -a 256 zincar1 zincar-as > SHA256SUMS
+        if [ -f SOURCE_SHA256SUMS ]; then shasum -a 256 SOURCE_SHA256SUMS >> SHA256SUMS; fi)
     # BSD mv cannot express a no-replace directory rename. Reserve a
     # new private directory first and publish the checksum marker last.
     mkdir -m 700 "$dest" || { echo 'Output directory appeared during the build; nothing was replaced.' >&2; exit 2; }
     if ! (cp -p "$stage/zincar1" "$stage/zincar-as" "$dest/" &&
+          if [ -f "$stage/SOURCE_SHA256SUMS" ]; then cp "$stage/SOURCE_SHA256SUMS" "$dest/"; fi &&
           cp "$stage/SHA256SUMS" "$dest/" &&
           cd "$dest" && shasum -a 256 -c --status SHA256SUMS); then
         echo 'Publication failed; no verified output is available.' >&2
-        rm -f -- "$dest/zincar1" "$dest/zincar-as" "$dest/SHA256SUMS"
+        rm -f -- "$dest/zincar1" "$dest/zincar-as" "$dest/SHA256SUMS" "$dest/SOURCE_SHA256SUMS"
         rmdir "$dest" || :
         exit 1
     fi

@@ -101,6 +101,8 @@ auditable hex root, and verifies compiler and assembler rebuilds without
 Python or preinstalled Zincar. Use `--audit` (Windows: `-Audit`) for the
 two-independent-root audit, or `--toolchain NEW_DIRECTORY` (Windows:
 `-Toolchain NEW_DIRECTORY`) to export the verified compiler/assembler pair.
+The exported checksum manifest covers both tools and the hash list of the
+exact staged text inputs.
 Add `--verbose` (Windows: `-VerboseOutput`) for detailed output. The
 experimental native entry does not yet install the multi-command CLI or JIT.
 

@@ -4,7 +4,7 @@ set -eu
 export LC_ALL=C
 # Do not let developer replay overrides change the source-only entry's
 # verification or publication destinations.
-unset ZINCAR_NATIVE_EXPORT ZINCAR_BOOTSTRAP_A64_OUTPUT ZINCAR_BOOTSTRAP_INTEL_OUTPUT ZINCAR_BOOTSTRAP_WIN_OUTPUT
+unset ZINCAR_NATIVE_EXPORT ZINCAR_NATIVE_INPUT_MANIFEST ZINCAR_BOOTSTRAP_A64_OUTPUT ZINCAR_BOOTSTRAP_INTEL_OUTPUT ZINCAR_BOOTSTRAP_WIN_OUTPUT
 usage() {
     printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY] [--verbose]' >&2
     exit 2
@@ -82,6 +82,22 @@ printf '%s\n' '  Checking and staging text sources...'
     done < "$work/sorted"
 )
 printf '  Staged %s text inputs; no cached tools.\n' "$(wc -l < "$work/sorted" | tr -d ' ')"
+(
+    cd "$staged"
+    while IFS= read -r file; do
+        case "$target" in
+            linux-*) sha256sum "$file" ;;
+            *) shasum -a 256 "$file" ;;
+        esac
+    done < "$work/sorted"
+) > "$work/SOURCE_SHA256SUMS"
+if [ "$verbose" = 1 ]; then
+    printf '%s\n' '  Staged source manifest fingerprint:'
+    case "$target" in
+        linux-*) sha256sum "$work/SOURCE_SHA256SUMS" | cut -d' ' -f1 ;;
+        *) shasum -a 256 "$work/SOURCE_SHA256SUMS" | cut -d' ' -f1 ;;
+    esac
+fi
 native="$staged/experiments/minimal-bootstrap"
 if [ "$mode" = --audit ]; then
     printf '%s\n' '  Replaying two independent cold roots...'
@@ -93,7 +109,7 @@ if [ "$mode" = --audit ]; then
 else
     printf '%s\n' '  Rebuilding and checking the native compiler and assembler...'
     if [ "$mode" = --cold ]; then dest="$work/verified"; fi
-    if ! sh "$native/build-native.sh" "$dest" > "$work/build.log" 2>&1; then
+    if ! ZINCAR_NATIVE_INPUT_MANIFEST="$work/SOURCE_SHA256SUMS" sh "$native/build-native.sh" "$dest" > "$work/build.log" 2>&1; then
         cat "$work/build.log" >&2
         echo '  Native bootstrap failed.' >&2
         exit 1

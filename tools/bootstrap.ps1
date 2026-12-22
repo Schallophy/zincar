@@ -64,6 +64,18 @@ try {
         }
     }
     Write-Output "  Staged $count text inputs; no cached tools."
+    $paths = [string[]]@(Get-ChildItem -LiteralPath $staged -Recurse -File | ForEach-Object {
+        [IO.Path]::GetRelativePath($staged, $_.FullName).Replace('\','/')
+    })
+    [Array]::Sort($paths, [StringComparer]::Ordinal)
+    $sourceManifest = Join-Path $work 'SOURCE_SHA256SUMS'
+    $sourceLines = foreach ($path in $paths) {
+        "$((Get-FileHash -LiteralPath (Join-Path $staged $path) -Algorithm SHA256).Hash.ToLowerInvariant())  $path"
+    }
+    [IO.File]::WriteAllText($sourceManifest, ($sourceLines -join "`n") + "`n", $utf8)
+    if ($VerboseOutput) {
+        Write-Output "  Staged source manifest fingerprint: $((Get-FileHash -LiteralPath $sourceManifest).Hash.ToLowerInvariant())"
+    }
     $native = Join-Path $staged 'experiments/minimal-bootstrap'
     $log = Join-Path $work 'build.log'
     try {
@@ -73,7 +85,7 @@ try {
         } else {
             Write-Output '  Rebuilding and checking the native compiler and assembler...'
             if ($dest -eq '') { $dest = Join-Path $work 'verified' }
-            & (Join-Path $native 'build-native.ps1') -OutputDirectory $dest *> $log
+            & (Join-Path $native 'build-native.ps1') -OutputDirectory $dest -InputManifest $sourceManifest *> $log
         }
     }
     catch {

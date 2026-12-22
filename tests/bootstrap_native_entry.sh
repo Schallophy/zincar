@@ -39,6 +39,12 @@ if [ "$target" = linux-x86_64 ]; then
 else
     (cd "$work/verified"; shasum -a 256 -c SHA256SUMS)
 fi
+test -s "$work/verified/SOURCE_SHA256SUMS"
+grep -F '  compiler/main.zcr' "$work/verified/SOURCE_SHA256SUMS" >/dev/null
+if grep -F '  .build/' "$work/verified/SOURCE_SHA256SUMS" >/dev/null; then
+    echo 'Cache file in staged source manifest' >&2
+    exit 1
+fi
 (
     cd "$checkout"
     "$work/verified/zincar1" examples/fib.zcr "--target=$target" > "$work/fib.cas"

@@ -40,11 +40,12 @@ try {
         throw 'Source bootstrap modified the existing cache'
     }
     foreach ($line in [IO.File]::ReadAllLines((Join-Path $verified 'SHA256SUMS'))) {
-        if ($line -notmatch '^([0-9a-f]{64})  (zincar1\.exe|zincar-as\.exe)$') { throw 'Invalid checksum manifest' }
+        if ($line -notmatch '^([0-9a-f]{64})  (zincar1\.exe|zincar-as\.exe|SOURCE_SHA256SUMS)$') { throw 'Invalid checksum manifest' }
         if ((Get-FileHash -LiteralPath (Join-Path $verified $Matches[2])).Hash.ToLowerInvariant() -ne $Matches[1]) {
             throw 'Export checksum mismatch'
         }
     }
+    if (-not (Test-Path -LiteralPath (Join-Path $verified 'SOURCE_SHA256SUMS') -PathType Leaf)) { throw 'Missing staged source manifest' }
     $cas = Join-Path $work 'fib.cas'
     $exe = Join-Path $work 'fib.exe'
     $compiler = Start-Process -FilePath (Join-Path $verified 'zincar1.exe') -WorkingDirectory $checkout -ArgumentList @('examples/fib.zcr','--target=windows-x86_64') -RedirectStandardOutput $cas -Wait -PassThru
