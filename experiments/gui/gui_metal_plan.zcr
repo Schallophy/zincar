@@ -24,6 +24,30 @@ pub const KEYCODE_TAB = 48;
 pub const KEYCODE_DELETE = 51;
 pub const KEYCODE_SPACE = 49;
 
+// Host modifier bits (bit 8 is Command; bits 1/2/4 match gui_core MOD_*).
+pub const MOD_SHIFT = 1;
+pub const MOD_CTRL = 2;
+pub const MOD_ALT = 4;
+pub const MOD_CMD = 8;
+
+// macOS key codes for the Command shortcuts.
+pub const KEYCODE_A = 0;
+pub const KEYCODE_X = 7;
+pub const KEYCODE_C = 8;
+pub const KEYCODE_V = 9;
+
+// Editing commands handled by the app for an editable focused node.
+pub const EDIT_NONE = 0;
+pub const EDIT_SELECT_ALL = 1;
+pub const EDIT_COPY = 2;
+pub const EDIT_CUT = 3;
+pub const EDIT_PASTE = 4;
+
+// Cursor shape requests passed to zc_metal_set_cursor.
+pub const CURSOR_ARROW = 0;
+pub const CURSOR_IBEAM = 1;
+pub const CURSOR_HAND = 2;
+
 // Pipeline selection.
 pub const PIPELINE_SDF = 0;
 pub const PIPELINE_GLYPH = 1;
@@ -63,6 +87,25 @@ pub fn map_key(keycode: i64) i64 {
     if (keycode == self::KEYCODE_DELETE) { return gui_core::KEY_BACKSPACE; }
     if (keycode == self::KEYCODE_SPACE) { return gui_core::KEY_SPACE; }
     return -1;
+}
+
+// Map a Command-modified key code to an editing command (0 when none). The
+// app consumes these keys instead of forwarding them to gui_core.
+pub fn edit_action(keycode: i64, mods: i64) i64 {
+    if ((mods & self::MOD_CMD) == 0) { return self::EDIT_NONE; }
+    if (keycode == self::KEYCODE_A) { return self::EDIT_SELECT_ALL; }
+    if (keycode == self::KEYCODE_C) { return self::EDIT_COPY; }
+    if (keycode == self::KEYCODE_X) { return self::EDIT_CUT; }
+    if (keycode == self::KEYCODE_V) { return self::EDIT_PASTE; }
+    return self::EDIT_NONE;
+}
+
+// Cursor shape policy for a hovered node (0/1/2). Editable fields take
+// priority over the generic interactive hand.
+pub fn cursor_for_node(flags: i64) i64 {
+    if ((flags & gui_core::FLAG_EDITABLE) != 0) { return self::CURSOR_IBEAM; }
+    if ((flags & gui_core::FLAG_INTERACTIVE) != 0) { return self::CURSOR_HAND; }
+    return self::CURSOR_ARROW;
 }
 
 // Which pipeline a gui_gpu batch kind draws with.

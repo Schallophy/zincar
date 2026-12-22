@@ -104,12 +104,19 @@ extern "C" fn zc_metal_last_error() cstr;
 extern "C" fn zc_metal_phys_footprint() i64;
 extern "C" fn zc_metal_test_mouse(window: MWindow, kind: i32, x: i32, y: i32) void;
 extern "C" fn zc_metal_test_key(window: MWindow, keycode: i32,
-                                codepoint: i32) void;
+                                codepoint: i32, mods: i32) void;
 extern "C" fn zc_metal_test_resize(window: MWindow, width: i32,
                                    height: i32) void;
 extern "C" fn zc_metal_test_close(window: MWindow) void;
 extern "C" fn zc_metal_test_inject(kind: i32, a: i32, b: i32, c: i32,
                                    d: i32) void;
+extern "C" fn zc_metal_test_miniaturize(window: MWindow, flag: i32) void;
+extern "C" fn zc_metal_window_visible(window: MWindow) i32;
+extern "C" fn zc_metal_wait_events_for(app: MApp, milliseconds: i32) void;
+extern "C" fn zc_metal_set_cursor(kind: i32) void;
+extern "C" fn zc_metal_cursor_kind() i32;
+extern "C" fn zc_metal_pasteboard_set(data: cbytes, length: i64) void;
+extern "C" fn zc_metal_pasteboard_text() cstr;
 extern "C" fn getenv(name: str) cstr;
 extern "C" fn puts(s: str) i32;
 extern "C" fn fflush(stream: cbytes) i32;
@@ -215,6 +222,23 @@ fn win_drawable_height(window: MWindow) i64 {
 fn win_should_close(window: MWindow) i64 {
     var v = 0;
     unsafe { v = zc_metal_window_should_close(window); }
+    return v;
+}
+
+fn win_visible(window: MWindow) i64 {
+    var v = 0;
+    unsafe { v = zc_metal_window_visible(window); }
+    return v;
+}
+
+fn wait_events_for(app: MApp, milliseconds: i64) i64 {
+    unsafe { zc_metal_wait_events_for(app, milliseconds.trunc_i32()); }
+    return 0;
+}
+
+fn cursor_kind() i64 {
+    var v = 0;
+    unsafe { v = zc_metal_cursor_kind(); }
     return v;
 }
 
@@ -381,9 +405,153 @@ fn target_pixel(target: MTarget, x: i64, y: i64) i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Clipboard shortcuts and cursor policy (pure-Zincar; the shim only reads and
+// writes NSPasteboard and applies the requested system cursor).
+
+// Copy the selection [start, end) of the editable node to the pasteboard.
+fn clipboard_copy(ui: []mut i64, text: []mut u8, id: i64, start: i64, end: i64) i64 {
+    let ro = gui_core::node_text(ui, text, id);
+    if (start < 0 || end > len(ro) || end <= start) { return 0; }
+    unsafe { zc_metal_pasteboard_set(ro[start..end], end - start); }
+    return 1;
+}
+
+// 1 when the pasteboard currently holds exactly the given text.
+fn pasteboard_is(want: str) i64 {
+    var p: cstr = 0;
+    unsafe { p = zc_metal_pasteboard_text(); }
+    if (p == 0) { return 0; }
+    var i = 0;
+    while (i <= len(want)) {
+        var b = 0;
+        unsafe { b = p[i]; }
+        var w = 0;
+        if (i < len(want)) {
+            unsafe { w = want[i]; }
+        }
+        if (b != w) { return 0; }
+        if (b == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Feed pasteboard text (UTF-8) into the focused editable node as text events.
+// Control characters such as newlines are skipped by the single-line field.
+fn paste_into(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    if (id < 0) { return 0; }
+    if ((gui_core::node_flags(ui, id) & gui_core::FLAG_EDITABLE) == 0) { return 0; }
+    var p: cstr = 0;
+    unsafe { p = zc_metal_pasteboard_text(); }
+    if (p == 0) { return 0; }
+    var i = 0;
+    var inserted = 0;
+    var running = 1;
+    while (running != 0) {
+        var b0 = 0;
+        unsafe { b0 = p[i]; }
+        if (b0 == 0) {
+            running = 0;
+        } else {
+            var cp = b0;
+            var adv = 1;
+            if (b0 < 128) {
+                cp = b0;
+            } else if ((b0 & 224) == 192) {
+                var b1 = 0;
+                unsafe { b1 = p[i + 1]; }
+                if (b1 == 0 || (b1 & 192) != 128) {
+                    running = 0;
+                } else {
+                    cp = ((b0 & 31) << 6) | (b1 & 63);
+                    adv = 2;
+                }
+            } else if ((b0 & 240) == 224) {
+                var b1 = 0;
+                var b2 = 0;
+                unsafe { b1 = p[i + 1]; b2 = p[i + 2]; }
+                if (b1 == 0 || b2 == 0 || (b1 & 192) != 128 || (b2 & 192) != 128) {
+                    running = 0;
+                } else {
+                    cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+                    adv = 3;
+                }
+            } else if ((b0 & 248) == 240) {
+                var b1 = 0;
+                var b2 = 0;
+                var b3 = 0;
+                unsafe { b1 = p[i + 1]; b2 = p[i + 2]; b3 = p[i + 3]; }
+                if (b1 == 0 || b2 == 0 || b3 == 0 || (b1 & 192) != 128 ||
+                    (b2 & 192) != 128 || (b3 & 192) != 128) {
+                    running = 0;
+                } else {
+                    cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+                    adv = 4;
+                }
+            }
+            if (running != 0) {
+                gui_core::text_event(ui, cp);
+                inserted = inserted + 1;
+                i = i + adv;
+            }
+        }
+    }
+    return inserted;
+}
+
+// Handle one Command shortcut. Returns 1 when consumed (even when the focus
+// is not editable, so Command+letter never falls through as plain text).
+fn handle_edit(ui: []mut i64, text: []mut u8, action: i64) i64 {
+    if (action == gui_metal_plan::EDIT_NONE) { return 0; }
+    let fid = gui_core::focus(ui);
+    if (fid < 0) { return 1; }
+    if ((gui_core::node_flags(ui, fid) & gui_core::FLAG_EDITABLE) == 0) { return 1; }
+    if (action == gui_metal_plan::EDIT_SELECT_ALL) {
+        let n = gui_core::node_text_len(ui, fid);
+        gui_core::text_select(ui, text, fid, 0, n);
+        return 1;
+    }
+    var st = gui_core::text_selection_start(ui, fid);
+    var en = gui_core::text_selection_end(ui, fid);
+    if (st > en) {
+        let tmp = st;
+        st = en;
+        en = tmp;
+    }
+    if (action == gui_metal_plan::EDIT_COPY) {
+        clipboard_copy(ui, text, fid, st, en);
+        return 1;
+    }
+    if (action == gui_metal_plan::EDIT_CUT) {
+        if (en > st) {
+            clipboard_copy(ui, text, fid, st, en);
+            gui_core::key_event(ui, gui_core::KEY_BACKSPACE, 0, 1);
+            gui_core::key_event(ui, gui_core::KEY_BACKSPACE, 0, 0);
+        }
+        return 1;
+    }
+    if (action == gui_metal_plan::EDIT_PASTE) {
+        paste_into(ui, text, fid);
+        return 1;
+    }
+    return 0;
+}
+
+// Choose the system cursor for the current hover target.
+fn update_cursor(ui: []mut i64) i64 {
+    let h = gui_core::hot(ui);
+    var kind = gui_metal_plan::CURSOR_ARROW;
+    if (h >= 0) {
+        kind = gui_metal_plan::cursor_for_node(gui_core::node_flags(ui, h));
+    }
+    unsafe { zc_metal_set_cursor(kind.trunc_i32()); }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Input event translation (host ring -> gui_core / gui_gpu).
 
-fn drain_events(ui: []mut i64, gs: []mut i64, mouse: []mut i64,
+fn drain_events(ui: []mut i64, text: []mut u8, gs: []mut i64, mouse: []mut i64,
                 flags: []mut i64) i64 {
     flags[0] = 0;       // close requested
     flags[1] = 0;       // resize width
@@ -421,13 +589,21 @@ fn drain_events(ui: []mut i64, gs: []mut i64, mouse: []mut i64,
                     gui_core::pointer_up(ui, cv, dv, av);
                 }
             } else if (kind == gui_metal_plan::EV_KEY) {
-                let mapped = gui_metal_plan::map_key(av);
-                if (mapped >= 0) {
-                    let mods = cv & 7;
-                    if (bv == 1) {
-                        gui_core::key_event(ui, mapped, mods, 1);
-                    } else if (bv == 0) {
-                        gui_core::key_event(ui, mapped, mods, 0);
+                if ((cv & gui_metal_plan::MOD_CMD) != 0) {
+                    // Command shortcuts are consumed here, never forwarded.
+                    let action = gui_metal_plan::edit_action(av, cv);
+                    if (bv == 1 && action != gui_metal_plan::EDIT_NONE) {
+                        handle_edit(ui, text, action);
+                    }
+                } else {
+                    let mapped = gui_metal_plan::map_key(av);
+                    if (mapped >= 0) {
+                        let mods = cv & 7;
+                        if (bv == 1) {
+                            gui_core::key_event(ui, mapped, mods, 1);
+                        } else if (bv == 0) {
+                            gui_core::key_event(ui, mapped, mods, 0);
+                        }
                     }
                 }
             } else if (kind == gui_metal_plan::EV_CHAR) {
@@ -975,13 +1151,18 @@ fn run_selftest() i32 {
     let focus_color = gui_core::COLOR_FOCUS;
 
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     // Move over the button: hover overlay changes the rendered pixels and the
     // core reports the button as hot.
     unsafe { zc_metal_test_mouse(window, 1, bx.trunc_i32(), by.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     if (gui_core::frame(ui, view_mut(text)) < 0) { say("FAIL: hover frame"); return 90; }
+    update_cursor(ui);
+    if (cursor_kind() != gui_metal_plan::CURSOR_HAND) {
+        report_i64("FAIL: hover cursor kind ", cursor_kind());
+        return 97;
+    }
     if (gui_core::hot(ui) != ids[0]) {
         report_i64("  hot = ", gui_core::hot(ui));
         report_i64("  want button = ", ids[0]);
@@ -1002,12 +1183,13 @@ fn run_selftest() i32 {
     // Click the button: pointer down/up through AppKit's event queue.
     unsafe { zc_metal_test_mouse(window, 2, bx.trunc_i32(), by.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     if (gui_core::frame(ui, view_mut(text)) < 0) { say("FAIL: click frame"); return 93; }
     if (gui_core::clicked(ui) != ids[0] || gui_core::focus(ui) != ids[0]) {
         say("FAIL: button click/focus");
         return 94;
     }
+    update_cursor(ui);
     wdmg = gui_core::last_damage(ui);
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
@@ -1020,7 +1202,7 @@ fn run_selftest() i32 {
     // Move away: the button returns to its base color.
     unsafe { zc_metal_test_mouse(window, 1, 10, 190); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     gui_core::frame(ui, view_mut(text));
     wdmg = gui_core::last_damage(ui);
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
@@ -1028,18 +1210,28 @@ fn run_selftest() i32 {
     metal_render(fc, atlas_tex, buffer, capacity, window, win_target, wgs, view_mut(inst), 320, 200, 0);
     let away_px = target_pixel(win_target, bx, by);
     if (away_px == hover_px) { say("FAIL: hover overlay did not clear"); return 96; }
-    say("PASS: Metal hover overlay and click/focus ring pixels");
+    update_cursor(ui);
+    if (cursor_kind() != gui_metal_plan::CURSOR_ARROW) {
+        report_i64("FAIL: background cursor kind ", cursor_kind());
+        return 98;
+    }
+    say("PASS: Metal hover overlay, click/focus ring pixels and cursor policy");
 
     // Click the editable field, type "a" through a real posted key event,
     // then verify the text and the scroll wheel event path.
     unsafe { zc_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     gui_core::frame(ui, view_mut(text));
     if (gui_core::focus(ui) != ids[1]) { say("FAIL: field click/focus"); return 100; }
-    unsafe { zc_metal_test_key(window, 0, 97); }
+    update_cursor(ui);
+    if (cursor_kind() != gui_metal_plan::CURSOR_IBEAM) {
+        report_i64("FAIL: field cursor kind ", cursor_kind());
+        return 99;
+    }
+    unsafe { zc_metal_test_key(window, 0, 97, 0); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     gui_core::frame(ui, view_mut(text));
     if (gui_core::node_text_len(ui, ids[1]) != 1) {
         report_i64("FAIL: typed text length ", gui_core::node_text_len(ui, ids[1]));
@@ -1047,34 +1239,86 @@ fn run_selftest() i32 {
     }
     unsafe { let scroll_dy: i32 = (0 - 3).trunc_i32();
     unsafe { zc_metal_test_inject(gui_metal_plan::EV_SCROLL.trunc_i32(), 0, scroll_dy, 0, 0); } }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     gui_core::frame(ui, view_mut(text));
     if (gui_core::wheel_dy(ui) != 0 - 3 || gui_core::wheel_target(ui) != ids[1]) {
         say("FAIL: wheel event translation");
         return 102;
     }
     // Tab moves focus to another focusable node; Escape clears focus.
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_TAB.trunc_i32(), 0); }
+    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_TAB.trunc_i32(), 0, 0); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     gui_core::frame(ui, view_mut(text));
     if (gui_core::focus(ui) == ids[1] || gui_core::focus(ui) < 0) {
         say("FAIL: Tab focus step");
         return 103;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_ESCAPE.trunc_i32(), 0); }
+    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_ESCAPE.trunc_i32(), 0, 0); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     gui_core::frame(ui, view_mut(text));
     if (gui_core::focus(ui) != -1) { say("FAIL: Escape focus clear"); return 104; }
     say("PASS: Metal key, text, Tab focus and wheel events");
+
+    // Clipboard shortcuts through real posted Command-key events: A selects
+    // all, C copies, X cuts, V pastes.
+    unsafe { zc_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
+    unsafe { zc_metal_pump_events(app); }
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
+    gui_core::frame(ui, view_mut(text));
+    if (gui_core::focus(ui) != ids[1]) { say("FAIL: refocus field for clipboard"); return 130; }
+    unsafe { zc_metal_test_key(window, 0, 98, 0); }
+    unsafe { zc_metal_pump_events(app); }
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
+    gui_core::frame(ui, view_mut(text));
+    if (gui_core::node_text_len(ui, ids[1]) != 2) { say("FAIL: field text before clipboard"); return 131; }
+    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_A.trunc_i32(), 0, 8); }
+    unsafe { zc_metal_pump_events(app); }
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
+    gui_core::frame(ui, view_mut(text));
+    if (gui_core::text_selection_start(ui, ids[1]) != 0 ||
+        gui_core::text_selection_end(ui, ids[1]) != 2) {
+        say("FAIL: Cmd+A did not select all");
+        return 132;
+    }
+    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_C.trunc_i32(), 0, 8); }
+    unsafe { zc_metal_pump_events(app); }
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
+    gui_core::frame(ui, view_mut(text));
+    if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 2) {
+        say("FAIL: Cmd+C did not copy the selection");
+        return 133;
+    }
+    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_X.trunc_i32(), 0, 8); }
+    unsafe { zc_metal_pump_events(app); }
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
+    gui_core::frame(ui, view_mut(text));
+    if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 0) {
+        say("FAIL: Cmd+X did not cut the selection");
+        return 134;
+    }
+    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_V.trunc_i32(), 0, 8); }
+    unsafe { zc_metal_pump_events(app); }
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
+    gui_core::frame(ui, view_mut(text));
+    let pasted = gui_core::node_text(ui, view_mut(text), ids[1]);
+    if (len(pasted) != 2 || len(pasted) < 2) {
+        say("FAIL: Cmd+V did not paste the text");
+        return 135;
+    }
+    if (pasted[0] != 97 || pasted[1] != 98) {
+        say("FAIL: pasted bytes differ");
+        return 136;
+    }
+    say("PASS: Metal clipboard commands (Cmd+A/C/X/V)");
 
     // Resize the real window: AppKit resizes the view, the drawable follows
     // the Retina scale, and gui_core reflows percentage-width nodes.
     let bar_before = gui_core::node_rect(ui, ids[2]);
     unsafe { zc_metal_test_resize(window, 400, 240); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     if (flags[3] == 0) { say("FAIL: resize event not delivered"); return 110; }
     if (gui_core::frame(ui, view_mut(text)) < 0) { say("FAIL: resize frame"); return 111; }
     if (gui_core::viewport_w(ui) != 400 || gui_core::viewport_h(ui) != 240) {
@@ -1105,10 +1349,44 @@ fn run_selftest() i32 {
     report_i64("drawable width after resize = ", draw_w);
     say("PASS: Metal resize, Retina drawable and layout reflow");
 
+    // Minimize / restore: a miniaturized window reports not visible and the
+    // frame is skipped; after deminiaturize it is visible again and renders.
+    unsafe { zc_metal_test_miniaturize(window, 1); }
+    var tries = 0;
+    while (tries < 80 && win_visible(window) != 0) {
+        unsafe { zc_metal_pump_events(app); }
+        wait_events_for(app, 25);
+        tries = tries + 1;
+    }
+    if (win_visible(window) != 0) { say("FAIL: miniaturize did not hide the window"); return 140; }
+    gui_core::invalidate(ui);
+    if (gui_core::frame(ui, view_mut(text)) < 0) { say("FAIL: minimized frame"); return 141; }
+    wdmg = gui_core::last_damage(ui);
+    gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
+        wdmg.x, wdmg.y, wdmg.w, wdmg.h);
+    let rmin = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
+    if (rmin != METAL_SKIP && rmin != METAL_OK) { report_error(); return 142; }
+    unsafe { zc_metal_test_miniaturize(window, 0); }
+    tries = 0;
+    while (tries < 120 && win_visible(window) == 0) {
+        unsafe { zc_metal_pump_events(app); }
+        wait_events_for(app, 25);
+        tries = tries + 1;
+    }
+    if (win_visible(window) == 0) { say("FAIL: deminiaturize did not restore visibility"); return 143; }
+    gui_core::invalidate(ui);
+    gui_core::frame(ui, view_mut(text));
+    wdmg = gui_core::last_damage(ui);
+    gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
+        wdmg.x, wdmg.y, wdmg.w, wdmg.h);
+    let rback = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
+    if (rback != METAL_OK) { report_error(); return 144; }
+    say("PASS: Metal minimize/restore visibility and drawable recovery");
+
     // Close: real NSWindow close triggers windowWillClose -> close event.
     unsafe { zc_metal_test_close(window); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), wgs, view_mut(mouse), view_mut(flags));
     if (flags[0] == 0 || win_should_close(window) == 0) {
         say("FAIL: close event");
         return 120;
@@ -1189,14 +1467,16 @@ fn run_app(smoke_frames: i64) i32 {
     var rendered = 0;
     var running = 1;
     var result: i32 = 0;
+    var skipped = 0;
     while (running != 0) {
         unsafe { zc_metal_pump_events(app); }
         let closed = win_should_close(window);
-        drain_events(ui, gs, view_mut(mouse), view_mut(flags));
+        drain_events(ui, view_mut(text), gs, view_mut(mouse), view_mut(flags));
         if (closed != 0 || flags[0] != 0) {
             running = 0;
         } else {
             let redraw = gui_core::frame(ui, view_mut(text));
+            if (redraw >= 0) { update_cursor(ui); }
             if (redraw < 0) {
                 result = 20;
                 running = 0;
@@ -1215,7 +1495,10 @@ fn run_app(smoke_frames: i64) i32 {
                             window, 0, gs, view_mut(inst), cur_w, cur_h, 0);
                         if (rr == METAL_OK) {
                             rendered = rendered + 1;
-                        } else if (rr != METAL_SKIP) {
+                            skipped = 0;
+                        } else if (rr == METAL_SKIP) {
+                            skipped = 1;
+                        } else {
                             report_error();
                             result = 22;
                             running = 0;
@@ -1229,7 +1512,14 @@ fn run_app(smoke_frames: i64) i32 {
                     } else if (smoke_frames > 0 && redraw == 0) {
                         gui_core::invalidate(ui);
                     } else if (redraw == 0) {
-                        unsafe { zc_metal_wait_events(app); }
+                        if (skipped != 0) {
+                            // No drawable (minimized or occluded): poll briefly
+                            // and retry the pending frame until it is back.
+                            wait_events_for(app, 50);
+                            gui_core::invalidate(ui);
+                        } else {
+                            unsafe { zc_metal_wait_events(app); }
+                        }
                     }
                 }
             }

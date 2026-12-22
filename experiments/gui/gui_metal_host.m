@@ -234,6 +234,7 @@ static int32_t zc_round_i32(double v) {
     if ((flags & NSEventModifierFlagShift) != 0) { mods |= 1; }
     if ((flags & NSEventModifierFlagControl) != 0) { mods |= 2; }
     if ((flags & NSEventModifierFlagOption) != 0) { mods |= 4; }
+    if ((flags & NSEventModifierFlagCommand) != 0) { mods |= 8; }
     return mods;
 }
 
@@ -283,8 +284,12 @@ static int32_t zc_round_i32(double v) {
 }
 
 - (void)keyDown:(NSEvent *)event {
+    NSEventModifierFlags flags = event.modifierFlags;
     int32_t mods = [self modsForEvent:event];
     zc_push_event(ZC_MEV_KEY, (int32_t)event.keyCode, 1, mods, 0);
+    // Command/Control shortcuts are not text input; AppKit still puts the
+    // base character into event.characters for them.
+    if ((flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0) { return; }
     NSString *chars = event.characters;
     NSUInteger n = [chars length];
     for (NSUInteger i = 0; i < n; i++) {
@@ -449,6 +454,15 @@ int32_t zc_metal_window_drawable_height(void *window) {
     return (int32_t)llround(layer.drawableSize.height);
 }
 
+int32_t zc_metal_window_visible(void *window) {
+    ZcMetalWindowHandle *handle = (__bridge ZcMetalWindowHandle *)window;
+    if (!handle || !handle.window) { return 0; }
+    NSWindow *win = handle.window;
+    if (!win.visible || win.miniaturized) { return 0; }
+    if ((win.occlusionState & NSWindowOcclusionStateVisible) == 0) { return 0; }
+    return 1;
+}
+
 int32_t zc_metal_window_should_close(void *window) {
     ZcMetalWindowHandle *handle = (__bridge ZcMetalWindowHandle *)window;
     if (!handle) { return 1; }
@@ -477,6 +491,20 @@ void zc_metal_wait_events(void *app) {
     @autoreleasepool {
         NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                              untilDate:[NSDate distantFuture]
+                                                inMode:NSDefaultRunLoopMode
+                                               dequeue:YES];
+        if (event) { [NSApp sendEvent:event]; }
+    }
+    zc_metal_pump_events(app);
+}
+
+void zc_metal_wait_events_for(void *app, int32_t milliseconds) {
+    (void)app;
+    if (milliseconds < 0) { milliseconds = 0; }
+    @autoreleasepool {
+        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)milliseconds / 1000.0];
+        NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                             untilDate:until
                                                 inMode:NSDefaultRunLoopMode
                                                dequeue:YES];
         if (event) { [NSApp sendEvent:event]; }
@@ -998,6 +1026,67 @@ int64_t zc_metal_phys_footprint(void) {
     return (int64_t)info.phys_footprint;
 }
 
+// Cursor shapes (0 arrow, 1 I-beam, 2 pointing hand). The UI policy lives in
+// Zincar; this only applies the requested system cursor.
+static int32_t zc_cursor_kind;
+
+void zc_metal_set_cursor(int32_t kind) {
+    if (kind < 0 || kind > 2) { kind = 0; }
+    if (kind == zc_cursor_kind) { return; }
+    zc_cursor_kind = kind;
+    @autoreleasepool {
+        NSCursor *cursor = [NSCursor arrowCursor];
+        if (kind == 1) { cursor = [NSCursor IBeamCursor]; }
+        else if (kind == 2) { cursor = [NSCursor pointingHandCursor]; }
+        [cursor set];
+    }
+}
+
+int32_t zc_metal_cursor_kind(void) {
+    return zc_cursor_kind;
+}
+
+// General pasteboard text. The setter takes explicit bytes because the ABI has
+// no way to pass a Zincar byte slice as a NUL-terminated string; the getter
+// returns a shim-owned UTF-8 buffer valid until the next call.
+static char *zc_clipboard_buffer;
+static size_t zc_clipboard_capacity;
+
+void zc_metal_pasteboard_set(const uint8_t *data, int64_t length) {
+    @autoreleasepool {
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        [pasteboard clearContents];
+        if (!data || length <= 0) { return; }
+        NSString *text = [[NSString alloc] initWithBytes:data
+                                                  length:(NSUInteger)length
+                                                encoding:NSUTF8StringEncoding];
+        if (text) {
+            [pasteboard setString:text forType:NSPasteboardTypeString];
+        }
+    }
+}
+
+const char *zc_metal_pasteboard_text(void) {
+    @autoreleasepool {
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        NSString *text = [pasteboard stringForType:NSPasteboardTypeString];
+        const char *utf8 = text ? [text UTF8String] : "";
+        if (!utf8) { utf8 = ""; }
+        size_t length = strlen(utf8);
+        if (length + 1 > zc_clipboard_capacity) {
+            char *next = (char *)realloc(zc_clipboard_buffer, length + 1);
+            if (!next) {
+                if (zc_clipboard_buffer) { zc_clipboard_buffer[0] = '\0'; return zc_clipboard_buffer; }
+                return "";
+            }
+            zc_clipboard_buffer = next;
+            zc_clipboard_capacity = length + 1;
+        }
+        memcpy(zc_clipboard_buffer, utf8, length + 1);
+        return zc_clipboard_buffer;
+    }
+}
+
 // Test-only hooks. They exercise the real AppKit dispatch path (post event,
 // then the Zincar loop pumps and translates) or push directly into the same
 // event ring for event kinds that AppKit cannot easily synthesize.
@@ -1046,7 +1135,7 @@ void zc_metal_test_mouse(void *window, int32_t kind, int32_t x, int32_t y) {
     }
 }
 
-void zc_metal_test_key(void *window, int32_t keycode, int32_t codepoint) {
+void zc_metal_test_key(void *window, int32_t keycode, int32_t codepoint, int32_t mods) {
     @autoreleasepool {
         ZcMetalWindowHandle *handle = (__bridge ZcMetalWindowHandle *)window;
         if (!handle || !handle.window || !handle.view) { return; }
@@ -1059,9 +1148,14 @@ void zc_metal_test_key(void *window, int32_t keycode, int32_t codepoint) {
         NSPoint view_point = NSMakePoint(0.0, 0.0);
         NSPoint win_point = [handle.view convertPoint:view_point toView:nil];
         NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+        NSEventModifierFlags flags = 0;
+        if ((mods & 1) != 0) { flags |= NSEventModifierFlagShift; }
+        if ((mods & 2) != 0) { flags |= NSEventModifierFlagControl; }
+        if ((mods & 4) != 0) { flags |= NSEventModifierFlagOption; }
+        if ((mods & 8) != 0) { flags |= NSEventModifierFlagCommand; }
         NSEvent *down = [NSEvent keyEventWithType:NSEventTypeKeyDown
                                          location:win_point
-                                    modifierFlags:0
+                                    modifierFlags:flags
                                         timestamp:now
                                      windowNumber:win.windowNumber
                                           context:nil
@@ -1071,7 +1165,7 @@ void zc_metal_test_key(void *window, int32_t keycode, int32_t codepoint) {
                                            keyCode:(unsigned short)keycode];
         NSEvent *up = [NSEvent keyEventWithType:NSEventTypeKeyUp
                                        location:win_point
-                                  modifierFlags:0
+                                  modifierFlags:flags
                                       timestamp:now
                                    windowNumber:win.windowNumber
                                         context:nil
@@ -1098,6 +1192,18 @@ void zc_metal_test_close(void *window) {
         ZcMetalWindowHandle *handle = (__bridge ZcMetalWindowHandle *)window;
         if (!handle || !handle.window) { return; }
         [handle.window close];
+    }
+}
+
+void zc_metal_test_miniaturize(void *window, int32_t flag) {
+    @autoreleasepool {
+        ZcMetalWindowHandle *handle = (__bridge ZcMetalWindowHandle *)window;
+        if (!handle || !handle.window) { return; }
+        if (flag != 0) {
+            [handle.window miniaturize:nil];
+        } else {
+            [handle.window deminiaturize:nil];
+        }
     }
 }
 

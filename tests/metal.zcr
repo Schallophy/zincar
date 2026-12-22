@@ -116,7 +116,35 @@ fn metal_test_mapping(st) i64 {
     return 0;
 }
 
-fn metal_test_pixels_expected() i64 {
+fn metal_test_desktop(st) i64 {
+    tst_out("Metal desktop policy: Command shortcuts and cursor selection\n");
+    m_chk(st, gui_metal_plan::MOD_SHIFT == 1 && gui_metal_plan::MOD_CTRL == 2 &&
+              gui_metal_plan::MOD_ALT == 4 && gui_metal_plan::MOD_CMD == 8,
+          "modifier bits match gui_core MOD_* and the host Command bit");
+    m_chk(st, gui_metal_plan::edit_action(0, 8) == gui_metal_plan::EDIT_SELECT_ALL,
+          "Cmd+A maps to select-all");
+    m_chk(st, gui_metal_plan::edit_action(8, 8) == gui_metal_plan::EDIT_COPY,
+          "Cmd+C maps to copy");
+    m_chk(st, gui_metal_plan::edit_action(7, 8) == gui_metal_plan::EDIT_CUT,
+          "Cmd+X maps to cut");
+    m_chk(st, gui_metal_plan::edit_action(9, 8) == gui_metal_plan::EDIT_PASTE,
+          "Cmd+V maps to paste");
+    m_chk(st, gui_metal_plan::edit_action(0, 0) == gui_metal_plan::EDIT_NONE &&
+              gui_metal_plan::edit_action(0, 1) == gui_metal_plan::EDIT_NONE,
+          "plain or Shift-modified letters are not shortcuts");
+    m_chk(st, gui_metal_plan::edit_action(6, 8) == gui_metal_plan::EDIT_NONE &&
+              gui_metal_plan::edit_action(53, 8) == gui_metal_plan::EDIT_NONE,
+          "Cmd+Z (not implemented) and Cmd+Escape are not edit commands");
+    m_chk(st, gui_metal_plan::cursor_for_node(0) == gui_metal_plan::CURSOR_ARROW,
+          "plain node keeps the arrow cursor");
+    m_chk(st, gui_metal_plan::cursor_for_node(gui_core::FLAG_INTERACTIVE) == gui_metal_plan::CURSOR_HAND,
+          "interactive node shows the pointing hand");
+    m_chk(st, gui_metal_plan::cursor_for_node(gui_core::FLAG_FOCUSABLE) == gui_metal_plan::CURSOR_ARROW,
+          "focusable-only node keeps the arrow cursor");
+    m_chk(st, gui_metal_plan::cursor_for_node(gui_core::FLAG_INTERACTIVE |
+                                              gui_core::FLAG_FOCUSABLE |
+                                              gui_core::FLAG_EDITABLE) == gui_metal_plan::CURSOR_IBEAM,
+          "editable field wins the I-beam cursor over the interactive hand");
     return 0;
 }
 
@@ -299,5 +327,6 @@ fn main(hp, sp) i64 {
     metal_test_mapping(st);
     metal_test_plan(st);
     metal_test_scissor(st);
+    metal_test_desktop(st);
     return tst_summary(st, "metal");
 }
