@@ -45,7 +45,7 @@ footprint / 75.6 MB max RSS, and the full app measures 59-63 MB footprint / 86-9
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
-| `tests/metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `metal` (67 items: MSL source invariants, key/event mapping, frame planning, scissor intersection; no GPU or golden files). |
+| `tests/metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `metal` (78 items: MSL source invariants, key/event mapping, Command shortcut/cursor policy, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
 
 All modules are local (`use gui_core` etc.) and must be listed explicitly when
@@ -474,7 +474,10 @@ no GPU or window):
    capacity boundary and a one-byte-short full-clear fallback, no-CLEAR
    frames, off-viewport damage clamping to none, invalid state/output rejection;
 4. batch scissor intersection with damage (both sides, inside, disjoint,
-   touching edges), empty/out-of-range batches and clear-only frames.
+   touching edges), empty/out-of-range batches and clear-only frames;
+5. desktop policy: modifier bits, Command shortcut mapping (Cmd+A/C/X/V and
+   non-shortcuts Cmd+Z/Escape/plain letters) and cursor selection (editable
+   I-beam over interactive hand over arrow).
 
 Run the suites with:
 
@@ -482,7 +485,7 @@ Run the suites with:
 ./bin/zincar test gui --strict --trust          # 460 headless UI items
 ./bin/zincar test gui_widgets --strict --trust  # 195 widget/interaction items
 ./bin/zincar test gpu --strict --trust          # 110 GPU encoder items
-./bin/zincar test metal --strict --trust        # 67 Metal planning/shader items
+./bin/zincar test metal --strict --trust        # 78 Metal planning/shader/policy items
 python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
                                                 # and host-stub-executes the GL app
 sh experiments/gui/run_gl_linux.sh              # optional real GL check under
@@ -941,6 +944,11 @@ Run on 2026-12-22 with `experiments/gui/run_metal_macos.sh`:
   and `should_close` becomes 1 — PASS.
 - **Bounded smoke**: `ZC_ZINUI_SMOKE_FRAMES=3` and `=60` exit 0 after creating the window, presenting
   frames and destroying resources; interactive mode waits for events and exits on close.
+- **Desktop integration**: clipboard shortcuts Cmd+A/C/X/V over real posted
+  Command-key events (selection/copy/cut/paste cycles through NSPasteboard),
+  cursor policy (hand over button, I-beam over field, arrow away), and
+  programmatic miniaturize/deminiaturize with visibility flip, skipped frame
+  and recovered render — PASS.
 
 **Memory (measured, 50 MB target NOT claimed):** `/usr/bin/time -l` on the smoke binary unless
 noted:
@@ -962,6 +970,43 @@ machine it is below the minimal AppKit + CAMetalLayer floor. Zincar-side buffers
 scene: 32 KB UI arena, 512 B text, 98 KB instance buffer, 6 KB atlas, 8 KB GPU arena; self-test adds
 one 70 KB software framebuffer and a 12.8 KB pixel-scene arena).
 
+### Desktop integration (second cut)
+
+Building on the window/event path above:
+
+- **Clipboard shortcuts.** AppKit delivers Command-modified keys with the base
+  character in `event.characters`; the host adds a Command bit (8) to the
+  modifier field and suppresses text events while Command or Control is held.
+  `gui_metal_plan::edit_action(keycode, mods)` maps Cmd+A/C/X/V (key codes
+  0/8/7/9) to `EDIT_SELECT_ALL`/`COPY`/`CUT`/`PASTE`; the app consumes
+  every Command key and never forwards it to `gui_core`. Select-all calls
+  `gui_core::text_select`; copy reads the selection from `gui_core::node_text`
+  and calls `zc_metal_pasteboard_set(bytes, len)`; cut copies and sends
+  Backspace to remove the selected range; paste reads
+  `zc_metal_pasteboard_text()` (shim-owned UTF-8 buffer), decodes UTF-8 in
+  Zincar and feeds each code point to `gui_core::text_event` (single-line
+  fields skip control characters). Undo/redo (Cmd+Z) is not implemented.
+- **Cursor shapes.** `gui_metal_plan::cursor_for_node(flags)` chooses the
+  pointing hand for `FLAG_INTERACTIVE`, the I-beam for `FLAG_EDITABLE`
+  (takes priority), and the arrow otherwise. After each `gui_core::frame` the
+  app asks for the cursor matching `gui_core::hot`; the shim applies
+  `NSCursor` arrow/I-beam/pointing-hand and records the requested kind for
+  the self-test.
+- **Minimize / occlusion recovery.** `zc_metal_window_visible` reports
+  `visible && !miniaturized && occlusion visible`; `zc_metal_wait_events_for`
+  waits up to a bounded time. When the layer returns no drawable,
+  `metal_render` returns `METAL_SKIP` (never a fatal error); the interactive
+  loop remembers the skipped frame, polls briefly and retries with an
+  invalidated UI until a drawable is available again. The self-test
+  miniaturizes and deminiaturizes the real window (`zc_metal_test_miniaturize`),
+  checking visibility and drawable recovery.
+- Verification additions in `ZC_ZINUI_SELFTEST=1`: posted Command-key
+  events exercise Cmd+A (selection 0..2), Cmd+C (pasteboard "ab", text kept),
+  Cmd+X (text cleared, pasteboard kept), Cmd+V (UTF-8 decoded back to "ab");
+  cursor kind is checked for hover over the button (hand), the field (I-beam)
+  and the background (arrow); minimize/deminiaturize checks visibility, the
+  skipped frame and the successful render after restore.
+
 ### Limits of this first cut
 
 - Window rendering uses full redraws (`partial = 0`), like the Linux prototype: `CAMetalLayer`
@@ -971,14 +1016,19 @@ one 70 KB software framebuffer and a 12.8 KB pixel-scene arena).
 - No MSAA; SDF edges are analytic AA and may differ from the software rasterizer by about a pixel at
   rounded/border boundaries. Interiors, flat areas, opaque glyph pixels and clear regions are exact
   and asserted against `gui_sw`/constants.
-- The 5x7 bitmap atlas is the only font path; no shaping/wrapping/IME/dead keys, no multi-touch,
-  cursor changes, drag-and-drop or accessibility. Text events carry single UTF-16 code units (BMP).
+- The 5x7 bitmap atlas is the only font path; no shaping/wrapping/IME/dead keys/composition, no
+  undo/redo, no multi-line editing, no multi-touch, drag-and-drop or accessibility. Text events
+  carry single UTF-16 code units (BMP); pasted control characters are ignored by single-line
+  fields. Cursor policy is verified by the requested host cursor kind, not by a screen capture of
+  the system cursor.
 - Retina is verified at scale 2; non-integer scales round logical scissor rectangles to drawable
   pixels. Live-resize flooding is not stress-tested.
 - Only macOS arm64 is built and linked (`emit-c-abi --c-entry` native support); macOS x86-64 has no
   hosted C ABI target and is not supported.
 - Verification uses synthetic NSEvents through the real AppKit dispatch queue plus real window
-  resize/close; no human interactive driving session or screen-capture baseline was recorded.
+  resize/close/miniaturize; no human interactive driving session or screen-capture baseline was
+  recorded. Clipboard read/write uses NSPasteboard; the shim copies the UTF-8 text into a
+  shim-owned buffer returned as `cstr` (the ABI has no mutable output buffer; see gap 15/16).
 
 ### FFI and language gaps exposed by Metal/AppKit
 
