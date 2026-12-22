@@ -1,4 +1,4 @@
-// macho.zcr — L2b: Mach-O x86-64 packaging.
+// macho.zcr — Mach-O x86-64 packaging.
 //
 // Replaces tests/macho.sh.
 //
@@ -69,7 +69,7 @@ fn mc_seg_is(p, off, name) i64 {
 }
 
 fn mc_fail(st, label, why) i64 {
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": ");
     tst_out(why);
@@ -371,7 +371,7 @@ fn mc_run_exit(st, scratch, name, env, want, label) i64 {
     if (rc == want) {
         tst_ok(st, label);
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": exit code ");
         tst_putn(rc);
@@ -478,7 +478,7 @@ fn main(hp, sp) i64 {
     tst_out("[1/5] Toolchain ready\n");
     if (sys_access(z1, 0) != 0 || sys_access(zbe, 0) != 0 || sys_access(zas, 0) != 0) {
         tst_bad(st, "seed / zincar tool build failed");
-        return tst_summary(st, "L2B");
+        return tst_summary(st, "macho");
     }
     tst_ok(st, "zincar tool ready (Python only compiles the seed)");
 
@@ -553,13 +553,13 @@ fn main(hp, sp) i64 {
                 if (mc_has(buf, dn, "Mach-O 64-bit") == 1 && mc_has(buf, dn, "x86_64") == 1 &&
                     mc_has(buf, dn, "executable") == 1) {
                     put64(st, get64(st) + 1);
-                    tst_out("  \x1b[32m✓\x1b[0m ");
+                    tst_out("  PASS ");
                     tst_out(name);
                     tst_out(": ");
                     tst_outn(buf, dn);
                     tst_out("\n");
                 } else {
-                    tst_out("  \x1b[31m✗\x1b[0m ");
+                    tst_out("  FAIL ");
                     tst_out(name);
                     tst_out(": file says it is ");
                     tst_outn(buf, dn);
@@ -568,7 +568,7 @@ fn main(hp, sp) i64 {
                 }
             } else {
                 skipped = skipped + 1;
-                tst_out("  \x1b[33m-\x1b[0m ");
+                tst_out("  SKIP ");
                 tst_out(name);
                 tst_out(": file(1) not found\n");
             }
@@ -604,7 +604,7 @@ fn main(hp, sp) i64 {
     }
     if (have_lief == 0) {
         skipped = skipped + 1;
-        tst_out("  \x1b[33m-\x1b[0m Without LIEF (optional dependency): structural validation is skipped -- install it and rerun to get a valid result\n");
+        tst_out("  SKIP Without LIEF (optional dependency): structural validation is skipped -- install it and rerun to get a valid result\n");
     } else {
         let liav = alloc(4 * 8);
         put64(liav + 0, lief);
@@ -666,7 +666,7 @@ fn main(hp, sp) i64 {
     if (ac == 2 && an == zcr_strlen(awn) && tst_eq(buf, an, awn, an) == 1) {
         tst_ok(st, "Unknown target: exit 2, exact normalized diagnostic");
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m Unknown target: exit=");
+        tst_out("  FAIL Unknown target: exit=");
         tst_putn(ac);
         tst_out(", diagnostics differ\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -674,14 +674,14 @@ fn main(hp, sp) i64 {
 
     tst_out("\n");
     if (tst_failed(st) == 0) {
-        tst_out("L2B PASS  (");
+        tst_out("macho PASS (");
         tst_putn(tst_passed(st));
         tst_out(" items, ");
         tst_putn(skipped);
         tst_out(" skip)\n");
         return 0;
     }
-    tst_out("L2B FAIL  (");
+    tst_out("macho FAIL (");
     tst_putn(tst_passed(st));
     tst_out(" passed, ");
     tst_putn(tst_failed(st));

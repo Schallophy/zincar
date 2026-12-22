@@ -1,4 +1,4 @@
-// ir.zcr — S2a: IR text round-trip, interpreter semantics, rejection of bad IR.
+// ir.zcr — IR text round-trip, interpreter semantics, rejection of bad IR.
 //
 // Replaces tests/ir.sh. The frozen Python printer and interpreter are the semantic
 // oracle; they are driven through the command line only, never imported.
@@ -8,10 +8,10 @@ include "lib/suite.zcr";
 const IR_CAP = 1048576;
 const OUT_CAP = 65536;
 
-// ✓ basename(arg) = want (exit code rc)
+// PASS basename(arg) = want (exit code rc)
 fn ir_ok_run(st, file, arg, want, rc) i64 {
     put64(st, get64(st) + 1);
-    tst_out("  \x1b[32m✓\x1b[0m ");
+    tst_out("  PASS ");
     tst_out(tst_basename(file));
     tst_out("(");
     if (arg != 0) { tst_out(arg); } else { tst_out("no args"); }
@@ -23,10 +23,10 @@ fn ir_ok_run(st, file, arg, want, rc) i64 {
     return 0;
 }
 
-// ✗ basename + suffix (the shell printed the whole path; the basename keeps it short).
+// FAIL basename + suffix (the shell printed the whole path; the basename keeps it short).
 fn ir_bad_file(st, file, suffix) i64 {
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(tst_basename(file));
     tst_out(suffix);
     tst_out("\n");
@@ -73,7 +73,7 @@ fn ir_interp_case(st, py, file, arg, want, buf, cap, env) i64 {
         ir_ok_run(st, file, arg, want, rc);
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tst_basename(file));
         tst_out("(");
         if (arg != 0) { tst_out(arg); } else { tst_out("no args"); }
@@ -99,12 +99,12 @@ fn ir_reject(st, desc, py, file, env) i64 {
     let rc = tst_run_quiet(av, env);
     if (rc != 0) {
         put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out("  PASS ");
         tst_out(desc);
         tst_out(" was rejected\n");
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(desc);
         tst_out(" unexpectedly passed\n");
     }
@@ -155,7 +155,7 @@ fn main(hp, sp) i64 {
     let bigbuf = alloc(IR_CAP);
     let outbuf = alloc(OUT_CAP);
 
-    tst_out("[1/3] Text round-trip: parse → print must restore byte-for-byte\n");
+    tst_out("[1/3] Text round-trip: parse -> print must restore byte-for-byte\n");
     var i = 0;
     while (i < 8) {
         ir_roundtrip(st, py, get64(examples + i * 8), bigbuf, IR_CAP - 1, env);
@@ -204,7 +204,7 @@ fn main(hp, sp) i64 {
     if (tst_write_str(args, "fn main(p0):\n  ret p0\n", env) != 0) { wrote = 0; }
     if (wrote == 0) {
         tst_bad(st, "cannot write the IR fixtures");
-        return tst_summary(st, "S2-IR");
+        return tst_summary(st, "ir");
     }
 
     ir_reject(st, "undefined label", py, bad_label, env);
@@ -220,5 +220,5 @@ fn main(hp, sp) i64 {
     tst_rm(udiv0);
     tst_rm(urem0);
     tst_rm(args);
-    return tst_summary(st, "S2-IR");
+    return tst_summary(st, "ir");
 }

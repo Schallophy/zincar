@@ -1,9 +1,9 @@
-// backend.zcr — S2c: two independent implementations must agree.
+// backend.zcr — two independent implementations must agree.
 //
 // Replaces tests/backend.sh.
 //
 //   Path A: ir/interp.py       — interpret the IR directly
-//   Path B: zincar-be → zincar-as → run the machine code
+//   Path B: zincar-be -> zincar-as -> run the machine code
 //
 // Both must return the same exit code. The LLVM section (all 13 IR instructions)
 // runs only when clang is installed and skips, counted as a pass, when it is not.
@@ -170,7 +170,7 @@ fn bk_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, binp) i64 {
     put64(av + 24, 0);
     var r = tst_capture(av, env, buf, cap);
     if (tst_code(r) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(stem);
         tst_out(" backend failed: ");
         tst_outn(buf, tst_first_line(buf, tst_len(r)));
@@ -189,7 +189,7 @@ fn bk_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, binp) i64 {
     put64(av + 24, 0);
     r = tst_capture(av, env, buf, cap);
     if (tst_code(r) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(stem);
         tst_out(" assembly failed: ");
         tst_outn(buf, tst_first_line(buf, tst_len(r)));
@@ -221,7 +221,7 @@ fn bk_compare(st, tc, scratch, file, arg, want, env, buf, cap, stem, casp, binp)
     put64(av + k * 8, 0);
     let by_interp = tst_run_quiet(av, env);
     if (by_interp != want) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tst_basename(file));
         tst_out(" interpreter exit code ");
         tst_putn(by_interp);
@@ -236,10 +236,10 @@ fn bk_compare(st, tc, scratch, file, arg, want, env, buf, cap, stem, casp, binp)
     if (code < 0) { return 0; }
     if (code == want) {
         put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out("  PASS ");
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
     }
     tst_out(stem);
     tst_out("  interpreter=");
@@ -256,14 +256,14 @@ fn bk_compare_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, bin
     if (code < 0) { return 0; }
     if (code == want) {
         put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out("  PASS ");
         tst_out(stem);
         tst_out("  program=");
         tst_putn(code);
         tst_out("\n");
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(stem);
         tst_out("  program = ");
         tst_putn(code);
@@ -332,7 +332,7 @@ fn bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, ir, want, opt, tag, env, buf
     put64(av + 32, 0);
     let r = tst_capture(av, env, buf, cap);
     if (tst_code(r) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tag);
         tst_out(": failed to generate .ll: ");
         tst_outn(buf, tst_first_line(buf, tst_len(r)));
@@ -347,7 +347,7 @@ fn bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, ir, want, opt, tag, env, buf
 
     let ln = tst_read(ll, ldbuf, cap);
     if (ln < 0 || bk_line_start_has(ldbuf, ln, "target triple") == 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tag);
         tst_out(": .ll has no target triple\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -364,7 +364,7 @@ fn bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, ir, want, opt, tag, env, buf
     } else {
         let crr = bk_clang(clang, opt, f1, f2, f3, ll, binpath, env, buf, cap);
         if (tst_code(crr) != 0) {
-            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out("  FAIL ");
             tst_out(tag);
             tst_out(": clang ");
             tst_out(opt);
@@ -385,10 +385,10 @@ fn bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, ir, want, opt, tag, env, buf
     let got = tst_run_quiet(av, env);
     if (got == want) {
         put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out("  PASS ");
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
     }
     tst_out(tag);
     tst_out(": LLVM ");
@@ -418,7 +418,7 @@ fn bk_x86_ir(st, tc, clang, z1, ir, want, tag, scratch, env, buf, cap) i64 {
     put64(av + 32, 0);
     let r = tst_capture(av, env, buf, cap);
     if (tst_code(r) != 0 || tst_write_n(ll, buf, tst_len(r), env) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tag);
         tst_out(": failed to generate x86 .ll\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -437,7 +437,7 @@ fn bk_x86_ir(st, tc, clang, z1, ir, want, tag, scratch, env, buf, cap) i64 {
     put64(cav + 64, 0);
     let crr = tst_capture_all(cav, env, buf, cap);
     if (tst_code(crr) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tag);
         tst_out(": clang x86 failed: ");
         tst_outn(buf, tst_first_line(buf, tst_len(crr)));
@@ -454,10 +454,10 @@ fn bk_x86_ir(st, tc, clang, z1, ir, want, tag, scratch, env, buf, cap) i64 {
     let got = tst_run_quiet(cav, env);
     if (got == want) {
         put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out("  PASS ");
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
     }
     tst_out(tag);
     tst_out(": macos-x86_64 exited with ");
@@ -584,7 +584,7 @@ fn main(hp, sp) i64 {
     if (tst_write_n(leaksem, buf, pos, env) != 0) { wrote = 0; }
     if (wrote == 0) {
         tst_bad(st, "cannot write the stack-argument fixtures");
-        return tst_summary(st, "S2-BACKEND");
+        return tst_summary(st, "backend");
     }
 
     bk_compare(st, tc, scratch, a7, 0, 91, env, buf, IR_CAP - 1, stem, casp, binp);
@@ -597,7 +597,7 @@ fn main(hp, sp) i64 {
     tst_out("[3/4] The backend must reject input beyond its capabilities\n");
     if (tst_write_str(mansys, "fn main():\n  t0 = syscall write(1, 2, 3, 4, 5, 6, 7)\n  ret t0\n", env) != 0) {
         tst_bad(st, "cannot write mansys.ir");
-        return tst_summary(st, "S2-BACKEND");
+        return tst_summary(st, "backend");
     }
     let av = alloc(6 * 8);
     put64(av + 0, zbe);
@@ -612,7 +612,7 @@ fn main(hp, sp) i64 {
 
     if (tst_write_str(nomain, "fn helper(p0):\n  ret p0\n", env) != 0) {
         tst_bad(st, "cannot write nomain.ir");
-        return tst_summary(st, "S2-BACKEND");
+        return tst_summary(st, "backend");
     }
     put64(av + 0, zbe);
     put64(av + 8, nomain);
@@ -630,7 +630,7 @@ fn main(hp, sp) i64 {
     let src = "var g: u8 = 7;\nfn work(a: i64, b: i64) i64 {\n    var r = a;\n    var i = 0;\n    while (i < 7) { r = r * 3 + b + g; i = i + 1; }\n    g = r.trunc_u8();\n    return r;\n}\nfn main() i64 {\n    var a: [37]u8 = [];\n    var view: []u8 = 0;\n    view = a;\n    if (len(view) != 37) { return 1; }\n    return work(2, 5) % 251;\n}\n";
     if (tst_write_str(srcp, src, env) != 0) {
         tst_bad(st, "cannot write llvm_src.zcr");
-        return tst_summary(st, "S2-BACKEND");
+        return tst_summary(st, "backend");
     }
 
     put64(av + 0, z1);
@@ -651,7 +651,7 @@ fn main(hp, sp) i64 {
 
     if (sys_access("/usr/bin/clang", 0) != 0) {
         tst_ok(st, "Skipping LLVM backend (no clang)");
-        return tst_summary(st, "S2-BACKEND");
+        return tst_summary(st, "backend");
     }
 
     let clang = alloc(1024);
@@ -706,7 +706,7 @@ fn main(hp, sp) i64 {
         if (tst_eq(outb, hn, "hello, zincar", 13) == 1) {
             tst_ok(st, "hello.ir: string data + write syscall output is correct");
         } else {
-            tst_out("  \x1b[31m✗\x1b[0m stdout of hello.ir is incorrect: [");
+            tst_out("  FAIL stdout of hello.ir is incorrect: [");
             tst_outn(outb, hn);
             tst_out("]\n");
             put64(st + 8, get64(st + 8) + 1);
@@ -764,7 +764,7 @@ fn main(hp, sp) i64 {
             if (tst_eq(outb, hn, "hello, zincar", 13) == 1) {
                 tst_ok(st, "hello_x86: string + syscall output correct");
             } else {
-                tst_out("  \x1b[31m✗\x1b[0m hello_x86 stdout is incorrect: [");
+                tst_out("  FAIL hello_x86 stdout is incorrect: [");
                 tst_outn(outb, hn);
                 tst_out("]\n");
                 put64(st + 8, get64(st + 8) + 1);
@@ -807,11 +807,11 @@ fn main(hp, sp) i64 {
             let got = tst_run_quiet(av, env);
             if (got == 171) {
                 put64(st, get64(st) + 1);
-                tst_out("  \x1b[32m✓\x1b[0m source code -> x86 .ll (including global variables) exit ");
+                tst_out("  PASS source code -> x86 .ll (including global variables) exit ");
                 tst_putn(got);
                 tst_out("\n");
             } else {
-                tst_out("  \x1b[31m✗\x1b[0m source -> x86 .ll exits ");
+                tst_out("  FAIL source -> x86 .ll exits ");
                 tst_putn(got);
                 tst_out(" (expected 171)\n");
                 put64(st + 8, get64(st + 8) + 1);
@@ -892,7 +892,7 @@ fn main(hp, sp) i64 {
         if (elf == 1) {
             tst_ok(st, "linux-x86_64: valid .ll and ELF object");
         } else {
-            tst_out("  \x1b[31m✗\x1b[0m linux-x86_64: clang -c failed: ");
+            tst_out("  FAIL linux-x86_64: clang -c failed: ");
             tst_outn(buf, tst_first_line(buf, tst_len(ccr)));
             tst_out("\n");
             put64(st + 8, get64(st + 8) + 1);
@@ -925,11 +925,11 @@ fn main(hp, sp) i64 {
         let got = tst_run_quiet(av, env);
         if (got == 171) {
             put64(st, get64(st) + 1);
-            tst_out("  \x1b[32m✓\x1b[0m source -> .ll (including global variables) exit ");
+            tst_out("  PASS source -> .ll (including global variables) exit ");
             tst_putn(got);
             tst_out("\n");
         } else {
-            tst_out("  \x1b[31m✗\x1b[0m source -> .ll (including global variables) exit ");
+            tst_out("  FAIL source -> .ll (including global variables) exit ");
             tst_putn(got);
             tst_out(" (expected 171)\n");
             put64(st + 8, get64(st + 8) + 1);
@@ -938,5 +938,5 @@ fn main(hp, sp) i64 {
         tst_bad(st, "Source code -> .ll path construction failed");
     }
 
-    return tst_summary(st, "S2-BACKEND");
+    return tst_summary(st, "backend");
 }

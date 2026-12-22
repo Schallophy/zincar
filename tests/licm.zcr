@@ -1,4 +1,4 @@
-// licm.zcr — S14: Phase 4b, loop invariant code motion (LICM).
+// licm.zcr — loop invariant code motion (LICM).
 //
 // Replaces tests/licm.sh. Pins down: --opt hoists the pure Binop of the loop into
 // the preheader; --no-licm keeps it; the behaviour does not change.
@@ -96,7 +96,7 @@ fn main(hp, sp) i64 {
         tst_ok(st, "Tools ready");
     } else {
         tst_bad(st, "Tool build failed");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
 
     licm_check_labels(st);
@@ -115,7 +115,7 @@ fn main(hp, sp) i64 {
     let source = "fn f(base, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + base * base;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let v: *i64 = alloc(16);\n    v[0] = 3;\n    v[1] = 10;\n    return f(v[0], v[1]);\n}\n";
     if (tst_write_str(src, source, env) != 0) {
         tst_bad(st, "cannot write the fixture");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
 
     tst_out("[2/3] --opt hoists base*base out of the loop\n");
@@ -132,7 +132,7 @@ fn main(hp, sp) i64 {
     var r = tst_capture(av, env, ir_opt, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "--opt --emit=ir failed");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
     let n_opt = tst_len(r);
 
@@ -148,7 +148,7 @@ fn main(hp, sp) i64 {
     r = tst_capture(av, env, ir_nol, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "--opt --no-licm --emit=ir failed");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
     let n_nol = tst_len(r);
 
@@ -179,7 +179,7 @@ fn main(hp, sp) i64 {
     r = tst_capture(av, env, casbuf, IR_CAP - 1);
     if (tst_code(r) != 0 || tst_write_n(cas, casbuf, tst_len(r), env) != 0) {
         tst_bad(st, "compile failed");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
 
     let aav = alloc(4 * 8);
@@ -191,11 +191,11 @@ fn main(hp, sp) i64 {
     r = tst_capture(aav, env, binbuf, IR_CAP - 1);
     if (tst_code(r) != 0 || tst_write_n(bin, binbuf, tst_len(r), env) != 0) {
         tst_bad(st, "assemble failed");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
     if (tst_chmod_x(bin) != 0) {
         tst_bad(st, "chmod failed");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
 
     let rav = alloc(2 * 8);
@@ -205,7 +205,7 @@ fn main(hp, sp) i64 {
     if (rc == 90) {
         tst_ok(st, "f(3,10) = 90");
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m f(3,10) exit ");
+        tst_out("  FAIL f(3,10) exit ");
         tst_putn(rc);
         tst_out(", expected 90\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -265,7 +265,7 @@ fn main(hp, sp) i64 {
     let dup_src = "fn f(a, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + a * a + a * a;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let v: *i64 = alloc(16);\n    v[0] = 3;\n    v[1] = 10;\n    return f(v[0], v[1]);\n}\n";
     if (tst_write_str(src, dup_src, env) != 0) {
         tst_bad(st, "cannot write duplicate invariant fixture");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
     put64(av + 16, "--opt");
     put64(av + 24, "--no-inline");
@@ -297,7 +297,7 @@ fn main(hp, sp) i64 {
     let trap_src = "fn f(a, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + udiv64(a, 3).trunc_i64() + urem64(a, 5).trunc_i64();\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { return f(12, 2) % 100; }\n";
     if (tst_write_str(src, trap_src, env) != 0) {
         tst_bad(st, "cannot write the trap-preservation fixture");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
     put64(av + 16, "--opt");
     put64(av + 24, "--no-inline");
@@ -321,7 +321,7 @@ fn main(hp, sp) i64 {
     let car_src = "fn f(p: *i64) i64 {\n    var pos = 0;\n    var used = 0;\n    var total = 0;\n    while (1) {\n        if (pos == p[0]) {\n            if (used != 0) { total = total + used; }\n            return total;\n        }\n        while (pos < p[0]) {\n            used = used + 1;\n            pos = pos + 1;\n        }\n    }\n    return 0;\n}\nfn main() i64 {\n    let v: *i64 = alloc(8);\n    v[0] = 4;\n    return f(v);\n}\n";
     if (tst_write_str(src, car_src, env) != 0) {
         tst_bad(st, "cannot write the extended-loop fixture");
-        return tst_summary(st, "S14");
+        return tst_summary(st, "licm");
     }
     put64(av + 0, z1);
     put64(av + 8, src);
@@ -353,5 +353,5 @@ fn main(hp, sp) i64 {
     tst_rm(src);
     tst_rm(cas);
     tst_rm(bin);
-    return tst_summary(st, "S14");
+    return tst_summary(st, "licm");
 }

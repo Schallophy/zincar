@@ -1,4 +1,4 @@
-// driver.zcr — S3i: the driver (loader + frontend + backend), and the S4 self-host acceptance.
+// driver.zcr — the driver (loader + frontend + backend), and the bootstrap self-host acceptance.
 //
 // Replaces tests/driver.sh.
 //
@@ -201,7 +201,7 @@ fn dv_run_bin(st, label, bin, dir, env, want_code, want_out, buf, cap) i64 {
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": exit ");
     tst_putn(tst_code(r));
@@ -228,7 +228,7 @@ fn dv_interp(st, py, script, irfile, arg, dir, env, want_code, want_out, label, 
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": interpreter exit ");
     tst_putn(tst_code(r));
@@ -244,7 +244,7 @@ fn dv_expect_diag(st, label, code, got, n, want) i64 {
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": exit ");
     tst_putn(code);
@@ -445,10 +445,10 @@ fn main(hp, sp) i64 {
     }
     if (built == 0) {
         tst_bad(st, "failed to build compiler/main.zcr or seed tool");
-        return tst_summary(st, "S3I");
+        return tst_summary(st, "driver");
     }
     let mn = tst_read("compiler/main.zcr", buf, IR_CAP - 1);
-    tst_out("  \x1b[32m✓\x1b[0m compiler/main.zcr compiled successfully (");
+    tst_out("  PASS compiler/main.zcr compiled successfully (");
     tst_putn(dv_count_nl(buf, mn));
     tst_out(" lines; Python only compiles seed)\n");
     put64(st, get64(st) + 1);
@@ -487,7 +487,7 @@ fn main(hp, sp) i64 {
     sys_mkdir(artifactdir, 448);
     if (tst_write_str(readme, "one two\nthree\n", env) != 0) {
         tst_bad(st, "cannot write the wc artifact input");
-        return tst_summary(st, "S3I");
+        return tst_summary(st, "driver");
     }
     let exits = alloc(7);
     put8(exits, 42); put8(exits + 1, 55); put8(exits + 2, 21);
@@ -549,7 +549,7 @@ fn main(hp, sp) i64 {
         put64(av + 32, 0);
         let r = tst_capture(av, env, buf, IR_CAP - 1);
         if (tst_code(r) != 0) {
-            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out("  FAIL ");
             tst_out(basep);
             tst_out(": standard compilation failed: ");
             tst_outn(buf, tst_first_line(buf, tst_len(r)));
@@ -584,7 +584,7 @@ fn main(hp, sp) i64 {
         put64(av + 24, 0);
         let dr = tst_capture(av, env, buf, IR_CAP - 1);
         if (tst_code(dr) != 0) {
-            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out("  FAIL ");
             tst_out(basep);
             tst_out(": default compilation failed: ");
             tst_outn(buf, tst_first_line(buf, tst_len(dr)));
@@ -656,7 +656,7 @@ fn main(hp, sp) i64 {
         put64(av + 32, 0);
         let r = tst_capture(av, env, buf, IR_CAP - 1);
         if (tst_code(r) != 0) {
-            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out("  FAIL ");
             tst_out(basep);
             tst_out(": IR failed: ");
             tst_outn(buf, tst_first_line(buf, tst_len(r)));
@@ -675,7 +675,7 @@ fn main(hp, sp) i64 {
                 put64(av + 24, 0);
                 let br = tst_capture(av, env, buf, IR_CAP - 1);
                 if (tst_code(br) != 0) {
-                    tst_out("  \x1b[31m✗\x1b[0m ");
+                    tst_out("  FAIL ");
                     tst_out(basep);
                     tst_out(": IR backend failed: ");
                     tst_outn(buf, tst_first_line(buf, tst_len(br)));
@@ -800,7 +800,7 @@ fn main(hp, sp) i64 {
 
     if (wrote == 0) {
         tst_bad(st, "cannot write the line-number fixtures");
-        return tst_summary(st, "S3I");
+        return tst_summary(st, "driver");
     }
 
     let e4n = alloc(4 * 8);
@@ -852,7 +852,7 @@ fn main(hp, sp) i64 {
     // Exactly CAP bytes and one byte more both compile to the same program.
     if (dv_make_fill(exact, CAP, env, rbuf) != 0 || dv_make_fill(over, CAP + 1, env, rbuf) != 0) {
         tst_bad(st, "cannot generate the capacity fixtures");
-        return tst_summary(st, "S3I");
+        return tst_summary(st, "driver");
     }
 
     let cav = alloc(6 * 8);
@@ -862,7 +862,7 @@ fn main(hp, sp) i64 {
     put64(cav + 24, 0);
     let er = tst_capture_all(cav, env, buf, IR_CAP - 1);
     if (tst_code(er) != 0 || tst_len(er) <= 0) {
-        tst_out("  \x1b[31m✗\x1b[0m Exactly ");
+        tst_out("  FAIL Exactly ");
         tst_putn(CAP);
         tst_out(" bytes rejected: ");
         tst_outn(buf, tst_first_line(buf, tst_len(er)));
@@ -872,7 +872,7 @@ fn main(hp, sp) i64 {
         dv_asm_structure(st, "Exactly CAP bytes: valid default assembly", buf, tst_len(er), 0, 0, 0, 0);
         if (tst_write_n(exactcas, buf, tst_len(er), env) != 0) {
             tst_bad(st, "cannot write exact.cas");
-            return tst_summary(st, "S3I");
+            return tst_summary(st, "driver");
         }
         put64(cav + 0, z1);
         put64(cav + 8, exact);
@@ -953,7 +953,7 @@ fn main(hp, sp) i64 {
         dv_make_cap_file(capb, seg, "include \"c.zcr\";\n", "fill_b", env, buf) != 0 ||
         dv_make_cap_file(capa, seg, "include \"b.zcr\";\n", "main", env, buf) != 0) {
         tst_bad(st, "cannot generate the expansion fixtures");
-        return tst_summary(st, "S3I");
+        return tst_summary(st, "driver");
     }
     put64(cav + 0, z1);
     put64(cav + 8, capa);
@@ -972,7 +972,7 @@ fn main(hp, sp) i64 {
     zcr_memcpy(buf + padding, good_tail, zcr_strlen(good_tail));
     if (tst_write_n(lines, buf, padding + zcr_strlen(good_tail), env) != 0) {
         tst_bad(st, "cannot write the source line-map growth fixture");
-        return tst_summary(st, "S3I");
+        return tst_summary(st, "driver");
     }
     put64(cav + 0, z1);
     put64(cav + 8, lines);
@@ -1010,7 +1010,7 @@ fn main(hp, sp) i64 {
     if (tst_write_n(lines, buf, padding + zcr_strlen(bad_tail), env) != 0 ||
         tst_write_str(lines_root, "// root\ninclude \"lines.zcr\";\nfn main() i64 { return helper(); }\n", env) != 0) {
         tst_bad(st, "cannot write the source line-map diagnostic fixture");
-        return tst_summary(st, "S3I");
+        return tst_summary(st, "driver");
     }
     put64(cav + 8, lines_root);
     let br = tst_capture_all(cav, env, buf, IR_CAP - 1);
@@ -1022,7 +1022,7 @@ fn main(hp, sp) i64 {
         tst_bad(st, "expanded source diagnostic lost its original path or coordinates");
     }
 
-    tst_out("[6/6] S4: self-host 3 generations, sha256 must match (");
+    tst_out("[6/6] bootstrap self-host: 3 generations, sha256 must match (");
     tst_out(target);
     tst_out(")\n");
     let z2cas = alloc(1024);
@@ -1070,7 +1070,7 @@ fn main(hp, sp) i64 {
     }
     if (gen_ok == 0) {
         tst_bad(st, "self-host build failed");
-        return tst_summary(st, "S3I");
+        return tst_summary(st, "driver");
     }
 
     if (tst_files_equal(z2cas, z3cas, env)) {
@@ -1090,11 +1090,11 @@ fn main(hp, sp) i64 {
     let l3 = zcr_strlen(h3);
     if (l1 == l2 && l2 == l3 && tst_eq(h1, l1, h2, l2) == 1 && tst_eq(h2, l2, h3, l3) == 1) {
         put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m Three-generation binaries have identical sha256: ");
+        tst_out("  PASS Three-generation binaries have identical sha256: ");
         tst_outn(h1, 16);
-        tst_out("…\n");
+        tst_out("...\n");
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m hash mismatch: zincar1=");
+        tst_out("  FAIL hash mismatch: zincar1=");
         tst_out(h1);
         tst_out(" zincar2=");
         tst_out(h2);
@@ -1127,7 +1127,7 @@ fn main(hp, sp) i64 {
         if (code == 55) {
             tst_ok(st, "fib built by the third generation exits with code 55");
         } else {
-            tst_out("  \x1b[31m✗\x1b[0m third-generation compiled fib exit code ");
+            tst_out("  FAIL third-generation compiled fib exit code ");
             tst_putn(code);
             tst_out("\n");
             put64(st + 8, get64(st + 8) + 1);
@@ -1136,5 +1136,5 @@ fn main(hp, sp) i64 {
         tst_bad(st, "third-generation fib build failed");
     }
 
-    return tst_summary(st, "S3I");
+    return tst_summary(st, "driver");
 }

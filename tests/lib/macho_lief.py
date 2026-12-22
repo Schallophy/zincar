@@ -11,7 +11,7 @@ bad = 0
 for name in ("hello", "fib", "mem", "loopalloc", "sum10"):
     p = tmp / f"{name}.m"
     if not p.exists():
-        print(f"  ✗ {name}: no artifact")
+        print(f"  FAIL {name}: no artifact")
         bad += 1
         continue
     raw = p.read_bytes()
@@ -36,7 +36,7 @@ for name in ("hello", "fib", "mem", "loopalloc", "sum10"):
     if len(sigs) != 1:
         problems.append(f"LC_CODE_SIGNATURE count {len(sigs)} (expected 1)")
     if problems:
-        print(f"  ✗ {name}: {', '.join(problems)}")
+        print(f"  FAIL {name}: {', '.join(problems)}")
         bad += 1
         continue
 
@@ -44,7 +44,7 @@ for name in ("hello", "fib", "mem", "loopalloc", "sum10"):
     text = [s for s in segs if s.name == "__TEXT"]
     link = [s for s in segs if s.name == "__LINKEDIT"]
     if len(zero) != 1 or len(text) != 1 or len(link) != 1:
-        print(f"  ✗ {name}: segment name not __PAGEZERO / __TEXT / __LINKEDIT")
+        print(f"  FAIL {name}: segment name not __PAGEZERO / __TEXT / __LINKEDIT")
         bad += 1
         continue
     seg, le, th, sg = text[0], link[0], threads[0], sigs[0]
@@ -66,7 +66,7 @@ for name in ("hello", "fib", "mem", "loopalloc", "sum10"):
     if seg.init_protection != 5:
         problems.append(f"__TEXT initprot={seg.init_protection} (should be 5)")
     if le.file_offset != seg.file_size:
-        problems.append(f"__LINKEDIT fileoff={le.file_offset} ≠ __TEXT filesize={seg.file_size}")
+        problems.append(f"__LINKEDIT fileoff={le.file_offset} != __TEXT filesize={seg.file_size}")
     if le.file_offset + le.file_size != size:
         problems.append(f"End of __LINKEDIT {le.file_offset + le.file_size} != file {size}")
 
@@ -80,9 +80,9 @@ for name in ("hello", "fib", "mem", "loopalloc", "sum10"):
         problems.append(f"lief entry {hex(m.entrypoint)} != rip {hex(th.pc)}")
 
     if sg.data_offset != seg.file_size:
-        problems.append(f"signature dataoff={sg.data_offset} ≠ codeLimit {seg.file_size}")
+        problems.append(f"signature dataoff={sg.data_offset} != codeLimit {seg.file_size}")
     if sg.data_size != le.file_size:
-        problems.append(f"signature datasize={sg.data_size} ≠ __LINKEDIT filesize {le.file_size}")
+        problems.append(f"signature datasize={sg.data_size} != __LINKEDIT filesize {le.file_size}")
 
     sb = raw[sg.data_offset:sg.data_offset + sg.data_size]
     sbmagic, sblen, sbcount = struct.unpack_from(">III", sb, 0)
@@ -90,7 +90,7 @@ for name in ("hello", "fib", "mem", "loopalloc", "sum10"):
     if sbmagic != 0xFADE0CC0:
         problems.append(f"SuperBlob magic={hex(sbmagic)}")
     if sblen != sg.data_size:
-        problems.append(f"SuperBlob length={sblen} ≠ datasize {sg.data_size}")
+        problems.append(f"SuperBlob length={sblen} != datasize {sg.data_size}")
     if sbcount != 1 or slot_type != 0:
         problems.append(f"SuperBlob count={sbcount} type={slot_type}")
     cd = sb[slot_off:]
@@ -108,13 +108,13 @@ for name in ("hello", "fib", "mem", "loopalloc", "sum10"):
     if pagesize != 12:
         problems.append(f"pageSize={pagesize} (should be 12)")
     if codelimit != sg.data_offset:
-        problems.append(f"codeLimit={codelimit} ≠ dataoff {sg.data_offset}")
+        problems.append(f"codeLimit={codelimit} != dataoff {sg.data_offset}")
     if codelimit % PAGE:
         problems.append(f"codeLimit={codelimit} not page-aligned")
     if cdlen < 108:
         problems.append(f"CodeDirectory length={cdlen} < 108")
     if ncode != codelimit // PAGE:
-        problems.append(f"nCodeSlots={ncode} ≠ codeLimit/4096")
+        problems.append(f"nCodeSlots={ncode} != codeLimit/4096")
     ident = cd[identoff:cd.index(b"\0", identoff)]
     if ident != b"zincar":
         problems.append(f"ident={ident!r}")
@@ -124,9 +124,9 @@ for name in ("hello", "fib", "mem", "loopalloc", "sum10"):
             problems.append(f"page {i} hash mismatch"); break
 
     if problems:
-        print(f"  ✗ {name}: {', '.join(problems)}")
+        print(f"  FAIL {name}: {', '.join(problems)}")
         bad += 1
     else:
-        print(f"  \033[32m✓\033[0m {name}: rip={hex(th.pc)} "
-              f"codeLimit={codelimit} page hashes {ncode}×SHA-256 ✓")
+        print(f"  PASS {name}: rip={hex(th.pc)} "
+              f"codeLimit={codelimit} page hashes {ncode}xSHA-256")
 sys.exit(1 if bad else 0)

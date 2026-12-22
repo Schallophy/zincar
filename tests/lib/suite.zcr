@@ -1,7 +1,7 @@
 // suite.zcr — shared helpers for the Zincar test suites.
 //
 // A suite is an ordinary Zincar program compiled by the cached test toolchain.
-// test.sh passes five arguments:
+// The runner passes five fixed arguments and optional suite-specific arguments:
 //
 //   argv[1]  tools dir (zincar1, zincar-as, zincar-be)
 //   argv[2]  scratch dir, private to this suite
@@ -41,7 +41,7 @@ fn tst_reset(st) i64 {
 
 fn tst_ok(st, desc) {
     put64(st, get64(st) + 1);
-    tst_out("  \x1b[32m✓\x1b[0m ");
+    tst_out("  PASS ");
     tst_out(desc);
     tst_out("\n");
     return 0;
@@ -49,7 +49,7 @@ fn tst_ok(st, desc) {
 
 fn tst_bad(st, desc) {
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(desc);
     tst_out("\n");
     return 0;
@@ -63,17 +63,17 @@ fn tst_failed(st) i64 {
     return get64(st + 8);
 }
 
-// "TAG PASS  (N items)" or "TAG FAIL  (P passed, F failed)"; returns 0/1.
+// "<tag> PASS (N items)" or "<tag> FAIL (P passed, F failed)"; returns 0/1.
 fn tst_summary(st, tag) i64 {
     if (tst_failed(st) == 0) {
         tst_out(tag);
-        tst_out(" PASS  (");
+        tst_out(" PASS (");
         tst_putn(tst_passed(st));
         tst_out(" items)\n");
         return 0;
     }
     tst_out(tag);
-    tst_out(" FAIL  (");
+    tst_out(" FAIL (");
     tst_putn(tst_passed(st));
     tst_out(" passed, ");
     tst_putn(tst_failed(st));
@@ -601,7 +601,7 @@ fn tst_scratch(path, prefix) i64 {
     return -17;
 }
 
-// Some golden paths are literals in the read-only segment. Build prefixes
+// Some fixture paths are literals in the read-only segment. Build prefixes
 // in a separate buffer instead of temporarily overwriting their slashes.
 fn tst_mkdir_parent(path) i64 {
     let prefix = alloc(1024);

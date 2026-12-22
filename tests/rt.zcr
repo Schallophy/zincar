@@ -1,6 +1,6 @@
-// rt.zcr — S3: Alloca / static data section / syscall, on the post-freeze toolchain.
+// rt.zcr — Alloca / static data section / syscall, on the post-freeze toolchain.
 //
-// Replaces tests/rt.sh. Three things are pinned before the rest of S3: a stack
+// Replaces tests/rt.sh. Three things are pinned before the rest of the suite: a stack
 // allocation, a data segment and a system call. The interpreter is the frozen
 // semantic oracle; every machine-code path goes through zincar1 / zincar-be /
 // zincar-as. The IR round-trip shell (zincar-ir) is built here from compiler/irprint.zcr.
@@ -43,7 +43,7 @@ fn rt_run_ir(st, zbe, zas, ir, want, tflag, env, buf, caspath, binpath) i64 {
     put64(av + 24, 0);
     var r = tst_capture(av, env, buf, IR_CAP - 1);
     if (tst_code(r) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tst_basename(ir));
         tst_out(": backend failure\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -60,7 +60,7 @@ fn rt_run_ir(st, zbe, zas, ir, want, tflag, env, buf, caspath, binpath) i64 {
     put64(av + 24, 0);
     r = tst_capture(av, env, buf, IR_CAP - 1);
     if (tst_code(r) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tst_basename(ir));
         tst_out(": assembly failed\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -81,14 +81,14 @@ fn rt_run_ir(st, zbe, zas, ir, want, tflag, env, buf, caspath, binpath) i64 {
     let base = tst_basename(ir);
     if (code == want) {
         put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out("  PASS ");
         tst_out(base);
         tst_out(" exit code=");
         tst_putn(code);
         tst_out("\n");
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(base);
         tst_out(" exit code=");
         tst_putn(code);
@@ -153,7 +153,7 @@ fn main(hp, sp) i64 {
         tst_ok(st, "Runtime tooling ready (Python only compiles the seed)");
     } else {
         tst_bad(st, "Tool build failed");
-        return tst_summary(st, "S3-RT");
+        return tst_summary(st, "rt");
     }
 
     tst_out("[2/6] IR round trip: new instructions must be lossless\n");
@@ -196,7 +196,7 @@ fn main(hp, sp) i64 {
     if (tst_code(r) == 0 && tst_eq(outb, hn, "hello, zincar", 13)) {
         tst_ok(st, "hello.ir output is correct");
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m hello.ir output: [");
+        tst_out("  FAIL hello.ir output: [");
         tst_outn(outb, hn);
         tst_out("]\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -209,7 +209,7 @@ fn main(hp, sp) i64 {
     if (rc == 44) {
         tst_ok(st, "buf.ir exit code 44 (300 stored in 1 byte truncates to 44)");
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m buf.ir exit code ");
+        tst_out("  FAIL buf.ir exit code ");
         tst_putn(rc);
         tst_out("\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -233,11 +233,11 @@ fn main(hp, sp) i64 {
     r = tst_capture(av, env, buf, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "hello.zcr generation failed");
-        return tst_summary(st, "S3-RT");
+        return tst_summary(st, "rt");
     }
     if (tst_write_n(hellocas, buf, tst_len(r), env) != 0) {
         tst_bad(st, "cannot write hello.cas");
-        return tst_summary(st, "S3-RT");
+        return tst_summary(st, "rt");
     }
     put64(av + 0, zas);
     put64(av + 8, hellocas);
@@ -246,11 +246,11 @@ fn main(hp, sp) i64 {
     r = tst_capture(av, env, buf, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "hello.zcr assembly failed");
-        return tst_summary(st, "S3-RT");
+        return tst_summary(st, "rt");
     }
     if (tst_write_n(hellobin, buf, tst_len(r), env) != 0 || tst_chmod_x(hellobin) != 0) {
         tst_bad(st, "cannot write hello");
-        return tst_summary(st, "S3-RT");
+        return tst_summary(st, "rt");
     }
     put64(av + 0, hellobin);
     put64(av + 8, 0);
@@ -267,7 +267,7 @@ fn main(hp, sp) i64 {
     tst_out("[6/6] Boundary: what should be rejected must be rejected\n");
     if (tst_write_str(twice, "include \"$RT\";\ninclude \"$RT\";\nfn main() { return 0; }\n", env) != 0) {
         tst_bad(st, "cannot write twice.zcr");
-        return tst_summary(st, "S3-RT");
+        return tst_summary(st, "rt");
     }
     put64(av + 0, z1);
     put64(av + 8, twice);
@@ -281,7 +281,7 @@ fn main(hp, sp) i64 {
 
     if (tst_write_str(badalloc, "fn f(n) { let p = alloc(n); return p; }\nfn main() { return 0; }\n", env) != 0) {
         tst_bad(st, "cannot write badalloc.zcr");
-        return tst_summary(st, "S3-RT");
+        return tst_summary(st, "rt");
     }
     put64(av + 0, z1);
     put64(av + 8, badalloc);
@@ -295,7 +295,7 @@ fn main(hp, sp) i64 {
 
     if (tst_write_str(voidp, "fn main() { let x = put8(0, 1); return 0; }\n", env) != 0) {
         tst_bad(st, "cannot write void.zcr");
-        return tst_summary(st, "S3-RT");
+        return tst_summary(st, "rt");
     }
     put64(av + 0, z1);
     put64(av + 8, voidp);
@@ -312,5 +312,5 @@ fn main(hp, sp) i64 {
     tst_rm(voidp);
     tst_rm(ircas);
     tst_rm(irprint);
-    return tst_summary(st, "S3-RT");
+    return tst_summary(st, "rt");
 }

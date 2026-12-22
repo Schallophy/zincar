@@ -1,4 +1,4 @@
-// inline.zcr — S13: Phase 3, inlining of leaf and bounded CFG functions.
+// inline.zcr — inlining of leaf and bounded CFG functions.
 //
 // Replaces tests/inline.sh. Pins down:
 //   1. --opt really moves the leaf call into the caller;
@@ -55,10 +55,10 @@ fn il_run(z1, zas, src, tflag, env, f1, f2, nf, cas, bin, casbuf, binbuf, cap) i
     return tst_run_quiet(rav, env);
 }
 
-// "  ✗ desc: exit <rc>" -- the behaviour checks need the code that came back.
+// "  FAIL desc: exit <rc>" -- the behaviour checks need the code that came back.
 fn il_bad_rc(st, desc, rc) {
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(desc);
     tst_out(": exit ");
     tst_putn(rc);
@@ -95,7 +95,7 @@ fn main(hp, sp) i64 {
         tst_ok(st, "Tools ready");
     } else {
         tst_bad(st, "Tool build failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
 
     let leaf = alloc(1024);
@@ -120,13 +120,13 @@ fn main(hp, sp) i64 {
     let leaf_src = "fn add1(x) i64 { return x + 1; }\nfn main() i64 { return add1(41); }\n";
     if (tst_write_str(leaf, leaf_src, env) != 0) {
         tst_bad(st, "cannot write leaf.zcr");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
 
     var r = il_ir(z1, leaf, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "leaf: --opt --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call add1") < 0) {
         tst_ok(st, "leaf: --opt inlined add1");
@@ -137,7 +137,7 @@ fn main(hp, sp) i64 {
     r = il_ir(z1, leaf, tflag, env, "--opt", "--no-inline", 2, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "leaf: --opt --no-inline --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call add1") >= 0) {
         tst_ok(st, "leaf: --opt --no-inline keeps call add1");
@@ -163,12 +163,12 @@ fn main(hp, sp) i64 {
     let samelen_src = "fn f2(x) i64 { return x + 10; }\nfn g2(x) i64 { return x * 3; }\nfn main() i64 { return f2(2) + g2(4); }\n";
     if (tst_write_str(samelen, samelen_src, env) != 0) {
         tst_bad(st, "cannot write samelen.zcr");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     r = il_ir(z1, samelen, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "samelen: --opt --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call f2") < 0 && tst_find(ir, tst_len(r), "call g2") < 0) {
         tst_ok(st, "Same name, length: both leaves are inlined using their own function bodies");
@@ -187,12 +187,12 @@ fn main(hp, sp) i64 {
     let fib_src = "fn fib(n) i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nfn main() i64 { return fib(10); }\n";
     if (tst_write_str(fib, fib_src, env) != 0) {
         tst_bad(st, "cannot write fib.zcr");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     r = il_ir(z1, fib, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "fib: --opt --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call fib") >= 0) {
         tst_ok(st, "recursive fib is not inlined");
@@ -209,12 +209,12 @@ fn main(hp, sp) i64 {
     let loop_src = "fn sumto(n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) { s = s + i; i = i + 1; }\n    return s;\n}\nfn main() i64 { return sumto(10); }\n";
     if (tst_write_str(loop, loop_src, env) != 0) {
         tst_bad(st, "cannot write loop.zcr");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "sumto: --opt --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call sumto") < 0) {
         tst_ok(st, "sumto with a loop is inlined");
@@ -231,7 +231,7 @@ fn main(hp, sp) i64 {
     let empty_splice = "fn identity(x:i64) i64 { return x; }\nfn choose(x:i64) i64 { if (x == 1) { identity(x); return 17; } return 25; }\nfn main() i64 { identity(2); return choose(1) + choose(2); }\n";
     if (tst_write_str(leaf, empty_splice, env) != 0) {
         tst_bad(st, "cannot write discarded return-only inline fixture");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     rc = il_run(z1, zas, leaf, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
     if (rc == 42) {
@@ -244,12 +244,12 @@ fn main(hp, sp) i64 {
     let branch_src = "fn pick(x: i64) i64 { if (x > 0) { return x + 1; } return x - 1; }\nfn main() i64 { return pick(45) + pick(-3); }\n";
     if (tst_write_str(leaf, branch_src, env) != 0) {
         tst_bad(st, "cannot write multi-block inline fixture");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     r = il_ir(z1, leaf, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "branch: --opt --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call pick") < 0) {
         tst_ok(st, "branchy multi-return leaf is inlined");
@@ -271,12 +271,12 @@ fn main(hp, sp) i64 {
     let flow_src = "fn pickloop(n: i64) i64 {\n    var i = 0;\n    var acc = 0;\n    while (i < n) {\n        i = i + 1;\n        if ((i & 1) == 0) { continue; }\n        if (i > 7) { break; }\n        acc = acc + i;\n    }\n    if (acc == 16) { return 41; }\n    return acc + 1;\n}\nfn main() i64 {\n    var t = 0;\n    var k = 0;\n    while (k < 3) {\n        t = t + pickloop(20) + pickloop(k + 2);\n        k = k + 1;\n    }\n    if (t == 135) { return 42; }\n    return 7;\n}\n";
     if (tst_write_str(loop, flow_src, env) != 0) {
         tst_bad(st, "cannot write loop flow fixture");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "loop flow: --opt --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call pickloop") < 0) {
         tst_ok(st, "loop-breaking helper at two call sites is inlined with fresh labels");
@@ -296,12 +296,12 @@ fn main(hp, sp) i64 {
     let nonleaf_src = "fn step(x: i64) i64 { if (x <= 0) { return 0; } return step(x - 1) + 1; }\nfn pair(a: i64, b: i64) i64 { return step(a) * 10 + step(b); }\nfn main() i64 { let r = pair(4, 2); if (r == 42) { return 42; } return 7; }\n";
     if (tst_write_str(loop, nonleaf_src, env) != 0) {
         tst_bad(st, "cannot write non-leaf inline fixture");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "non-leaf: --opt --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call pair") < 0 &&
         tst_find(ir, tst_len(r), "call step") >= 0) {
@@ -329,12 +329,12 @@ fn main(hp, sp) i64 {
     put8(big + q, 0);
     if (tst_write_str(loop, big, env) != 0) {
         tst_bad(st, "cannot write over-cap loop fixture");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "over-cap loop: --opt --emit=ir failed");
-        return tst_summary(st, "S13");
+        return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call bigloop") >= 0) {
         tst_ok(st, "loop helper over the per-callee cap is not inlined");
@@ -354,5 +354,5 @@ fn main(hp, sp) i64 {
     tst_rm(loop);
     tst_rm(cas);
     tst_rm(bin);
-    return tst_summary(st, "S13");
+    return tst_summary(st, "inline");
 }

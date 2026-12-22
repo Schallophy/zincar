@@ -7,18 +7,18 @@ The reason is in `ARCHITECTURE.md` §2 M3: if tests depend on internal functions
 ## Running the tests
 
 ```sh
-./bin/zincar test              # full run (parallel by default, 2× cores, at most 12 lanes)
+./bin/zincar test              # full run (parallel by default, 2x cores, at most 12 lanes)
 ./bin/zincar test --fast       # quick mode: front / backend / selfhost
 ./bin/zincar test --cached     # inputs unchanged and the last full run passed: return at once
 ./bin/zincar test -j 1         # serial
 ./bin/zincar test ir           # run a single suite
 ./bin/zincar test --list       # names the runner knows
-./bin/zincar test --trust      # also run S10 (seed -> anchors -> three generations); CI does
+./bin/zincar test --trust      # also run the bootstrap seed (seed -> anchors -> three generations); CI does
 ./bin/zincar test --strict     # fail while any legacy shell suite remains
 ./bin/zincar test --keep-scratch  # retain and print the /tmp/zcr-run-<pid> scratch directory
 ```
 
-`fast` does not verify the Python→seed trust chain, three-generation hashes, cold build, arm64 or
+`fast` does not verify the Python->seed trust chain, three-generation hashes, cold build, arm64 or
 regalloc/capacity; it is only for day-to-day work. The `cached` pass stamp is accounted by the content hashes of source + tests +
 fixtures + tool scripts, and any change falls back to the full run; to force a rerun,
 drop `--cached`.
@@ -35,7 +35,7 @@ The runner (`tests/runner.zcr`) owns the suite table and a task pool. Each compl
 `python3 -I -B tests/anchor_audit.py` and `tests/anchor_artifact.py` check frozen anchor inventory,
 snapshot-local `compiler/*.modules` manifests, pins, and artifact recipes without running builds.
 The build suite runs from a temporary source copy so its cold build and source timestamp changes stay isolated.
-The static checks and the Python→seed trust chain run serially first.
+The static checks and the Python->seed trust chain run serially first.
 `front.zcr` runs as four shards (an optional suite argument; without it every shard runs), because macOS does a ~0.3s scan on the first
 **exec of an executable with a new inode**; splitting into four processes lets those waits overlap. Each section's slice cases
 are also merged into one argv dispatch program (`tests/lib/merge_cases.zcr`), so all cases share one executable and pay the
@@ -67,15 +67,15 @@ and the loader is one more process.
 ## What is forbidden
 
 ```python
-import asm0.zincaras          # ❌
-from ir import IRBinop      # ❌
+import asm0.zincaras          # forbidden
+from ir import IRBinop      # forbidden
 ```
 
 `tools/archcheck.zcr` stops it, exit code 1.
 
 ## Why be this strict
 
-This already happened once at S6: the assembler was replaced by `compiler/as.zcr`. Because all tests use only the
+This already happened once when the self-host assembler replaced the Python assembler (`compiler/as.zcr`). Because all tests use only the
 CLI, `tests/asm0.zcr` went green unchanged on the transplant day; `zincaras.zcr` is a new second
 comparison rather than a rewrite of the old tests. If tests had imported `asm0.zincaras.Assembler`,
 rewriting would mean rewriting the tests too; and once the tests change, you lose the criterion for "the rewrite is correct".
@@ -106,34 +106,34 @@ The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `
 > The table below is the pre-freeze test list; the "byte-identical to Python" items are kept as historical/seed
 > regressions, no longer as acceptance conditions for current zincar.
 
-| Script | Layer | What it proves |
-|---|---|---|
-| `tests/asm0.zcr` | S1 | assembler output **byte-identical** to the hand-written seed |
-| `ir.zcr` | S2a | IR text round-trips losslessly + interpreter semantics correct (including 4 errors that must be rejected) |
-| `backend.zcr` | S2c | the same IR, interpreter and zincar machine code agree, 10 items |
-| `front.zcr` | S2b | hand-written reference IR + interpreter vs machine code + inline diagnostic assertions |
-| `rt.zcr` | S3 | data sections / stack allocation / syscalls: interpreter and bare-metal program output agree, 11 items |
-| `selfhost.zcr` | S3b | IR text layer: structural and inline IR checks / normalisation / zincar-ir round trip + capacity bounds |
-| `lex.zcr` | S3c | lexing layer: structural token validation / inline diagnostics + determinism |
-| `parse.zcr` | S3d | parsing layer: structural AST checks / inline diagnostics + zincar-flat expansion |
-| `semantics.zcr` | S3e | semantic contract: expected values hand-written; zincar machine code and the interpreter must both equal them, 6 items |
-| `codegen.zcr` | S3f | lowering layer: structural IR and inline diagnostics; live compiler IR structure, determinism and round-trip |
-| `asm.zcr` | S3g | backend layer: structural/behavioral assembly checks + interpreter/machine code + 10 kinds of out-of-range rejected alike + backend compiling itself + end to end + shell capacity |
-| `loader.zcr` | S3h | loading layer: structural expansion and inline diagnostics + 7 kinds of shape + cycle/missing |
-| `driver.zcr` | S3i | driver layer: behavioral/structural asm/IR checks and inline diagnostics + line number restoration + **three-generation sha256 identical** |
-| `stdlib.zcr` | S5a | standard library layering: rt has no orphan functions + the compiler does not depend on lib in reverse + 256 KiB short write |
-| `syscalls.zcr` | S5c | allowlist closed set: structural five-name/sixth-name checks and inline diagnostics; spec/zincar tables agree; three-argument `sys_open` rejection check |
-| `zincaras.zcr` | S6 | structural ELF and inline diagnostic checks; complete live ELF, native smoke and exact self-assembly |
-| `native_driver.zcr` | Linux x86-64 and Apple Silicon | single native binary built from the shared C-ABI driver core plus the platform host; clean-dir/PATH proof for AOT `build`/`check` with embedded `std.io`/`std.time`/portable float modules and single-file `run` with exact argv/stdin/stdout/stderr/exit/signal, option diagnostics, no runtime files, opt-in `--cache` hit/miss/source/flags/corruption/concurrency/no-write behavior and Linux W^X memfd checks; versioned package layout, manifest/checksum verification and reproducible rebuild |
-| `build.zcr` | S6b | build entry: host default target / equivalent to the two-stage build / cache does not lie / error codes / intermediate file cleanup |
-| `target.zcr` | S8a | target abstraction: user entry detects the host / low-level zincar1 stays linux / inline diagnostics / arm64 behaviour |
-| `capacity.zcr` | S9 | capacity guardrails: zincar1/zincar-ast diagnostics do not crash / stack derived from `AST_MAX` / Python reference accounting |
-| `arm64.zcr` | S8b | native macOS arm64: dynamic Mach-O / execution and `open` normalisation / Python only builds seed / zincar-as compared with `asm0/arm64asm.py` / zincar1→zincar2→zincar3 |
-| `regalloc.zcr` | S10b | leaf-function register allocation: `ra_eligible` / `ra_plan` run over 8 bench cases and the compiler's own IR; `--opt` wired into the emitter, leaf behaviour matches default/`--no-regalloc` |
+| Script | What it proves |
+|---|---|
+| `tests/asm0.zcr` | assembler output **byte-identical** to the hand-written seed |
+| `ir.zcr` | IR text round-trips losslessly + interpreter semantics correct (including 4 errors that must be rejected) |
+| `backend.zcr` | the same IR, interpreter and zincar machine code agree, 10 items |
+| `front.zcr` | hand-written reference IR + interpreter vs machine code + inline diagnostic assertions |
+| `rt.zcr` | data sections / stack allocation / syscalls: interpreter and bare-metal program output agree, 11 items |
+| `selfhost.zcr` | IR text layer: structural and inline IR checks / normalisation / zincar-ir round trip + capacity bounds |
+| `lex.zcr` | lexing layer: structural token validation / inline diagnostics + determinism |
+| `parse.zcr` | parsing layer: structural AST checks / inline diagnostics + zincar-flat expansion |
+| `semantics.zcr` | semantic contract: expected values hand-written; zincar machine code and the interpreter must both equal them, 6 items |
+| `codegen.zcr` | lowering layer: structural IR and inline diagnostics; live compiler IR structure, determinism and round-trip |
+| `asm.zcr` | backend layer: structural/behavioral assembly checks + interpreter/machine code + 10 kinds of out-of-range rejected alike + backend compiling itself + end to end + shell capacity |
+| `loader.zcr` | loading layer: structural expansion and inline diagnostics + 7 kinds of shape + cycle/missing |
+| `driver.zcr` | driver layer: behavioral/structural asm/IR checks and inline diagnostics + line number restoration + **three-generation sha256 identical** |
+| `stdlib.zcr` | standard library layering: rt has no orphan functions + the compiler does not depend on lib in reverse + 256 KiB short write |
+| `syscalls.zcr` | allowlist closed set: structural five-name/sixth-name checks and inline diagnostics; spec/zincar tables agree; three-argument `sys_open` rejection check |
+| `zincaras.zcr` | structural ELF and inline diagnostic checks; complete live ELF, native smoke and exact self-assembly |
+| `native_driver.zcr` | Linux x86-64 and Apple Silicon: single native binary built from the shared C-ABI driver core plus the platform host; clean-dir/PATH proof for AOT `build`/`check` with embedded `std.io`/`std.time`/portable float modules and single-file `run` with exact argv/stdin/stdout/stderr/exit/signal, option diagnostics, no runtime files, opt-in `--cache` hit/miss/source/flags/corruption/concurrency/no-write behavior and Linux W^X memfd checks; versioned package layout, manifest/checksum verification and reproducible rebuild |
+| `build.zcr` | build entry: host default target / equivalent to the two-stage build / cache does not lie / error codes / intermediate file cleanup |
+| `target.zcr` | target abstraction: user entry detects the host / low-level zincar1 stays linux / inline diagnostics / arm64 behaviour |
+| `capacity.zcr` | capacity guardrails: zincar1/zincar-ast diagnostics do not crash / stack derived from `AST_MAX` / Python reference accounting |
+| `arm64.zcr` | native macOS arm64: dynamic Mach-O / execution and `open` normalisation / Python only builds seed / zincar-as compared with `asm0/arm64asm.py` / zincar1->zincar2->zincar3 |
+| `regalloc.zcr` | leaf-function register allocation: `ra_eligible` / `ra_plan` run over 8 bench cases and the compiler's own IR; `--opt` wired into the emitter, leaf behaviour matches default/`--no-regalloc` |
 
 All suites use only the CLI, and all can be rerun unchanged after rewriting any layer.
 
-In addition the runner runs two static checks directly; they are not stage tests but **hygiene checks**:
+In addition the runner runs two static checks directly; they are not suite tests but **hygiene checks**:
 `tools/archcheck.zcr` (dependency direction) and `tools/capcheck.zcr` (capacity numbers exist once).
 
 **Three kinds of referee, different jobs:**

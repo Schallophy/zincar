@@ -1,4 +1,4 @@
-// capacity.zcr — S9: capacity guardrails. Legal input must not crash, and the
+// capacity.zcr — capacity guardrails. Legal input must not crash, and the
 // guardrail must speak before the stack does.
 //
 // Replaces tests/capacity.sh.
@@ -214,7 +214,7 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "zincar1 / zincar-ast / dumpast build failed");
         ca_diag(ebuf, get64(stats));
-        return tst_summary(st, "S9");
+        return tst_summary(st, "capacity");
     }
 
     if (tst_write_str(genpy, "import sys\nkind, d, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]\nif kind == \"unary\":\n    s = \"fn main(a) { return \" + \"-\" * d + \"a; }\\n\"\nelif kind == \"expr\":\n    e = \"a\"\n    for _ in range(d):\n        e = f\"({e} + 1)\"\n    s = f\"fn main(a) {{ return {e}; }}\\n\"\nelif kind == \"while\":\n    s = \"fn main(a) {\\n  var m = a;\\n\" + \"  while (m > 0) {\\n\" * d + \"    m = m - 1;\\n\" + \"  }\\n\" * d + \"  return 0;\\n}\\n\"\nelif kind == \"big\":\n    s = \"fn main(a) { return \" + \"-\" * 200 + \"a; }\\n// \" + \"x\" * 600000 + \"\\n\"\nelse:\n    sys.exit(2)\nopen(path, \"w\").write(s)\n", env) != 0 ||
@@ -222,13 +222,13 @@ fn main(hp, sp) i64 {
         tst_write_str(limpy, "import sys, pathlib\nsys.path.insert(0, '.')\nfrom limits.limits import STACK_BYTES, AST_MAX, STACK_FRAME\nok = True\nif STACK_BYTES != AST_MAX * STACK_FRAME:\n    print(f\"      STACK_BYTES={STACK_BYTES} != AST_MAX({AST_MAX}) * STACK_FRAME({STACK_FRAME})\")\n    ok = False\n# The reference still has its frozen fixed reserve; the live native stack policy\n# and real image sizes are tested by tools/stack_gate.py during cold bootstrap.\nback = pathlib.Path('cc/back/x86_64.py').read_text(encoding='utf-8')\nif 'STACK_BYTES' not in back or str(STACK_BYTES) in back:\n    print(\"      cc/back/x86_64.py does not use STACK_BYTES\")\n    ok = False\n# The per-frame upper bound must cover the measured value (about 1.4 KB).\nif STACK_FRAME < 1458:\n    print(f\"      STACK_FRAME={STACK_FRAME} is less than the measured 1458 bytes per frame\")\n    ok = False\nsys.exit(0 if ok else 1)\n", env) != 0 ||
         tst_write_str(recpy, "import sys, pathlib\ntmp = pathlib.Path(sys.argv[1])\nsys.path.insert(0, '.')\nfrom limits.limits import RECURSION_LIMIT, AST_MAX, apply_recursion_limit\nif RECURSION_LIMIT < AST_MAX:\n    print(f\"      RECURSION_LIMIT={RECURSION_LIMIT} < AST_MAX={AST_MAX}\")\n    sys.exit(1)\napply_recursion_limit()\n# Measured: a 65000-level prefix chain must still parse.\nsrc = 'fn main(a) { return ' + '-' * 65000 + 'a; }\\n'\np = tmp / \"deep.zcr\"; p.write_text(src, encoding='utf-8')\nfrom cc.front.parser import parse_source\ntry:\n    parse_source(src)\nexcept RecursionError as e:\n    print(f\"      65000 levels still RecursionError: {e}\")\n    sys.exit(1)\nsys.exit(0)\n", env) != 0) {
         tst_bad(st, "cannot write the generators");
-        return tst_summary(st, "S9");
+        return tst_summary(st, "capacity");
     }
 
     tst_out("[2/7] Loop stack: 33 levels of nesting once wrote past the buffer\n");
     if (ca_gen(py, genpy, "while", "33", w33, env) != 0) {
         tst_bad(st, "cannot generate the 33-level fixture");
-        return tst_summary(st, "S9");
+        return tst_summary(st, "capacity");
     }
     put64(av + 0, z1);
     put64(av + 8, w33);
@@ -245,7 +245,7 @@ fn main(hp, sp) i64 {
 
     if (ca_gen(py, genpy, "while", "32", w32, env) != 0) {
         tst_bad(st, "cannot generate the 32-level fixture");
-        return tst_summary(st, "S9");
+        return tst_summary(st, "capacity");
     }
     put64(av + 0, z1);
     put64(av + 8, w32);
@@ -263,7 +263,7 @@ fn main(hp, sp) i64 {
     tst_out("[3/7] Depth: must not crash at any legal depth\n");
     if (ca_gen(py, genpy, "expr", "16000", e16k, env) != 0) {
         tst_bad(st, "cannot generate the 16000-level bracket fixture");
-        return tst_summary(st, "S9");
+        return tst_summary(st, "capacity");
     }
     put64(av + 0, z1);
     put64(av + 8, e16k);
@@ -280,7 +280,7 @@ fn main(hp, sp) i64 {
 
     if (ca_gen(py, genpy, "unary", "40000", u40k, env) != 0) {
         tst_bad(st, "cannot generate the 40000-level prefix fixture");
-        return tst_summary(st, "S9");
+        return tst_summary(st, "capacity");
     }
     put64(av + 0, z1);
     put64(av + 8, u40k);
@@ -301,7 +301,7 @@ fn main(hp, sp) i64 {
     r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     en = get64(stats);
     if (tst_code(r) == 0 || tst_code(r) == 1) {
-        tst_out("  \x1b[32m✓\x1b[0m ast_dump 40000 levels: exit=");
+        tst_out("  PASS ast_dump 40000 levels: exit=");
         tst_putn(tst_code(r));
         tst_out(" (no crash)\n");
         put64(st, get64(st) + 1);
@@ -312,7 +312,7 @@ fn main(hp, sp) i64 {
 
     if (ca_gen(py, genpy, "unary", "65000", u65k, env) != 0) {
         tst_bad(st, "cannot generate the 65000-level prefix fixture");
-        return tst_summary(st, "S9");
+        return tst_summary(st, "capacity");
     }
     put64(av + 0, z1);
     put64(av + 8, u65k);
@@ -374,7 +374,7 @@ fn main(hp, sp) i64 {
 
     if (ca_gen(py, genpy, "big", "0", big, env) != 0) {
         tst_bad(st, "cannot generate the oversized source fixture");
-        return tst_summary(st, "S9");
+        return tst_summary(st, "capacity");
     }
     put64(av + 0, z1);
     put64(av + 8, big);
@@ -427,5 +427,5 @@ fn main(hp, sp) i64 {
         tst_bad(st, "Python recursion limit is insufficient (see above)");
     }
 
-    return tst_summary(st, "S9");
+    return tst_summary(st, "capacity");
 }

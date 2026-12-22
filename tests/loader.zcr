@@ -1,4 +1,4 @@
-// loader.zcr — S3h: include expansion (the loader).
+// loader.zcr — include expansion (the loader).
 //
 // Replaces tests/loader.sh. After the freeze the Python loader is no longer the
 // reference. The judge is: structural expansion and line-map properties,
@@ -133,7 +133,7 @@ fn ld_expect_n(st, label, got, n, want, m) i64 {
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": differs from expected expansion\n");
     ld_diff(got, n, want, m);
@@ -152,7 +152,7 @@ fn ld_expect_seq(st, label, buf, n, needles, count) i64 {
         let at = tst_find_from(buf, pos, n, s);
         if (at < 0) {
             put64(st + 8, get64(st + 8) + 1);
-            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out("  FAIL ");
             tst_out(label);
             tst_out(": missing or out of order: ");
             tst_out(s);
@@ -191,7 +191,7 @@ fn ld_expand(st, flat, src, keep, outpath, name, env, out, cap, errb, errcap) i6
     if (tst_code(r) != 0) {
         let er = ld_err(av, env, errb, errcap);
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(name);
         tst_out(": rejected: ");
         tst_outn(errb, tst_first_line(errb, tst_len(er)));
@@ -220,7 +220,7 @@ fn ld_reject(st, flat, src, name, want, scratch, env, errb, cap) i64 {
     }
     if (tst_code(r) != 1) {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(name);
         tst_out(": expected diagnostic exit 1; got ");
         tst_putn(tst_code(r));
@@ -234,7 +234,7 @@ fn ld_reject(st, flat, src, name, want, scratch, env, errb, cap) i64 {
         tst_ok(st, d);
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(d);
         tst_out(": got [");
         tst_outn(errb, tst_first_line(errb, n));
@@ -256,7 +256,7 @@ fn ld_same_token_line(st, label, srcpath, srcbuf, sbufcap, out, n, tok) i64 {
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": source line ");
     tst_putn(sl);
@@ -287,7 +287,7 @@ fn ld_tail_line(st, label, srcpath, srcbuf, sbufcap, out, n, tok) i64 {
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": expected line ");
     tst_putn(want);
@@ -490,7 +490,7 @@ fn main(hp, sp) i64 {
 
     tst_out("[1/6] Build: seed1 / seed-as -> zincar-flat\n");
     if (ld_shell(st, tools, scratch, "compiler/flat.zcr", flat, env, tflag) == 0) {
-        return tst_summary(st, "S3H");
+        return tst_summary(st, "loader");
     }
     tst_ok(st, "compiler/flat.zcr compiled successfully");
 
@@ -969,7 +969,7 @@ fn main(hp, sp) i64 {
     ld_path(c2, capd, "c2.zcr", "");
     if (ld_commentfill(c1, FILL_N, env) != 0 || ld_commentfill(c2, FILL_N, env) != 0) {
         tst_bad(st, "cannot write loader capacity fixtures");
-        return tst_summary(st, "S3H");
+        return tst_summary(st, "loader");
     }
     let rawbig = alloc(1024);
     ld_path(rawbig, capd, "rawbig.zcr", "");
@@ -1006,7 +1006,7 @@ fn main(hp, sp) i64 {
         ld_codefill(k3, FILL_N, "include \"k2.zcr\";\n", env) != 0 ||
         ld_codefill(k4, FILL_N, "include \"k3.zcr\";\n", env) != 0) {
         tst_bad(st, "cannot write loader capacity fixtures");
-        return tst_summary(st, "S3H");
+        return tst_summary(st, "loader");
     }
     put64(av + 8, k4);
     let grown = tst_capture(av, env, out, OUT_CAP - 1);
@@ -1044,7 +1044,7 @@ fn main(hp, sp) i64 {
     if (shrc == 0 && tst_write_n(aflat, a, an, env) == 0 && tst_find(a, an, "fn helper") >= 0) {
         tst_ok(st, "Bare filename ../lib.zcr: resolve relative to the file's directory");
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m Bare file name ../lib.zcr: not resolved\n");
+        tst_out("  FAIL Bare file name ../lib.zcr: not resolved\n");
         put64(st + 8, get64(st + 8) + 1);
     }
 
@@ -1062,7 +1062,7 @@ fn main(hp, sp) i64 {
     if (shrc2 == 0 && tst_write_n(bflat, b, bn2, env) == 0 && tst_find(b, bn2, "fn helper") >= 0) {
         tst_ok(st, "With directory sub/main.zcr: the same source is parsed identically");
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m With directory sub/main.zcr: not resolved\n");
+        tst_out("  FAIL With directory sub/main.zcr: not resolved\n");
         put64(st + 8, get64(st + 8) + 1);
     }
 
@@ -1080,5 +1080,5 @@ fn main(hp, sp) i64 {
     }
 
     if (zcr_strcmp(target, "linux-x86_64") == 0) { rr_check(st, tools, scratch, env); }
-    return tst_summary(st, "S3H");
+    return tst_summary(st, "loader");
 }
