@@ -20,9 +20,16 @@ for the current source-to-tool contract.
    The assembler was rebuilt first when the growing compiler no longer
    fit the old assembler's smaller symbol table.
 4. The Python implementation was frozen against [`seed/`](../seed/).
-   Today's live [`compiler/`](../compiler/) is reached through successive
+   The legacy installer reaches the live [`compiler/`](../compiler/) through successive
    immutable source anchors. The old Python implementation is a bootstrap
    dependency, **not** a second compiler that tracks current features.
+5. The native source bootstrap later replaced the historical ladder for cold
+   verification. A per-host auditable hex0 decodes one restricted seed,
+   the shared scalar compiler builds the live production tools, and the
+   production compiler recompiles the unchanged sources to verified fixed
+   points. Linux x86-64, both Mac architectures and Windows x64 have
+   independent native replays. The legacy installation path remains during
+   migration; see the [native source contract](../spec/bootstrap.md).
 
 The historical development-stage table, timings, capacity measurements, and exact
 case examples are preserved in the
