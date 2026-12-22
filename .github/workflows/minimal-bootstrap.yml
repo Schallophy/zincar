@@ -17,6 +17,10 @@ on:
         description: Verify the checkout launcher without historical seed sources or anchors
         type: boolean
         default: false
+      checkout_trust:
+        description: Run native checkout build and independent trust gates without production anchors
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -26,7 +30,7 @@ jobs:
   native-linux:
     name: Auditable root / Linux x86-64
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: ${{ inputs.checkout_trust && 40 || 10 }}
     steps:
       - uses: actions/checkout@v4
       - name: Replay without historical anchors
@@ -72,8 +76,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - &legacy_setup
-        name: Set up legacy comparison interpreter (migration only)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_legacy }}
+        name: Set up transitional acceptance interpreter (migration only)
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.compare_legacy || inputs.checkout_trust) }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -89,11 +93,18 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.checkout_native }}
         shell: bash
         run: sh bootstrap/native/tests/checkout_native.sh
+      - &checkout_trust
+        name: Verify checkout build and independent native trust (migration only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.checkout_trust }}
+        shell: bash
+        env:
+          PYTHON: python
+        run: sh bootstrap/native/tests/checkout_trust.sh
   native-macos-intel:
     name: Auditable production root / macOS x86-64
     needs: native-linux
     runs-on: macos-15-intel
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.checkout_trust && 40 || 15 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -109,11 +120,12 @@ jobs:
       - *legacy_setup
       - *legacy_compare
       - *checkout_native
+      - *checkout_trust
   native-macos-cross:
     name: Auditable production root / macOS arm64
     needs: native-linux
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: ${{ inputs.checkout_trust && 40 || 10 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -133,11 +145,12 @@ jobs:
       - *legacy_setup
       - *legacy_compare
       - *checkout_native
+      - *checkout_trust
   native-windows-image:
     name: Auditable production root / Windows x64
     needs: native-linux
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.checkout_trust && 40 || 15 }}
     steps:
       - name: Preserve source line endings
         shell: pwsh
