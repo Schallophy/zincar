@@ -117,6 +117,26 @@ fn main(hp, sp) i64 {
     fl_ok(st, "sys_open on a missing path does not create it", sys_open(missing, 0) < 0);
     fl_ok(st, "... the path is still absent afterwards", st_size(missing) < 0);
 
+    // The shared test writer is used for both source text and executable
+    // bytes. Verify binary contents, fresh inode replacement, empty writes
+    // and observable failures rather than depending on tee's exit status.
+    let fixture = alloc(1024);
+    tst_path(fixture, scratch, "fixture-writer.bin");
+    let bytes = alloc(3);
+    put8(bytes, 65); put8(bytes + 1, 0); put8(bytes + 2, 255);
+    fl_ok(st, "fixture writer preserves binary bytes", tst_write_n(fixture, bytes, 3, env) == 0 && st_size(fixture) == 3);
+    let held = sys_open(fixture, 0);
+    fl_ok(st, "fixture writer replaces rather than truncates an open inode", held >= 0 && tst_write_n(fixture, bytes, 0, env) == 0 && st_size(fixture) == 0);
+    if (held >= 0) {
+        let saved = alloc(3);
+        let count = sys_read(held, saved, 3);
+        fl_ok(st, "old handle still reads original bytes",
+              count == 3 && get8(saved) == 65 && get8(saved + 1) == 0 && get8(saved + 2) == 255);
+        sys_close(held);
+    }
+    fl_ok(st, "fixture writer reports missing-parent failure", tst_write_n(nodir, bytes, 3, env) != 0 && st_size(nodir) < 0);
+    fl_ok(st, "fixture writer refuses a directory", tst_write_n(scratch, bytes, 3, env) != 0);
+
     // --- [3/4] the library facade and a --safe caller ----------------------
     tst_out("[3/4] lib/file.zcr: fl_put / fl_put_str, plus a --safe caller\n");
     fl_ok(st, "fl_put_str writes the file and returns 0", fl_put_str(f3, FILE_READ, "hello\n") == 0);
