@@ -515,5 +515,41 @@ class WorkflowRouting(unittest.TestCase):
         self.assertEqual(self.git("-C", str(self.dest), "rev-parse", "HEAD"), self.base)
 
 
+@unittest.skipUnless(sys.platform.startswith(("linux", "darwin")),
+                     "POSIX bash workflow route step")
+class NativeRootRouting(unittest.TestCase):
+    def select(self, *, historical=False, event="pull_request", cold="skip",
+               pin="fixture-pin", base="a" * 40):
+        script = workflow_step_script("Select fast predecessor candidate or layered cold proof")
+        with TemporaryDirectory(prefix="zincar-native-route-") as tmp:
+            root = Path(tmp)
+            (root / "source").mkdir()
+            if historical:
+                (root / "source/bootstrap.lock").touch()
+            out = root / "outputs"
+            env = {**os.environ, "EVENT": event, "SCOPE_RESULT": "success",
+                   "SCOPE_COLD": cold, "SCOPE_COLD_REASON": "fixture critical change",
+                   "PR_BASE": base, "CI_TARGET": "linux-x86_64",
+                   "PRED_LINUX": pin, "NOTE_LINUX": "fixture missing",
+                   "GITHUB_OUTPUT": str(out)}
+            subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True)
+            return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+    def test_exact_base_candidate_is_independent_of_historical_lock(self):
+        for historical in (True, False):
+            route = self.select(historical=historical)
+            self.assertEqual(route["native_root"], str(not historical).lower())
+            self.assertEqual(route["fast_candidate"], "true")
+            self.assertEqual(route["cold"], "false")
+
+    def test_native_root_still_requires_cold_on_critical_or_unavailable_inputs(self):
+        for changes in ({"cold": "run"}, {"pin": ""}, {"base": ""},
+                        {"event": "push"}, {"event": "workflow_dispatch"}):
+            route = self.select(**changes)
+            self.assertEqual(route["native_root"], "true")
+            self.assertEqual(route["fast_candidate"], "false")
+            self.assertEqual(route["cold"], "true")
+
+
 if __name__ == "__main__":
     unittest.main()
