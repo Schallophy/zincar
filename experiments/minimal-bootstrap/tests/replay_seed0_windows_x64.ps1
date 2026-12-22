@@ -1,4 +1,4 @@
-param([string]$Images = '')
+param([string]$Images = '', [string]$ExportDirectory = '')
 $ErrorActionPreference = 'Stop'
 if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
     [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64' -or
@@ -154,6 +154,11 @@ try {
     $first = Join-Path $work 'first'
     $second = Join-Path $work 'second'
     Replay $first
+    if ($ExportDirectory -ne '') {
+        Copy-Item -LiteralPath (Join-Path $first 'production/fixed/main3.exe') -Destination (Join-Path $ExportDirectory 'zincar1.exe')
+        Copy-Item -LiteralPath (Join-Path $first 'production/fixed/as1.exe') -Destination (Join-Path $ExportDirectory 'zincar-as.exe')
+        return
+    }
     Replay $second
     foreach ($name in @('hex0.exe','seed.exe','compiler1.exe','compiler2.raw','compiler2.exe','compiler3.raw','compiler4.raw','seed-rebuilt.exe','seed-map.tsv','image.exe','control.exe','runtime.out')) {
         Assert-Same (Join-Path $first $name) (Join-Path $second $name)

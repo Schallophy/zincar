@@ -2954,6 +2954,7 @@ fn bundle_magic(limit: i64) i64 {
     if self::intel_mode() == 1 { return 1 }
     if self::windows_mode() == 1 { return 1 }
     if self::a64_mode() == 1 { return 1 }
+    if self::linux_audit_mode() == 1 { return 1 }
     if p5 == 5 { return 1 }
     return 0
 }
@@ -5350,11 +5351,21 @@ fn a64_emit_runtime() i64 {
 // function map instead of the body. This is a review aid, not an input
 // to either cold chain. Offsets are relative to the raw image entry.
 fn audit_mode() i64 {
+    if self::linux_audit_mode() == 1 { return 1 }
     if self::intel_mode() == 1 && bootstrap_io::buffer_at(3) == 74 { return 1 }
     if self::windows_mode() == 1 && bootstrap_io::buffer_at(3) == 77 { return 1 }
     if self::a64_mode() == 0 { return 0 }
     if bootstrap_io::buffer_at(3) == 68 { return 1 }
     return 0
+}
+
+// ZCRL is the same Linux image layout as ZCR1, with audit offsets only.
+fn linux_audit_mode() i64 {
+    if bootstrap_io::buffer_at(0) != 90 { return 0 }
+    if bootstrap_io::buffer_at(1) != 67 { return 0 }
+    if bootstrap_io::buffer_at(2) != 82 { return 0 }
+    if bootstrap_io::buffer_at(3) != 76 { return 0 }
+    return bootstrap_io::buffer_at(4) == 10
 }
 
 fn audit_decimal(value: i64) i64 {
