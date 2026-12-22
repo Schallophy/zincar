@@ -20,7 +20,7 @@ test ! -e bootstrap.lock && test ! -e seed && test ! -e cc && test ! -e asm0 && 
 test -d bootstrap/native
 test "$(find bootstrap -maxdepth 1 -type d -name '20*' | wc -l | tr -d ' ')" = 0
 python_command=${PYTHON:-python3}
-"$python_command" -I -B bin/zincar --bootstrap=native test -j 2 math
+"$python_command" -I -B bin/zincar test -j 2 math
 test ! -e .build/anchor
 test -z "$(find .build -name 'seed1*' -o -name 'seed-as*')"
 grep -F 'native-source:' ".build/zincar1$suffix.origin"
@@ -31,4 +31,32 @@ grep -F 'native-source:' ".build/zincar-as$suffix.origin"
 chmod 755 "$work/fib"
 rc=0; "$work/fib" || rc=$?
 test "$rc" = 55
-echo 'PASS: current checkout tools and named test from the native root alone'
+# Warm ordinary builds use the content-checked current checkout cache.
+cp ".build/native-checkout.$target.sha256" "$work/receipt"
+"$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/warm" > "$work/warm.log" 2>&1
+cmp "$work/receipt" ".build/native-checkout.$target.sha256"
+! grep -F 'Zincar native bootstrap' "$work/warm.log"
+rc=0; "$work/warm" || rc=$?
+test "$rc" = 55
+# Source contents and exact membership are both cache inputs.
+cp -p examples/fib.zcr "$work/source-copy"
+printf '\n' >> examples/fib.zcr
+touch -r "$work/source-copy" examples/fib.zcr
+! sh tools/checkout-bootstrap-cache.sh check
+cp -p "$work/source-copy" examples/fib.zcr
+cp examples/fib.zcr examples/checkout-cache-probe.zcr
+! sh tools/checkout-bootstrap-cache.sh check
+rm examples/checkout-cache-probe.zcr
+sh tools/checkout-bootstrap-cache.sh check
+# An altered cached compiler must not be executed; the normal path rebuilds.
+printf 'invalidated' >> ".build/zincar1$suffix"
+! sh tools/checkout-bootstrap-cache.sh check
+"$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/recovered" > "$work/recovered.log" 2>&1
+grep -F 'Zincar native bootstrap' "$work/recovered.log"
+sh tools/checkout-bootstrap-cache.sh check
+cmp "$work/warm" "$work/recovered"
+rc=0; "$work/recovered" || rc=$?
+test "$rc" = 55
+test ! -e .build/anchor
+test -z "$(find .build -name 'seed1*' -o -name 'seed-as*')"
+echo 'PASS: automatic checkout build, warm reuse and recovery without historical anchors'

@@ -56,8 +56,13 @@ development tools:
 These commands rebuild the current test, base and optimized tools from the
 verified native pair, without preparing or using historical seed binaries
 or production anchors. The checkout launcher itself still uses Python.
-The explicit native mode forces a source rebuild per invocation; the
-legacy automatic, self and anchor routes are unchanged during migration.
+The explicit native mode forces a source rebuild per invocation. On a POSIX
+checkout without the historical lock, ordinary builds and named live suites
+select the native root automatically. Subsequent development invocations
+check the exact source inventory and content digests and all six cached tools
+and origin files before reuse; a mismatch triggers a fresh native build.
+This local cache is not a cold-audit proof. With the historical lock present,
+the legacy automatic, self and anchor routes are unchanged during migration.
 The legacy build/seed/trust test suites and installed single-file JIT
 remain separate until their replacement paths have equivalent coverage.
 
