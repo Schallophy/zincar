@@ -90,9 +90,13 @@ def source_inputs(root, windows=False):
         files.extend((root / folder).rglob("*.py"))
     # Windows stages its own runtime under seed/rt after the audit.
     files.extend((root / "seed").glob("*.zcr"))
-    for folder in ("bootstrap", "compiler", "rt", "lib", "tests/lib", "examples"):
+    for folder in ("compiler", "rt", "lib", "tests/lib", "examples"):
         files.extend((root / folder).rglob("*.zcr"))
-    files.extend((root / "bootstrap").rglob("*.modules"))
+    # The legacy verifier stages its own source snapshots, not the native root.
+    for anchor in (root / "bootstrap").iterdir():
+        if anchor.name != "native" and anchor.is_dir():
+            files.extend(anchor.rglob("*.zcr"))
+            files.extend(anchor.rglob("*.modules"))
     files.extend((root / "bootstrap").glob("*/PROVENANCE.md"))
     if windows:
         files.extend(root / name for name in (

@@ -13,12 +13,12 @@ if [ "$(/usr/sbin/sysctl -n sysctl.proc_translated 2>/dev/null || printf 0)" = 1
     exit 2
 fi
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-seed="$root/bootstrap/stages/seed0"
-c1="$root/bootstrap/stages/compile1"
-image="$root/bootstrap/stages/darwin/image0"
+seed="$root/stages/seed0"
+c1="$root/stages/compile1"
+image="$root/stages/darwin/image0"
 case "$arch" in
     arm64)
-        hx="$root/bootstrap/root/macos-aarch64/hex0.hex"
+        hx="$root/root/macos-aarch64/hex0.hex"
         hx_hash=51a1cc0cbd6a1127ecd57ebabc5689082f0921306878bf7faf2995a28590cc58
         literal="$seed/macos-arm64.hex0"
         seed_hash=b2019502e31f8476f34a777da6867297d52731cd96e4dae8fd9d09714d6d491e
@@ -26,7 +26,7 @@ case "$arch" in
         fixtures='literal scalar control runtime primitives large_frame'
         ;;
     x86_64)
-        hx="$root/bootstrap/root/macos-x86_64/hex0.hex"
+        hx="$root/root/macos-x86_64/hex0.hex"
         hx_hash=f01a8bb984265485737054db947cd41edf02ad53b6a2d4856dc739b3753429c4
         literal="$seed/macos-x64.hex0"
         seed_hash=6d57487d8a8cffd411227176b3169ba5dfba4e16dc1aa8f7723ae3860b09412b

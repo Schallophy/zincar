@@ -291,5 +291,8 @@ git checkout --detach YOUR_COMMIT_SHA
 ```
 
 To reproduce the compiler itself from source without reusing installed
-tools, run `python3 tools/bootstrap.py --cold` on Linux/macOS or
-`python tools/bootstrap.py --cold` on Windows.
+tools, run `sh tools/bootstrap.sh --cold` on Linux x86-64 and either
+native Mac architecture, or `pwsh -File tools/bootstrap.ps1 -Cold` on
+Windows x64. This verifies source-only native bootstrap without Python;
+it does not install the CLI. The historical verifier remains available
+during migration through `tools/bootstrap.py --cold`.

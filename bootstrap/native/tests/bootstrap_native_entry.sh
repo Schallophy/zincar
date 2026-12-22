@@ -13,9 +13,9 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 checkout="$work/checkout"
-mkdir -p "$checkout/tools" "$checkout/experiments" "$checkout/.build"
+mkdir -p "$checkout/tools" "$checkout/bootstrap" "$checkout/.build"
 cp -R "$root/compiler" "$root/lib" "$root/rt" "$root/examples" "$checkout/"
-cp -R "$root/experiments/minimal-bootstrap" "$checkout/experiments/"
+cp -R "$root/bootstrap/native" "$checkout/bootstrap/"
 cp "$root/tools/bootstrap.sh" "$checkout/tools/"
 printf '%s\n' 'cached tool must not be consumed or changed' > "$checkout/.build/zincar1"
 reject() {

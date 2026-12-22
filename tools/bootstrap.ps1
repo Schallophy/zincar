@@ -44,15 +44,15 @@ function Copy-TextTree([string]$Relative, [string[]]$Extensions) {
 try {
     Write-Output 'Zincar native bootstrap (windows-x86_64)'
     Write-Output '  Checking and staging text sources...'
-    $exp = Get-Item -LiteralPath (Join-Path $root 'experiments') -Force
+    $exp = Get-Item -LiteralPath (Join-Path $root 'bootstrap') -Force
     if (-not $exp.PSIsContainer -or ($exp.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Expected a normal experiments directory.'
+        throw 'Expected a normal bootstrap directory.'
     }
     $count = 0
     foreach ($dir in @('compiler','lib','rt','examples')) {
         $count += Copy-TextTree $dir @('.zcr','.modules')
     }
-    $count += Copy-TextTree 'experiments/minimal-bootstrap' @('.zcr','.modules','.hex','.hex0','.hex1','.s','.as1','.sh','.ps1','.md')
+    $count += Copy-TextTree 'bootstrap/native' @('.zcr','.modules','.hex','.hex0','.hex1','.s','.as1','.sh','.ps1','.md')
     foreach ($manifest in Get-ChildItem -LiteralPath $staged -Recurse -Filter '*.modules' -File) {
         foreach ($line in [IO.File]::ReadAllLines($manifest.FullName)) {
             $module = $line.Trim()
@@ -76,7 +76,7 @@ try {
     if ($VerboseOutput) {
         Write-Output "  Staged source manifest fingerprint: $((Get-FileHash -LiteralPath $sourceManifest).Hash.ToLowerInvariant())"
     }
-    $native = Join-Path $staged 'experiments/minimal-bootstrap'
+    $native = Join-Path $staged 'bootstrap/native'
     $log = Join-Path $work 'build.log'
     try {
         if ($Audit) {

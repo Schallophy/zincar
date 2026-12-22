@@ -8,7 +8,7 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../..')).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) ('zincar-entry-test-' + [Guid]::NewGuid().ToString('N'))
 $checkout = Join-Path $work 'checkout'
 [void][IO.Directory]::CreateDirectory((Join-Path $checkout 'tools'))
-[void][IO.Directory]::CreateDirectory((Join-Path $checkout 'experiments'))
+[void][IO.Directory]::CreateDirectory((Join-Path $checkout 'bootstrap'))
 [void][IO.Directory]::CreateDirectory((Join-Path $checkout '.build'))
 function Check-Rejected([string]$Expected) {
     $log = Join-Path $work 'rejected.log'
@@ -21,7 +21,7 @@ try {
     foreach ($dir in @('compiler','lib','rt','examples')) {
         Copy-Item -Recurse -LiteralPath (Join-Path $root $dir) -Destination $checkout
     }
-    Copy-Item -Recurse -LiteralPath (Join-Path $root 'experiments/minimal-bootstrap') -Destination (Join-Path $checkout 'experiments')
+    Copy-Item -Recurse -LiteralPath (Join-Path $root 'bootstrap/native') -Destination (Join-Path $checkout 'bootstrap')
     Copy-Item -LiteralPath (Join-Path $root 'tools/bootstrap.ps1') -Destination (Join-Path $checkout 'tools')
     $marker = Join-Path $checkout '.build/zincar1.exe'
     [IO.File]::WriteAllText($marker, 'cached tool must not be consumed or changed')

@@ -6,8 +6,8 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64
     throw 'Requires a native Windows x64 host and process'
 }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$seed = Join-Path $root 'bootstrap/stages/seed0'
-$stages = Join-Path $root 'bootstrap/stages'
+$seed = Join-Path $root 'stages/seed0'
+$stages = Join-Path $root 'stages'
 $compilerSources = @((Join-Path $stages 'compile1/compile1.zcr'), (Join-Path $stages 'compile1/main.zcr'))
 $seedSources = @(
     (Join-Path $seed 'platform_windows.zcr'),
@@ -60,7 +60,7 @@ function Package([string]$Tool, [string]$Raw, [string]$Exe, [string]$Frame) {
 function Replay([string]$Dir) {
     New-Item -ItemType Directory -Path $Dir | Out-Null
     # The only initial materialization is the auditable hex0 literal.
-    $rootHex = Join-Path $root 'bootstrap/root/windows-x86_64/hex0.hex'
+    $rootHex = Join-Path $root 'root/windows-x86_64/hex0.hex'
     $hex = ([IO.File]::ReadAllText($rootHex) -replace '(?m)#.*$', '') -replace '\s', ''
     $hex0 = Join-Path $Dir 'hex0.exe'
     [IO.File]::WriteAllBytes($hex0, [Convert]::FromHexString($hex))

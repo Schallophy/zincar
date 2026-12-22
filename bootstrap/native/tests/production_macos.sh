@@ -14,9 +14,9 @@ image=$2
 src=$(CDPATH= cd -- "$3" && pwd -P)
 d=$4
 mkdir -p "$d"
-c1="$root/bootstrap/stages/compile1"
-bridge="$root/bootstrap/stages/production_bridge"
-support="$root/bootstrap/stages/production_bridge/bootstrap_support.zcr"
+c1="$root/stages/compile1"
+bridge="$root/stages/production_bridge"
+support="$root/stages/production_bridge/bootstrap_support.zcr"
 native() { /usr/bin/env -i PATH= "$@"; }
 frame() {
     printf 'ZCR%s\n' "$transport"
