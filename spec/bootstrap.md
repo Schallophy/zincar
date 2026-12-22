@@ -306,9 +306,10 @@ there is no standalone count or byte ceiling. Generated labels are still
 bounded by the shared checked IR arena and the backend’s independent resources.
 The cold bootstrap must still build the live compiler within its frozen
 predecessor’s label budget; the live compiler is tested above the former 20,480
-label cap. Source-only
-CI independently checks the fixed producer references of 1,048,576 source
-bytes and 167,936 tokens, keeping the 10% headroom rule. `zincar1 FILE --ir-arena-usage`
+label cap. Live compiler source bytes and lexer-token/AST counts are dynamic
+and are reported for diagnostics, not gated against a fixed source envelope.
+Historical token and AST transition headroom is verified against the frozen
+snapshots by `tests/bootstrap_token_anchor.py`. `zincar1 FILE --ir-arena-usage`
 instead writes a `zincar-ir-capacity-v1` header and one
 `lowering_arena_bytes USED LIMIT` row. It ends before optimization and
 machine emission. The allocator's eight-byte-aligned cursor only advances
