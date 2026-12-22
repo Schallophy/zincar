@@ -73,6 +73,11 @@ fn ar_ok(a: i64) i64 {
     return mem_r64(a - AR_DATA_ADJUST + AR_ERR_FIELD) == 0;
 }
 
+fn ar_fail(a: i64) i64 {
+    if (a != 0) { mem_w64(a - AR_DATA_ADJUST + AR_ERR_FIELD, 1); }
+    return 0;
+}
+
 fn ar_used(a: i64) i64 {
     if (a == 0) { return 0; }
     return mem_r64(a - AR_DATA_ADJUST + AR_USED_FIELD);
@@ -106,6 +111,20 @@ fn ar_store_bytes(a: i64, src: i64, n: i64) i64 {
 }
 
 // Copy a scoped byte view into a new string handle.
+fn ar_from_view(a: i64, s: scoped []u8) i64 {
+    let n = len(s);
+    let h = ar_alloc(a, 8 + n + 1);
+    if (h == 0) { return 0; }
+    mem_w64(h, n);
+    var i = 0;
+    while (i < n) {
+        mem_w8(h + 8 + i, s[i]);
+        i = i + 1;
+    }
+    mem_w8(h + 8 + n, 0);
+    return h;
+}
+
 fn ar_from_lit(a: i64, s: str) i64 {
     let n = len(s);
     let h = ar_alloc(a, 8 + n + 1);
@@ -120,22 +139,15 @@ fn ar_from_lit(a: i64, s: str) i64 {
     return h;
 }
 
-fn ar_from_str(a: i64, s: str) i64 {
-    let n = len(s);
+fn ar_slice_h(a: i64, src: i64, from: i64, to: i64) i64 {
+    if (from < 0 || to < from || to > ar_len(src)) { return 0; }
+    let n = to - from;
     let h = ar_alloc(a, 8 + n + 1);
     if (h == 0) { return 0; }
     mem_w64(h, n);
-    var i = 0;
-    while (i < n) {
-        mem_w8(h + 8 + i, mstr_byte(s, i));
-        i = i + 1;
-    }
+    if (n > 0) { mem_copy(h + 8, src + 8 + from, n); }
     mem_w8(h + 8 + n, 0);
     return h;
-}
-
-fn ar_eq_str(h: i64, s: str) i64 {
-    return ar_str(h) == s;
 }
 
 fn ar_len(h: i64) i64 {
@@ -198,27 +210,8 @@ fn ar_eq_lit(h: i64, s: str) i64 {
     if (n != ar_len(h)) { return 0; }
     var i = 0;
     while (i < n) {
-        let c = mstr_byte(s, i);
-        if (ar_byte(h, i) != c) { return 0; }
+        if (ar_byte(h, i) != mstr_byte(s, i)) { return 0; }
         i = i + 1;
     }
     return 1;
-}
-
-fn ar_cmp_lit(h: i64, s: str) i64 {
-    let n2 = len(s);
-    let n1 = ar_len(h);
-    var n = n1;
-    if (n2 < n) { n = n2; }
-    var i = 0;
-    while (i < n) {
-        let a = ar_byte(h, i);
-        let c = mstr_byte(s, i);
-        if (a < c) { return 0 - 1; }
-        if (a > c) { return 1; }
-        i = i + 1;
-    }
-    if (n1 < n2) { return 0 - 1; }
-    if (n1 > n2) { return 1; }
-    return 0;
 }

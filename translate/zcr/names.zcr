@@ -153,30 +153,34 @@ fn nm_ident_char(c: i64) i64 {
 
 fn nm_sanitize(ctx: i64, orig: i64, fallback: str) i64 {
     let n = ar_len(orig);
-    var b = buf_new(ctx);
+    let out = owned_bytes();
     if (n == 0) {
-        buf_add(ctx, mut b, fallback);
+        if (bytes_append(out, f"{fallback}") != 0) { return ar_fail(ctx); }
     } else {
-        let s = ar_str(orig);
-        let c0 = mstr_byte(s, 0);
-        if (c0 >= 48 && c0 <= 57) { buf_putc(ctx, mut b, 95); }
+        var one: [1]u8 = [];
+        let c0 = ar_byte(orig, 0);
+        if (c0 >= 48 && c0 <= 57) {
+            one[0] = 95;
+            if (bytes_append(out, one) != 0) { return ar_fail(ctx); }
+        }
         var i = 0;
         while (i < n) {
-            var c = mstr_byte(s, i);
+            var c = ar_byte(orig, i);
             if (nm_ident_char(c) == 0) { c = 95; }
-            buf_putc(ctx, mut b, c);
+            one[0] = (c & 255).trunc_u8();
+            if (bytes_append(out, one) != 0) { return ar_fail(ctx); }
             i = i + 1;
         }
     }
-    return buf_finish(ctx, mut b);
+    return ar_from_view(ctx, bytes_view(out));
 }
 
 fn nm_append_suffix(ctx: i64, base: i64, suffix: str, k: i64) i64 {
-    var b = buf_new(ctx);
-    buf_add_handle(ctx, mut b, base);
-    buf_add(ctx, mut b, suffix);
-    if (k >= 2) { buf_add_i64(ctx, mut b, k); }
-    return buf_finish(ctx, mut b);
+    let out = owned_bytes();
+    if (k >= 2) {
+        if (bytes_append(out, f"{ar_str(base)}{suffix}{k}") != 0) { return ar_fail(ctx); }
+    } else if (bytes_append(out, f"{ar_str(base)}{suffix}") != 0) { return ar_fail(ctx); }
+    return ar_from_view(ctx, bytes_view(out));
 }
 
 fn nm_unique_top(ctx: i64, base: i64) i64 {
@@ -217,10 +221,7 @@ fn nm_fresh(ctx: i64, stem: str) i64 {
     while (true) {
         var idx = mem_r64(ctx + H_TEMP_COUNTER * 8);
         mem_w64(ctx + H_TEMP_COUNTER * 8, idx + 1);
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, stem);
-        buf_add_i64(ctx, mut b, idx);
-        let h = buf_finish(ctx, mut b);
+        let h = fmt1_h(ctx, stem, fmt_i64_h(ctx, idx), "");
         if (nm_reserved(h) == 0 && nm_top_has(ctx, h) == 0 && nm_local_has(ctx, h) == 0) {
             nm_local_add(ctx, h);
             return h;
@@ -421,7 +422,7 @@ fn nm_reachability(ctx: i64, entries: []str, nentries: i64) i64 {
         var fid = 0;
         while (fid < nfuncs) {
             if ((fn_flags(ctx, fid) & FNF_BODY) != 0 &&
-                ar_eq_str(fn_name(ctx, fid), want) != 0) {
+                ar_eq_lit(fn_name(ctx, fid), want) != 0) {
                 found = 1;
                 let eb = mem_r64(ctx + H_FUNC_ENTRY * 8);
                 mem_w64(eb + fid * 8, 1);
@@ -431,11 +432,8 @@ fn nm_reachability(ctx: i64, entries: []str, nentries: i64) i64 {
             fid = fid + 1;
         }
         if (found == 0) {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "entry function '");
-            buf_add_handle(ctx, mut b, ar_from_str(ctx, want));
-            buf_add(ctx, mut b, "' has no definition in this translation unit");
-            err_noloc_h(ctx, buf_finish(ctx, mut b));
+            let want_h = ar_from_lit(ctx, want);
+            err_noloc_h(ctx, fmt1_h(ctx, "entry function '", want_h, "' has no definition in this translation unit"));
         }
         ei = ei + 1;
     }
@@ -731,10 +729,7 @@ fn nm_collect_locals(ctx: i64, nid: i64) {
 
 fn nm_param_base(ctx: i64, orig: i64, index: i64) i64 {
     if (ar_len(orig) != 0) { return nm_sanitize(ctx, orig, "arg"); }
-    var b = buf_new(ctx);
-    buf_add(ctx, mut b, "arg");
-    buf_add_i64(ctx, mut b, index);
-    return buf_finish(ctx, mut b);
+    return fmt1_h(ctx, "arg", fmt_i64_h(ctx, index), "");
 }
 
 // Prepare parameter/local name records for one function. Returns 0 or -1 if a
@@ -760,11 +755,8 @@ fn nm_lval_setup(ctx: i64, fid: i64) i64 {
             err_lit(ctx, pfile, pline, pcol, "passing/returning records by value is not supported in v0.1");
         }
         if ((pm_flags(ctx, pid) & 1) != 0 || ty_is_volatile(ctx, t) != 0) {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "volatile parameter '");
-            buf_add_handle(ctx, mut b, zname);
-            buf_add(ctx, mut b, "' is not supported");
-            err_h(ctx, pfile, pline, pcol, buf_finish(ctx, mut b));
+            err_h(ctx, pfile, pline, pcol,
+                fmt1_h(ctx, "volatile parameter '", zname, "' is not supported"));
         }
         if (check_value_type(ctx, t, pfile, pline, pcol, "parameter") == 0) { return 0 - 1; }
         if (ty_is_record(ctx, t) != 0) { flags = flags | LVF_STRUCT; }
@@ -790,10 +782,7 @@ fn nm_lval_setup(ctx: i64, fid: i64) i64 {
             let flags = lv_get(ctx, vid, LV_FLAGS);
             if ((flags & (LVF_ADDR | LVF_MOD)) != 0) {
                 let sig = lv_get(ctx, vid, LV_SIG);
-                var b = buf_new(ctx);
-                buf_add_handle(ctx, mut b, sig);
-                buf_add(ctx, mut b, "_local");
-                let copy_base = buf_finish(ctx, mut b);
+                let copy_base = fmt1_h(ctx, "", sig, "_local");
                 let copyname = nm_unique_local(ctx, copy_base);
                 lv_set(ctx, vid, LV_NAME, copyname);
                 lv_set(ctx, vid, LV_FLAGS, flags | LVF_COPY);
