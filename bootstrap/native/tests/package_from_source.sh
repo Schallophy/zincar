@@ -27,6 +27,10 @@ pkg=$1
 grep -F '"bootstrap_kind": "native-source"' "$pkg/native-manifest.json"
 grep -F '"compiler_anchor": "native-source-' "$pkg/native-manifest.json"
 test -s "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS"
+if [ -n "${ZINCAR_ENTRY_EXPECTED_MANIFEST:-}" ]; then
+    cmp "$ZINCAR_ENTRY_EXPECTED_MANIFEST" "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS"
+    echo "PASS: package carries the independently verified source identity"
+fi
 grep -F '  compiler/main.zcr' "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS" >/dev/null
 mkdir -p "$work/install/bin" "$work/conflict/bin" "$work/installed-run"
 sh tools/package-native.sh install "$pkg" "$work/install/bin"
