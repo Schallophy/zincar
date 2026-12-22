@@ -119,7 +119,10 @@ const W_U16_MAX = 65535;
 const W_U32_MAX = 4294967295;
 fn tc_base(c)   { return c & 15; }
 fn tc_depth(c)  { return type_pointer_depth(c); }
-fn tc_is_arr(c) { return ((c >> 8) & 1) != 0 && !is_named(c); }
+fn tc_is_arr(c) {
+    if (c_cft(c)) { return 0; }
+    return ((c >> 8) & 1) != 0 && !is_named(c);
+}
 // A str value is one address. The bit8 flag means array/slice: [N]str and []str have
 // str elements, but the value itself is not a str.
 fn tc_is_string(c) {
@@ -127,7 +130,7 @@ fn tc_is_string(c) {
 }
 // `[]T`: the array flag with length 0 (the length of `[N]T` is >= 1; a struct id also occupies bit8, so it is excluded).
 fn tc_is_slice(c) {
-    if (c == 0) { return 0; }
+    if (c == 0 || c_cft(c)) { return 0; }
     if (is_named(c)) { return 0; }
     if (((c >> 8) & 1) == 0) { return 0; }
     return (c >> 9) == 0;
@@ -135,12 +138,13 @@ fn tc_is_slice(c) {
 fn tc_rw_view(c) { return tc_is_slice(c) && (c & SLICE_RW) != 0; }
 fn tc_addr_like(c) {
     if (c == 0) { return 0; }
-    return tc_is_arr(c) != 0 || tc_depth(c) >= 1 || tc_is_string(c) != 0;
+    return tc_is_arr(c) != 0 || c_cft(c) || tc_depth(c) >= 1 || tc_is_string(c) != 0;
 }
 // The compile-time length of [N]T (bit8 is the array flag, bit9+ is the length). 0 = not an array.
 // A struct's sid also occupies bit8 (`10 | sid << 8`), so a struct base type is not an array;
 // an array length is itself >= 1 (parser.zcr already rejects 0), so 0 is safe to use as a sentinel.
 fn tc_arr_len(c) {
+    if (c_cft(c)) { return 0; }
     if (((c >> 8) & 1) == 0) { return 0; }
     if (is_named(c)) { return 0; }
     return c >> 9;
@@ -301,6 +305,9 @@ fn g_type_base(b) {
 fn g_type(c) {
     if (c == LANG_F32) { zcr_eprint("f32"); return 0; }
     if (c == LANG_F64) { zcr_eprint("f64"); return 0; }
+    if (c == C_F32) { zcr_eprint("f32"); return 0; }
+    if (c == C_F64) { zcr_eprint("f64"); return 0; }
+    if (c_cft(c)) { zcr_eprint("C array field"); return 0; }
     if (c_out_handle(c)) {
         zcr_eprint("out ");
         return g_type(c & (0 - 1 - C_SLOT_FLAG));
@@ -434,6 +441,19 @@ fn tc_elem_type(c) {
     return 0;
 }
 fn field_width(g, tc, line) {
+    if (c_cft(tc)) {
+        ensure_cft(g, tc, line);
+        let n = cft_node(g, tc);
+        return get64(n + 16) * get64(n + 24);
+    }
+    if (c_float(tc)) {
+        if (tc == C_F32) { return 4; }
+        return 8;
+    }
+    if (c_agg_value(g, tc)) {
+        ensure_c_layout(g, tc >> 8);
+        return n_extra(struct_by_id(g, tc >> 8));
+    }
     if (tc_depth(tc) >= 1) { return 8; }        // pointer (including *struct)
     if (c_handle(tc)) { return 8; }
     let k = tc & 15;
@@ -468,12 +488,241 @@ fn sizeof_base(b) {
     if (b == 4 || b == 8 || b == 15) { return 8; }  // i64 u64, str (one address)
     return 0;
 }
+fn c_layout_target_ok(g) {
+    // 0 Linux x86-64, 1 macOS x86-64, 2 macOS arm64, 3 Windows x64.
+    let t = get64(GH(g) + 136);
+    return t == 0 || t == 1 || t == 2 || t == 3;
+}
+fn c_agg_value(g, tc) {
+    if (!is_record(tc)) { return 0; }
+    return (n_blob(struct_by_id(g, tc >> 8)) & C_AGG_FLAG) != 0;
+}
+fn c_agg_ptr(g, tc) {
+    if (type_pointer_depth(tc) != 1 || (tc & 15) != 10) { return 0; }
+    return (n_blob(struct_by_id(g, tc >> 8)) & C_AGG_FLAG) != 0;
+}
+fn c_decl_align(decl) {
+    return (n_blob(decl) >> C_AGG_ALIGN_SHIFT) & 255;
+}
+fn cft_node(g, tc) {
+    let prog = get64(g + 208);
+    let id = c_cft_id(tc);
+    var d = get64(prog + 16);
+    while (d != 0) {
+        if (get64(d + 8) == id) { return d; }
+        d = get64(d + 32);
+    }
+    g_fail(g, 0, "Internal error: C array field descriptor missing");
+    return 0;
+}
+fn c_align_up(v, a) { return ((v + a - 1) / a) * a; }
+fn ensure_cft(g, tc, line) {
+    let node = cft_node(g, tc);
+    if (get64(node + 16) != 0) { return 0; }
+    if (get64(node + 40) != 0) { g_fail(g, line, "C array field type forms a layout cycle"); }
+    put64(node + 40, 1);
+    let elem = get64(node + 48);
+    let es = c_type_size(g, elem, line);
+    c_type_align(g, elem, line);
+    let raw = get64(node + 56);
+    var len = 0;
+    if (raw <= ARRAY_MAX) { len = raw; }
+    else {
+        let prog = get64(g + 208);
+        let bound = ast_at(get64(prog + 56), raw - ARRAY_MAX - 1);
+        check_bound_expr(g, bound);
+        let box = alloc(8);
+        if (c_try(g, bound, box) == 0) {
+            g_fail(g, line, "C array field length must be a constant expression");
+        }
+        len = get64(box);
+        if (len < 1 || len > ARRAY_MAX) {
+            g_pre(g, line);
+            zcr_eprint("C array field length must be between 1 and ");
+            zcr_eputn(ARRAY_MAX);
+            g_done(" inclusive");
+        }
+    }
+    if (es <= 0 || len > C_TYPE_MAX_BYTES / es) {
+        g_fail(g, line, "C array field type is too large");
+    }
+    put64(node + 16, len);
+    put64(node + 24, es);
+    put64(node + 40, 0);
+    return 0;
+}
+fn c_type_size(g, tc, line) {
+    if (c_cft(tc)) {
+        ensure_cft(g, tc, line);
+        let n = cft_node(g, tc);
+        return get64(n + 16) * get64(n + 24);
+    }
+    if (c_agg_value(g, tc)) {
+        ensure_c_layout(g, tc >> 8);
+        return n_extra(struct_by_id(g, tc >> 8));
+    }
+    if (is_enum(tc)) { g_fail(g, line, "C aggregate layout cannot use enum types"); }
+    if (tc == C_F32 || tc == LANG_F32) { return 4; }
+    if (tc == C_F64 || tc == LANG_F64) { return 8; }
+    if (c_handle(tc)) { return 8; }
+    if (type_pointer_depth(tc) >= 1) { return 8; }
+    if (is_record(tc)) { g_fail(g, line, "C aggregate layout requires extern \"C\" struct or union types"); }
+    let s = sizeof_base(tc & 15);
+    if (s == 0) { g_fail(g, line, "C aggregate layout: unsupported field type"); }
+    return s;
+}
+fn c_type_align(g, tc, line) {
+    if (c_cft(tc)) {
+        ensure_cft(g, tc, line);
+        return c_type_align(g, get64(cft_node(g, tc) + 48), line);
+    }
+    if (c_agg_value(g, tc)) {
+        ensure_c_layout(g, tc >> 8);
+        return c_decl_align(struct_by_id(g, tc >> 8));
+    }
+    if (is_enum(tc)) { g_fail(g, line, "C aggregate layout cannot use enum types"); }
+    if (tc == C_F32 || tc == LANG_F32) { return 4; }
+    if (tc == C_F64 || tc == LANG_F64) { return 8; }
+    if (c_handle(tc)) { return 8; }
+    if (type_pointer_depth(tc) >= 1) { return 8; }
+    if (is_record(tc)) { g_fail(g, line, "C aggregate layout requires extern \"C\" struct or union types"); }
+    let s = sizeof_base(tc & 15);
+    if (s == 0) { g_fail(g, line, "C aggregate layout: unsupported field type"); }
+    return s;
+}
+fn ensure_c_layout(g, sid) {
+    let decl = struct_by_id(g, sid);
+    if ((n_blob(decl) & C_AGG_FLAG) == 0) {
+        g_fail(g, n_line(decl), "C aggregate layout requires an extern \"C\" struct or union");
+    }
+    if ((n_blob(decl) & C_AGG_DONE) != 0) { return 0; }
+    if ((n_blob(decl) & C_AGG_BUSY) != 0) {
+        g_fail(g, n_line(decl), "C aggregate layout cycle");
+    }
+    if (!c_layout_target_ok(g)) {
+        g_fail(g, n_line(decl),
+            "C aggregate layout is supported only on Linux x86-64, macOS arm64/x86-64 and Windows x64");
+    }
+    put64(decl + 56, n_blob(decl) | C_AGG_BUSY);
+    let is_union = (n_blob(decl) & C_AGG_UNION) != 0;
+    var off = 0;
+    var maxsz = 0;
+    var align = 1;
+    var f = n_child(decl);
+    while (f != 0) {
+        let ft = n_extra(f);
+        let sz = c_type_size(g, ft, n_line(f));
+        let al = c_type_align(g, ft, n_line(f));
+        if (is_union) {
+            put64(f + 56, 0);
+            if (sz > maxsz) { maxsz = sz; }
+            if (al > align) { align = al; }
+        } else {
+            off = c_align_up(off, al);
+            put64(f + 56, off);
+            off = off + sz;
+            if (al > align) { align = al; }
+        }
+        f = n_sib(f);
+    }
+    if (align < 1) { align = 1; }
+    var total = 0;
+    if (is_union) { total = c_align_up(maxsz, align); }
+    else { total = c_align_up(off, align); }
+    if (total <= 0 || total > C_TYPE_MAX_BYTES) {
+        g_fail(g, n_line(decl), "C aggregate type is too large");
+    }
+    put64(decl + 48, total);
+    var blob = (n_blob(decl) & 0xFFFFFFFF) | C_AGG_FLAG | (align << C_AGG_ALIGN_SHIFT) | C_AGG_DONE;
+    if (is_union) { blob = blob | C_AGG_UNION; }
+    put64(decl + 56, blob);
+    return 0;
+}
+fn g_tc_arr_len(g, tc, line) {
+    if (c_cft(tc)) {
+        ensure_cft(g, tc, line);
+        return get64(cft_node(g, tc) + 16);
+    }
+    return tc_arr_len(tc);
+}
+fn g_tc_elem_type(g, tc, line) {
+    if (c_cft(tc)) {
+        ensure_cft(g, tc, line);
+        return get64(cft_node(g, tc) + 48);
+    }
+    return tc_elem_type(tc);
+}
+fn g_tc_elem_width(g, tc, line) {
+    if (c_cft(tc)) {
+        ensure_cft(g, tc, line);
+        return get64(cft_node(g, tc) + 24);
+    }
+    let et = tc_elem_type(tc);
+    if (c_agg_value(g, et)) { return c_type_size(g, et, line); }
+    return tc_elem_width(tc);
+}
+fn c_field_expr_type(g, ft) {
+    if (c_agg_value(g, ft)) { return ft | (1 << 4); }
+    return ft;
+}
+fn type_align(g, raw, line) {
+    let tc = resolve_bound(g, raw);
+    if (tc == 0) { g_fail(g, line, "alignof requires a type"); }
+    if (is_text_result(tc)) { g_fail(g, line, "Result<Text,E> has no public value layout"); }
+    if (is_record(tc) && !c_agg_value(g, tc)) {
+        g_fail(g, line, "alignof requires a C layout type; ordinary Zincar records do not have a C layout");
+    }
+    if (is_enum(tc)) {
+        g_fail(g, line, "alignof requires a C layout type; Zincar enums do not have a C layout");
+    }
+    if (tc_is_slice(tc)) {
+        g_fail(g, line, "alignof requires a C layout type; slices are not C types");
+    }
+    return c_type_align(g, tc, line);
+}
+fn offsetof_value(g, x, line) {
+    let tc = sizeof_node_type(g, x);
+    if (!c_agg_value(g, tc)) {
+        g_fail(g, line, "offsetof requires an extern \"C\" struct or union type name");
+    }
+    ensure_c_layout(g, tc >> 8);
+    var cur = tc;
+    var off = 0;
+    var path = n_child(x);
+    if (path == 0) { g_fail(g, line, "offsetof requires at least one field name"); }
+    while (path != 0) {
+        if (!c_agg_value(g, cur)) {
+            g_fail(g, n_line(path), "offsetof nested path requires a C struct or union field");
+        }
+        let decl = struct_by_id(g, cur >> 8);
+        var f = n_child(decl);
+        var found = 0;
+        while (f != 0) {
+            if (n_kind(f) == 23 && get64(f + 24) == n_namelen(path) &&
+                zcr_strncmp(get64(f + 16), n_name(path), n_namelen(path)) == 0) {
+                off = off + n_blob(f);
+                cur = n_extra(f);
+                found = 1;
+                break;
+            }
+            f = n_sib(f);
+        }
+        if (found == 0) {
+            g_fail_name(g, n_line(path), "C aggregate has no field ", n_name(path), n_namelen(path), "");
+        }
+        path = n_sib(path);
+    }
+    return off;
+}
 fn type_size(g, raw, line) {
     let tc = resolve_bound(g, raw);
     if (tc == 0) { g_fail(g, line, "sizeof requires a type"); }
     if (is_text_result(tc)) { g_fail(g, line, "Result<Text,E> has no public value layout"); }
-    if (tc == LANG_F64) { fp_enable(g, line); return 8; }
-    if (tc == LANG_F32) { fp32_enable(g, line); return 4; }
+    if (c_cft(tc)) { return c_type_size(g, tc, line); }
+    if (tc == LANG_F64) { if (c_abi(GH(g))) { return 8; } fp_enable(g, line); return 8; }
+    if (tc == LANG_F32) { if (c_abi(GH(g))) { return 4; } fp32_enable(g, line); return 4; }
+    if (tc == C_F64) { return 8; }
+    if (tc == C_F32) { return 4; }
     if (tc_is_slice(tc)) { return 16; }             // (ptr, len)
     if (tc_is_arr(tc)) {                            // [N]T
         let ew = sizeof_base(tc & 15);
@@ -483,7 +732,14 @@ fn type_size(g, raw, line) {
     if (c_handle(tc)) { return 8; }
     if (tc_depth(tc) >= 1) { return 8; }            // pointer
     let b = tc_base(tc);
-    if (is_named(tc)) { return n_extra(struct_by_id(g, enum_decl_id(tc))); }
+    if (is_named(tc)) {
+        let decl = struct_by_id(g, enum_decl_id(tc));
+        if ((n_blob(decl) & C_AGG_FLAG) != 0) {
+            ensure_c_layout(g, enum_decl_id(tc));
+            return n_extra(decl);
+        }
+        return n_extra(decl);
+    }
     let s = sizeof_base(b);
     if (s == 0) { g_fail(g, line, "sizeof: unknown type"); }
     return s;
@@ -499,7 +755,7 @@ fn field_of(g, c, p, n, line) {
     while (f != 0) {
         if (n_kind(f) == 23 && get64(f + 24) == n &&
             zcr_strncmp(get64(f + 16), p, n) == 0) {
-            if (!is_record(c) && is_record(n_extra(f))) {
+            if (!is_record(c) && is_record(n_extra(f)) && !c_agg_value(g, n_extra(f))) {
                 g_fail(g, line, "nested value field requires a value-record root");
             }
             return f;
@@ -645,7 +901,7 @@ fn expr_type(g, e) {
     if (k == AST_RECORD_VALUE) { return n_extra(e); }
     if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
     if (k == 13) { if (lit_flavor(e) >= 2) { return lit_flavor(e) - 1; } return 4; }
-    if (k == 33) { return 4; }              // sizeof → i64
+    if (k == 33 || k == AST_C_ALIGNOF || k == AST_C_OFFSETOF) { return 4; }
     if (k == 14) { return STR_TYPE; }        // string literal marker
     if (k == 15) {
         let b = find_var(g, n_name(e), n_namelen(e));   // no fail: inference has to "always return"
@@ -712,15 +968,18 @@ fn expr_type(g, e) {
     if (k == 20) {                          // IDENT[i]
         let b = find_var(g, n_name(e), n_namelen(e));
         if (b == 0) { return 0; }
-        return tc_elem_type(get64(b + 40));
+        let et = g_tc_elem_type(g, get64(b + 40), n_line(e));
+        return c_field_expr_type(g, et);
     }
     if (k == 24) {                          // member chain
         let bt = expr_type(g, n_kid(e, 0));
         let f = field_of(g, bt, n_name(e), n_namelen(e), n_line(e));
-        return n_extra(f);
+        return c_field_expr_type(g, n_extra(f));
     }
     if (k == 26) {                          // (expr)[i]
-        return tc_elem_type(expr_type(g, n_kid(e, 0)));
+        let bt = expr_type(g, n_kid(e, 0));
+        let et = g_tc_elem_type(g, bt, n_line(e));
+        return c_field_expr_type(g, et);
     }
     if (k == 28) {                          // even a range on [N]T is []T
         let c = expr_type(g, n_kid(e, 0));
@@ -732,7 +991,7 @@ fn expr_type(g, e) {
 fn layout_structs(g, prog) {
     var s = n_child(prog);
     while (s != 0) {
-        if (n_kind(s) == 22) {
+        if (n_kind(s) == 22 && (n_blob(s) & C_AGG_FLAG) == 0) {
             var off = 0;
             var nested = 0;
             var eligible = n_child(s) != 0;
@@ -759,6 +1018,16 @@ fn layout_structs(g, prog) {
             }
             put64(s + 48, bytes);
             if (eligible && bytes <= RECORD_VALUE_BYTES) { put64(s + 56, n_blob(s) | (1 << 32)); }
+        }
+        s = n_sib(s);
+    }
+    return 0;
+}
+fn layout_c_structs(g, prog) {
+    var s = n_child(prog);
+    while (s != 0) {
+        if (n_kind(s) == 22 && (n_blob(s) & C_AGG_FLAG) != 0) {
+            ensure_c_layout(g, n_blob(s) & 0xFFFFFFFF);
         }
         s = n_sib(s);
     }
@@ -995,6 +1264,14 @@ fn c_try(g, x, out) {
         put64(out, type_size(g, sizeof_node_type(g, x), n_line(x)));
         return 1;
     }
+    if (k == AST_C_ALIGNOF) {
+        put64(out, type_align(g, sizeof_node_type(g, x), n_line(x)));
+        return 1;
+    }
+    if (k == AST_C_OFFSETOF) {
+        put64(out, offsetof_value(g, x, n_line(x)));
+        return 1;
+    }
     if (k == 15) {                       // variable reference → can only be a constant
         let e = c_find(g, n_name(x), n_namelen(x));
         if (e == 0) { return 0; }
@@ -1072,6 +1349,14 @@ fn check_bound_expr(g, x) {
         // Resolve the type even in a short-circuited branch. Keep the
         // concrete code so c_try need not walk a nested bound twice.
         sizeof_node_type(g, x);
+        return 0;
+    }
+    if (k == AST_C_ALIGNOF) {
+        type_align(g, sizeof_node_type(g, x), n_line(x));
+        return 0;
+    }
+    if (k == AST_C_OFFSETOF) {
+        offsetof_value(g, x, n_line(x));
         return 0;
     }
     if (k == 15) {
@@ -1312,17 +1597,31 @@ const C_BORROW_ORIGIN = 5;
 fn c_borrow_param(b) {
     return b && (get64(b + 48) == C_BORROW_PARAM || get64(b + 48) == C_BORROW_ORIGIN);
 }
+// Base pointer value for field access on an unchanged borrowed pointer
+// parameter, without letting the pointer itself escape as a value.
+fn gen_c_base(g, e) {
+    if (n_kind(e) == 15) {
+        let b = find_var_raw(g, n_name(e), n_namelen(e));
+        if (b && c_borrow_param(b)) { return vnew(g, get64(b + 16), get64(b + 24)); }
+    }
+    return gen_expr(g, e);
+}
 const BORROW_MUT_BINDING = 6;
 fn is_borrow_binding(b) {
     return b && get64(b + 48) == BORROW_MUT_BINDING;
 }
 // Tail forwarding is the only place that can read an imported pointer result.
 fn c_float_arg(g, a, tc) {
-    let b = c_named_binding(g, a);
-    if (!b || get64(b + 32) != (0 - 1) || get64(b + 40) != tc) {
-        g_fail(g, n_line(a), "C float requires an original parameter of the exact type");
+    var b = c_named_binding(g, a);
+    if (b && get64(b + 32) != (0 - 1)) { b = 0; }
+    if (b && get64(b + 40) == tc) {
+        return vnew(g, get64(b + 16), get64(b + 24));
     }
-    return vnew(g, get64(b + 16), get64(b + 24));
+    if ((n_kind(a) == 24 || n_kind(a) == 26 || n_kind(a) == 20) && expr_type(g, a) == tc) {
+        return gen_expr(g, a);
+    }
+    g_fail(g, n_line(a), "C float requires an original parameter of the exact type");
+    return 0;
 }
 fn c_return_float(g, e, rt, line) {
     if (!e) { g_fail(g, line, "missing C float result"); }
@@ -1479,9 +1778,22 @@ fn c_sync_out_args(g, e, fnode, argv) {
     }
     return 0;
 }
+fn c_agg_ptr_value(g, a, pt, line) {
+    if (!get64(g + 232)) { g_fail(g, line, "C borrowed pointer calls require unsafe"); }
+    if (is_null_lit(a)) { return vnew(g, 0, 0); }
+    if (expr_type(g, a) != pt) {
+        g_fail(g, line, "C aggregate pointer argument requires a matching *Name pointer or 0");
+    }
+    if (n_kind(a) == 15) {
+        let b = c_named_binding(g, a);
+        if (c_borrow_param(b)) { return vnew(g, get64(b + 16), get64(b + 24)); }
+    }
+    return gen_expr(g, a);
+}
 fn c_pointer_arg(g, a, pt) {
     let line = n_line(a);
     if (!get64(g + 232)) { g_fail(g, line, "C borrowed pointer calls require unsafe"); }
+    if (c_agg_ptr(g, pt)) { return c_agg_ptr_value(g, a, pt, line); }
     if (n_kind(a) == 15) {
         let b = c_named_binding(g, a);
         if (c_borrow_param(b) && get64(b + 40) == pt) {
@@ -1504,6 +1816,10 @@ fn c_pointer_arg(g, a, pt) {
                 return gen_ptr(g, a, line);
             }
         }
+    } else if ((n_kind(a) == 24 || n_kind(a) == 26) && expr_type(g, a) == pt) {
+        // Pointer fields read from C-owned aggregates are already C pointers;
+        // the call borrows them for its duration only.
+        return gen_expr(g, a);
     }
     g_fail(g, line, "C pointer requires an original same-type parameter or ptr of an initialized fixed array");
     return 0;
@@ -1681,6 +1997,7 @@ fn cfnptr_arg(g, a, pt, line) {
     if (pt == STR_TYPE || c_cstr(pt)) { return c_str_arg(g, a, line); }
     if (c_cbytes(pt)) { return c_bytes_arg(g, a, line); }
     if (c_opaque(pt) || c_fnptr(pt)) { return c_handle_arg(g, a, pt, line); }
+    if (c_agg_ptr(g, pt)) { return c_agg_ptr_value(g, a, pt, line); }
     if (!c_int(expr_type(g, a))) {
         g_fail(g, line, "C function pointer call requires fixed-width integer arguments");
     }
@@ -2715,6 +3032,8 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
                 put64(base + i * 8, as_temp(g, c_extra_arg(g, a, pt, n_line(a))));
             } else if (foreign && (c_opaque(pt) || c_fnptr(pt))) {
                 put64(base + i * 8, as_temp(g, c_handle_arg(g, a, pt, n_line(a))));
+            } else if (foreign && c_agg_ptr(g, pt)) {
+                put64(base + i * 8, as_temp(g, c_agg_ptr_value(g, a, pt, n_line(a))));
             } else if (foreign && c_ptr(pt)) {
                 put64(base + i * 8, as_temp(g, c_pointer_arg(g, a, pt)));
             } else {
@@ -3091,8 +3410,13 @@ fn gen_len(g, e, line) {
         g_fail_name(g, line, "", n_name(a), n_namelen(a),
                     " not a slice or array, cannot take len");
     }
-    if (n_kind(a) == 24) {                  // len(p.f): a slice field
+    if (n_kind(a) == 24) {                  // len(p.f): a slice field or C array field
         let c = expr_type(g, a);
+        if (c_cft(c)) {
+            let t = new_tmp(g);
+            emit_const(g, t, g_tc_arr_len(g, c, line));
+            return vnew(g, 1, t);
+        }
         if (tc_is_slice(c)) {
             let pr = gen_slice_operand(g, a, line, tc_elem_width(c));
             return as_temp(g, vp_b(pr));
@@ -3949,7 +4273,7 @@ fn gen_call(g, e, want_dst) {
 	if (c_float(rt) && want_dst) {
 		g_fail(g, line, "C float result requires direct C export return");
 	}
-	if (c_ptr(rt) && want_dst &&
+	if ((c_ptr(rt) || c_agg_ptr(g, rt)) && want_dst &&
 		(n_kind(fnode) == AST_C_EXPORT || n_kind(fnode) == AST_C_IMPORT)) {
 		g_fail(g, line, "C borrowed results are only available through checked tail forwarding");
 	}
@@ -4137,8 +4461,8 @@ fn gen_bounds_check_v(g, idx, lenv, line) {
 }
 // p[i]: the address = base + i * width. The width comes from the pointer/array type of base.
 fn checked_index_width(g, c, line) {
-    if (tc_is_arr(c) == 0) { require_unsafe(g, line, "raw pointer subscript"); }
-    let w = tc_elem_width(c);
+    if (tc_is_arr(c) == 0 && !c_cft(c)) { require_unsafe(g, line, "raw pointer subscript"); }
+    let w = g_tc_elem_width(g, c, line);
     if (w == 0) { g_fail(g, line, "unsupported element type for indexing"); }
     return w;
 }
@@ -4176,7 +4500,7 @@ fn gen_index_addr_var(g, b, idxnode, w, line) {
         ix = as_temp(g, idx);
         gen_bounds_check_v(g, ix, lenv, line);
     } else {
-        let n = tc_arr_len(c);
+        let n = g_tc_arr_len(g, c, line);
         if (n != 0) {
             // The index expression is evaluated only once: the same temporary is used for both the check and the address computation.
             ix = as_temp(g, idx);
@@ -4249,10 +4573,10 @@ fn gen_index_addr_e(g, e, w) {
         (tc_arr_len(get64(b + 40)) != 0 || c_out_handle(get64(b + 40))))) {
         return gen_index_addr_var(g, b, n_kid(e, 1), w, n_line(e));
     }
-    let base = gen_expr(g, n_kid(e, 0));
+    let base = gen_c_base(g, n_kid(e, 0));
     let idx = gen_expr(g, n_kid(e, 1));
     var ix = idx;
-    let n = tc_arr_len(c);
+    let n = g_tc_arr_len(g, c, n_line(e));
     if (n != 0) {
         ix = as_temp(g, idx);
         gen_bounds_check(g, ix, n, n_line(e));
@@ -4297,6 +4621,9 @@ fn gen_unary(g, e) {
     if (c_abi(GH(g))) {
         let ct = expr_type(g, n_child(e));
         if (c_handle(ct)) { g_fail(g, n_line(e), "C handle values do not support unary operators"); }
+        if (c_float(ct) && (n_kind(n_child(e)) == 24 || n_kind(n_child(e)) == 26 || n_kind(n_child(e)) == 20)) {
+            g_fail(g, n_line(e), "C float fields only support direct C float transport and field assignment");
+        }
     }
     let v = gen_unary(g, n_child(e));
     let t = new_tmp(g);
@@ -4345,6 +4672,16 @@ fn gen_expr(g, e) {
 	if (k == 33) {                       // sizeof(T): a compile-time constant
 		let t = new_tmp(g);
 		emit_const(g, t, type_size(g, sizeof_node_type(g, e), n_line(e)));
+		return vnew(g, 1, t);
+	}
+	if (k == AST_C_ALIGNOF) {
+		let t = new_tmp(g);
+		emit_const(g, t, type_align(g, sizeof_node_type(g, e), n_line(e)));
+		return vnew(g, 1, t);
+	}
+	if (k == AST_C_OFFSETOF) {
+		let t = new_tmp(g);
+		emit_const(g, t, offsetof_value(g, e, n_line(e)));
 		return vnew(g, 1, t);
 	}
 	if (k == 14) {                       // string
@@ -4431,6 +4768,14 @@ fn gen_expr(g, e) {
 		if (c_abi(GH(g))) {
 			let hta = expr_type(g, n_kid(e, 0));
 			let htb = expr_type(g, n_kid(e, 1));
+			if (c_float(hta) || c_float(htb)) {
+				if ((c_float(hta) && n_kind(n_kid(e, 0)) == 24) ||
+					(c_float(htb) && n_kind(n_kid(e, 1)) == 24) ||
+					(c_float(hta) && n_kind(n_kid(e, 0)) == 26) ||
+					(c_float(htb) && n_kind(n_kid(e, 1)) == 26)) {
+					g_fail(g, n_line(e), "C float fields only support direct C float transport and field assignment");
+				}
+			}
 			if (c_out_handle(hta) || c_out_handle(htb)) {
 				return c_out_compare(g, e);
 			}
@@ -4582,6 +4927,9 @@ fn gen_expr(g, e) {
 	if (k == 20) {                       // p[i] read
 		let w = index_width(g, e);
 		let a = gen_index_addr(g, e, w);
+		let b = lookup(g, n_name(e), n_namelen(e), n_line(e));
+		let et = g_tc_elem_type(g, get64(b + 40), n_line(e));
+		if (c_agg_value(g, et) || c_cft(et)) { return a; }
 		return typed_load(g, expr_type(g, e), a, 0, w);
 	}
 	if (k == 24) {                       // p.f read
@@ -4593,16 +4941,22 @@ fn gen_expr(g, e) {
 		}
 		let off = n_blob(f);
 		let ty = n_extra(f);
-		if (is_record(ty)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
-		let w = field_width(g, ty, n_line(e));
 		var base = 0;
 		if (is_record(bt)) { base = gen_record(g, n_kid(e, 0), bt); }
-		else { base = gen_expr(g, n_kid(e, 0)); }
+		else { base = gen_c_base(g, n_kid(e, 0)); }
+		if (c_agg_value(g, ty) || c_cft(ty)) {
+			return record_addr_offset(g, base, off);
+		}
+		if (is_record(ty)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
+		let w = field_width(g, ty, n_line(e));
 		return typed_load(g, ty, base, off, w);
 	}
 	if (k == 26) {                       // (expr)[i] read
 		let w = index_width_e(g, e);
 		let a = gen_index_addr_e(g, e, w);
+		let bt = expr_type(g, n_kid(e, 0));
+		let et = g_tc_elem_type(g, bt, n_line(e));
+		if (c_agg_value(g, et) || c_cft(et)) { return a; }
 		return typed_load(g, expr_type(g, e), a, 0, w);
 	}
 	g_fail(g, n_line(e), "Expression that cannot be lowered");
@@ -4757,6 +5111,9 @@ fn gen_binding(g, s) {
 	var ty = ann;                        // an explicit annotation wins
 	if (ty == 0) {
 		ty = expr_type(g, n_kid(s, 0));  // otherwise derive it from the initial value expression
+	}
+	if (c_float(ty)) {
+		g_fail(g, line, "C float values cannot be stored in locals; use them directly in C transport or a C aggregate field");
 	}
 	let v = narrow_int(g, ty, raw);
 	var val = v;
@@ -5191,6 +5548,9 @@ fn store_value(g, tc, e) i64 {
 const RECORD_VALUE_BYTES = 32;
 fn record_decl(g, tc, line) {
     let decl = struct_by_id(g, tc >> 8);
+    if ((n_blob(decl) & C_AGG_FLAG) != 0) {
+        g_fail(g, line, "extern \"C\" aggregate values are not supported by value; use *Name and field access");
+    }
     if (n_child(decl) == 0 || n_extra(decl) > RECORD_VALUE_BYTES) {
         g_fail(g, line, "a record value requires 1..32 bytes of scalar fields");
     }
@@ -5437,21 +5797,45 @@ fn gen_match(g, s) {
 fn gen_member_store(g, base_node, member, rhs, line) {
     let bt = expr_type(g, base_node);
     let f = field_of(g, bt, n_name(member), n_namelen(member), line);
+    let ft = n_extra(f);
+    if (c_agg_value(g, ft)) {
+        g_fail(g, line, "extern \"C\" aggregate values cannot be assigned as a whole; assign fields");
+    }
+    if (c_cft(ft)) {
+        g_fail(g, line, "C array fields cannot be assigned as a whole; assign elements");
+    }
     if (is_record(bt)) { return record_store_member(g, base_node, bt, f, rhs, line); }
     let off = n_blob(f);
+    if (c_agg_ptr(g, bt) && expr_frame(g, rhs) != 0) {
+        g_fail(g, line, "a C aggregate field cannot hold an address from this function's own alloc");
+    }
     if (expr_frame_any(g, rhs) != 0 || expr_content_any(g, rhs) != 0) { mark_content_root(g, base_node); }
-    if (tc_is_slice(n_extra(f))) {   // slice field: both slots are written together
-        let base = gen_expr(g, base_node);
-        let pr = gen_slice_as(g, rhs, line, n_extra(f));
+    if (tc_is_slice(ft)) {   // slice field: both slots are written together
+        let base = gen_c_base(g, base_node);
+        let pr = gen_slice_as(g, rhs, line, ft);
         emit_store(g, base, off, vp_a(pr), 8);
         emit_store(g, base, off + 8, vp_b(pr), 8);
         return 0;
     }
-    let ft = n_extra(f);
+    if (c_float(ft)) {
+        let v = c_float_arg(g, rhs, ft);
+        let base = gen_c_base(g, base_node);
+        var w = 4;
+        if (ft == C_F64) { w = 8; }
+        emit_store(g, base, off, v, w);
+        return 0;
+    }
     tc_check_store(g, line, ft, rhs);
     let w = field_width(g, ft, line);
-    let base = gen_expr(g, base_node);
-    let v = store_value(g, ft, rhs);
+    let base = gen_c_base(g, base_node);
+    var v = 0;
+    if (c_agg_ptr(g, bt) && type_pointer_depth(ft) == 1 && n_kind(rhs) == 15) {
+        let b = find_var_raw(g, n_name(rhs), n_namelen(rhs));
+        if (b && c_borrow_param(b) && get64(b + 40) == ft) {
+            v = vnew(g, get64(b + 16), get64(b + 24));
+        }
+    }
+    if (v == 0) { v = store_value(g, ft, rhs); }
     emit_store(g, base, off, v, w);
     return 0;
 }
@@ -5475,14 +5859,26 @@ fn gen_index_store(g, lhs, rhs, line) {
         if ((tc_is_slice(ty) && !tc_rw_view(ty)) || (tc_arr_len(ty) != 0 && get64(b + 32) <= 0)) {
             g_fail(g, line, "cannot write to read-only array or view");
         }
-        et = tc_elem_type(ty);
+        et = g_tc_elem_type(g, ty, line);
     } else {
         let base = n_kid(lhs, 0);
         ty = expr_type(g, base);
         if (tc_is_arr(ty) && !place_writable(g, base)) {
             g_fail(g, line, "cannot write to read-only array or view");
         }
-        et = tc_elem_type(ty);
+        if (c_agg_ptr(g, ty) && expr_frame(g, rhs) != 0) {
+            g_fail(g, line, "a C aggregate element cannot hold an address from this function's own alloc");
+        }
+        if (c_cft(ty) && expr_frame(g, rhs) != 0) {
+            g_fail(g, line, "a C aggregate array element cannot hold an address from this function's own alloc");
+        }
+        et = g_tc_elem_type(g, ty, line);
+    }
+    if (c_agg_value(g, et)) {
+        g_fail(g, line, "extern \"C\" aggregate elements cannot be assigned as a whole; assign fields");
+    }
+    if (c_cft(et)) {
+        g_fail(g, line, "nested C array elements cannot be assigned as a whole; assign elements");
     }
     tc_reject_readonly_store(g, line, ty);
     tc_check_store(g, line, et, rhs);
@@ -5493,7 +5889,15 @@ fn gen_index_store(g, lhs, rhs, line) {
         w = index_width_e(g, lhs);
         addr = gen_index_addr_e(g, lhs, w);
     }
-    let val = store_value(g, et, rhs);
+    var val = 0;
+    if (!direct && (c_cft(ty) || c_agg_ptr(g, ty)) &&
+        type_pointer_depth(et) == 1 && n_kind(rhs) == 15) {
+        let b = find_var_raw(g, n_name(rhs), n_namelen(rhs));
+        if (b && c_borrow_param(b) && get64(b + 40) == et) {
+            val = vnew(g, get64(b + 16), get64(b + 24));
+        }
+    }
+    if (val == 0) { val = store_value(g, et, rhs); }
     return emit_store(g, addr, 0, val, w);
 }
 fn comp_dest_fail(g, line, tc) i64 {
@@ -5597,7 +6001,7 @@ fn comp_dest_type(g, lhs, line) i64 {
             }
         }
         tc_reject_readonly_store(g, line, bt);
-        ty = tc_elem_type(bt);
+        ty = g_tc_elem_type(g, bt, line);
         if (ty < 1 || ty > 8) { comp_dest_fail(g, line, ty); }
         return ty;
     }
@@ -5670,7 +6074,7 @@ fn gen_compound_assign(g, s) {
         var base = 0;
         if (is_record(bt)) { base = gen_record(g, bn, bt); }
         else {
-            let bv0 = gen_expr(g, bn);
+            let bv0 = gen_c_base(g, bn);
             let t = new_tmp(g);
             emit_copy(g, t, bv0);
             base = vnew(g, 1, t);
@@ -5854,7 +6258,7 @@ fn gen_return(g, s) {
     }
     if (get64(g + 136)) {
         if (c_float(rt)) { return c_return_float(g, c, rt, n_line(s)); }
-        if (c_ptr(rt)) { return c_return_borrow(g, c, n_line(s)); }
+        if (c_ptr(rt) || c_agg_ptr(g, rt)) { return c_return_borrow(g, c, n_line(s)); }
         if (rt == C_VOID) {
             if (c) { g_fail(g, n_line(s), "void C export cannot return a value"); }
         } else if (c_int(rt)) {
@@ -5988,7 +6392,7 @@ fn gen_concrete_fn(g, sig) {
                 own_set(g, VN(v));
             }
             let b = declare(g, n_name(pn), n_namelen(pn), VT(v), VN(v), -1, tc, 0, 0);
-            if (get64(g + 136) && c_ptr(tc)) {
+            if (get64(g + 136) && (c_ptr(tc) || c_agg_ptr(g, tc))) {
                 if (n_blob(pn)) { put64(b + 48, C_BORROW_ORIGIN); }
                 else { put64(b + 48, C_BORROW_PARAM); }
             }
@@ -6106,7 +6510,8 @@ fn c_check_decl(g, f) {
         g_fail(g, n_line(f), "reserved C ABI name prefix: _ or zcr_");
     }
     let rt = fn_ret(f);
-    if (!c_int(rt) && rt != C_VOID && !c_float(rt) && !c_ptr(rt) && !c_handle(rt) && rt != 15) {
+    if (!c_int(rt) && rt != C_VOID && !c_float(rt) && !c_ptr(rt) && !c_agg_ptr(g, rt) &&
+        !c_handle(rt) && rt != 15) {
         g_fail(g, n_line(f), "C ABI requires an explicit fixed-width integer or void result");
     }
     if (c_out_handle(rt) || c_bytes_mut(rt) || c_cstrs(rt)) {
@@ -6121,7 +6526,8 @@ fn c_check_decl(g, f) {
     var param = n_child(f);
     while (param != 0) {
         let pt = n_extra(param);
-        if (!c_int(pt) && !c_ptr(pt) && !c_float(pt) && !c_handle(pt) && !c_out_handle(pt) && pt != 15) {
+        if (!c_int(pt) && !c_ptr(pt) && !c_agg_ptr(g, pt) && !c_float(pt) && !c_handle(pt) &&
+            !c_out_handle(pt) && pt != 15) {
             g_fail(g, n_line(param), "C ABI requires explicit fixed-width integer or borrowed pointer parameters");
         }
         param = n_sib(param);
@@ -6316,6 +6722,7 @@ fn gen_program(g, prog) {
         }
         f = n_sib(f);
     }
+    layout_c_structs(g, prog);
     // The third pass: global initializers and signature bounds can use all
     // constants. Resolve lengths before any caller sees the signature,
     // preserving the independent unsafe bit.
