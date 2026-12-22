@@ -66,3 +66,20 @@ explicit allocations and a stack probe for remaining frame storage.
 The smaller scalar transport is unchanged. The native Windows
 production replay compares three compiler generations and an assembler
 rebuild and independently generated Linux-cross PE bytes.
+
+## Darwin Intel scalar target
+
+ZCRI and ZCRJ select raw Intel Mach-O scalar code and its review map.
+Scalar encoding, private ABI and frontend are the same as the existing
+x86 targets. The Darwin-specific checked workspace uses the native
+Darwin syscall error convention; the common source Mach-O writer is
+shared with ARM64. The Intel production OS primitive and argument
+adapter is not part of the scalar transport.
+
+ZCRT is the Intel production transport. It reuses the scalar frontend,
+x86 encoder, activation-owned mapped frames and stack probe from the
+Windows extended transport. Only Darwin's native ABI adapter differs.
+The shared macOS production replay compiles live compiler/assembler
+sources, compares three native compiler generations and an assembler
+rebuild, and compares independent Linux-cross Mach-O artifacts. Actual
+native runner acceptance is mandatory.

@@ -1,6 +1,6 @@
 # Restricted portable seed compiler
 
-The restricted frontend in seed0.zcr is common to both native seeds.
+The restricted frontend in seed0.zcr is common to the native seeds.
 It uses checked input-derived token and declaration storage and supports
 modern scalar declarations, named modules, public imports, scoped locals,
 calls, integer operations and control flow. Unsupported syntax fails
@@ -14,8 +14,9 @@ frontend, image0.zcr, and main_windows.zcr (67,584-byte PE32+ image).
 The Windows seed bundles the same source-based image writer, eliminating
 a separate frozen packaging tool. Its ZCRW input compiles framed sources
 directly into PE; ZCRP followed by raw text bytes packages the next
-compiler's already-emitted body. Intel x86-64 can reuse the same scalar
-backend with a different platform adapter.
+compiler's already-emitted body. Intel x86-64 uses the same scalar backend with platform_darwin_x86.zcr,
+the common Darwin Mach-O writer and main_darwin_x86.zcr (65,600-byte
+pre-sign image). Its seed also bundles the source-written image packer.
 
 The literal hex files are restricted compiler seeds only, not frozen
 production compilers. Function offsets in their comments are verified
@@ -27,6 +28,10 @@ and include separately identified headers, imports, entry and data.
 On Apple Silicon:
 
     sh experiments/minimal-bootstrap/tests/replay_seed0_macos_arm64.sh
+
+On native Intel Mac:
+
+    sh experiments/minimal-bootstrap/tests/replay_seed0_macos_x86_64.sh
 
 On native Windows x64:
 
@@ -44,14 +49,18 @@ On Linux x86-64:
 
     sh experiments/minimal-bootstrap/tests/replay.sh
 
-The independent Linux root reconstructs both seeds from the same shared
+The independent Linux root reconstructs all three seeds from the same shared
 frontend with independent generations of the scalar compiler. It
 compares the entire output, region maps and runtime helper, and verifies
 the full Linux production compiler and assembler fixed points.
 Reproducibility is evidence of consistency, not a proof of freedom
 from malicious compiler behavior.
 
-The Darwin and Windows cold replay scripts also build the shared source
+The Apple Silicon, Intel Mac and Windows cold replay scripts also build the shared source
 adapters and live production compiler and assembler, verify three
 production generations, and run ordinary sample programs. The experimental
 paths do not replace the default installation path.
+
+The Intel Mac extended production transport is compiled from the same
+restricted seed and shared compiler source as its scalar transport.
+No additional frozen predecessor is required.

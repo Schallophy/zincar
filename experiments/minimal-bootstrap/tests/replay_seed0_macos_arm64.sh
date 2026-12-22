@@ -79,6 +79,14 @@ replay() (
     tail -c 536 compiler2.raw > compiler-runtime.raw
     cmp seed-runtime.raw compiler-runtime.raw
 
+    common_image="$root/bootstrap/stages/darwin/image0"
+    frame A "$common_image/macho_image.zcr" "$common_image/main_arm.zcr" > common-image-source
+    native ./compiler2 < common-image-source > common-image.raw
+    native ./image0 common-image.raw common-image.pre
+    sign common-image.pre common-image
+    native ./common-image < compiler2.raw > common-repacked.pre
+    cmp compiler2.pre common-repacked.pre
+
     # Exercise native compiler output from all three ordinary fixtures
     # and the checked workspace fixture, without any cross-built inputs.
     for fixture in literal scalar control runtime primitives large_frame; do
@@ -124,7 +132,7 @@ fn main() i64 { return sample::hidden() }'; do
     sign visible.pre visible
     rc=0; native ./visible || rc=$?
     test "$rc" -eq 42
-    sh "$root/tests/production_macos_arm64.sh" "$(pwd)/compiler2" "$(pwd)/image0" "$root/../.." "$(pwd)/production"
+    sh "$root/tests/production_macos.sh" "$(pwd)/compiler2" "$(pwd)/image0" "$root/../.." "$(pwd)/production"
 )
 replay first
 replay second
