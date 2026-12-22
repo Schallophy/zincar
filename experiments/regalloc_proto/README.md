@@ -5,7 +5,7 @@
 > Related decision doc: `spec/regalloc.md`.
 
 This spike answers one question: zincar's IR is not SSA (`tN` can be defined repeatedly), so
-does Phase 2 register allocation have to do SSA / reaching definitions first?
+does register allocation have to do SSA / reaching definitions first?
 
 The answer: **no**. Under a "one storage location per tN" model (which is exactly the backend's current
 `kfind` slot model), the allocator can do a linear scan in **name** units directly; the only
@@ -51,7 +51,7 @@ python3.12 experiments/regalloc_proto/emit_demo.py /tmp/regalloc-ir/list.ir walk
   load/store; an immediate is one mov; a compare/remainder is 1–2 ALU. It is the **opposite of a lower bound**:
   it assumes the new emitter can use home registers directly as ALU operands, which holds on arm64
   (`add/sub/mul/and/...` all accept any register).
-* The leaf-function increment uses only caller-saved, with no prologue save cost; full Phase 2's
+* The leaf-function increment uses only caller-saved, with no prologue save cost; full-function allocation's
   callee-saved save/restore is counted separately at `2*ceil(k/2)` instructions per function and does not enter the hot loop.
 
 ## Summary of conclusions

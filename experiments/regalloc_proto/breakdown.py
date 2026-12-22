@@ -1,6 +1,6 @@
 """breakdown.py — classify the stack accesses of a hot loop by "is the value confined to one block".
 
-Purpose: answer the open question in spec/optimizer.md §8.2 — should Phase 2 start from
+Purpose: answer the open question in spec/optimizer.md §8.2 — should register allocation start from
 "intra-block stack slot promotion"? If most stack accesses in a hot loop come from values
 carried across blocks or around the loop, intra-block promotion gets only the small share: not first.
 

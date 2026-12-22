@@ -16,7 +16,7 @@ only and are not half-implemented.
   intermediate heap string; integer/bool/str builders require no `std.io`
   import. `f32`/`f64` placeholders use the existing canonical format kernels
   supplied by `use std.io` on supported float targets. This is the direct
-  answer to the Phase 1 translator's "mutable formatted builder" gap
+  answer to the initial neutral-dump translator's "mutable formatted builder" gap
   (`translate/zcr/README.md` item 1); it lets source/diagnostic builders use
   `text_append(out, f"...")`/`bytes_append(out, f"...")` instead of
   `out_add`/`buf_add_i64` hand-rolled formatting.
@@ -25,14 +25,14 @@ only and are not half-implemented.
   byte and substring scans, trim offsets, C/Zincar-style quoted rendering and
   NUL-terminated copying into caller storage. They accept slices, arrays,
   literals, `Text` views and forwarded scoped parameters without exposing a
-  returned view or new lifetime model. This addresses Phase 1 item 2 for lexer/token
+  returned view or new lifetime model. This addresses item 2 of the initial neutral-dump translator scope for lexer/token
   scanning and emitters; a full general `Bytes`/`Text` view with ordering/slice
   remains a larger language change.
 - **Small container ergonomics.** `region_alloc_zero` returns a carved zeroed
   byte view with the existing region bounds/trap contract.
   `strbuf_append_bytes` appends a length-bearing byte slice (including embedded
   NUL), unlike the original NUL-terminated `str`-only append. These support
-  Phase 1 item 3 at the fixed-capacity arena layer; a growable owned `Arena`
+  item 3 of the initial neutral-dump translator scope at the fixed-capacity arena layer; a growable owned `Arena`
   and typed `Vec<T>` remain proposals below.
 - **Compiler budget offset.** The new compiler code was offset by
   behavior-preserving whitespace compaction of `owned_bytes.zcr`,

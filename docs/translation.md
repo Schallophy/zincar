@@ -74,7 +74,7 @@ unrelated upstream code is not translated unless the entries reference it.
 Every unsupported construct that is reached produces a diagnostic and a
 non-zero exit status; no output file is written on failure.
 
-### Experimental neutral-dump translator (Phase 1)
+### Experimental neutral-dump translator (initial rewrite)
 
 An additive rewrite splits the frontend and translation policy:
 
@@ -99,7 +99,7 @@ translate/tests/ztr.sh
 ```
 
 The legacy `zincartr`, its tests, source handoff and vendor workflows remain
-unchanged and authoritative until parity. Phase 1 passes the integer, boolean,
+unchanged and authoritative until parity. The initial rewrite passes the integer, boolean,
 pointer, array, struct, enum, control-flow, function/global, memory-operation
 and unsupported-diagnostic subset; scalar float/double and `--source-handoff`
 remain on the roadmap. The full invocation, schema 1 format, coverage matrix,
@@ -615,12 +615,12 @@ covers multi-block/branchy leaf inlining plus bounded-loop and non-leaf helper
 inlining with cost/label budgets and fresh labels, `tests/opt.zcr` covers
 boolean/mask chain folding and bounded local CSE, `tests/licm.zcr` covers
 invariant hoisting, the single-def guard and shared-expression CSE,
-`tests/cfg.zcr` (S18) covers constant-branch folding, unreachable blocks,
+`tests/cfg.zcr` covers constant-branch folding, unreachable blocks,
 cross-block constant propagation with dominance, identical branch arms,
 empty-block/trampoline removal and single-predecessor merging, and the full
 strict/trust suite covers copy/bitmask propagation and backend
 immediate/zero-extension forms, including the self-bootstrap chain
-(`S10-BOOTSTRAP PASS`, three identical generations). The implementation and performance notes below describe the original integration experiments; they are not claims about the current default pipeline nor replace current CI.
+(the self-bootstrap suite reports three identical generations). The implementation and performance notes below describe the original integration experiments; they are not claims about the current default pipeline nor replace current CI.
 
 CI runs these in `.github/workflows/translation.yml` on `ubuntu-24.04` with the
 pinned Clang 18.1.3 packages, bootstrap install, translator build, sync check,
@@ -948,7 +948,7 @@ Classification of the performance work:
   layout and cross-block copy-chain elimination in `consumeLong`. None of these
   changes are xxHash-specific; no algorithm was replaced by hand-written code.
 
-### Native backend CFG simplification (S18)
+### Native backend CFG simplification
 
 `compiler/cfg.zcr` is a general CFG simplification pass derived from the IR
 shape rather than any source pattern. It rebuilds basic blocks on labels with
@@ -1012,7 +1012,7 @@ xxHash IR (845 lines):
 
 Conclusion: **no IR rewrite and no native fixed-width opcodes**. The i64
 waist stays; narrow-type semantics remain explicit truncations; the shared
-opt pass absorbs the redundant ones via known-bits (S19 tests pin the folds
+opt pass absorbs the redundant ones via known-bits (optimizer tests pin the folds
 and the must-keep cases); and the remaining per-backend pattern matching is
 kept to instruction formation only (choosing `mov eax`/`rol`/`llvm.fshl.i32`),
 not semantic recovery. If the microbenchmarks later show width-related gaps
@@ -1020,7 +1020,7 @@ beyond this, the next step is a shared width-inference helper used by both
 backends (one def-chain walk, one place), not per-backend recognisers and
 not a typed IR.
 
-### Whole-function known-bits join (S19 follow-up)
+### Whole-function known-bits join
 
 The known-bits table from the review above is epoch-stamped per block, which is
 precise inside a block but forgets everything at a boundary. That showed up as
@@ -1040,27 +1040,27 @@ but the knowledge did not survive the back-edge. Two generic fixes in
   boundaries, so a mask whose operand is already known to fit folds across the
   boundary and loop-carried values are not re-masked each iteration. The epoch
   table, the join table and the mode travel as one mask-context block instead
-  of four hot-walk parameters: the S10b budget on the compiler itself (spills
-  <= 0.3 per function) is sensitive to parameter growth in the walk, and the
+  of four hot-walk parameters: the register-allocation self-build spill
+  budget on the compiler itself (spills <= 0.3 per function) is sensitive to parameter growth in the walk, and the
   packed form keeps the compiler's own spill count at the pre-change level
   (365 -> 366 while three functions were added).
 * **Xor bound fix (correctness).** The possible-one bound of `a ^ b` is
   `a | b` — a bit may appear when either side may have it — while the previous
   `a ^ b` of the two masks under-approximated (both masks 1 give 0) and folded
   live truncations away. `(a ^ b) & 2` on two `& 1` inputs used to drop the
-  `& 2` and return 1 instead of 0; S19 pins the case with an IR-shape and a
+  `& 2` and return 1 instead of 0; the optimizer suite pins the case with an IR-shape and a
   runtime check.
 
 A self-copy rule in DCE (`tN = copy tN`) removes the identity moves the fold
 can leave behind. Measured on the scalar xxHash IR (`--emit=ir --opt`):
-surviving `& 4294967295` truncations drop from 76 (pre-S19) to 61 (S19) to
+surviving `& 4294967295` truncations drop from 76 (before known-bits folding) to 61 (with known-bits folding) to
 **51** here (`XXH32_consumeLong` 24 -> 16, `XXH32_endian_align` 12 -> 11,
 `XXH32_finalize` 12 -> 11), one `& 255` disappears, both runtime checksums
 are unchanged, and the perf binary shrinks 7748 -> 7667 bytes. The fixed
 point costs nothing measurable: self-compiling the compiler with `--opt` stays
 at 0.93-0.95 s wall and 31 MB peak RSS.
 
-### Cross-block copy folding (S19 follow-up)
+### Cross-block copy folding
 
 The register allocator is already a linear scan over per-name intervals: it
 sorts `(start, end, slot)`, evicts the least-recently-used weighted interval and
@@ -1096,7 +1096,7 @@ the load sinks, cursor self-updates and loop-carried copies all disappear; the
 remaining copies are parameter boundaries (`t1 = p1`) that the allocator's home
 assignment must handle.
 
-**S10b budget review.** The self-build spill guardrail (`spills * 10 <= fns * 3`)
+**Register-allocation self-build budget review.** The self-build spill guardrail (`spills * 10 <= fns * 3`)
 counts spills over the compiler's own IR, which includes the opt pass itself.
 Adding the seven fold helpers raised the count 366 -> 372 while raising `fns`
 1226 -> 1233; the ratio is a static proxy, not the actual runtime cost of the
@@ -1146,12 +1146,12 @@ would change the 64-bit value. With this, all eight hot-loop multiplies become
 `imul r13, r8, imm32` (the source now also comes straight from its home), the
 binary shrinks further to **7279** bytes and the `mov rcx, imm` count drops
 14 -> 4; both runtime checksums and all 768 xxHash differential cases are
-unchanged. S19 grows to 27 checks (11 phases), pinning both multiplier signs,
+unchanged. The optimizer suite grows to 27 checks (11 test phases), pinning both multiplier signs,
 the conservative multi-read case and the normalized single-read case. Compiler
 self-build spills move 368 -> 369, still inside the strict 0.3/function budget
 (369 <= 369.9).
 
-### Internal assembler short-branch relaxation (S6)
+### Internal assembler short-branch relaxation
 
 `compiler/as.zcr` (and the cold-start reference `asm0/zincaras.py`, kept
 byte-identical) relaxes x86-64 jumps to the 2-byte rel8 form when the

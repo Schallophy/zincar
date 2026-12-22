@@ -61,7 +61,7 @@
 
 `slice_copy` and the safe descriptor-only `slice_overlaps` predicate are implemented. Value records remain at their existing 32-byte limit; no byte-array handle, raw pointer storage, or new typing layer is added.
 
-## 3. Phase 2 direction: view lifetimes and loans (not implemented)
+## 3. View lifetimes and loans (not implemented)
 
 The value system already binds length to view, and `slice_copy` now defines
 range and overlap behaviour. The remaining missing guarantee is storage

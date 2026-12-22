@@ -23,7 +23,7 @@ least 3.9 (`python3` first, then the versioned names). A Homebrew `python3.12` d
 not replace the system `python3`, so write `PY=python3.12` explicitly when you want
 the newer one.
 
-Beyond that only POSIX `sh` is needed (L0 already removed every GNU-only command).
+Beyond that only POSIX `sh` is needed (host compatibility already removed every GNU-only command).
 
 ## 1. What runs today: four suites
 
@@ -62,7 +62,7 @@ selfhost/backend/rt/semantics/capacity/syscalls/target/driver/build/seed/
 bootstrap all run on Apple Silicon. `macho.zcr` still only checks structure (no Mach-O execution),
 and `lief` is an optional skip.
 
-This is not the old "L1 was never done on the mac" state; what L1 still lacks is **a uniform skip-count format**.
+This is not the old "skip grading was never done on the mac" state; what test skip grading still lacks is **a uniform skip-count format**.
 
 ## 3. The two x86-64 ELF suites still need Linux
 
@@ -77,7 +77,7 @@ rsync -a --delete ./ user@linux-host:~/compiler/     # or git clone / scp, eithe
 ssh user@linux-host 'cd ~/zincar && bin/zincar test'
 ```
 
-Before Mach-O packaging (L2b) landed, **the three suites on the mac only meant "the reference side is not broken";**
+Before the Mach-O target port landed, **the three suites on the mac only meant "the reference side is not broken";**
 they did not mean regression passed. Hold that line, or you will grow a "looks green" state on the mac.
 
 ## 4. What can and cannot move forward on the mac
@@ -86,8 +86,8 @@ they did not mean regression passed. Hold that line, or you will grow a "looks g
 |---|---|
 | change the Python frontend / IR / assembler, and run `ir.zcr` + the two static checks | any change to `compiler/*.zcr` (no `zincar1` to compare against, i.e. editing blind) |
 | write `spec/*.md`, `tools/*.py`, extend the static checks | change backend / assembler artifact behaviour (needs executing artifacts to accept) |
-| **accept Mach-O artifacts** (next section) | claim "bootstrap works on the mac" — that is L3 |
-| do L1 (skip counting): add host capability detection to the test runner | run the full regression on the mac |
+| **accept Mach-O artifacts** (next section) | claim "bootstrap works on the mac" — that is target bootstrap |
+| do test skip grading (skip counting): add host capability detection to the test runner | run the full regression on the mac |
 
 In one line: **the mac suits work that does not need to execute its own artifacts** and **acceptance of Mach-O artifacts**;
 bootstrap-chain changes should be accepted on the Linux side.
@@ -95,7 +95,7 @@ bootstrap-chain changes should be accepted on the Linux side.
 ## 4.1 Acceptance to run on the mac (the last mile)
 
 `tests/macho.zcr` can only pin structure on Linux; **whether the kernel accepts the file and whether syscalls work must be checked on the mac**.
-This list is the last-mile acceptance procedure for L2b (results in §4.1.1):
+This list is the last-mile acceptance procedure for the Mach-O target port (results in §4.1.1):
 
 ```sh
 # 0. prerequisite: Python ≥ 3.9 (macOS ships 3.9; a newer interpreter works too)
@@ -172,12 +172,12 @@ systems before macOS 27 load the file.
 ## 5. Route (order cannot be reversed, see ARCHITECTURE §7)
 
 ```
-S8a target abstraction      ✅ done (--target=, eight-dimension platform table)
+Target abstraction           ✅ done (--target=, eight-dimension platform table)
   → Mach-O x86-64 packaging   ✅ structure + real-machine execution
   → acceptance on the mac     ✅ see §4.1 (macOS 27 / Rosetta)
-  → L1 test grading (skip counts)  ← now
+  → test skip grading (skip counts)  ← now
   → aarch64 (two backends + dynamic Mach-O + zincar-as AArch64 encoder done)
-  → L3 bootstrap on the target  ✅ macos-x86_64 / macos-aarch64 (three-generation hash convergence)
+  → target bootstrap          ✅ macos-x86_64 / macos-aarch64 (three-generation hash convergence)
 ```
 
 Mach-O x86-64 comes before aarch64 because the 456-line emitter can be reused as a whole; only four things change:
@@ -194,18 +194,18 @@ And calling `codesign` inside the bootstrap chain would stop it being bootstrap,
 
 Landing it hit two implementations that "happened to work" at the old base address (`imm32` packed directly, `mov reg,imm`
 choosing its encoding by value size); fixing them changed the bytes of the default ELF artifact and the three-generation bootstrap hashes were recomputed — details in
-[`ARCHITECTURE.md §7`](ARCHITECTURE.md)'s "the two things L2b hit on landing".
+[`ARCHITECTURE.md §7`](ARCHITECTURE.md)'s "the two things the Mach-O target port hit on landing".
 
 ## 6. What is not in the package
 
 | Missing | Reason |
 |---|---|
 | `.build/` | `bin/zincar` rebuilds it |
-| `wc`, `asm0/hello`, `asm0/sum`, `asm0/semi` | older test artifacts; the Zincar S1 suite writes to a scratch directory |
+| `wc`, `asm0/hello`, `asm0/sum`, `asm0/semi` | older test artifacts; the Zincar assembler check (`tests/asm0.zcr`) writes to a scratch directory |
 | `__pycache__/` | meaningless |
 | history in `.git/` | only one initial commit (see below) |
 
-`seed0/hello` is **kept on purpose**: it is the byte-for-byte reference for the S1 suite (`tests/asm0.zcr`).
+`seed0/hello` is **kept on purpose**: it is the byte-for-byte reference for the assembler check (`tests/asm0.zcr`).
 
 ## 7. git baseline
 

@@ -50,7 +50,7 @@ bin/zincar build app.zcr --opt --backend=llvm -o app   # Zincar pass + clang -O2
 bin/zincar build app.zcr --backend=llvm --llvm-O=s -o app  # specify clang -Os separately
 ```
 
-The LLVM path of `bin/zincar`: `C1 --backend=llvm → .ll → clang`.
+The LLVM path of `bin/zincar`: `zincar1 --backend=llvm → .ll → clang`.
 Without `--opt`, clang uses `-O0` (for A/B); with `--opt` it uses `-O2`;
 `--llvm-O=0|1|2|3|s|z` overrides explicitly, decoupled from Zincar's own `--opt`.
 
@@ -108,7 +108,7 @@ the `LLVM backend` prefix, exit code 1, and empty stdout.
   No explicit check is inserted yet; this is the remaining semantic difference (see §6).
 - **Assembler capacity / build order**: the compiler's own `.cas` already has 8258 symbols, exceeding
   seed-as's 8192. At that stage, `compiler/as.zcr` raised `ASM_SYMS` to 16384; the build chain changed to
-  `seed-as → zincar-as → BASE/C1`, and the seed still only assembles as.zcr (about 2019 symbols).
+  `seed-as → zincar-as → zincar1.base → zincar1`, and the seed still only assembles as.zcr (about 2019 symbols).
   See [`spec/bootstrap.md`](bootstrap.md) for live symbol capacity and reporting.
 
 ### Determinism

@@ -1,4 +1,4 @@
-# System primitives for a native driver (S19b)
+# System primitives for a native driver
 
 > Status: **stat, getdents and getcwd landed; a monotonic clock primitive landed as `sys_monotonic_ns`** (2026-12).
 > The wall-clock probe workaround is no longer needed for monotonic timeouts; `spec/v0.md §3.11`
@@ -122,7 +122,7 @@ backend/syscall layer, and the language layer must not expose a target-shaped st
    `fl_get` closes the read side of `lib/file.zcr` with one rule worth stating — a file that does
    not fit the caller's slice is `-34` (ERANGE), never a silently truncated read, because a
    driver that parses a source file must not read half of it.
-6. **Done: the driver itself (S3j).** `tools/mkexe.zcr` is what these primitives were for:
+6. **Done: the native build driver.** `tools/mkexe.zcr` is what these primitives were for:
    `mkexe <compiler> <assembler> <target> <src> <out>` compares a content fingerprint and
    newest mtime of the include closure with the artifact's stamp, captures compiler output
    through a pipe into memory, forwards the assembled input through stdin while capturing the
@@ -146,7 +146,7 @@ backend/syscall layer, and the language layer must not expose a target-shaped st
    normalization), and the closure is capped at 64 files; both degrade to "rebuild every time",
    never to a wrong "up to date".
    Deliberately not there yet: rebuilding the toolchain itself — that is still `bin/zincar`'s job.
-   `tests/mkexe.zcr` (S3j) builds the driver with the toolchain and checks the first build,
+   `tests/mkexe.zcr` builds the driver with the toolchain and checks the first build,
    stdout builds, concurrent outputs, the up-to-date run, rebuilds, and failed/malformed builds
    with no temporary files left behind.
 7. Clock last, if at all: a `__DATA` scratch is proven to work, but the cache only needs mtimes.

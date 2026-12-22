@@ -1,13 +1,13 @@
-# S5: deriving language features from a JSON parser
+# Language features derived from a JSON parser
 
-> **Status: S5-a, S5-b, S5-c and local type inference (S5-e) have landed; S5-d (global var) is optional.**
+> **Status: type annotations, fixed-size arrays and indexing, struct fields and local type inference have landed; global `var` is optional in this proposal.**
 > What is recorded here is **where the requirements come from**, not a paper feature list.
 >
 > - Baseline (v0.2 spelling): [`experiments/json_v0.zcr`](../experiments/json_v0.zcr)
-> - Current (S5-b, `p[i]`): [`experiments/json.zcr`](../experiments/json.zcr)
+> - Current (`p[i]` indexing): [`experiments/json.zcr`](../experiments/json.zcr)
 >
-> The two have **byte-identical runtime statistics**; S5-b replaced the handshake's `get8(buf+i)` with
-> `buf[i]`, so the IR is no longer identical (which is exactly what the sugar is for). S5-a's "annotations do not change the IR"
+> The two have **byte-identical runtime statistics**; fixed-size arrays and indexing replaced the handshake's `get8(buf+i)` with
+> `buf[i]`, so the IR is no longer identical (which is exactly what the sugar is for). The type-annotation guarantee that "annotations do not change the IR"
 > is still pinned by the typed-fib case in `tests/front.sh`.
 
 ## 0. Why this program
@@ -39,7 +39,7 @@ traced to a specific line in the source; this is not a feature list pulled out o
 
 In **dependency order**, not alphabetical. Each item is the precondition for the next:
 
-### S5-a type annotations (landed, v0.3)
+### Type annotations (landed, v0.3)
 
 - Placement: after the name in `let`/`var`, after a parameter name, after the parameter list `)` (return type).
 - The closed set of type names is `i8 i16 i32 i64 u8 u16 u32 u64 bool`, optionally prefixed with `*` (up to 15 levels);
@@ -48,9 +48,9 @@ In **dependency order**, not alphabetical. Each item is the precondition for the
   already uses annotations, and its IR is byte-identical to `json_v0.zcr`.
 - **Checked since the str work**: initializers, reassignments, struct-field/element stores, returns and
   arguments of typed parameters reject implicit string/non-string mixing; `unsafe { ... }` is the escape. General cross-type checks and width semantics
-  still land later (`p[i]` with S5-b).
+  still land later (`p[i]` with fixed-size arrays and indexing).
 
-### S5-b fixed-size arrays and indexing (landed, v0.3)
+### Fixed-size arrays and indexing (landed, v0.3)
 
 - `p[i]` reads, `p[i] = v` writes; the element width follows from `p`'s pointer/array type.
 - `[N]T` parses as "an address of N Ts": the length takes part in the **compile-time bounds check** (trap) and is not allocated automatically.
@@ -62,7 +62,7 @@ In **dependency order**, not alphabetical. Each item is the precondition for the
   - an array is still an address with no value semantics (you still need `alloc`; the length now takes part in the index check).
 - Backend payoff: address = `p + i*width`, which paves the way for scaled-index addressing.
 
-### S5-c struct (landed, v0.3)
+### Struct (landed, v0.3)
 
 - `struct Node { tag, a, b, c: *Node }`, `struct P { pos, bp, aend, buf, n }`,
   `struct Stats { ... }`.
@@ -74,7 +74,7 @@ In **dependency order**, not alphabetical. Each item is the precondition for the
   (structs by value and array fields are not allowed); a struct must be declared before use
   (except the self-referencing `*Node`). (Since v0.4 slice fields are implemented, and local inference has landed too.)
 
-### S5-d global `var` (optional)
+### Global `var` (optional)
 
 - Top-level mutable state. The JSON parser can do without it (carrying the context in a `struct` is enough),
   so it comes last, on demand.
@@ -95,7 +95,7 @@ In **dependency order**, not alphabetical. Each item is the precondition for the
 3. **Every tier goes through**: golden expected output + `ir/interp.py` behavior comparison + A/B against the previous
    `zincar1` + `tools/bootstrap.py` three-generation hashes.
 4. **Acceptance criterion**: rewrite `experiments/json.zcr` with the new syntax, and its output on the same sample batch must be
-   **byte-identical** to `experiments/json_v0.zcr` (S5-a already makes the IR identical too);
+   **byte-identical** to `experiments/json_v0.zcr` (type annotations already make the IR identical too);
    then add this program to the tests and the benchmark corpus.
 5. **seed rebaselining** goes at the end of each tier, so the snapshot contains the new backend/assembler.
 
