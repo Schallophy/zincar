@@ -8,6 +8,11 @@ on:
       - 'tools/bootstrap.ps1'
       - 'tools/package-native.sh'
   workflow_dispatch:
+    inputs:
+      compare_legacy:
+        description: Compare native source tools with the independently verified historical pair
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -62,6 +67,19 @@ jobs:
           path: ${{ runner.temp }}/zincar-intel-payloads
           if-no-files-found: error
           retention-days: 1
+      - &legacy_setup
+        name: Set up legacy comparison interpreter (migration only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_legacy }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - &legacy_compare
+        name: Compare independently rebuilt native and legacy current pairs
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.compare_legacy }}
+        shell: bash
+        env:
+          PYTHON: python
+        run: sh bootstrap/native/tests/compare_legacy_pair.sh
   native-macos-intel:
     name: Auditable production root / macOS x86-64
     needs: native-linux
@@ -79,6 +97,8 @@ jobs:
         env:
           ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-intel-payloads/SOURCE_SHA256SUMS
         run: sh bootstrap/native/tests/bootstrap_native_entry.sh
+      - *legacy_setup
+      - *legacy_compare
   native-macos-cross:
     name: Auditable production root / macOS arm64
     needs: native-linux
@@ -100,6 +120,8 @@ jobs:
         env:
           ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-a64-payloads/SOURCE_SHA256SUMS
         run: sh bootstrap/native/tests/package_from_source.sh
+      - *legacy_setup
+      - *legacy_compare
   native-windows-image:
     name: Auditable production root / Windows x64
     needs: native-linux
@@ -133,3 +155,5 @@ jobs:
           ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-win-images/SOURCE_SHA256SUMS
         shell: bash
         run: sh bootstrap/native/tests/package_from_source.sh
+      - *legacy_setup
+      - *legacy_compare
