@@ -14,8 +14,8 @@ Unlike the earlier bounded Windows prototype, this route has no preset
 input or output-size ceiling. The checked growable workspace uses
 read/write memory; code remains in the normal read/execute PE section.
 
-For audit, hex0.s provides the parser instructions; concatenate with
-the shared workspace.s listing (local labels, no relocations). The
+For audit, hex0.s and exit.s provide the platform entry and exit; concatenate with the common x86 hex0_core.s and
+the Windows workspace.s listing (local labels, no relocations). The
 source-written PE image writer constructs the image from the reference
 code. Native validation starts from hex0.hex, never from assembler
 output. Exact reproduction of this root, ordinary and malformed input,

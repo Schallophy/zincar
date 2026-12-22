@@ -1,0 +1,121 @@
+// Source-written dynamic Mach-O writer for both Darwin CPU families.
+// The audited ARM64 image0 layout is shared, with only CPU/subtype and
+// page size selected by the caller. The OS signs the produced image
+// using its normal ad-hoc signing tool before execution.
+module macho_image
+
+const BASE = 4294967296
+const HEADER = 696
+const META = 64
+const CPU_X86 = 16777223
+const CPU_ARM = 16777228
+
+fn byte(n: i64) i64 { return bootstrap_io::write_byte(n & 255) }
+fn u32(n: i64) i64 {
+    var i = 0
+    while i < 4 {
+        if byte(n >> (i * 8)) < 0 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+fn u64(n: i64) i64 { return bootstrap_io::write_word(n) }
+fn zero(n: i64) i64 {
+    var i = 0
+    while i < n {
+        if byte(0) < 0 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+unsafe fn text(p: i64, width: i64) i64 {
+    var i = 0
+    while i < width && get8(p + i) != 0 {
+        if byte(get8(p + i)) < 0 { return -1 }
+        i = i + 1
+    }
+    return zero(width - i)
+}
+fn cmd(kind: i64, bytes: i64) i64 {
+    if u32(kind) < 0 { return -1 }
+    return u32(bytes)
+}
+
+unsafe fn segment(name: i64, vm: i64, vmsize: i64, off: i64, size: i64, prot: i64, sections: i64) i64 {
+    if cmd(25, 72 + 80 * sections) < 0 || text(name, 16) < 0 { return -1 }
+    if u64(vm) < 0 || u64(vmsize) < 0 || u64(off) < 0 || u64(size) < 0 { return -1 }
+    if u32(prot) < 0 || u32(prot) < 0 || u32(sections) < 0 { return -1 }
+    return u32(0)
+}
+unsafe fn section(n: i64) i64 {
+    if text("__text", 16) < 0 || text("__TEXT", 16) < 0 { return -1 }
+    if u64(BASE + HEADER) < 0 || u64(n) < 0 { return -1 }
+    if u32(HEADER) < 0 || zero(12) < 0 { return -1 }
+    if u32(2147484672) < 0 { return -1 }
+    return zero(12)
+}
+fn link_command(kind: i64, offset: i64, size: i64) i64 {
+    if cmd(kind, 16) < 0 || u32(offset) < 0 { return -1 }
+    return u32(size)
+}
+unsafe fn loader_commands(limit: i64) i64 {
+    // Empty symbol tables, ordinary dyld path, deterministic UUID and
+    // build version. No external symbol imports are referenced by text.
+    if cmd(2, 24) < 0 || zero(16) < 0 { return -1 }
+    if cmd(11, 80) < 0 || zero(72) < 0 { return -1 }
+    if cmd(14, 32) < 0 || u32(12) < 0 || text("/usr/lib/dyld", 20) < 0 { return -1 }
+    if cmd(27, 24) < 0 || u64(1663540288323457296) < 0 || u64(2242261671028070680) < 0 { return -1 }
+    if cmd(50, 32) < 0 || u32(1) < 0 || u32(983040) < 0 || u32(983040) < 0 { return -1 }
+    if u32(1) < 0 || u32(3) < 0 || u32(27106) < 0 { return -1 }
+    if cmd(42, 16) < 0 || u64(0) < 0 { return -1 }
+    if cmd(2147483688, 24) < 0 || u64(HEADER) < 0 || u64(0) < 0 { return -1 }
+    if cmd(12, 56) < 0 || u32(24) < 0 || u32(2) < 0 { return -1 }
+    if u32(65536) < 0 || u32(65536) < 0 { return -1 }
+    if text("/usr/lib/libSystem.B.dylib", 32) < 0 { return -1 }
+    if link_command(38, limit + META, 0) < 0 || link_command(41, limit + META, 0) < 0 { return -1 }
+    return zero(16)
+}
+unsafe fn header(cpu: i64, subtype: i64, page: i64, limit: i64, n: i64) i64 {
+    if u32(4277009103) < 0 || u32(cpu) < 0 || u32(subtype) < 0 || u32(2) < 0 { return -1 }
+    if u32(15) < 0 || u32(648) < 0 || u32(2097285) < 0 || u32(0) < 0 { return -1 }
+    if segment("__PAGEZERO", 0, BASE, 0, 0, 0, 0) < 0 { return -1 }
+    if segment("__TEXT", BASE, limit, 0, limit, 5, 1) < 0 || section(n) < 0 { return -1 }
+    if segment("__LINKEDIT", BASE + limit, page, limit, META, 1, 0) < 0 { return -1 }
+    if link_command(2147483700, limit, 56) < 0 || link_command(2147483699, limit + 56, 8) < 0 { return -1 }
+    return loader_commands(limit)
+}
+fn metadata() i64 {
+    // Empty chained-fixups tables for the three segments; empty export trie.
+    if u32(0) < 0 || u32(32) < 0 || u32(52) < 0 || u32(52) < 0 { return -1 }
+    if u32(0) < 0 || u32(1) < 0 || zero(8) < 0 || u32(3) < 0 { return -1 }
+    return zero(28)
+}
+
+pub unsafe fn emit(start: i64, n: i64, cpu: i64) i64 {
+    let used: i64 = bootstrap_io::buffer_size()
+    if start < 0 || start > used || n > used - start { return 1 }
+    if n <= 0 || n > 4294967295 - HEADER - META { return 1 }
+    var page: i64 = 4096
+    var subtype: i64 = 3
+    if cpu == CPU_ARM {
+        if n < 4 { return 1 }
+        page = 16384
+        subtype = 0
+    } else if cpu != CPU_X86 { return 1 }
+    let limit: i64 = ((n + HEADER + page - 1) / page) * page
+    if limit > 4294967295 - META { return 1 }
+    if header(cpu, subtype, page, limit, n) < 0 { return 2 }
+    if bootstrap_io::flush_range(start, n) < 0 { return 2 }
+    if zero(limit - HEADER - n) < 0 { return 2 }
+    if metadata() < 0 { return 2 }
+    return 0
+}
+pub unsafe fn build(cpu: i64) i64 {
+    var c: i64 = bootstrap_io::read_byte()
+    while c >= 0 {
+        if bootstrap_io::append_byte(c) < 0 { return 2 }
+        c = bootstrap_io::read_byte()
+    }
+    if c != -1 { return 2 }
+    return emit(0, bootstrap_io::buffer_size(), cpu)
+}
