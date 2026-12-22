@@ -529,6 +529,19 @@ fn main(hp, sp) i64 {
     put64(av + 8, "compiler/lex.zcr");
     put64(av + 16, 0);
     tst_run_quiet(av, env);
+    if (historical == 0) {
+        // The native receipt hashes source bytes, not modification times.
+        // Change actual bytes without changing the program's behavior.
+        let lex_n = tst_read("compiler/lex.zcr", obuf2, CAP - 2);
+        if (lex_n <= 0 || lex_n >= CAP - 2) {
+            tst_bad(st, "cannot read compiler source for content invalidation");
+        } else {
+            put8(obuf2 + lex_n, 10);
+            if (tst_write_n("compiler/lex.zcr", obuf2, lex_n + 1, env) != 0) {
+                tst_bad(st, "cannot edit compiler source for content invalidation");
+            }
+        }
+    }
     before = after;
     put64(av + 0, build);
     put64(av + 8, "examples/hello.zcr");
@@ -538,7 +551,7 @@ fn main(hp, sp) i64 {
     put64(av + 40, 0);
     r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     after = bz_mtime(py, mtimepy, c1, env);
-    if (after > before) {
+    if (tst_code(r) == 0 && after > before) {
         tst_ok(st, "Rebuilt zincar1 after modifying source");
     } else {
         tst_bad(st, "source is newer but zincar1 was not rebuilt");
@@ -805,12 +818,14 @@ fn main(hp, sp) i64 {
     put64(av + 8, "test");
     put64(av + 16, "ir");
     put64(av + 24, 0);
-    let ir_rc = tst_run_quiet(av, env);
+    let ir_result = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let ir_rc = tst_code(ir_result);
     let ir_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
     if (ir_rc == 0) {
         tst_ok(st, "zincar test ir (run existing suite)");
     } else {
-        tst_bad(st, "zincar test ir failed");
+        bz_baddiag(st, "zincar test ir failed", ebuf, get64(stats));
+        tst_out(obuf);
     }
     if (ir_before >= 0 && ir_after == ir_before) {
         tst_ok(st, "zincar test ir leaves no new /tmp/zcr-run-* directory");
