@@ -27,6 +27,8 @@
 // Modes (environment variables):
 //   ZC_ZINUI_SMOKE_FRAMES=N   create the window, present N frames, exit 0
 //   ZC_ZINUI_SELFTEST=1       offscreen pixel readback + real input/resize/close
+//   ZC_ZINUI_DEBUG=1          debug mode; F12 toggles the FPS overlay
+//   ZC_ZINUI_FPS=1            with debug mode, start with the FPS overlay shown
 use gui_draw
 use gui_font
 use gui_core
@@ -117,6 +119,8 @@ extern "C" struct HostState {
     marked_sel_loc: i64,
     marked_sel_len: i64,
     key_mods: i64,
+    debug_mode: i64,
+    fps_visible: i64,
     status: i64,
     err_len: i64,
     err_buf: [512]u8
@@ -669,7 +673,11 @@ unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
                     gui_core::pointer_up(ui, cv, dv, av);
                 }
             } else if (kind == gui_metal_plan::EV_KEY) {
-                if ((cv & gui_metal_plan::MOD_CMD) != 0) {
+                if (hs.debug_mode != 0 && av == gui_metal_plan::KEYCODE_F12 &&
+                    bv == 1) {
+                    hs.fps_visible = 1 - hs.fps_visible;
+                    gui_core::invalidate(ui);
+                } else if ((cv & gui_metal_plan::MOD_CMD) != 0) {
                     // Normalize AppKit key codes, then use the shared command
                     // policy. Clipboard bytes remain a host responsibility.
                     let key = gui_metal_plan::command_key(av);
@@ -906,6 +914,35 @@ fn report_i64(label: str, value: i64) i64 {
     let view8: []u8 = buf;
     unsafe { write(1, view8[0..n + 1], n + 1); }
     return 0;
+}
+
+fn zc_format_fps(out: []mut u8, fps: i64) i64 {
+    var pos = 0;
+    if pos < len(out) { out[pos] = 70; pos = pos + 1; }
+    if pos < len(out) { out[pos] = 80; pos = pos + 1; }
+    if pos < len(out) { out[pos] = 83; pos = pos + 1; }
+    if pos < len(out) { out[pos] = 32; pos = pos + 1; }
+    var v = fps;
+    if v < 0 { v = 0; }
+    if v > 99999 { v = 99999; }
+    var tmp: [12]u8 = [];
+    var k = 0;
+    if v == 0 {
+        tmp[0] = 48;
+        k = 1;
+    } else {
+        while (v > 0 && k < 12) {
+            tmp[k] = (48 + (v % 10)).trunc_u8();
+            v = v / 10;
+            k = k + 1;
+        }
+    }
+    while (k > 0 && pos < len(out)) {
+        k = k - 1;
+        out[pos] = tmp[k];
+        pos = pos + 1;
+    }
+    return pos;
 }
 
 unsafe fn report_error(hs: *HostState) i64 {
@@ -1611,6 +1648,12 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     gctx.last_h = window.last_h;
     gctx.rendering = 0;
     unsafe { zc_gallery_ctx_bits = c_ptrcast(gctx, i64); }
+    var debug_on = 0;
+    if (env_limit("ZC_ZINUI_DEBUG", 1) != 0) { debug_on = 1; }
+    window.debug_mode = debug_on;
+    if (debug_on != 0 && env_limit("ZC_ZINUI_FPS", 1) != 0) {
+        window.fps_visible = 1;
+    }
     var mouse: [2]i64 = [vw / 2, vh / 2];
     var flags: [4]i64 = [];
     var iterations = 0;
@@ -1618,6 +1661,10 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     var running = 1;
     var result: i32 = 0;
     var skipped = 0;
+    var fps_shown = 0;
+    var fps_start: f64 = 0.0;
+    var fps_frames: i64 = 0;
+    var fps_text: [64]u8 = [];
     while (running != 0) {
         unsafe { zc_metal_pump_events(app); }
         let closed = win_should_close(window);
@@ -1628,6 +1675,42 @@ unsafe fn run_app(smoke_frames: i64) i32 {
         if (closed != 0 || flags[0] != 0) {
             running = 0;
         } else {
+            if (window.debug_mode != 0) {
+                let info = zc_send0(zc_cls("NSProcessInfo"), "processInfo");
+                let now = zc_msg_f64_0(info, "systemUptime");
+                if (window.fps_visible != 0) {
+                    if (fps_shown == 0) {
+                        fps_shown = 1;
+                        fps_start = now;
+                        fps_frames = 0;
+                        let n = zc_format_fps(view_mut(fps_text), 0);
+                        let value: []u8 = fps_text[0..n];
+                        let _ = gui_gallery::set_fps_overlay(ui, view_mut(text),
+                            value, 1);
+                    } else {
+                        let elapsed = now - fps_start;
+                        if (elapsed >= 0.5) {
+                            var value_fps = 0;
+                            value_fps = i64_from_f64(
+                                f64_from_i64(fps_frames) / elapsed + 0.5);
+                            if (value_fps < 0) { value_fps = 0; }
+                            if (value_fps > 99999) { value_fps = 99999; }
+                            fps_start = now;
+                            fps_frames = 0;
+                            let n = zc_format_fps(view_mut(fps_text), value_fps);
+                            let value: []u8 = fps_text[0..n];
+                            let _ = gui_gallery::set_fps_overlay(ui,
+                                view_mut(text), value, 1);
+                        }
+                    }
+                } else if (fps_shown != 0) {
+                    fps_shown = 0;
+                    var empty_buf: [1]u8 = [];
+                    let empty: []u8 = empty_buf[0..0];
+                    let _ = gui_gallery::set_fps_overlay(ui, view_mut(text),
+                        empty, 0);
+                }
+            }
             let redraw = host_frame(ui, view_mut(text), hist, window);
             if (redraw >= 0) { update_cursor(ui, mouse[0], mouse[1]); }
             if (redraw < 0) {
@@ -1648,6 +1731,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
                             window, 0, gs, view_mut(inst), cur_w, cur_h, 0);
                         if (rr == METAL_OK) {
                             rendered = rendered + 1;
+                            if (window.fps_visible != 0) { fps_frames = fps_frames + 1; }
                             skipped = 0;
                         } else if (rr == METAL_SKIP) {
                             skipped = 1;
@@ -1663,6 +1747,9 @@ unsafe fn run_app(smoke_frames: i64) i32 {
                     if (smoke_frames > 0 && iterations >= smoke_frames) {
                         running = 0;
                     } else if (smoke_frames > 0 && redraw == 0) {
+                        gui_core::invalidate(ui);
+                    } else if (smoke_frames == 0 && window.fps_visible != 0) {
+                        wait_events_for(app, 8);
                         gui_core::invalidate(ui);
                     } else if (redraw == 0) {
                         if (skipped != 0) {
@@ -1943,6 +2030,8 @@ unsafe fn zc_state_init(hs: *HostState) {
     hs.marked_sel_loc = 0;
     hs.marked_sel_len = 0;
     hs.key_mods = 0;
+    hs.debug_mode = 0;
+    hs.fps_visible = 0;
     hs.status = 0;
     hs.err_len = 0;
 }
@@ -3619,7 +3708,7 @@ export "C" fn zc_cb_view_responder(self: ObjCRef, cmd: ObjCRef, event: ObjCRef) 
             let keycode = zc_send0_u64(event, "keyCode");
             hs.key_mods = mods;
             zc_push_event(hs, gui_metal_plan::EV_KEY, keycode, 1, mods, 0);
-            if ((mods & 10) == 0) {
+            if ((mods & 10) == 0 && keycode != gui_metal_plan::KEYCODE_F12) {
                 let ctx = zc_send0(self, "inputContext");
                 if ctx != 0 { zc_send1_void_id(ctx, "handleEvent:", event); }
             }

@@ -11,6 +11,8 @@ pub const DESIGN_H = 360;
 pub const CARD_W = 196;
 pub const CONTROL_W = 164;
 
+var fps_id: i64 = -1;
+
 use gui_draw
 use gui_core
 
@@ -40,6 +42,21 @@ fn card(ui: []mut i64, text: []mut u8, parent: i64, value: scoped []u8,
     return c;
 }
 
+// Debug FPS overlay: a reserved right-aligned header slot that is hidden by
+// default. Hidden state occupies no width; showing it does not move other rows.
+pub fn set_fps_overlay(ui: []mut i64, text: []mut u8, value: scoped []u8,
+                       visible: i64) i64 {
+    if (self::fps_id < 0) { return -1; }
+    var flags = gui_core::node_flags(ui, self::fps_id);
+    var want = flags & (0 - 1 - gui_core::FLAG_HIDDEN);
+    if (visible == 0) { want = flags | gui_core::FLAG_HIDDEN; }
+    if (want != flags) { gui_core::node_set_flags(ui, self::fps_id, want); }
+    if (visible != 0) {
+        gui_core::node_set_text(ui, text, self::fps_id, value);
+    }
+    return 0;
+}
+
 pub fn build(ui: []mut i64, text: []mut u8) i64 {
     if (gui_core::node_count(ui) == 0) { return -1; }
     let bg = gui_draw::rgba(15, 20, 28, 255);
@@ -55,6 +72,7 @@ pub fn build(ui: []mut i64, text: []mut u8) i64 {
     let danger = gui_draw::rgba(121, 82, 92, 255);
     let success = gui_draw::rgba(54, 132, 104, 255);
 
+    self::fps_id = -1;
     gui_core::set_clear(ui, bg);
     gui_core::node_set_pad_gap(ui, 0, 16, 8);
 
@@ -62,7 +80,23 @@ pub fn build(ui: []mut i64, text: []mut u8) i64 {
         gui_core::SIZE_FIXED, 44, gui_core::SIZE_FIXED, 4);
     gui_core::node_set_style(ui, bar, accent, 0, 0, 0, 2);
 
-    let title = self::label(ui, text, 0, "Zinui Control Gallery", 12, fg);
+    let header = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
+        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 12);
+    gui_core::node_set_pad_gap(ui, header, 0, 8);
+    let title = gui_core::node_add(ui, header, gui_core::KIND_LABEL,
+        gui_core::SIZE_FIXED, 180, gui_core::SIZE_FIXED, 12);
+    gui_core::node_set_style(ui, title, 0, fg, 0, 0, 0);
+    gui_core::node_set_text(ui, text, title, "Zinui Control Gallery");
+    let header_spacer = gui_core::node_add(ui, header, gui_core::KIND_BOX,
+        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 12);
+    let _ = header_spacer;
+    let fps = gui_core::node_add(ui, header, gui_core::KIND_LABEL,
+        gui_core::SIZE_FIXED, 64, gui_core::SIZE_FIXED, 12);
+    gui_core::node_set_style(ui, fps, 0, accent, 0, 0, 0);
+    gui_core::node_set_flags(ui, fps,
+        gui_core::FLAG_ALIGN_RIGHT | gui_core::FLAG_HIDDEN);
+    gui_core::node_set_text(ui, text, fps, "");
+    self::fps_id = fps;
     let sub = self::label(ui, text, 0,
         "Pure Zincar core / 5x7 bitmap font", 10, muted);
 

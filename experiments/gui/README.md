@@ -1169,6 +1169,8 @@ clang /tmp/gui_metal.s \
 ZC_ZINUI_SELFTEST=1 /tmp/gui_metal         # inline assertions; exit 0 on pass
 ZC_ZINUI_SMOKE_FRAMES=3 /tmp/gui_metal     # bounded window/present smoke
 ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stability)
+ZC_ZINUI_DEBUG=1 /tmp/gui_metal            # debug mode: F12 toggles FPS overlay
+ZC_ZINUI_DEBUG=1 ZC_ZINUI_FPS=1 /tmp/gui_metal  # start with FPS overlay visible
 /tmp/gui_metal                             # interactive window; close it to exit
 ```
 
@@ -1284,6 +1286,12 @@ Run on 2026-12-22/23 with `experiments/gui/run_metal_macos.sh`:
   button, I-beam over field, arrow away), IME preedit/commit/cancel through the dynamic
   direct `NSTextInputClient` IMPs into `gui_core::ime_*`, and programmatic
   miniaturize/deminiaturize with visibility flip, skipped frame and recovered render — PASS.
+- **Debug FPS overlay:** `ZC_ZINUI_DEBUG=1` enables debug mode; F12 toggles a
+  right-aligned FPS readout reserved in the gallery header (hidden by default,
+  so normal layout is unchanged). When visible, the loop paces frames with an
+  8 ms event wait and reports presented frames over a 0.5 s wall-clock
+  `systemUptime` window; `ZC_ZINUI_FPS=1` starts with it visible for captures.
+  Ordinary frames do no FPS work when debug mode is off.
 
 **Memory (measured, 50 MB target NOT claimed):** `/usr/bin/time -l` on the smoke binary unless
 noted:
