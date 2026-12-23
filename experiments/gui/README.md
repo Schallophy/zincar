@@ -23,10 +23,9 @@ CI requirement. **macOS now has its own native backend: Cocoa/AppKit + CAMetalLa
 (`gui_metal_app.zcr` + `gui_metal_host.m`, no GLFW and no OpenGL), built with
 `emit-c-abi --c-entry`, linked against Foundation/Cocoa/QuartzCore/Metal only, and executed on
 macOS arm64 with offscreen pixel readback assertions, real window/input/resize/close checks and
-measured memory. The Linux GLFW/OpenGL host now wires the shared history arena, clipboard
-shortcuts, cursor policy, readonly suppression, multiline/scrollbar demo nodes and rendered
-validation for those paths; the macOS ObjC host still needs the corresponding wiring. Windows,
-WebGPU/wasm, hardware-GPU Linux RSS
+measured memory. Both the Linux GLFW/OpenGL host and the macOS Metal host now wire the shared
+history arena, clipboard command layer, undo/redo, cursor policy and readonly suppression;
+the Linux demo also exposes multiline/scrollbar nodes. Windows, WebGPU/wasm, hardware-GPU Linux RSS
 and the **50 MB GPU RSS target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS
 baseline and the macOS Metal measurements are recorded below, and neither is a claim that the
 50 MB target is met. On the macOS test machine the minimal AppKit + CAMetalLayer floor is
@@ -518,18 +517,11 @@ pass byte buffers; the core never calls the OS.
   `frame_ext` handles undo/redo/select-all key events; copy/cut/paste must be
   intercepted by the host to supply/consume its clipboard buffer via the
   clipboard command layer. Existing `frame` remains source-compatible.
-- **macOS Metal handoff (no ObjC host changes in this change):** replace
-  `gui_core::frame(ui, text)` with `gui_core::frame_ext(ui, text, hist)` once a
-  bounded history arena is allocated in the app; allocate a modest host text
-  buffer for `edit_copy`/`edit_cut` and feed NSPasteboard strings to
-  `edit_paste`; implement `NSTextInputClient` callbacks by calling
-  `ime_set_preedit`/`ime_update_preedit`/`ime_cancel`/`ime_commit` and then
-  rendering a frame; use `cursor_at` instead of the local
-  `cursor_for_node` flags policy for disabled/readonly and scrollbar hits; and
-  query `a11y_*` to export an accessibility tree (macOS NSAccessibility bridge
-  still to be written). `gui_metal_plan::edit_action` intentionally keeps its
-  old contract (Cmd+Z still reports `EDIT_NONE` in its existing tests); the app
-  can switch to `gui_core::edit_command` or extend it in a follow-up.
+- **macOS Metal host integration:** `gui_metal_app.zcr` allocates a bounded
+  history arena, uses `frame_ext`, routes Cmd+A/C/X/V/Z/Shift+Z/Y through the
+  shared clipboard/history command layer and uses `cursor_at` for cursor
+  policy. Self-test covers undo/redo and readonly input suppression. IME
+  preedit callbacks (`ime_*`) and NSAccessibility export are still future work.
 - **Linux GL host integration:** `gui_gl_app.zcr` allocates a bounded history
   arena, uses `frame_ext`, maps A/C/V/X/Y/Z with Ctrl/Super mods, intercepts
   copy/cut/paste for the GLFW clipboard, and uses `cursor_at` with standard
@@ -708,9 +700,9 @@ no GPU or window):
    frames, off-viewport damage clamping to none, invalid state/output rejection;
 4. batch scissor intersection with damage (both sides, inside, disjoint,
    touching edges), empty/out-of-range batches and clear-only frames;
-5. desktop policy: modifier bits, Command shortcut mapping (Cmd+A/C/X/V and
-   non-shortcuts Cmd+Z/Escape/plain letters) and cursor selection (editable
-   I-beam over interactive hand over arrow).
+5. desktop policy: modifier bits, Command shortcut mapping (Cmd+A/C/X/V/Z,
+   Shift+Cmd+Z, Cmd+Y and non-shortcuts Cmd+Escape/plain letters) and cursor
+   selection (editable I-beam over interactive hand over arrow).
 
 Run the suites with:
 
@@ -1225,21 +1217,16 @@ Building on the window/event path above:
 - **Clipboard shortcuts.** AppKit delivers Command-modified keys with the base
   character in `event.characters`; the host adds a Command bit (8) to the
   modifier field and suppresses text events while Command or Control is held.
-  `gui_metal_plan::edit_action(keycode, mods)` maps Cmd+A/C/X/V (key codes
-  0/8/7/9) to `EDIT_SELECT_ALL`/`COPY`/`CUT`/`PASTE`; the app consumes
-  every Command key and never forwards it to `gui_core`. Select-all calls
-  `gui_core::text_select`; copy reads the selection from `gui_core::node_text`
-  and calls `zc_metal_pasteboard_set(bytes, len)`; cut copies and sends
-  Backspace to remove the selected range; paste reads
-  `zc_metal_pasteboard_text()` (shim-owned UTF-8 buffer), decodes UTF-8 in
-  Zincar and feeds each code point to `gui_core::text_event` (single-line
-  fields skip control characters). Undo/redo (Cmd+Z) is not implemented.
-- **Cursor shapes.** `gui_metal_plan::cursor_for_node(flags)` chooses the
-  pointing hand for `FLAG_INTERACTIVE`, the I-beam for `FLAG_EDITABLE`
-  (takes priority), and the arrow otherwise. After each `gui_core::frame` the
-  app asks for the cursor matching `gui_core::hot`; the shim applies
-  `NSCursor` arrow/I-beam/pointing-hand and records the requested kind for
-  the self-test.
+  `gui_metal_plan::edit_action(keycode, mods)` maps Cmd+A/C/X/V/Z/Shift+Z/Y
+  to the shared editing commands; the app consumes every Command key and
+  never forwards it to `gui_core`. Copy/cut use `edit_copy`/`edit_cut` and
+  write NSPasteboard; paste reads `zc_metal_pasteboard_text()` into a bounded
+  buffer and calls `edit_paste`; undo/redo call `undo`/`redo` with the
+  app-owned history arena.
+- **Cursor shapes.** After each `frame_ext`, the app asks
+  `gui_core::cursor_at` for the hovered target; the shim applies `NSCursor`
+  arrow/I-beam/pointing-hand and records the requested kind for the
+  self-test.
 - **Minimize / occlusion recovery.** `zc_metal_window_visible` reports
   `visible && !miniaturized && occlusion visible`; `zc_metal_wait_events_for`
   waits up to a bounded time. When the layer returns no drawable,
@@ -1250,10 +1237,11 @@ Building on the window/event path above:
   checking visibility and drawable recovery.
 - Verification additions in `ZC_ZINUI_SELFTEST=1`: posted Command-key
   events exercise Cmd+A (selection 0..2), Cmd+C (pasteboard "ab", text kept),
-  Cmd+X (text cleared, pasteboard kept), Cmd+V (UTF-8 decoded back to "ab");
-  cursor kind is checked for hover over the button (hand), the field (I-beam)
-  and the background (arrow); minimize/deminiaturize checks visibility, the
-  skipped frame and the successful render after restore.
+  Cmd+X (text cleared, pasteboard kept), Cmd+V (UTF-8 decoded back to "ab"),
+  Cmd+Z undo, Shift+Cmd+Z redo and readonly input suppression; cursor kind is
+  checked for hover over the button (hand), the field (I-beam) and the
+  background (arrow); minimize/deminiaturize checks visibility, the skipped
+  frame and the successful render after restore.
 
 ### Limits of this first cut
 
@@ -1264,11 +1252,12 @@ Building on the window/event path above:
 - No MSAA; SDF edges are analytic AA and may differ from the software rasterizer by about a pixel at
   rounded/border boundaries. Interiors, flat areas, opaque glyph pixels and clear regions are exact
   and asserted against `gui_sw`/constants.
-- The 5x7 bitmap atlas is the only font path; no shaping/wrapping/IME/dead keys/composition, no
-  undo/redo, no multi-line editing, no multi-touch, drag-and-drop or accessibility. Text events
-  carry single UTF-16 code units (BMP); pasted control characters are ignored by single-line
-  fields. Cursor policy is verified by the requested host cursor kind, not by a screen capture of
-  the system cursor.
+- The 5x7 bitmap atlas is the only font path; no shaping/wrapping/IME/dead keys/composition,
+  no multi-touch, drag-and-drop or accessibility. Undo/redo and clipboard commands are wired;
+  the macOS demo scene does not yet include the multiline/scrollbar nodes shown on Linux. Text
+  events carry single UTF-16 code units (BMP); pasted control characters are ignored by
+  single-line fields. Cursor policy is verified by the requested host cursor kind, not by a
+  screen capture of the system cursor.
 - Retina is verified at scale 2; non-integer scales round logical scissor rectangles to drawable
   pixels. Live-resize flooding is not stress-tested.
 - Only macOS arm64 is built and linked (`emit-c-abi --c-entry` native support); macOS x86-64 has no
