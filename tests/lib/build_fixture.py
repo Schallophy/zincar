@@ -62,12 +62,14 @@ def copy_verified_cache(root, fixture, target):
         raise ValueError("private prepared checkout does not match its source receipt")
 
 
-def run_split(executable, tools, scratch, suite_args, root, directory):
+def run_split(executable, tools, suite_args, root, directory):
     target = suite_args[0]
     jobs = []
     for role in ("cold-only", "warm-and-invalidate"):
         fixture = directory / (role + "-tree")
         stage(root, fixture, False)
+        if (fixture / ".build").exists():
+            raise ValueError("independent build fixture was not initially clean")
         private = directory / (role + "-scratch")
         private.mkdir()
         if role == "warm-and-invalidate":
@@ -91,7 +93,16 @@ def run_split(executable, tools, scratch, suite_args, root, directory):
         role, _, _, log = job
         print(f"--- independent build lane {role} (exit {result}) ---", flush=True)
         print(log.read_text(errors="replace"), end="", flush=True)
-    return next((result for result in results if result != 0), 0)
+    status = next((result for result in results if result != 0), 0)
+    if status != 0:
+        return status
+    cold_image = jobs[0][2] / "h1"
+    warm_image = jobs[1][2] / "h1"
+    if cold_image.read_bytes() != warm_image.read_bytes():
+        raise AssertionError("cold and prepared native build output differ")
+    print("PASS: independent cold and prepared build artifacts are byte-identical", flush=True)
+    return 0
+
 
 
 def main():
@@ -102,7 +113,7 @@ def main():
         historical = (root / "bootstrap.lock").exists()
         target = suite_args[0]
         if (not historical and target in NATIVE_SUFFIX and cache_valid(root)):
-            return run_split(executable, tools, scratch, suite_args, root, directory)
+            return run_split(executable, tools, suite_args, root, directory)
         # Preserve the complete serial contract when there is no verified
         # prepared pair. Never fabricate a receipt or skip cold validation.
         print("build fixture: no verified prepared pair, using full serial suite", flush=True)
