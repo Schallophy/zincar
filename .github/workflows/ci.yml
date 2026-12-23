@@ -336,6 +336,8 @@ jobs:
           SCOPE_COLD: ${{ needs.scope.outputs.cold }}
           SCOPE_COLD_REASON: ${{ needs.scope.outputs.cold_reason }}
           PR_BASE: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
+          CI_PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CI_PR_BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
           PRED_LINUX: ${{ needs.scope.outputs.pred_linux_x86_64 }}
           NOTE_LINUX: ${{ needs.scope.outputs.pred_note_linux_x86_64 }}
           PRED_ARM64: ${{ needs.scope.outputs.pred_macos_aarch64 }}
@@ -368,14 +370,18 @@ jobs:
             reason="trusted base router has no layered fast-path decision: full cold proof"
           elif [[ "$SCOPE_COLD" != skip ]]; then
             reason="${SCOPE_COLD_REASON:-bootstrap-critical or forced cold proof}: full cold proof"
-          elif [[ -z "$pin" ]]; then
-            reason="${note:-no verified trusted predecessor pin for exact base}: cold fallback"
+          elif [[ "$CI_PR_BASE_REF" != main || "$CI_PR_BASE_REPO_ID" != 1500105818 || "$GITHUB_REPOSITORY_ID" != 1500105818 ]]; then
+            reason="PR base is not trusted upstream main: cold fallback"
           elif [[ ! "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]; then
             reason="missing PR base revision: cold fallback"
           else
             cold=false
             fast_candidate=true
-            reason="normal PR: verifying trusted predecessor for exact base ${PR_BASE}"
+            if [[ -z "$pin" ]]; then
+              reason="normal PR: retrying exact-base predecessor discovery on the native runner (${note:-not ready at scope})"
+            else
+              reason="normal PR: verifying trusted predecessor for exact base ${PR_BASE}"
+            fi
           fi
           reason="$(one_line "$reason")"
           {
@@ -509,6 +515,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_BASE: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CI_PR_BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
           PRED_LINUX: ${{ needs.scope.outputs.pred_linux_x86_64 }}
           PRED_ARM64: ${{ needs.scope.outputs.pred_macos_aarch64 }}
           PRED_X64: ${{ needs.scope.outputs.pred_macos_x86_64 }}
@@ -516,12 +525,28 @@ jobs:
         run: |
           set -euo pipefail
           case "$CI_TARGET" in
-            linux-x86_64) pin="$PRED_LINUX"; source_root="../strict-source" ;;
-            macos-aarch64) pin="$PRED_ARM64"; source_root="../strict-source" ;;
-            macos-x86_64) pin="$PRED_X64"; source_root="../strict-source" ;;
-            windows-x86_64) pin="$PRED_WIN"; source_root="../installed-source" ;;
+            linux-x86_64) pin="$PRED_LINUX"; source_root="../strict-source"; key=linux_x86_64 ;;
+            macos-aarch64) pin="$PRED_ARM64"; source_root="../strict-source"; key=macos_aarch64 ;;
+            macos-x86_64) pin="$PRED_X64"; source_root="../strict-source"; key=macos_x86_64 ;;
+            windows-x86_64) pin="$PRED_WIN"; source_root="../installed-source"; key=windows_x86_64 ;;
             *) echo "::error::unknown CI_TARGET: $CI_TARGET"; exit 1 ;;
           esac
+          # A queued native runner may start after its exact-base producer
+          # finished even when the scope job saw no artifact. Discovery is
+          # performed only by the verified exact-base checkout. A malformed
+          # or contradictory result still fails closed (set -e).
+          if [[ -z "$pin" ]]; then
+            late=$(mktemp "$RUNNER_TEMP/zincar-late-pin.XXXXXXXX")
+            trap 'rm -f -- "$late"' EXIT
+            python -I -B tools/ci_intel_anchor_pin.py --base "$PR_BASE" \
+              --head "$PR_HEAD" --merge "$GITHUB_SHA" --target "$CI_TARGET" --actions-output "$late"
+            pin=$(sed -n "s/^pred_${key}=//p" "$late")
+            if [[ -z "$pin" ]]; then
+              printf 'ready=false\nreason=exact-base predecessor remains unavailable after native-runner retry\n' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Retry found an exact-base predecessor; performing full artifact verification."
+          fi
           archive="$RUNNER_TEMP/zincar-predecessor-${CI_TARGET}.zip"
           rm -f "$archive"
           python -I -B tools/ci_intel_anchor_pin.py --fetch --target "$CI_TARGET" \
