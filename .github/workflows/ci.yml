@@ -488,17 +488,36 @@ jobs:
       - name: Validate CI routing and artifact tool unit tests
         if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
+        shell: bash
         run: |
-          python -I -B tests/ci_platforms.py
-          sh tools/ci_reuse_main_test.sh
-          python -I -B tests/ci_intel_anchor_pin.py
-          python -I -B tests/ci_anchor_bundle.py
-          python -I -B tests/anchor_audit.py
-          python -I -B tests/anchor_artifact.py
-          python -I -B tests/ci_intel_reuse_test.py
-          python -I -B tests/ci_intel_live_install_test.py
-          python -I -B tests/ci_linux_phases_test.py
-          python -I -B tests/ci_windows_phases_test.py
+          set -euo pipefail
+          logs=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zincar-ci-units-XXXXXX")
+          trap 'rm -rf -- "$logs"' EXIT
+          # Both groups use independent temporary fixtures. Wait for both
+          # before continuing to predecessor fetching or native acceptance.
+          python -I -B tests/ci_platforms.py > "$logs/routing.log" 2>&1 &
+          routing=$!
+          (
+            set -e
+            sh tools/ci_reuse_main_test.sh
+            python -I -B tests/ci_intel_anchor_pin.py
+            python -I -B tests/ci_anchor_bundle.py
+            python -I -B tests/anchor_audit.py
+            python -I -B tests/anchor_artifact.py
+            python -I -B tests/ci_intel_reuse_test.py
+            python -I -B tests/ci_intel_live_install_test.py
+            python -I -B tests/ci_linux_phases_test.py
+            python -I -B tests/ci_windows_phases_test.py
+          ) > "$logs/tools.log" 2>&1 &
+          tools=$!
+          status=0
+          wait "$routing" || status=1
+          wait "$tools" || status=1
+          echo '--- CI routing ---'
+          cat "$logs/routing.log"
+          echo '--- Artifact and phase tooling ---'
+          cat "$logs/tools.log"
+          exit "$status"
 
       - name: Verify Intel installation receipt rules
         if: ${{ env.CI_TARGET == 'macos-x86_64' }}
