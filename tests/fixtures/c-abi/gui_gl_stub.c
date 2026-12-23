@@ -458,7 +458,7 @@ void glfwTerminate(void) {
     validate_and_exit();
 }
 
-#ifdef ZC_STUB_HOST_MAIN
+#ifdef ZINUI_STUB_HOST_MAIN
 int32_t hosted_entry(void);
 int main(void) {
     return (int)hosted_entry();

@@ -52,14 +52,14 @@ if otool -L "$tmp/gui_metal" | grep -E 'OpenGL|GLFW' >/dev/null 2>&1; then
 fi
 
 echo "== inline self-test: offscreen pixels, partial damage, input, resize, close =="
-ZC_ZINUI_SELFTEST=1 "$tmp/gui_metal"
+ZINUI_SELFTEST=1 "$tmp/gui_metal"
 
 echo "== bounded window smoke: 3 frames + present, measured memory =="
-ZC_ZINUI_SMOKE_FRAMES=3 /usr/bin/time -l "$tmp/gui_metal" 2> "$tmp/time3.txt"
+ZINUI_SMOKE_FRAMES=3 /usr/bin/time -l "$tmp/gui_metal" 2> "$tmp/time3.txt"
 grep -E 'maximum resident set size|peak memory footprint' "$tmp/time3.txt" | sed 's/^/  smoke 3 frames: /'
 
 echo "== bounded window smoke: 60 frames, measured memory =="
-ZC_ZINUI_SMOKE_FRAMES=60 /usr/bin/time -l "$tmp/gui_metal" 2> "$tmp/time60.txt"
+ZINUI_SMOKE_FRAMES=60 /usr/bin/time -l "$tmp/gui_metal" 2> "$tmp/time60.txt"
 grep -E 'maximum resident set size|peak memory footprint' "$tmp/time60.txt" | sed 's/^/  smoke 60 frames: /'
 
 echo "PASS: Zinui Metal macOS host smoke + self-test (macOS arm64)"

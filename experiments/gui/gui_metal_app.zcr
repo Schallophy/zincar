@@ -25,10 +25,10 @@
 //       -framework QuartzCore -framework Metal -o gui_metal
 //
 // Modes (environment variables):
-//   ZC_ZINUI_SMOKE_FRAMES=N   create the window, present N frames, exit 0
-//   ZC_ZINUI_SELFTEST=1       offscreen pixel readback + real input/resize/close
-//   ZC_ZINUI_DEBUG=1          debug mode; F12 toggles the FPS overlay
-//   ZC_ZINUI_FPS=1            with debug mode, start with the FPS overlay shown
+//   ZINUI_SMOKE_FRAMES=N   create the window, present N frames, exit 0
+//   ZINUI_SELFTEST=1       offscreen pixel readback + real input/resize/close
+//   ZINUI_DEBUG=1          debug mode; F12 toggles the FPS overlay
+//   ZINUI_FPS=1            with debug mode, start with the FPS overlay shown
 use gui_draw
 use gui_font
 use gui_core
@@ -192,7 +192,7 @@ struct GalleryRuntime {
 fn make_library(device: ObjCRef) ObjCRef {
     var library: ObjCRef = 0;
     unsafe {
-        library = zc_metal_library_create(device, gui_metal_shaders::library_source());
+        library = zinui_metal_library_create(device, gui_metal_shaders::library_source());
     }
     return library;
 }
@@ -200,7 +200,7 @@ fn make_library(device: ObjCRef) ObjCRef {
 fn make_pipeline(device: ObjCRef, library: ObjCRef, fragment: str) ObjCRef {
     var pipeline: ObjCRef = 0;
     unsafe {
-        pipeline = zc_metal_pipeline_create(device, library,
+        pipeline = zinui_metal_pipeline_create(device, library,
             gui_metal_shaders::vertex_fn(), fragment, 1);
     }
     return pipeline;
@@ -210,7 +210,7 @@ fn make_atlas_texture(device: ObjCRef, pixels: []mut u8) ObjCRef {
     if (len(pixels) < gui_gpu::ATLAS_BYTES) { return 0; }
     var texture: ObjCRef = 0;
     unsafe {
-        texture = zc_metal_texture_create_r8(device, gui_gpu::ATLAS_W.trunc_i32(),
+        texture = zinui_metal_texture_create_r8(device, gui_gpu::ATLAS_W.trunc_i32(),
             gui_gpu::ATLAS_H.trunc_i32(), pixels);
     }
     return texture;
@@ -219,7 +219,7 @@ fn make_atlas_texture(device: ObjCRef, pixels: []mut u8) ObjCRef {
 fn make_instance_buffer(device: ObjCRef, max_instances: i64) ObjCRef {
     if (max_instances < 1) { return 0; }
     var buffer: ObjCRef = 0;
-    unsafe { buffer = zc_metal_buffer_create(device, max_instances * gui_gpu::INST_BYTES); }
+    unsafe { buffer = zinui_metal_buffer_create(device, max_instances * gui_gpu::INST_BYTES); }
     return buffer;
 }
 
@@ -232,48 +232,48 @@ fn phys_footprint() i64 {
 
 unsafe fn win_width(window: *HostState) i64 {
     var v = 0;
-    unsafe { v = zc_metal_window_width(window); }
+    unsafe { v = zinui_metal_window_width(window); }
     return v;
 }
 
 unsafe fn win_height(window: *HostState) i64 {
     var v = 0;
-    unsafe { v = zc_metal_window_height(window); }
+    unsafe { v = zinui_metal_window_height(window); }
     return v;
 }
 
 unsafe fn win_drawable_width(window: *HostState) i64 {
     var v = 0;
-    unsafe { v = zc_metal_window_drawable_width(window); }
+    unsafe { v = zinui_metal_window_drawable_width(window); }
     return v;
 }
 
 unsafe fn win_drawable_height(window: *HostState) i64 {
     var v = 0;
-    unsafe { v = zc_metal_window_drawable_height(window); }
+    unsafe { v = zinui_metal_window_drawable_height(window); }
     return v;
 }
 
 unsafe fn win_should_close(window: *HostState) i64 {
     var v = 0;
-    unsafe { v = zc_metal_window_should_close(window); }
+    unsafe { v = zinui_metal_window_should_close(window); }
     return v;
 }
 
 unsafe fn win_visible(window: *HostState) i64 {
     var v = 0;
-    unsafe { v = zc_metal_window_visible(window); }
+    unsafe { v = zinui_metal_window_visible(window); }
     return v;
 }
 
 unsafe fn wait_events_for(app: *HostState, milliseconds: i64) i64 {
-    unsafe { zc_metal_wait_events_for(app, milliseconds.trunc_i32()); }
+    unsafe { zinui_metal_wait_events_for(app, milliseconds.trunc_i32()); }
     return 0;
 }
 
 fn cursor_kind() i64 {
     var v = 0;
-    unsafe { v = zc_metal_cursor_kind(); }
+    unsafe { v = zinui_metal_cursor_kind(); }
     return v;
 }
 
@@ -353,7 +353,7 @@ unsafe fn metal_render(fc: MetalFrameCtx, atlas: ObjCRef, buffer: ObjCRef,
 
     var frame_ok = 0;
     unsafe {
-        frame_ok = zc_metal_frame_begin(frame, fc.device, fc.queue, window, target,
+        frame_ok = zinui_metal_frame_begin(frame, fc.device, fc.queue, window, target,
             clear_mode.trunc_i32(), clear_rgba.trunc_u32(),
             logical_w.trunc_i32(), logical_h.trunc_i32());
     }
@@ -364,10 +364,10 @@ unsafe fn metal_render(fc: MetalFrameCtx, atlas: ObjCRef, buffer: ObjCRef,
     if (used > 0) {
         var wrc = 0;
         unsafe {
-            wrc = zc_metal_buffer_write(buffer, 0, inst[0..used], used);
+            wrc = zinui_metal_buffer_write(buffer, 0, inst[0..used], used);
         }
         if (wrc != 0) {
-            unsafe { zc_metal_frame_destroy(frame); }
+            unsafe { zinui_metal_frame_destroy(frame); }
             return METAL_ERR_RES;
         }
     }
@@ -382,21 +382,21 @@ unsafe fn metal_render(fc: MetalFrameCtx, atlas: ObjCRef, buffer: ObjCRef,
             metal_write_rect_instance(inst, idx, dmg_x, dmg_y, dmg_w, dmg_h, clear_rgba);
             var wrc = 0;
             unsafe {
-                wrc = zc_metal_buffer_write(buffer, off,
+                wrc = zinui_metal_buffer_write(buffer, off,
                     inst[off..off + gui_gpu::INST_BYTES], gui_gpu::INST_BYTES);
             }
             if (wrc == 0) {
                 unsafe {
-                    zc_metal_frame_bind_pipeline(frame, fc.pipe_sdf);
-                    zc_metal_frame_set_scissor(frame, dmg_x.trunc_i32(), dmg_y.trunc_i32(),
+                    zinui_metal_frame_bind_pipeline(frame, fc.pipe_sdf);
+                    zinui_metal_frame_set_scissor(frame, dmg_x.trunc_i32(), dmg_y.trunc_i32(),
                         dmg_w.trunc_i32(), dmg_h.trunc_i32());
-                    zc_metal_frame_draw(frame, buffer, off, 1);
+                    zinui_metal_frame_draw(frame, buffer, off, 1);
                 }
                 current_pipe = gui_metal_plan::PIPELINE_SDF;
             }
         }
     }
-    unsafe { zc_metal_frame_bind_atlas(frame, atlas); }
+    unsafe { zinui_metal_frame_bind_atlas(frame, atlas); }
     let batches = gui_gpu::batch_count(state);
     var rect: [4]i64 = [];
     var bi = 0;
@@ -409,7 +409,7 @@ unsafe fn metal_render(fc: MetalFrameCtx, atlas: ObjCRef, buffer: ObjCRef,
             if (pipe != current_pipe) {
                 var pstate: ObjCRef = fc.pipe_sdf;
                 if (pipe == gui_metal_plan::PIPELINE_GLYPH) { pstate = fc.pipe_glyph; }
-                unsafe { zc_metal_frame_bind_pipeline(frame, pstate); }
+                unsafe { zinui_metal_frame_bind_pipeline(frame, pstate); }
                 current_pipe = pipe;
             }
             let x0 = rect[0];
@@ -419,24 +419,24 @@ unsafe fn metal_render(fc: MetalFrameCtx, atlas: ObjCRef, buffer: ObjCRef,
             let first = gui_gpu::batch_word(state, bi, gui_gpu::B_FIRST_INST);
             let count = gui_gpu::batch_word(state, bi, gui_gpu::B_INST_COUNT);
             unsafe {
-                zc_metal_frame_set_scissor(frame, x0.trunc_i32(), y0.trunc_i32(),
+                zinui_metal_frame_set_scissor(frame, x0.trunc_i32(), y0.trunc_i32(),
                     (x1 - x0).trunc_i32(), (y1 - y0).trunc_i32());
-                zc_metal_frame_draw(frame, buffer,
+                zinui_metal_frame_draw(frame, buffer,
                     first * gui_gpu::INST_BYTES, count.trunc_i32());
             }
         }
         bi = bi + 1;
     }
     var present_rc = 0;
-    unsafe { present_rc = zc_metal_frame_present(frame); }
-    unsafe { zc_metal_frame_destroy(frame); }
+    unsafe { present_rc = zinui_metal_frame_present(frame); }
+    unsafe { zinui_metal_frame_destroy(frame); }
     if (present_rc != 0) { return METAL_ERR_PRESENT; }
     return METAL_OK;
 }
 
 fn target_pixel(target: ObjCRef, x: i64, y: i64) i64 {
     var px: u32 = 0;
-    unsafe { px = zc_metal_target_read_pixel(target, x.trunc_i32(), y.trunc_i32()); }
+    unsafe { px = zinui_metal_target_read_pixel(target, x.trunc_i32(), y.trunc_i32()); }
     let v: i64 = px;
     return v;
 }
@@ -452,7 +452,7 @@ fn handle_clipboard(ui: []mut i64, text: []mut u8, hist: []mut i64,
         let n = gui_core::edit_copy(ui, text, id, view_mut(bytes));
         if (n > 0) {
             let src: []u8 = bytes[0..n];
-            unsafe { zc_metal_pasteboard_set(src, n); }
+            unsafe { zinui_metal_pasteboard_set(src, n); }
         }
         return n;
     }
@@ -460,13 +460,13 @@ fn handle_clipboard(ui: []mut i64, text: []mut u8, hist: []mut i64,
         let n = gui_core::edit_cut(ui, text, hist, id, view_mut(bytes));
         if (n > 0) {
             let src: []u8 = bytes[0..n];
-            unsafe { zc_metal_pasteboard_set(src, n); }
+            unsafe { zinui_metal_pasteboard_set(src, n); }
         }
         return n;
     }
     if (action == gui_core::EDIT_PASTE) {
         var n = 0;
-        unsafe { n = zc_metal_pasteboard_copy(view_mut(bytes), len(bytes)); }
+        unsafe { n = zinui_metal_pasteboard_copy(view_mut(bytes), len(bytes)); }
         if (n < 0 || n > len(bytes)) { return gui_core::ERR_FULL; }
         let src: []u8 = bytes[0..n];
         return gui_core::edit_paste(ui, text, hist, id, src);
@@ -478,7 +478,7 @@ fn handle_clipboard(ui: []mut i64, text: []mut u8, hist: []mut i64,
 fn pasteboard_is(want: str) i64 {
     var bytes: [64]u8 = [];
     var n = 0;
-    unsafe { n = zc_metal_pasteboard_copy(view_mut(bytes), len(bytes)); }
+    unsafe { n = zinui_metal_pasteboard_copy(view_mut(bytes), len(bytes)); }
     if (n != len(want)) { return 0; }
     var i = 0;
     while (i < n) {
@@ -494,7 +494,7 @@ fn pasteboard_is(want: str) i64 {
 // disabled nodes and scrollbar tracks.
 fn update_cursor(ui: []mut i64, x: i64, y: i64) i64 {
     let kind = gui_core::cursor_at(ui, x, y);
-    unsafe { zc_metal_set_cursor(kind.trunc_i32()); }
+    unsafe { zinui_metal_set_cursor(kind.trunc_i32()); }
     return 0;
 }
 
@@ -529,7 +529,7 @@ unsafe fn sync_text_input(ui: []mut i64, text: []mut u8, window: *HostState) i64
                     gui_core::FLAG_DISABLED | gui_core::FLAG_HIDDEN)) !=
                   gui_core::FLAG_EDITABLE) {
         let none: []u8 = 0;
-        unsafe { zc_metal_set_input_state(window, 0, 0, 0, 0, 0, 0, none, 0); }
+        unsafe { zinui_metal_set_input_state(window, 0, 0, 0, 0, 0, 0, none, 0); }
         return 0;
     }
     let value = gui_core::node_text(ui, text, id);
@@ -551,7 +551,7 @@ unsafe fn sync_text_input(ui: []mut i64, text: []mut u8, window: *HostState) i64
         y = content.y + content.h - 9;
     }
     unsafe {
-        zc_metal_set_input_state(window, 1, caret16.trunc_i32(),
+        zinui_metal_set_input_state(window, 1, caret16.trunc_i32(),
             x.trunc_i32(), y.trunc_i32(), 1, 9, value, len(value));
     }
     return 0;
@@ -564,15 +564,15 @@ unsafe fn host_frame(ui: []mut i64, text: []mut u8, hist: []mut i64,
     return result;
 }
 
-unsafe fn zc_gallery_resize_begin() {
-    if (zc_gallery_ctx_bits == 0) { return; }
-    let ctx: *GalleryRuntime = c_ptrcast(zc_gallery_ctx_bits, *GalleryRuntime);
+unsafe fn zinui_gallery_resize_begin() {
+    if (zinui_gallery_ctx_bits == 0) { return; }
+    let ctx: *GalleryRuntime = c_ptrcast(zinui_gallery_ctx_bits, *GalleryRuntime);
     if ctx != 0 && ctx.ui != 0 { gui_core::resize_begin(ctx.ui); }
 }
 
-unsafe fn zc_gallery_resize_end() {
-    if (zc_gallery_ctx_bits == 0) { return; }
-    let ctx: *GalleryRuntime = c_ptrcast(zc_gallery_ctx_bits, *GalleryRuntime);
+unsafe fn zinui_gallery_resize_end() {
+    if (zinui_gallery_ctx_bits == 0) { return; }
+    let ctx: *GalleryRuntime = c_ptrcast(zinui_gallery_ctx_bits, *GalleryRuntime);
     if ctx != 0 && ctx.ui != 0 && ctx.window != 0 {
         gui_core::resize_end(ctx.ui, ctx.window.last_w, ctx.window.last_h);
     }
@@ -581,9 +581,9 @@ unsafe fn zc_gallery_resize_end() {
 // Synchronous redraw used by the live-resize delegate callback. The normal
 // frame loop blocks inside AppKit's resize tracking loop, so the callback
 // updates the layout extent and presents a new drawable itself.
-unsafe fn zc_gallery_render_now() i64 {
-    if (zc_gallery_ctx_bits == 0) { return 0; }
-    let ctx: *GalleryRuntime = c_ptrcast(zc_gallery_ctx_bits, *GalleryRuntime);
+unsafe fn zinui_gallery_render_now() i64 {
+    if (zinui_gallery_ctx_bits == 0) { return 0; }
+    let ctx: *GalleryRuntime = c_ptrcast(zinui_gallery_ctx_bits, *GalleryRuntime);
     if (ctx == 0 || ctx.window == 0 || ctx.window.view == 0) { return 0; }
     if (ctx.rendering != 0) { return 0; }
     ctx.rendering = 1;
@@ -618,12 +618,12 @@ unsafe fn zc_gallery_render_now() i64 {
 
 unsafe fn copy_event_text(hs: *HostState, out: []mut u8) i64 {
     var n: i64 = 0;
-    unsafe { n = zc_metal_event_text_length(hs); }
+    unsafe { n = zinui_metal_event_text_length(hs); }
     if (n < 0 || n > len(out)) { return n; }
     var i = 0;
     while (i < n) {
         var b: i64 = 0;
-        unsafe { b = zc_metal_event_text_byte(hs, i.trunc_i32()); }
+        unsafe { b = zinui_metal_event_text_byte(hs, i.trunc_i32()); }
         if (b < 0 || b > 255) { return -1; }
         out[i] = b.trunc_u8();
         i = i + 1;
@@ -650,7 +650,7 @@ unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
     while (more != 0) {
         var has = 0;
         unsafe {
-            has = zc_metal_next_event(hs, ptr(k), ptr(a), ptr(b), ptr(c), ptr(d));
+            has = zinui_metal_next_event(hs, ptr(k), ptr(a), ptr(b), ptr(c), ptr(d));
         }
         if (has == 0) {
             more = 0;
@@ -729,7 +729,7 @@ unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
             } else if (kind == gui_metal_plan::EV_RESIZE) {
                 var rw = av;
                 var rh = bv;
-                if (zc_gallery_ctx_bits != 0) {
+                if (zinui_gallery_ctx_bits != 0) {
                     rw = hs.last_w;
                     rh = hs.last_h;
                 }
@@ -916,7 +916,7 @@ fn report_i64(label: str, value: i64) i64 {
     return 0;
 }
 
-fn zc_format_fps(out: []mut u8, fps: i64) i64 {
+fn zinui_format_fps(out: []mut u8, fps: i64) i64 {
     var pos = 0;
     if pos < len(out) { out[pos] = 70; pos = pos + 1; }
     if pos < len(out) { out[pos] = 80; pos = pos + 1; }
@@ -946,7 +946,7 @@ fn zc_format_fps(out: []mut u8, fps: i64) i64 {
 }
 
 unsafe fn report_error(hs: *HostState) i64 {
-    unsafe { return zc_metal_error_print(hs); }
+    unsafe { return zinui_metal_error_print(hs); }
 }
 
 // Parse a decimal environment variable into 0..max; returns 0 when unset or
@@ -1006,22 +1006,22 @@ unsafe fn run_selftest() i32 {
     report_i64("selftest: phys_footprint before setup = ", phys_footprint());
     var app: *HostState = 0;
     unsafe { app = alloc(sizeof(HostState)); }
-    if (app != 0) { unsafe { zc_host_state_bits = c_ptrcast(app, i64); } }
+    if (app != 0) { unsafe { zinui_host_state_bits = c_ptrcast(app, i64); } }
     if (app == 0) { say("FAIL: app create"); return 20; }
-    unsafe { zc_metal_app_create(app); }
+    unsafe { zinui_metal_app_create(app); }
     var device: ObjCRef = 0;
-    unsafe { device = zc_metal_device_create(); }
+    unsafe { device = zinui_metal_device_create(); }
     if (device == 0) {
         say("FAIL: no Metal device");
-        unsafe { zc_metal_app_destroy(app); }
+        unsafe { zinui_metal_app_destroy(app); }
         return 21;
     }
-    unsafe { zc_metal_print_device_name(app, device); }
+    unsafe { zinui_metal_print_device_name(app, device); }
     var queue: ObjCRef = 0;
-    unsafe { queue = zc_metal_queue_create(device); }
+    unsafe { queue = zinui_metal_queue_create(device); }
     if (queue == 0) { report_error(app); return 22; }
     var window: *HostState = 0;
-    unsafe { window = zc_metal_window_create(app, device, 320, 200, "Zinui Metal selftest"); }
+    unsafe { window = zinui_metal_window_create(app, device, 320, 200, "Zinui Metal selftest"); }
     if (window == 0) { report_error(app); return 23; }
     let wlogical_w: i64 = win_width(window);
     let wlogical_h: i64 = win_height(window);
@@ -1049,7 +1049,7 @@ unsafe fn run_selftest() i32 {
 
     // ---- Offscreen scene: geometry, border, clip, opacity, glyph ----
     var target: ObjCRef = 0;
-    unsafe { target = zc_metal_target_create(device, 220, 80); }
+    unsafe { target = zinui_metal_target_create(device, 220, 80); }
     if (target == 0) { report_error(app); return 28; }
     var pix_mem: [1600]i64 = [];
     var pix_text: [256]u8 = [];
@@ -1221,7 +1221,7 @@ unsafe fn run_selftest() i32 {
     build_interactive_scene(ui, view_mut(text), view_mut(ids));
     if (host_frame(ui, view_mut(text), hist, window) != 1) { say("FAIL: window scene frame"); return 82; }
     var win_target: ObjCRef = 0;
-    unsafe { win_target = zc_metal_target_create(device, 320, 200); }
+    unsafe { win_target = zinui_metal_target_create(device, 320, 200); }
     if (win_target == 0) { say("FAIL: window readback target"); return 83; }
     var mouse: [2]i64 = [160, 100];
     var flags: [4]i64 = [];
@@ -1246,12 +1246,12 @@ unsafe fn run_selftest() i32 {
     let accent = gui_draw::rgba(64, 120, 190, 255);
     let focus_color = gui_core::COLOR_FOCUS;
 
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     // Move over the button: hover overlay changes the rendered pixels and the
     // core reports the button as hot.
-    unsafe { zc_metal_test_mouse(window, 1, bx.trunc_i32(), by.trunc_i32()); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_mouse(window, 1, bx.trunc_i32(), by.trunc_i32()); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: hover frame"); return 90; }
     update_cursor(ui, bx, by);
@@ -1277,8 +1277,8 @@ unsafe fn run_selftest() i32 {
     if (hover_px == accent) { say("FAIL: hover overlay is not visible"); return 92; }
 
     // Click the button: pointer down/up through AppKit's event queue.
-    unsafe { zc_metal_test_mouse(window, 2, bx.trunc_i32(), by.trunc_i32()); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_mouse(window, 2, bx.trunc_i32(), by.trunc_i32()); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: click frame"); return 93; }
     if (gui_core::clicked(ui) != ids[0] || gui_core::focus(ui) != ids[0]) {
@@ -1296,8 +1296,8 @@ unsafe fn run_selftest() i32 {
         return 95;
     }
     // Move away: the button returns to its base color.
-    unsafe { zc_metal_test_mouse(window, 1, 10, 190); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_mouse(window, 1, 10, 190); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     wdmg = gui_core::last_damage(ui);
@@ -1315,8 +1315,8 @@ unsafe fn run_selftest() i32 {
 
     // Click the editable field, type "a" through a real posted key event,
     // then verify the text and the scroll wheel event path.
-    unsafe { zc_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != ids[1]) { say("FAIL: field click/focus"); return 100; }
@@ -1325,8 +1325,8 @@ unsafe fn run_selftest() i32 {
         report_i64("FAIL: field cursor kind ", cursor_kind());
         return 99;
     }
-    unsafe { zc_metal_test_key(window, 0, 97, 0); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, 0, 97, 0); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 1) {
@@ -1334,7 +1334,7 @@ unsafe fn run_selftest() i32 {
         return 101;
     }
     unsafe { let scroll_dy: i32 = (0 - 3).trunc_i32();
-    unsafe { zc_metal_test_inject(window, gui_metal_plan::EV_SCROLL.trunc_i32(), 0, scroll_dy, 0, 0); } }
+    unsafe { zinui_metal_test_inject(window, gui_metal_plan::EV_SCROLL.trunc_i32(), 0, scroll_dy, 0, 0); } }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::wheel_dy(ui) != 0 - 3 || gui_core::wheel_target(ui) != ids[1]) {
@@ -1342,16 +1342,16 @@ unsafe fn run_selftest() i32 {
         return 102;
     }
     // Tab moves focus to another focusable node; Escape clears focus.
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_TAB.trunc_i32(), 0, 0); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, gui_metal_plan::KEYCODE_TAB.trunc_i32(), 0, 0); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) == ids[1] || gui_core::focus(ui) < 0) {
         say("FAIL: Tab focus step");
         return 103;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_ESCAPE.trunc_i32(), 0, 0); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, gui_metal_plan::KEYCODE_ESCAPE.trunc_i32(), 0, 0); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != -1) { say("FAIL: Escape focus clear"); return 104; }
@@ -1359,18 +1359,18 @@ unsafe fn run_selftest() i32 {
 
     // Clipboard shortcuts through real posted Command-key events: A selects
     // all, C copies, X cuts, V pastes.
-    unsafe { zc_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != ids[1]) { say("FAIL: refocus field for clipboard"); return 130; }
-    unsafe { zc_metal_test_key(window, 0, 98, 0); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, 0, 98, 0); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 2) { say("FAIL: field text before clipboard"); return 131; }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_A.trunc_i32(), 0, 8); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, gui_metal_plan::KEYCODE_A.trunc_i32(), 0, 8); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::text_selection_start(ui, ids[1]) != 0 ||
@@ -1378,24 +1378,24 @@ unsafe fn run_selftest() i32 {
         say("FAIL: Cmd+A did not select all");
         return 132;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_C.trunc_i32(), 0, 8); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, gui_metal_plan::KEYCODE_C.trunc_i32(), 0, 8); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: Cmd+C did not copy the selection");
         return 133;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_X.trunc_i32(), 0, 8); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, gui_metal_plan::KEYCODE_X.trunc_i32(), 0, 8); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 0) {
         say("FAIL: Cmd+X did not cut the selection");
         return 134;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_V.trunc_i32(), 0, 8); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, gui_metal_plan::KEYCODE_V.trunc_i32(), 0, 8); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     let pasted = gui_core::node_text(ui, view_mut(text), ids[1]);
@@ -1407,16 +1407,16 @@ unsafe fn run_selftest() i32 {
         say("FAIL: pasted bytes differ");
         return 136;
     }
-    unsafe { zc_metal_test_key(window, 6, 0, 8); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, 6, 0, 8); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 0) {
         say("FAIL: Cmd+Z did not undo shared edit history");
         return 137;
     }
-    unsafe { zc_metal_test_key(window, 6, 0, 9); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_key(window, 6, 0, 9); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     let redone = gui_core::node_text(ui, view_mut(text), ids[1]);
@@ -1429,7 +1429,7 @@ unsafe fn run_selftest() i32 {
     // IME composition through direct struct-by-value NSTextInputClient IMPs:
     // preedit stays out of node text; commit records history.
     let ni = "ni";
-    unsafe { zc_metal_test_ime(window, 0, ni, 2, 2); }
+    unsafe { zinui_metal_test_ime(window, 0, ni, 2, 2); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::ime_active(ui) == 0 || gui_core::ime_preedit_len(ui) != 2 ||
@@ -1437,7 +1437,7 @@ unsafe fn run_selftest() i32 {
         say("FAIL: IME preedit not visible through core");
         return 145;
     }
-    unsafe { zc_metal_test_ime(window, 1, ni, 2, 0); }
+    unsafe { zinui_metal_test_ime(window, 1, ni, 2, 0); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::ime_active(ui) != 0 || gui_core::node_text_len(ui, ids[1]) != 4) {
@@ -1450,17 +1450,17 @@ unsafe fn run_selftest() i32 {
         return 147;
     }
     let zz = "zz";
-    unsafe { zc_metal_test_ime(window, 0, zz, 2, 2); }
+    unsafe { zinui_metal_test_ime(window, 0, zz, 2, 2); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    unsafe { zc_metal_test_ime(window, 2, zz, 2, 0); }
+    unsafe { zinui_metal_test_ime(window, 2, zz, 2, 0); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::ime_active(ui) != 0 || gui_core::node_text_len(ui, ids[1]) != 4) {
         say("FAIL: IME cancel did not discard preedit");
         return 148;
     }
-    if (zc_metal_test_first_rect(window) == 0) {
+    if (zinui_metal_test_first_rect(window) == 0) {
         say("FAIL: direct firstRectForCharacterRange IMP");
         return 149;
     }
@@ -1469,8 +1469,8 @@ unsafe fn run_selftest() i32 {
     // Resize the real window: AppKit resizes the view, the drawable follows
     // the Retina scale, and gui_core reflows percentage-width nodes.
     let bar_before = gui_core::node_rect(ui, ids[2]);
-    unsafe { zc_metal_test_resize(window, 400, 240); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_resize(window, 400, 240); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     if (flags[3] == 0) { say("FAIL: resize event not delivered"); return 110; }
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: resize frame"); return 111; }
@@ -1504,10 +1504,10 @@ unsafe fn run_selftest() i32 {
 
     // Minimize / restore: a miniaturized window reports not visible and the
     // frame is skipped; after deminiaturize it is visible again and renders.
-    unsafe { zc_metal_test_miniaturize(window, 1); }
+    unsafe { zinui_metal_test_miniaturize(window, 1); }
     var tries = 0;
     while (tries < 80 && win_visible(window) != 0) {
-        unsafe { zc_metal_pump_events(app); }
+        unsafe { zinui_metal_pump_events(app); }
         wait_events_for(app, 25);
         tries = tries + 1;
     }
@@ -1519,10 +1519,10 @@ unsafe fn run_selftest() i32 {
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     let rmin = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
     if (rmin != METAL_SKIP && rmin != METAL_OK) { report_error(app); return 142; }
-    unsafe { zc_metal_test_miniaturize(window, 0); }
+    unsafe { zinui_metal_test_miniaturize(window, 0); }
     tries = 0;
     while (tries < 120 && win_visible(window) == 0) {
-        unsafe { zc_metal_pump_events(app); }
+        unsafe { zinui_metal_pump_events(app); }
         wait_events_for(app, 25);
         tries = tries + 1;
     }
@@ -1537,8 +1537,8 @@ unsafe fn run_selftest() i32 {
     say("PASS: Metal minimize/restore visibility and drawable recovery");
 
     // Close: real NSWindow close triggers windowWillClose -> close event.
-    unsafe { zc_metal_test_close(window); }
-    unsafe { zc_metal_pump_events(app); }
+    unsafe { zinui_metal_test_close(window); }
+    unsafe { zinui_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     if (flags[0] == 0 || win_should_close(window) == 0) {
         say("FAIL: close event");
@@ -1547,18 +1547,18 @@ unsafe fn run_selftest() i32 {
     say("PASS: Metal window close");
 
     report_i64("selftest: phys_footprint after frames = ", phys_footprint());
-    unsafe { zc_metal_target_destroy(win_target); }
-    unsafe { zc_metal_target_destroy(target); }
-    unsafe { zc_gallery_ctx_bits = 0; }
-    unsafe { zc_metal_buffer_destroy(buffer); }
-    unsafe { zc_metal_texture_destroy(atlas_tex); }
-    unsafe { zc_metal_pipeline_destroy(pipe_sdf); }
-    unsafe { zc_metal_pipeline_destroy(pipe_glyph); }
-    unsafe { zc_metal_library_destroy(library); }
-    unsafe { zc_metal_window_destroy(window); }
-    unsafe { zc_metal_queue_destroy(queue); }
-    unsafe { zc_metal_device_destroy(device); }
-    unsafe { zc_metal_app_destroy(app); }
+    unsafe { zinui_metal_target_destroy(win_target); }
+    unsafe { zinui_metal_target_destroy(target); }
+    unsafe { zinui_gallery_ctx_bits = 0; }
+    unsafe { zinui_metal_buffer_destroy(buffer); }
+    unsafe { zinui_metal_texture_destroy(atlas_tex); }
+    unsafe { zinui_metal_pipeline_destroy(pipe_sdf); }
+    unsafe { zinui_metal_pipeline_destroy(pipe_glyph); }
+    unsafe { zinui_metal_library_destroy(library); }
+    unsafe { zinui_metal_window_destroy(window); }
+    unsafe { zinui_metal_queue_destroy(queue); }
+    unsafe { zinui_metal_device_destroy(device); }
+    unsafe { zinui_metal_app_destroy(app); }
     say("PASS: Zinui Metal macOS selftest");
     return 0;
 }
@@ -1575,24 +1575,24 @@ fn channel_blend(src: i64, dst: i64, alpha: i64) i64 {
 unsafe fn run_app(smoke_frames: i64) i32 {
     var app: *HostState = 0;
     unsafe { app = alloc(sizeof(HostState)); }
-    if (app != 0) { unsafe { zc_host_state_bits = c_ptrcast(app, i64); } }
+    if (app != 0) { unsafe { zinui_host_state_bits = c_ptrcast(app, i64); } }
     if (app == 0) { say("zinui: no application"); return 10; }
-    unsafe { zc_metal_app_create(app); }
+    unsafe { zinui_metal_app_create(app); }
     var device: ObjCRef = 0;
-    unsafe { device = zc_metal_device_create(); }
-    if (device == 0) { report_error(app); unsafe { zc_metal_app_destroy(app); } return 11; }
+    unsafe { device = zinui_metal_device_create(); }
+    if (device == 0) { report_error(app); unsafe { zinui_metal_app_destroy(app); } return 11; }
     var queue: ObjCRef = 0;
-    unsafe { queue = zc_metal_queue_create(device); }
+    unsafe { queue = zinui_metal_queue_create(device); }
     if (queue == 0) { report_error(app); return 12; }
     let design_w: i64 = gui_gallery::DESIGN_W;
     let design_h: i64 = gui_gallery::DESIGN_H;
     var window: *HostState = 0;
     unsafe {
-        window = zc_metal_window_create(app, device, design_w.trunc_i32(),
+        window = zinui_metal_window_create(app, device, design_w.trunc_i32(),
             design_h.trunc_i32(), "Zinui Gallery");
     }
     if (window == 0) { report_error(app); return 13; }
-    unsafe { zc_msg_set_content_min_size(window.window, design_w, design_h); }
+    unsafe { zinui_msg_set_content_min_size(window.window, design_w, design_h); }
     let vw = design_w;
     let vh = design_h;
     if (vw < 1 || vh < 1 || vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
@@ -1647,11 +1647,11 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     gctx.last_w = window.last_w;
     gctx.last_h = window.last_h;
     gctx.rendering = 0;
-    unsafe { zc_gallery_ctx_bits = c_ptrcast(gctx, i64); }
+    unsafe { zinui_gallery_ctx_bits = c_ptrcast(gctx, i64); }
     var debug_on = 0;
-    if (env_limit("ZC_ZINUI_DEBUG", 1) != 0) { debug_on = 1; }
+    if (env_limit("ZINUI_DEBUG", 1) != 0) { debug_on = 1; }
     window.debug_mode = debug_on;
-    if (debug_on != 0 && env_limit("ZC_ZINUI_FPS", 1) != 0) {
+    if (debug_on != 0 && env_limit("ZINUI_FPS", 1) != 0) {
         window.fps_visible = 1;
     }
     var mouse: [2]i64 = [vw / 2, vh / 2];
@@ -1666,24 +1666,24 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     var fps_frames: i64 = 0;
     var fps_text: [64]u8 = [];
     while (running != 0) {
-        unsafe { zc_metal_pump_events(app); }
+        unsafe { zinui_metal_pump_events(app); }
         let closed = win_should_close(window);
         if (gctx.last_w != window.last_w || gctx.last_h != window.last_h) {
-            unsafe { zc_gallery_render_now(); }
+            unsafe { zinui_gallery_render_now(); }
         }
         drain_events(ui, view_mut(text), hist, app, gs, view_mut(mouse), view_mut(flags));
         if (closed != 0 || flags[0] != 0) {
             running = 0;
         } else {
             if (window.debug_mode != 0) {
-                let info = zc_send0(zc_cls("NSProcessInfo"), "processInfo");
-                let now = zc_msg_f64_0(info, "systemUptime");
+                let info = zinui_send0(zinui_cls("NSProcessInfo"), "processInfo");
+                let now = zinui_msg_f64_0(info, "systemUptime");
                 if (window.fps_visible != 0) {
                     if (fps_shown == 0) {
                         fps_shown = 1;
                         fps_start = now;
                         fps_frames = 0;
-                        let n = zc_format_fps(view_mut(fps_text), 0);
+                        let n = zinui_format_fps(view_mut(fps_text), 0);
                         let value: []u8 = fps_text[0..n];
                         let _ = gui_gallery::set_fps_overlay(ui, view_mut(text),
                             value, 1);
@@ -1697,7 +1697,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
                             if (value_fps > 99999) { value_fps = 99999; }
                             fps_start = now;
                             fps_frames = 0;
-                            let n = zc_format_fps(view_mut(fps_text), value_fps);
+                            let n = zinui_format_fps(view_mut(fps_text), value_fps);
                             let value: []u8 = fps_text[0..n];
                             let _ = gui_gallery::set_fps_overlay(ui,
                                 view_mut(text), value, 1);
@@ -1758,23 +1758,23 @@ unsafe fn run_app(smoke_frames: i64) i32 {
                             wait_events_for(app, 50);
                             gui_core::invalidate(ui);
                         } else {
-                            unsafe { zc_metal_wait_events(app); }
+                            unsafe { zinui_metal_wait_events(app); }
                         }
                     }
                 }
             }
         }
     }
-    unsafe { zc_gallery_ctx_bits = 0; }
-    unsafe { zc_metal_buffer_destroy(buffer); }
-    unsafe { zc_metal_texture_destroy(atlas_tex); }
-    unsafe { zc_metal_pipeline_destroy(pipe_sdf); }
-    unsafe { zc_metal_pipeline_destroy(pipe_glyph); }
-    unsafe { zc_metal_library_destroy(library); }
-    unsafe { zc_metal_window_destroy(window); }
-    unsafe { zc_metal_queue_destroy(queue); }
-    unsafe { zc_metal_device_destroy(device); }
-    unsafe { zc_metal_app_destroy(app); }
+    unsafe { zinui_gallery_ctx_bits = 0; }
+    unsafe { zinui_metal_buffer_destroy(buffer); }
+    unsafe { zinui_metal_texture_destroy(atlas_tex); }
+    unsafe { zinui_metal_pipeline_destroy(pipe_sdf); }
+    unsafe { zinui_metal_pipeline_destroy(pipe_glyph); }
+    unsafe { zinui_metal_library_destroy(library); }
+    unsafe { zinui_metal_window_destroy(window); }
+    unsafe { zinui_metal_queue_destroy(queue); }
+    unsafe { zinui_metal_device_destroy(device); }
+    unsafe { zinui_metal_app_destroy(app); }
     if (result == 0 && rendered < 1) { return 23; }
     return result;
 }
@@ -1783,13 +1783,13 @@ unsafe fn run_app(smoke_frames: i64) i32 {
 // Hosted entry: CRT main calls this. Returns 0 on success.
 
 export "C" fn hosted_entry() i32 {
-    let selftest = env_limit("ZC_ZINUI_SELFTEST", 1);
+    let selftest = env_limit("ZINUI_SELFTEST", 1);
     if (selftest != 0) {
         unsafe { return run_selftest(); }
     }
-    var smoke = env_limit("ZC_ZINUI_SMOKE_FRAMES", 100000);
+    var smoke = env_limit("ZINUI_SMOKE_FRAMES", 100000);
     if (smoke == 0) {
-        smoke = env_limit("ZC_GUI_SMOKE_FRAMES", 100000);
+        smoke = env_limit("ZINUI_SMOKE_FRAMES", 100000);
     }
     unsafe { return run_app(smoke); }
 }
@@ -1797,202 +1797,202 @@ export "C" fn hosted_entry() i32 {
 // ---------------------------------------------------------------------------
 // Pure-Zincar macOS runtime host. No C/Objective-C host source is linked.
 
-var zc_cursor_kind_global: i64 = 0;
-var zc_host_state_bits: i64 = 0;
-var zc_gallery_ctx_bits: i64 = 0;
+var zinui_cursor_kind_global: i64 = 0;
+var zinui_host_state_bits: i64 = 0;
+var zinui_gallery_ctx_bits: i64 = 0;
 
-fn zc_f64_rect(x: i64, y: i64, w: i64, h: i64) ZcRect {
+fn zinui_f64_rect(x: i64, y: i64, w: i64, h: i64) ZcRect {
     return ZcRect {
         origin: ZcPoint { x: f64_from_i64(x), y: f64_from_i64(y) },
         size: ZcSize { width: f64_from_i64(w), height: f64_from_i64(h) }
     };
 }
 
-fn zc_f64_point(x: i64, y: i64) ZcPoint {
+fn zinui_f64_point(x: i64, y: i64) ZcPoint {
     return ZcPoint { x: f64_from_i64(x), y: f64_from_i64(y) };
 }
 
-fn zc_f64_size(w: i64, h: i64) ZcSize {
+fn zinui_f64_size(w: i64, h: i64) ZcSize {
     return ZcSize { width: f64_from_i64(w), height: f64_from_i64(h) };
 }
 
-fn zc_f64_round_i64(v: f64) i64 {
+fn zinui_f64_round_i64(v: f64) i64 {
     if (v >= 0.0) { return i64_from_f64(v + 0.5); }
     return i64_from_f64(v - 0.5);
 }
 
-unsafe fn zc_sel(name: str) ObjCRef {
+unsafe fn zinui_sel(name: str) ObjCRef {
     unsafe { return sel_registerName(name); }
 }
 
-unsafe fn zc_cls(name: str) ObjCRef {
+unsafe fn zinui_cls(name: str) ObjCRef {
     unsafe { return objc_getClass(name); }
 }
 
-unsafe fn zc_send0(obj: ObjCRef, name: str) ObjCRef {
+unsafe fn zinui_send0(obj: ObjCRef, name: str) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef) ObjCRef =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) ObjCRef);
-    unsafe { return f(obj, zc_sel(name)); }
+    unsafe { return f(obj, zinui_sel(name)); }
 }
 
-unsafe fn zc_send0_void(obj: ObjCRef, name: str) {
+unsafe fn zinui_send0_void(obj: ObjCRef, name: str) {
     let f: extern "C" fn(ObjCRef, ObjCRef) void =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) void);
-    unsafe { f(obj, zc_sel(name)); }
+    unsafe { f(obj, zinui_sel(name)); }
 }
 
-unsafe fn zc_send0_u64(obj: ObjCRef, name: str) i64 {
+unsafe fn zinui_send0_u64(obj: ObjCRef, name: str) i64 {
     let f: extern "C" fn(ObjCRef, ObjCRef) u64 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) u64);
-    unsafe { return f(obj, zc_sel(name)).trunc_i64(); }
+    unsafe { return f(obj, zinui_sel(name)).trunc_i64(); }
 }
 
-unsafe fn zc_send0_i64(obj: ObjCRef, name: str) i64 {
+unsafe fn zinui_send0_i64(obj: ObjCRef, name: str) i64 {
     let f: extern "C" fn(ObjCRef, ObjCRef) i64 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) i64);
-    unsafe { return f(obj, zc_sel(name)); }
+    unsafe { return f(obj, zinui_sel(name)); }
 }
 
-unsafe fn zc_send0_bool(obj: ObjCRef, name: str) i64 {
+unsafe fn zinui_send0_bool(obj: ObjCRef, name: str) i64 {
     let f: extern "C" fn(ObjCRef, ObjCRef) i8 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) i8);
     unsafe {
-        let v: i8 = f(obj, zc_sel(name));
+        let v: i8 = f(obj, zinui_sel(name));
         return v.trunc_i64();
     }
 }
 
-unsafe fn zc_send1_id(obj: ObjCRef, name: str, arg: ObjCRef) ObjCRef {
+unsafe fn zinui_send1_id(obj: ObjCRef, name: str, arg: ObjCRef) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef) ObjCRef =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef) ObjCRef);
-    unsafe { return f(obj, zc_sel(name), arg); }
+    unsafe { return f(obj, zinui_sel(name), arg); }
 }
 
-unsafe fn zc_send1_void_id(obj: ObjCRef, name: str, arg: ObjCRef) {
+unsafe fn zinui_send1_void_id(obj: ObjCRef, name: str, arg: ObjCRef) {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef) void =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef) void);
-    unsafe { f(obj, zc_sel(name), arg); }
+    unsafe { f(obj, zinui_sel(name), arg); }
 }
 
-unsafe fn zc_send1_void_u64(obj: ObjCRef, name: str, arg: u64) {
+unsafe fn zinui_send1_void_u64(obj: ObjCRef, name: str, arg: u64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, u64) void =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64) void);
-    unsafe { f(obj, zc_sel(name), arg); }
+    unsafe { f(obj, zinui_sel(name), arg); }
 }
 
-unsafe fn zc_send1_void_i64(obj: ObjCRef, name: str, arg: i64) {
+unsafe fn zinui_send1_void_i64(obj: ObjCRef, name: str, arg: i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, i64) void =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, i64) void);
-    unsafe { f(obj, zc_sel(name), arg); }
+    unsafe { f(obj, zinui_sel(name), arg); }
 }
 
-unsafe fn zc_send1_void_bool(obj: ObjCRef, name: str, arg: i64) {
+unsafe fn zinui_send1_void_bool(obj: ObjCRef, name: str, arg: i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, i8) void =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, i8) void);
-    unsafe { f(obj, zc_sel(name), (arg & 1).trunc_i8()); }
+    unsafe { f(obj, zinui_sel(name), (arg & 1).trunc_i8()); }
 }
 
-unsafe fn zc_send1_id_str(obj: ObjCRef, name: str, arg: str) ObjCRef {
+unsafe fn zinui_send1_id_str(obj: ObjCRef, name: str, arg: str) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, str) ObjCRef =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, str) ObjCRef);
-    unsafe { return f(obj, zc_sel(name), arg); }
+    unsafe { return f(obj, zinui_sel(name), arg); }
 }
 
-unsafe fn zc_send1_id_u64(obj: ObjCRef, name: str, arg: u64) ObjCRef {
+unsafe fn zinui_send1_id_u64(obj: ObjCRef, name: str, arg: u64) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, u64) ObjCRef =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64) ObjCRef);
-    unsafe { return f(obj, zc_sel(name), arg); }
+    unsafe { return f(obj, zinui_sel(name), arg); }
 }
 
-unsafe fn zc_send1_u64_u64(obj: ObjCRef, name: str, arg: u64) u64 {
+unsafe fn zinui_send1_u64_u64(obj: ObjCRef, name: str, arg: u64) u64 {
     let f: extern "C" fn(ObjCRef, ObjCRef, u64) u64 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64) u64);
-    unsafe { return f(obj, zc_sel(name), arg); }
+    unsafe { return f(obj, zinui_sel(name), arg); }
 }
 
-unsafe fn zc_send2_id_obj_u64(obj: ObjCRef, name: str, a: ObjCRef, b: u64) ObjCRef {
+unsafe fn zinui_send2_id_obj_u64(obj: ObjCRef, name: str, a: ObjCRef, b: u64) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64) ObjCRef =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64) ObjCRef);
-    unsafe { return f(obj, zc_sel(name), a, b); }
+    unsafe { return f(obj, zinui_sel(name), a, b); }
 }
 
-unsafe fn zc_send2_void_obj_u64(obj: ObjCRef, name: str, a: ObjCRef, b: u64) {
+unsafe fn zinui_send2_void_obj_u64(obj: ObjCRef, name: str, a: ObjCRef, b: u64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64) void =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64) void);
-    unsafe { f(obj, zc_sel(name), a, b); }
+    unsafe { f(obj, zinui_sel(name), a, b); }
 }
 
-unsafe fn zc_send2_bool_obj_obj(obj: ObjCRef, name: str, a: ObjCRef, b: ObjCRef) i64 {
+unsafe fn zinui_send2_bool_obj_obj(obj: ObjCRef, name: str, a: ObjCRef, b: ObjCRef) i64 {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef) i8 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef) i8);
     unsafe {
-        let v: i8 = f(obj, zc_sel(name), a, b);
+        let v: i8 = f(obj, zinui_sel(name), a, b);
         return v.trunc_i64();
     }
 }
 
-unsafe fn zc_send3_void_obj_u64_u64(obj: ObjCRef, name: str, a: ObjCRef,
+unsafe fn zinui_send3_void_obj_u64_u64(obj: ObjCRef, name: str, a: ObjCRef,
                              b: u64, c: u64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64, u64) void =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64, u64) void);
-    unsafe { f(obj, zc_sel(name), a, b, c); }
+    unsafe { f(obj, zinui_sel(name), a, b, c); }
 }
 
-unsafe fn zc_send4_void_u64(obj: ObjCRef, name: str, a: u64, b: u64, c: u64, d: u64) {
+unsafe fn zinui_send4_void_u64(obj: ObjCRef, name: str, a: u64, b: u64, c: u64, d: u64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, u64, u64, u64, u64) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, u64, u64, u64, u64) void);
-    unsafe { f(obj, zc_sel(name), a, b, c, d); }
+    unsafe { f(obj, zinui_sel(name), a, b, c, d); }
 }
 
-unsafe fn zc_send_texdesc(fmt: u64, w: u64, h: u64, mip: i64) ObjCRef {
+unsafe fn zinui_send_texdesc(fmt: u64, w: u64, h: u64, mip: i64) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, u64, u64, u64, i8) ObjCRef =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, u64, u64, u64, i8) ObjCRef);
     unsafe {
-        return f(zc_cls("MTLTextureDescriptor"),
-            zc_sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+        return f(zinui_cls("MTLTextureDescriptor"),
+            zinui_sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
             fmt, w, h, (mip & 1).trunc_i8());
     }
 }
 
-unsafe fn zc_send_alloc_init(cls_name: str) ObjCRef {
-    let cls = zc_cls(cls_name);
-    let obj = zc_send0(cls, "alloc");
+unsafe fn zinui_send_alloc_init(cls_name: str) ObjCRef {
+    let cls = zinui_cls(cls_name);
+    let obj = zinui_send0(cls, "alloc");
     if (obj == 0) { return 0; }
-    return zc_send0(obj, "init");
+    return zinui_send0(obj, "init");
 }
 
-unsafe fn zc_nsstring_bytes(bytes: []u8) ObjCRef {
-    let alloc = zc_send0(zc_cls("NSString"), "alloc");
+unsafe fn zinui_nsstring_bytes(bytes: []u8) ObjCRef {
+    let alloc = zinui_send0(zinui_cls("NSString"), "alloc");
     if (alloc == 0) { return 0; }
-    if (len(bytes) == 0) { return zc_send0(alloc, "init"); }
+    if (len(bytes) == 0) { return zinui_send0(alloc, "init"); }
     let f: extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, u64) ObjCRef =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, u64) ObjCRef);
     unsafe {
-        return f(alloc, zc_sel("initWithBytes:length:encoding:"),
+        return f(alloc, zinui_sel("initWithBytes:length:encoding:"),
             bytes, len(bytes).trunc_u64(), 4);
     }
 }
 
-unsafe fn zc_nsstring_utf8(text: str) ObjCRef {
-    return zc_send1_id_str(zc_cls("NSString"), "stringWithUTF8String:", text);
+unsafe fn zinui_nsstring_utf8(text: str) ObjCRef {
+    return zinui_send1_id_str(zinui_cls("NSString"), "stringWithUTF8String:", text);
 }
 
-unsafe fn zc_ns_utf8_len(s: ObjCRef) i64 {
+unsafe fn zinui_ns_utf8_len(s: ObjCRef) i64 {
     if (s == 0) { return 0; }
     let f: extern "C" fn(ObjCRef, ObjCRef, u64) u64 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64) u64);
-    unsafe { return f(s, zc_sel("lengthOfBytesUsingEncoding:"), 4).trunc_i64(); }
+    unsafe { return f(s, zinui_sel("lengthOfBytesUsingEncoding:"), 4).trunc_i64(); }
 }
 
-unsafe fn zc_ns_utf8_copy(s: ObjCRef, out: []mut u8) i64 {
+unsafe fn zinui_ns_utf8_copy(s: ObjCRef, out: []mut u8) i64 {
     if (s == 0) { return 0; }
-    let n = zc_ns_utf8_len(s);
+    let n = zinui_ns_utf8_len(s);
     let f: extern "C" fn(ObjCRef, ObjCRef) cstr =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) cstr);
-    let p: cstr = f(s, zc_sel("UTF8String"));
+    let p: cstr = f(s, zinui_sel("UTF8String"));
     if (p == 0) { return 0; }
     var i = 0;
     while (i < n && i < len(out)) {
@@ -2005,7 +2005,7 @@ unsafe fn zc_ns_utf8_copy(s: ObjCRef, out: []mut u8) i64 {
 
 
 
-unsafe fn zc_state_init(hs: *HostState) {
+unsafe fn zinui_state_init(hs: *HostState) {
     hs.app = 0;
     hs.window = 0;
     hs.view = 0;
@@ -2036,7 +2036,7 @@ unsafe fn zc_state_init(hs: *HostState) {
     hs.err_len = 0;
 }
 
-unsafe fn zc_error_set(hs: *HostState, text: str) {
+unsafe fn zinui_error_set(hs: *HostState, text: str) {
     hs.status = -1;
     var i = 0;
     let n = len(text);
@@ -2047,7 +2047,7 @@ unsafe fn zc_error_set(hs: *HostState, text: str) {
     hs.err_len = i;
 }
 
-unsafe fn zc_metal_error_print(hs: *HostState) i64 {
+unsafe fn zinui_metal_error_print(hs: *HostState) i64 {
     var buf: [512]u8 = [];
     var n = hs.err_len;
     if n > 511 { n = 511; }
@@ -2064,7 +2064,7 @@ unsafe fn zc_metal_error_print(hs: *HostState) i64 {
     return 0;
 }
 
-unsafe fn zc_push_event(hs: *HostState, kind: i64, a: i64, b: i64,
+unsafe fn zinui_push_event(hs: *HostState, kind: i64, a: i64, b: i64,
                         c: i64, d: i64) {
     if (hs.ev_count >= 256) { return; }
     let i = hs.ev_tail;
@@ -2078,7 +2078,7 @@ unsafe fn zc_push_event(hs: *HostState, kind: i64, a: i64, b: i64,
     hs.ev_count = hs.ev_count + 1;
 }
 
-unsafe fn zc_push_text_event(hs: *HostState, kind: i64, a: i64,
+unsafe fn zinui_push_text_event(hs: *HostState, kind: i64, a: i64,
                              text: []u8) {
     if (hs.ev_count >= 256 || len(text) > 64) { return; }
     let i = hs.ev_tail;
@@ -2098,18 +2098,18 @@ unsafe fn zc_push_text_event(hs: *HostState, kind: i64, a: i64,
     hs.ev_count = hs.ev_count + 1;
 }
 
-unsafe fn zc_metal_event_text_length(hs: *HostState) i64 {
+unsafe fn zinui_metal_event_text_length(hs: *HostState) i64 {
     unsafe { return hs.cur_text_len; }
 }
 
-unsafe fn zc_metal_event_text_byte(hs: *HostState, index: i64) i64 {
+unsafe fn zinui_metal_event_text_byte(hs: *HostState, index: i64) i64 {
     unsafe {
         if (index < 0 || index >= hs.cur_text_len) { return -1; }
         return hs.cur_text[index].trunc_i64();
     }
 }
 
-unsafe fn zc_metal_next_event(hs: *HostState, kind: *i32, a: *i32, b: *i32,
+unsafe fn zinui_metal_next_event(hs: *HostState, kind: *i32, a: *i32, b: *i32,
                               c: *i32, d: *i32) i32 {
     if (hs.ev_count == 0) { return 0; }
     let i = hs.ev_head;
@@ -2130,33 +2130,33 @@ unsafe fn zc_metal_next_event(hs: *HostState, kind: *i32, a: *i32, b: *i32,
     return 1;
 }
 
-unsafe fn zc_metal_test_inject(hs: *HostState, kind: i32, a: i32, b: i32,
+unsafe fn zinui_metal_test_inject(hs: *HostState, kind: i32, a: i32, b: i32,
                         c: i32, d: i32) {
-    unsafe { zc_push_event(hs, kind.trunc_i64(), a.trunc_i64(), b.trunc_i64(),
+    unsafe { zinui_push_event(hs, kind.trunc_i64(), a.trunc_i64(), b.trunc_i64(),
         c.trunc_i64(), d.trunc_i64()); }
 }
 
 // Direct objc_msgSend wrappers for struct/float-valued framework calls.
 
-unsafe fn zc_msg_rect_id(target: ObjCRef, sel_name: str, x: i64, y: i64,
+unsafe fn zinui_msg_rect_id(target: ObjCRef, sel_name: str, x: i64, y: i64,
                          w: i64, h: i64) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcRect) ObjCRef =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcRect) ObjCRef);
-    return f(target, zc_sel(sel_name), zc_f64_rect(x, y, w, h));
+    return f(target, zinui_sel(sel_name), zinui_f64_rect(x, y, w, h));
 }
 
-unsafe fn zc_msg_window_init(window_alloc: ObjCRef, w: i64, h: i64,
+unsafe fn zinui_msg_window_init(window_alloc: ObjCRef, w: i64, h: i64,
                              style: u64, backing: u64) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcRect, u64, u64, i8) ObjCRef =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcRect, u64, u64, i8) ObjCRef);
     return f(window_alloc,
-        zc_sel("initWithContentRect:styleMask:backing:defer:"),
-        zc_f64_rect(0, 0, w, h), style, backing, 0);
+        zinui_sel("initWithContentRect:styleMask:backing:defer:"),
+        zinui_f64_rect(0, 0, w, h), style, backing, 0);
 }
 
-unsafe fn zc_msg_set_clear_color(attachment: ObjCRef, rgba: i64) {
+unsafe fn zinui_msg_set_clear_color(attachment: ObjCRef, rgba: i64) {
     let color = ZcClearColor {
         red: f64_from_i64((rgba >> 24) & 255) / 255.0,
         green: f64_from_i64((rgba >> 16) & 255) / 255.0,
@@ -2166,10 +2166,10 @@ unsafe fn zc_msg_set_clear_color(attachment: ObjCRef, rgba: i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcClearColor) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcClearColor) void);
-    f(attachment, zc_sel("setClearColor:"), color);
+    f(attachment, zinui_sel("setClearColor:"), color);
 }
 
-unsafe fn zc_msg_set_viewport(encoder: ObjCRef, x: i64, y: i64,
+unsafe fn zinui_msg_set_viewport(encoder: ObjCRef, x: i64, y: i64,
                               w: i64, h: i64) {
     let vp = ZcViewport {
         origin_x: f64_from_i64(x), origin_y: f64_from_i64(y),
@@ -2179,10 +2179,10 @@ unsafe fn zc_msg_set_viewport(encoder: ObjCRef, x: i64, y: i64,
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcViewport) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcViewport) void);
-    f(encoder, zc_sel("setViewport:"), vp);
+    f(encoder, zinui_sel("setViewport:"), vp);
 }
 
-unsafe fn zc_msg_set_scissor(encoder: ObjCRef, x: i64, y: i64,
+unsafe fn zinui_msg_set_scissor(encoder: ObjCRef, x: i64, y: i64,
                              w: i64, h: i64) {
     let sc = ZcScissor {
         x: x.trunc_u64(), y: y.trunc_u64(),
@@ -2191,29 +2191,29 @@ unsafe fn zc_msg_set_scissor(encoder: ObjCRef, x: i64, y: i64,
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcScissor) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcScissor) void);
-    f(encoder, zc_sel("setScissorRect:"), sc);
+    f(encoder, zinui_sel("setScissorRect:"), sc);
 }
 
 
-unsafe fn zc_msg_library(dev: ObjCRef, source: ObjCRef) ObjCRef {
+unsafe fn zinui_msg_library(dev: ObjCRef, source: ObjCRef) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef, **u64) ObjCRef =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef, **u64) ObjCRef);
     var error_slot: *u64 = 0;
-    return f(dev, zc_sel("newLibraryWithSource:options:error:"),
+    return f(dev, zinui_sel("newLibraryWithSource:options:error:"),
         source, 0, &error_slot);
 }
 
-unsafe fn zc_msg_pipeline(dev: ObjCRef, descriptor: ObjCRef) ObjCRef {
+unsafe fn zinui_msg_pipeline(dev: ObjCRef, descriptor: ObjCRef) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, **u64) ObjCRef =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ObjCRef, **u64) ObjCRef);
     var error_slot: *u64 = 0;
-    return f(dev, zc_sel("newRenderPipelineStateWithDescriptor:error:"),
+    return f(dev, zinui_sel("newRenderPipelineStateWithDescriptor:error:"),
         descriptor, &error_slot);
 }
 
-unsafe fn zc_msg_replace_region(texture: ObjCRef, x: i64, y: i64,
+unsafe fn zinui_msg_replace_region(texture: ObjCRef, x: i64, y: i64,
                                 w: i64, h: i64, pixels: []mut u8) {
     let reg = ZcRegion {
         origin_x: x.trunc_u64(), origin_y: y.trunc_u64(), origin_z: 0,
@@ -2222,11 +2222,11 @@ unsafe fn zc_msg_replace_region(texture: ObjCRef, x: i64, y: i64,
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcRegion, u64, cbytes, u64) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcRegion, u64, cbytes, u64) void);
-    f(texture, zc_sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+    f(texture, zinui_sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
         reg, 0, pixels, w.trunc_u64());
 }
 
-unsafe fn zc_msg_get_bytes(texture: ObjCRef, out: []mut u8,
+unsafe fn zinui_msg_get_bytes(texture: ObjCRef, out: []mut u8,
                            x: i64, y: i64) {
     let reg = ZcRegion {
         origin_x: x.trunc_u64(), origin_y: y.trunc_u64(), origin_z: 0,
@@ -2235,147 +2235,147 @@ unsafe fn zc_msg_get_bytes(texture: ObjCRef, out: []mut u8,
     let f: extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, ZcRegion, u64) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, ZcRegion, u64) void);
-    f(texture, zc_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+    f(texture, zinui_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
         out, 4, reg, 0);
 }
 
-unsafe fn zc_msg_convert_point(view: ObjCRef, x: i64, y: i64,
+unsafe fn zinui_msg_convert_point(view: ObjCRef, x: i64, y: i64,
                                out: []mut i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcPoint, ObjCRef) ZcPoint =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcPoint, ObjCRef) ZcPoint);
-    let p = f(view, zc_sel("convertPoint:fromView:"), zc_f64_point(x, y), 0);
-    out[0] = zc_f64_round_i64(p.x);
-    out[1] = zc_f64_round_i64(p.y);
+    let p = f(view, zinui_sel("convertPoint:fromView:"), zinui_f64_point(x, y), 0);
+    out[0] = zinui_f64_round_i64(p.x);
+    out[1] = zinui_f64_round_i64(p.y);
 }
 
-unsafe fn zc_msg_view_to_window(view: ObjCRef, x: i64, y: i64,
+unsafe fn zinui_msg_view_to_window(view: ObjCRef, x: i64, y: i64,
                                 out: []mut i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcPoint, ObjCRef) ZcPoint =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcPoint, ObjCRef) ZcPoint);
-    let p = f(view, zc_sel("convertPoint:toView:"), zc_f64_point(x, y), 0);
-    out[0] = zc_f64_round_i64(p.x);
-    out[1] = zc_f64_round_i64(p.y);
+    let p = f(view, zinui_sel("convertPoint:toView:"), zinui_f64_point(x, y), 0);
+    out[0] = zinui_f64_round_i64(p.x);
+    out[1] = zinui_f64_round_i64(p.y);
 }
 
-unsafe fn zc_msg_event_point(event: ObjCRef, out: []mut i64) {
+unsafe fn zinui_msg_event_point(event: ObjCRef, out: []mut i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef) ZcPoint =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef) ZcPoint);
-    let p = f(event, zc_sel("locationInWindow"));
-    out[0] = zc_f64_round_i64(p.x);
-    out[1] = zc_f64_round_i64(p.y);
+    let p = f(event, zinui_sel("locationInWindow"));
+    out[0] = zinui_f64_round_i64(p.x);
+    out[1] = zinui_f64_round_i64(p.y);
 }
 
-unsafe fn zc_msg_double_0(obj: ObjCRef, sel_name: str) i64 {
+unsafe fn zinui_msg_double_0(obj: ObjCRef, sel_name: str) i64 {
     let f: extern "C" fn(ObjCRef, ObjCRef) f64 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) f64);
-    return zc_f64_round_i64(f(obj, zc_sel(sel_name)));
+    return zinui_f64_round_i64(f(obj, zinui_sel(sel_name)));
 }
 
-unsafe fn zc_msg_bounds(view: ObjCRef, out: []mut i64) {
+unsafe fn zinui_msg_bounds(view: ObjCRef, out: []mut i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef) ZcRect =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) ZcRect);
-    let r = f(view, zc_sel("bounds"));
-    out[0] = zc_f64_round_i64(r.size.width);
-    out[1] = zc_f64_round_i64(r.size.height);
+    let r = f(view, zinui_sel("bounds"));
+    out[0] = zinui_f64_round_i64(r.size.width);
+    out[1] = zinui_f64_round_i64(r.size.height);
 }
 
-unsafe fn zc_msg_drawable_size(layer: ObjCRef, out: []mut i64) {
+unsafe fn zinui_msg_drawable_size(layer: ObjCRef, out: []mut i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef) ZcSize =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) ZcSize);
-    let sz = f(layer, zc_sel("drawableSize"));
-    out[0] = zc_f64_round_i64(sz.width);
-    out[1] = zc_f64_round_i64(sz.height);
+    let sz = f(layer, zinui_sel("drawableSize"));
+    out[0] = zinui_f64_round_i64(sz.width);
+    out[1] = zinui_f64_round_i64(sz.height);
 }
 
-unsafe fn zc_msg_set_drawable_size(layer: ObjCRef, w: i64, h: i64) {
+unsafe fn zinui_msg_set_drawable_size(layer: ObjCRef, w: i64, h: i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcSize) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcSize) void);
-    f(layer, zc_sel("setDrawableSize:"), zc_f64_size(w, h));
+    f(layer, zinui_sel("setDrawableSize:"), zinui_f64_size(w, h));
 }
 
-unsafe fn zc_msg_set_content_min_size(window: ObjCRef, w: i64, h: i64) {
+unsafe fn zinui_msg_set_content_min_size(window: ObjCRef, w: i64, h: i64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcSize) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcSize) void);
-    f(window, zc_sel("setContentMinSize:"), zc_f64_size(w, h));
+    f(window, zinui_sel("setContentMinSize:"), zinui_f64_size(w, h));
 }
 
 
-unsafe fn zc_msg_update_drawable_size(hs: *HostState) {
+unsafe fn zinui_msg_update_drawable_size(hs: *HostState) {
     if hs.window == 0 || hs.view == 0 || hs.layer == 0 { return; }
     let pool = objc_autoreleasePoolPush();
     var bounds: [2]i64 = [0, 0];
-    zc_msg_bounds(hs.view, view_mut(bounds));
+    zinui_msg_bounds(hs.view, view_mut(bounds));
     let f: extern "C" fn(ObjCRef, ObjCRef) f64 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) f64);
-    var scale = f(hs.window, zc_sel("backingScaleFactor"));
+    var scale = f(hs.window, zinui_sel("backingScaleFactor"));
     if (scale <= 0.0) { scale = 1.0; }
     let fcs: extern "C" fn(ObjCRef, ObjCRef, f64) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, f64) void);
-    fcs(hs.layer, zc_sel("setContentsScale:"), scale);
-    var dw = zc_f64_round_i64(f64_from_i64(bounds[0]) * scale);
-    var dh = zc_f64_round_i64(f64_from_i64(bounds[1]) * scale);
+    fcs(hs.layer, zinui_sel("setContentsScale:"), scale);
+    var dw = zinui_f64_round_i64(f64_from_i64(bounds[0]) * scale);
+    var dh = zinui_f64_round_i64(f64_from_i64(bounds[1]) * scale);
     if dw < 1 { dw = 1; }
     if dh < 1 { dh = 1; }
-    zc_msg_set_drawable_size(hs.layer, dw, dh);
+    zinui_msg_set_drawable_size(hs.layer, dw, dh);
     objc_autoreleasePoolPop(pool);
 }
 
 // Date / event invocation helpers.
 
-unsafe fn zc_date_past() ObjCRef {
-    return zc_send0(zc_cls("NSDate"), "distantPast");
+unsafe fn zinui_date_past() ObjCRef {
+    return zinui_send0(zinui_cls("NSDate"), "distantPast");
 }
 
-unsafe fn zc_date_future() ObjCRef {
-    return zc_send0(zc_cls("NSDate"), "distantFuture");
+unsafe fn zinui_date_future() ObjCRef {
+    return zinui_send0(zinui_cls("NSDate"), "distantFuture");
 }
 
-unsafe fn zc_date_interval_ms(ms: i64) ObjCRef {
+unsafe fn zinui_date_interval_ms(ms: i64) ObjCRef {
     var clamped = ms;
     if clamped < 0 { clamped = 0; }
     let seconds: f64 = f64_from_i64(clamped) / 1000.0;
     let f: extern "C" fn(ObjCRef, ObjCRef, f64) ObjCRef =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, f64) ObjCRef);
-    return f(zc_cls("NSDate"),
-        zc_sel("dateWithTimeIntervalSinceNow:"), seconds);
+    return f(zinui_cls("NSDate"),
+        zinui_sel("dateWithTimeIntervalSinceNow:"), seconds);
 }
 
-unsafe fn zc_next_event_dequeue(app: ObjCRef, mask: u64, date: ObjCRef,
+unsafe fn zinui_next_event_dequeue(app: ObjCRef, mask: u64, date: ObjCRef,
                                 mode: ObjCRef, flag: i64) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, u64, ObjCRef, ObjCRef, i8) ObjCRef =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, u64, ObjCRef, ObjCRef, i8) ObjCRef);
-    return f(app, zc_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+    return f(app, zinui_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
         mask, date, mode, (flag & 1).trunc_i8());
 }
 
 // Run-loop helpers, cursor, pauseboard and framework objects.
 
-unsafe fn zc_metal_app_create(hs: *HostState) {
+unsafe fn zinui_metal_app_create(hs: *HostState) {
     unsafe {
-        zc_state_init(hs);
+        zinui_state_init(hs);
         let pool = objc_autoreleasePoolPush();
-        let app = zc_send0(zc_cls("NSApplication"), "sharedApplication");
-        zc_send1_void_i64(app, "setActivationPolicy:", 0);
-        let bar = zc_send_alloc_init("NSMenu");
-        let item = zc_send_alloc_init("NSMenuItem");
-        zc_send1_void_id(bar, "addItem:", item);
-        let menu = zc_send_alloc_init("NSMenu");
+        let app = zinui_send0(zinui_cls("NSApplication"), "sharedApplication");
+        zinui_send1_void_i64(app, "setActivationPolicy:", 0);
+        let bar = zinui_send_alloc_init("NSMenu");
+        let item = zinui_send_alloc_init("NSMenuItem");
+        zinui_send1_void_id(bar, "addItem:", item);
+        let menu = zinui_send_alloc_init("NSMenu");
         let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef, ObjCRef) ObjCRef =
             c_fncast(&objc_msgSend,
                 extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef, ObjCRef) ObjCRef);
-        f(menu, zc_sel("addItemWithTitle:action:keyEquivalent:"),
-            zc_nsstring_utf8("Quit"), zc_sel("terminate:"), zc_nsstring_utf8("q"));
-        zc_send1_void_id(item, "setSubmenu:", menu);
-        zc_send1_void_id(app, "setMainMenu:", bar);
-        zc_send0_void(app, "finishLaunching");
+        f(menu, zinui_sel("addItemWithTitle:action:keyEquivalent:"),
+            zinui_nsstring_utf8("Quit"), zinui_sel("terminate:"), zinui_nsstring_utf8("q"));
+        zinui_send1_void_id(item, "setSubmenu:", menu);
+        zinui_send1_void_id(app, "setMainMenu:", bar);
+        zinui_send0_void(app, "finishLaunching");
         objc_release(menu);
         objc_release(item);
         objc_release(bar);
@@ -2385,7 +2385,7 @@ unsafe fn zc_metal_app_create(hs: *HostState) {
     }
 }
 
-unsafe fn zc_metal_app_destroy(hs: *HostState) {
+unsafe fn zinui_metal_app_destroy(hs: *HostState) {
     unsafe {
         if hs.app != 0 {
             objc_release(hs.app);
@@ -2394,73 +2394,73 @@ unsafe fn zc_metal_app_destroy(hs: *HostState) {
     }
 }
 
-unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
+unsafe fn zinui_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
                           height: i32, title: str) *HostState {
     unsafe {
         if width < 1 || height < 1 || width > 16384 || height > 16384 {
-            zc_error_set(hs, "window_create: invalid size");
+            zinui_error_set(hs, "window_create: invalid size");
             return 0;
         }
         if device == 0 {
-            zc_error_set(hs, "window_create: null device");
+            zinui_error_set(hs, "window_create: null device");
             return 0;
         }
         let pool = objc_autoreleasePoolPush();
-        let view_cls = zc_make_view_class();
-        let delegate_cls = zc_make_delegate_class();
+        let view_cls = zinui_make_view_class();
+        let delegate_cls = zinui_make_delegate_class();
         if view_cls == 0 || delegate_cls == 0 {
-            zc_error_set(hs, "window_create: dynamic class registration failed");
+            zinui_error_set(hs, "window_create: dynamic class registration failed");
             objc_autoreleasePoolPop(pool);
             return 0;
         }
-        let window_alloc = zc_send0(zc_cls("NSWindow"), "alloc");
-        let window = zc_msg_window_init(window_alloc, width.trunc_i64(),
+        let window_alloc = zinui_send0(zinui_cls("NSWindow"), "alloc");
+        let window = zinui_msg_window_init(window_alloc, width.trunc_i64(),
             height.trunc_i64(), 15, 2);
         if window == 0 {
-            zc_error_set(hs, "window_create: NSWindow failed");
+            zinui_error_set(hs, "window_create: NSWindow failed");
             objc_autoreleasePoolPop(pool);
             return 0;
         }
-        zc_send1_void_bool(window, "setReleasedWhenClosed:", 0);
-        zc_send1_void_id(window, "setTitle:", zc_nsstring_utf8(title));
-        let view = zc_msg_rect_id(
-            zc_send0(view_cls, "alloc"), "initWithFrame:",
+        zinui_send1_void_bool(window, "setReleasedWhenClosed:", 0);
+        zinui_send1_void_id(window, "setTitle:", zinui_nsstring_utf8(title));
+        let view = zinui_msg_rect_id(
+            zinui_send0(view_cls, "alloc"), "initWithFrame:",
             0, 0, width.trunc_i64(), height.trunc_i64());
         if view == 0 {
-            zc_error_set(hs, "window_create: NSView failed");
+            zinui_error_set(hs, "window_create: NSView failed");
             objc_release(window);
             objc_autoreleasePoolPop(pool);
             return 0;
         }
-        zc_send1_void_bool(view, "setWantsLayer:", 1);
-        zc_send1_void_id(window, "setContentView:", view);
-        let layer = zc_send0(view, "layer");
+        zinui_send1_void_bool(view, "setWantsLayer:", 1);
+        zinui_send1_void_id(window, "setContentView:", view);
+        let layer = zinui_send0(view, "layer");
         if layer == 0 {
-            zc_error_set(hs, "window_create: CAMetalLayer missing");
+            zinui_error_set(hs, "window_create: CAMetalLayer missing");
             objc_release(window);
             objc_release(view);
             objc_autoreleasePoolPop(pool);
             return 0;
         }
         objc_retain(layer);
-        zc_send1_void_id(layer, "setDevice:", device);
-        zc_send1_void_u64(layer, "setPixelFormat:", 80);
-        zc_send1_void_bool(layer, "setFramebufferOnly:", 1);
-        zc_send1_void_u64(layer, "setMaximumDrawableCount:", 2);
-        zc_send1_void_bool(layer, "setPresentsWithTransaction:", 0);
-        zc_send1_void_id(layer, "setContentsGravity:",
-            zc_nsstring_utf8("topLeft"));
+        zinui_send1_void_id(layer, "setDevice:", device);
+        zinui_send1_void_u64(layer, "setPixelFormat:", 80);
+        zinui_send1_void_bool(layer, "setFramebufferOnly:", 1);
+        zinui_send1_void_u64(layer, "setMaximumDrawableCount:", 2);
+        zinui_send1_void_bool(layer, "setPresentsWithTransaction:", 0);
+        zinui_send1_void_id(layer, "setContentsGravity:",
+            zinui_nsstring_utf8("topLeft"));
         let bg = CGColorCreateSRGB(15.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 1.0);
         if bg != 0 {
             let fbg: extern "C" fn(ObjCRef, ObjCRef, CGColorRef) void =
                 c_fncast(&objc_msgSend,
                     extern "C" fn(ObjCRef, ObjCRef, CGColorRef) void);
-            fbg(layer, zc_sel("setBackgroundColor:"), bg);
+            fbg(layer, zinui_sel("setBackgroundColor:"), bg);
             CGColorRelease(bg);
         }
-        let delegate = zc_send0(zc_send0(delegate_cls, "alloc"), "init");
-        zc_send1_void_bool(window, "setAcceptsMouseMovedEvents:", 1);
-        zc_send1_void_id(window, "makeFirstResponder:", view);
+        let delegate = zinui_send0(zinui_send0(delegate_cls, "alloc"), "init");
+        zinui_send1_void_bool(window, "setAcceptsMouseMovedEvents:", 1);
+        zinui_send1_void_id(window, "makeFirstResponder:", view);
         hs.window = window;
         hs.view = view;
         hs.layer = layer;
@@ -2468,94 +2468,94 @@ unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
         hs.closed = 0;
         hs.last_w = width.trunc_i64();
         hs.last_h = height.trunc_i64();
-        zc_send1_void_id(window, "setDelegate:", delegate);
-        zc_send0_void(window, "center");
-        zc_send1_void_id(window, "makeKeyAndOrderFront:", 0);
-        zc_send1_void_bool(hs.app, "activateIgnoringOtherApps:", 1);
-        zc_send0_void(window, "displayIfNeeded");
-        zc_msg_update_drawable_size(hs);
+        zinui_send1_void_id(window, "setDelegate:", delegate);
+        zinui_send0_void(window, "center");
+        zinui_send1_void_id(window, "makeKeyAndOrderFront:", 0);
+        zinui_send1_void_bool(hs.app, "activateIgnoringOtherApps:", 1);
+        zinui_send0_void(window, "displayIfNeeded");
+        zinui_msg_update_drawable_size(hs);
         objc_autoreleasePoolPop(pool);
         return hs;
     }
 }
 
-unsafe fn zc_metal_window_destroy(hs: *HostState) {
+unsafe fn zinui_metal_window_destroy(hs: *HostState) {
     unsafe {
         if hs == 0 { return; }
         let pool = objc_autoreleasePoolPush();
         if hs.window != 0 {
-            zc_send1_void_id(hs.window, "setDelegate:", 0);
-            zc_send0_void(hs.window, "close");
+            zinui_send1_void_id(hs.window, "setDelegate:", 0);
+            zinui_send0_void(hs.window, "close");
         }
         if hs.delegate != 0 { objc_release(hs.delegate); hs.delegate = 0; }
         if hs.layer != 0 { objc_release(hs.layer); hs.layer = 0; }
         if hs.window != 0 { objc_release(hs.window); hs.window = 0; }
         if hs.view != 0 { objc_release(hs.view); hs.view = 0; }
-        zc_host_state_bits = 0;
+        zinui_host_state_bits = 0;
         objc_autoreleasePoolPop(pool);
     }
 }
 
-unsafe fn zc_metal_window_width(hs: *HostState) i32 {
+unsafe fn zinui_metal_window_width(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.view == 0 { return 0; }
         var out: [2]i64 = [0, 0];
-        zc_msg_bounds(hs.view, view_mut(out));
+        zinui_msg_bounds(hs.view, view_mut(out));
         return out[0].trunc_i32();
     }
 }
 
-unsafe fn zc_metal_window_height(hs: *HostState) i32 {
+unsafe fn zinui_metal_window_height(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.view == 0 { return 0; }
         var out: [2]i64 = [0, 0];
-        zc_msg_bounds(hs.view, view_mut(out));
+        zinui_msg_bounds(hs.view, view_mut(out));
         return out[1].trunc_i32();
     }
 }
 
-unsafe fn zc_metal_window_drawable_width(hs: *HostState) i32 {
+unsafe fn zinui_metal_window_drawable_width(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.layer == 0 { return 0; }
         var out: [2]i64 = [0, 0];
-        zc_msg_drawable_size(hs.layer, view_mut(out));
+        zinui_msg_drawable_size(hs.layer, view_mut(out));
         return out[0].trunc_i32();
     }
 }
 
-unsafe fn zc_metal_window_drawable_height(hs: *HostState) i32 {
+unsafe fn zinui_metal_window_drawable_height(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.layer == 0 { return 0; }
         var out: [2]i64 = [0, 0];
-        zc_msg_drawable_size(hs.layer, view_mut(out));
+        zinui_msg_drawable_size(hs.layer, view_mut(out));
         return out[1].trunc_i32();
     }
 }
 
-unsafe fn zc_metal_window_visible(hs: *HostState) i32 {
+unsafe fn zinui_metal_window_visible(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.window == 0 || hs.closed != 0 { return 0; }
-        if zc_send0_bool(hs.window, "isVisible") == 0 ||
-           zc_send0_bool(hs.window, "isMiniaturized") != 0 { return 0; }
-        if zc_send0_bool(hs.app, "isActive") != 0 &&
-           (zc_send0_u64(hs.window, "occlusionState") & 2) == 0 { return 0; }
+        if zinui_send0_bool(hs.window, "isVisible") == 0 ||
+           zinui_send0_bool(hs.window, "isMiniaturized") != 0 { return 0; }
+        if zinui_send0_bool(hs.app, "isActive") != 0 &&
+           (zinui_send0_u64(hs.window, "occlusionState") & 2) == 0 { return 0; }
         return 1;
     }
 }
 
-unsafe fn zc_metal_window_should_close(hs: *HostState) i32 {
+unsafe fn zinui_metal_window_should_close(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.closed != 0 { return 1; }
         return 0;
     }
 }
 
-unsafe fn zc_metal_print_device_name(hs: *HostState, device: ObjCRef) {
+unsafe fn zinui_metal_print_device_name(hs: *HostState, device: ObjCRef) {
     unsafe {
         let pool = objc_autoreleasePoolPush();
         var bytes: [256]u8 = [];
-        let name = zc_send0(device, "name");
-        let n = zc_ns_utf8_copy(name, view_mut(bytes));
+        let name = zinui_send0(device, "name");
+        let n = zinui_ns_utf8_copy(name, view_mut(bytes));
         if n > 0 {
             var lim = n;
             if lim > 255 { lim = 255; }
@@ -2567,37 +2567,37 @@ unsafe fn zc_metal_print_device_name(hs: *HostState, device: ObjCRef) {
     }
 }
 
-unsafe fn zc_metal_set_cursor(kind: i32) {
+unsafe fn zinui_metal_set_cursor(kind: i32) {
     var k = kind;
     if k < 0 || k > 2 { k = 0; }
-    if k.trunc_i64() == zc_cursor_kind_global { return; }
-    zc_cursor_kind_global = k.trunc_i64();
+    if k.trunc_i64() == zinui_cursor_kind_global { return; }
+    zinui_cursor_kind_global = k.trunc_i64();
     let pool = objc_autoreleasePoolPush();
-    let cls = zc_cls("NSCursor");
+    let cls = zinui_cls("NSCursor");
     var cursor: ObjCRef = 0;
-    if k == 1 { cursor = zc_send0(cls, "IBeamCursor"); }
-    else if k == 2 { cursor = zc_send0(cls, "pointingHandCursor"); }
-    else { cursor = zc_send0(cls, "arrowCursor"); }
-    if cursor != 0 { zc_send0_void(cursor, "set"); }
+    if k == 1 { cursor = zinui_send0(cls, "IBeamCursor"); }
+    else if k == 2 { cursor = zinui_send0(cls, "pointingHandCursor"); }
+    else { cursor = zinui_send0(cls, "arrowCursor"); }
+    if cursor != 0 { zinui_send0_void(cursor, "set"); }
     objc_autoreleasePoolPop(pool);
 }
 
-unsafe fn zc_metal_cursor_kind() i32 {
-    return zc_cursor_kind_global.trunc_i32();
+unsafe fn zinui_metal_cursor_kind() i32 {
+    return zinui_cursor_kind_global.trunc_i32();
 }
 
-unsafe fn zc_metal_pasteboard_set(data: []u8, length: i64) {
+unsafe fn zinui_metal_pasteboard_set(data: []u8, length: i64) {
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        let pb = zc_send0(zc_cls("NSPasteboard"), "generalPasteboard");
-        zc_send0_void(pb, "clearContents");
+        let pb = zinui_send0(zinui_cls("NSPasteboard"), "generalPasteboard");
+        zinui_send0_void(pb, "clearContents");
         if len(data) > 0 && length > 0 {
             var n = length;
             if n > len(data) { n = len(data); }
-            let text = zc_nsstring_bytes(data[0..n]);
-            let typ = zc_nsstring_utf8("public.utf8-plain-text");
+            let text = zinui_nsstring_bytes(data[0..n]);
+            let typ = zinui_nsstring_utf8("public.utf8-plain-text");
             if text != 0 {
-                zc_send2_bool_obj_obj(pb, "setString:forType:", text, typ);
+                zinui_send2_bool_obj_obj(pb, "setString:forType:", text, typ);
                 objc_release(text);
             }
         }
@@ -2605,20 +2605,20 @@ unsafe fn zc_metal_pasteboard_set(data: []u8, length: i64) {
     }
 }
 
-unsafe fn zc_msg_contents_ptr(buffer: ObjCRef) *u8 {
+unsafe fn zinui_msg_contents_ptr(buffer: ObjCRef) *u8 {
     let f: extern "C" fn(ObjCRef, ObjCRef) u64 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) u64);
-    let bits = f(buffer, zc_sel("contents"));
+    let bits = f(buffer, zinui_sel("contents"));
     return c_ptrcast(bits, *u8);
 }
 
-unsafe fn zc_send2_id_2u64(obj: ObjCRef, name: str, a: u64, b: u64) ObjCRef {
+unsafe fn zinui_send2_id_2u64(obj: ObjCRef, name: str, a: u64, b: u64) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, u64, u64) ObjCRef =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64, u64) ObjCRef);
-    unsafe { return f(obj, zc_sel(name), a, b); }
+    unsafe { return f(obj, zinui_sel(name), a, b); }
 }
 
-unsafe fn zc_metal_device_create() ObjCRef {
+unsafe fn zinui_metal_device_create() ObjCRef {
     unsafe {
         let pool = objc_autoreleasePoolPush();
         let dev = MTLCreateSystemDefaultDevice();
@@ -2627,66 +2627,66 @@ unsafe fn zc_metal_device_create() ObjCRef {
     }
 }
 
-unsafe fn zc_metal_device_destroy(device: ObjCRef) {
+unsafe fn zinui_metal_device_destroy(device: ObjCRef) {
     if device != 0 { objc_release(device); }
 }
 
-unsafe fn zc_metal_queue_create(device: ObjCRef) ObjCRef {
+unsafe fn zinui_metal_queue_create(device: ObjCRef) ObjCRef {
     if device == 0 { return 0; }
-    return zc_send0(device, "newCommandQueue");
+    return zinui_send0(device, "newCommandQueue");
 }
 
-unsafe fn zc_metal_queue_destroy(queue: ObjCRef) {
+unsafe fn zinui_metal_queue_destroy(queue: ObjCRef) {
     if queue != 0 { objc_release(queue); }
 }
 
-unsafe fn zc_metal_library_create(device: ObjCRef, msl: str) ObjCRef {
+unsafe fn zinui_metal_library_create(device: ObjCRef, msl: str) ObjCRef {
     unsafe {
         if device == 0 || len(msl) == 0 { return 0; }
         let pool = objc_autoreleasePoolPush();
-        let source = zc_nsstring_utf8(msl);
+        let source = zinui_nsstring_utf8(msl);
         var library: ObjCRef = 0;
-        if source != 0 { library = zc_msg_library(device, source); }
+        if source != 0 { library = zinui_msg_library(device, source); }
         objc_autoreleasePoolPop(pool);
         return library;
     }
 }
 
-unsafe fn zc_metal_library_destroy(library: ObjCRef) {
+unsafe fn zinui_metal_library_destroy(library: ObjCRef) {
     if library != 0 { objc_release(library); }
 }
 
-unsafe fn zc_metal_pipeline_create(device: ObjCRef, library: ObjCRef,
+unsafe fn zinui_metal_pipeline_create(device: ObjCRef, library: ObjCRef,
                             vertex: str, fragment: str, blend: i32) ObjCRef {
     unsafe {
         if device == 0 || library == 0 { return 0; }
         let pool = objc_autoreleasePoolPush();
-        let vname = zc_nsstring_utf8(vertex);
-        let fname = zc_nsstring_utf8(fragment);
-        let vfn = zc_send1_id(library, "newFunctionWithName:", vname);
-        let ffn = zc_send1_id(library, "newFunctionWithName:", fname);
+        let vname = zinui_nsstring_utf8(vertex);
+        let fname = zinui_nsstring_utf8(fragment);
+        let vfn = zinui_send1_id(library, "newFunctionWithName:", vname);
+        let ffn = zinui_send1_id(library, "newFunctionWithName:", fname);
         if vfn == 0 || ffn == 0 {
             if vfn != 0 { objc_release(vfn); }
             if ffn != 0 { objc_release(ffn); }
             objc_autoreleasePoolPop(pool);
             return 0;
         }
-        let desc = zc_send_alloc_init("MTLRenderPipelineDescriptor");
-        zc_send1_void_id(desc, "setVertexFunction:", vfn);
-        zc_send1_void_id(desc, "setFragmentFunction:", ffn);
-        let attachments = zc_send0(desc, "colorAttachments");
-        let attachment = zc_send1_id_u64(attachments, "objectAtIndexedSubscript:", 0);
-        zc_send1_void_u64(attachment, "setPixelFormat:", 80);
+        let desc = zinui_send_alloc_init("MTLRenderPipelineDescriptor");
+        zinui_send1_void_id(desc, "setVertexFunction:", vfn);
+        zinui_send1_void_id(desc, "setFragmentFunction:", ffn);
+        let attachments = zinui_send0(desc, "colorAttachments");
+        let attachment = zinui_send1_id_u64(attachments, "objectAtIndexedSubscript:", 0);
+        zinui_send1_void_u64(attachment, "setPixelFormat:", 80);
         if blend != 0 {
-            zc_send1_void_bool(attachment, "setBlendingEnabled:", 1);
-            zc_send1_void_u64(attachment, "setRgbBlendOperation:", 0);
-            zc_send1_void_u64(attachment, "setAlphaBlendOperation:", 0);
-            zc_send1_void_u64(attachment, "setSourceRGBBlendFactor:", 4);
-            zc_send1_void_u64(attachment, "setDestinationRGBBlendFactor:", 5);
-            zc_send1_void_u64(attachment, "setSourceAlphaBlendFactor:", 1);
-            zc_send1_void_u64(attachment, "setDestinationAlphaBlendFactor:", 5);
+            zinui_send1_void_bool(attachment, "setBlendingEnabled:", 1);
+            zinui_send1_void_u64(attachment, "setRgbBlendOperation:", 0);
+            zinui_send1_void_u64(attachment, "setAlphaBlendOperation:", 0);
+            zinui_send1_void_u64(attachment, "setSourceRGBBlendFactor:", 4);
+            zinui_send1_void_u64(attachment, "setDestinationRGBBlendFactor:", 5);
+            zinui_send1_void_u64(attachment, "setSourceAlphaBlendFactor:", 1);
+            zinui_send1_void_u64(attachment, "setDestinationAlphaBlendFactor:", 5);
         }
-        let pipeline = zc_msg_pipeline(device, desc);
+        let pipeline = zinui_msg_pipeline(device, desc);
         objc_release(desc);
         objc_release(vfn);
         objc_release(ffn);
@@ -2695,21 +2695,21 @@ unsafe fn zc_metal_pipeline_create(device: ObjCRef, library: ObjCRef,
     }
 }
 
-unsafe fn zc_metal_pipeline_destroy(pipeline: ObjCRef) {
+unsafe fn zinui_metal_pipeline_destroy(pipeline: ObjCRef) {
     if pipeline != 0 { objc_release(pipeline); }
 }
 
-unsafe fn zc_metal_texture_create_r8(device: ObjCRef, width: i32, height: i32,
+unsafe fn zinui_metal_texture_create_r8(device: ObjCRef, width: i32, height: i32,
                               pixels: []mut u8) ObjCRef {
     unsafe {
         if device == 0 || width < 1 || height < 1 { return 0; }
         let pool = objc_autoreleasePoolPush();
-        let desc = zc_send_texdesc(10, width.trunc_u64(), height.trunc_u64(), 0);
-        zc_send1_void_u64(desc, "setUsage:", 1);
-        zc_send1_void_u64(desc, "setStorageMode:", 0);
-        let texture = zc_send1_id(device, "newTextureWithDescriptor:", desc);
+        let desc = zinui_send_texdesc(10, width.trunc_u64(), height.trunc_u64(), 0);
+        zinui_send1_void_u64(desc, "setUsage:", 1);
+        zinui_send1_void_u64(desc, "setStorageMode:", 0);
+        let texture = zinui_send1_id(device, "newTextureWithDescriptor:", desc);
         if texture != 0 && len(pixels) > 0 {
-            zc_msg_replace_region(texture, 0, 0, width.trunc_i64(),
+            zinui_msg_replace_region(texture, 0, 0, width.trunc_i64(),
                 height.trunc_i64(), pixels);
         }
         objc_autoreleasePoolPop(pool);
@@ -2717,29 +2717,29 @@ unsafe fn zc_metal_texture_create_r8(device: ObjCRef, width: i32, height: i32,
     }
 }
 
-unsafe fn zc_metal_texture_destroy(texture: ObjCRef) {
+unsafe fn zinui_metal_texture_destroy(texture: ObjCRef) {
     if texture != 0 { objc_release(texture); }
 }
 
-unsafe fn zc_metal_buffer_create(device: ObjCRef, capacity: i64) ObjCRef {
+unsafe fn zinui_metal_buffer_create(device: ObjCRef, capacity: i64) ObjCRef {
     if device == 0 || capacity < 1 { return 0; }
-    return zc_send2_id_2u64(device, "newBufferWithLength:options:",
+    return zinui_send2_id_2u64(device, "newBufferWithLength:options:",
         capacity.trunc_u64(), 0);
 }
 
-unsafe fn zc_metal_buffer_destroy(buffer: ObjCRef) {
+unsafe fn zinui_metal_buffer_destroy(buffer: ObjCRef) {
     if buffer != 0 { objc_release(buffer); }
 }
 
-unsafe fn zc_metal_buffer_write(buffer: ObjCRef, offset: i64, data: []u8,
+unsafe fn zinui_metal_buffer_write(buffer: ObjCRef, offset: i64, data: []u8,
                          length: i64) i32 {
     if buffer == 0 || offset < 0 || length < 0 { return -1; }
-    let cap = zc_send0_u64(buffer, "length");
+    let cap = zinui_send0_u64(buffer, "length");
     if offset > cap || length > cap - offset { return -1; }
     if length == 0 { return 0; }
     if len(data) < length { return -1; }
     let pool = objc_autoreleasePoolPush();
-    let dst = zc_msg_contents_ptr(buffer);
+    let dst = zinui_msg_contents_ptr(buffer);
     if dst == 0 {
         objc_autoreleasePoolPop(pool);
         return -1;
@@ -2753,48 +2753,48 @@ unsafe fn zc_metal_buffer_write(buffer: ObjCRef, offset: i64, data: []u8,
     return 0;
 }
 
-unsafe fn zc_metal_target_create(device: ObjCRef, width: i32, height: i32) ObjCRef {
+unsafe fn zinui_metal_target_create(device: ObjCRef, width: i32, height: i32) ObjCRef {
     unsafe {
         if device == 0 || width < 1 || height < 1 { return 0; }
         let pool = objc_autoreleasePoolPush();
-        let desc = zc_send_texdesc(80, width.trunc_u64(), height.trunc_u64(), 0);
-        zc_send1_void_u64(desc, "setUsage:", 5);
-        zc_send1_void_u64(desc, "setStorageMode:", 0);
-        let texture = zc_send1_id(device, "newTextureWithDescriptor:", desc);
+        let desc = zinui_send_texdesc(80, width.trunc_u64(), height.trunc_u64(), 0);
+        zinui_send1_void_u64(desc, "setUsage:", 5);
+        zinui_send1_void_u64(desc, "setStorageMode:", 0);
+        let texture = zinui_send1_id(device, "newTextureWithDescriptor:", desc);
         objc_autoreleasePoolPop(pool);
         return texture;
     }
 }
 
-unsafe fn zc_metal_target_destroy(target: ObjCRef) {
+unsafe fn zinui_metal_target_destroy(target: ObjCRef) {
     if target != 0 { objc_release(target); }
 }
 
-unsafe fn zc_metal_target_read_pixel(target: ObjCRef, x: i32, y: i32) u32 {
+unsafe fn zinui_metal_target_read_pixel(target: ObjCRef, x: i32, y: i32) u32 {
     unsafe {
         if target == 0 || x < 0 || y < 0 { return 0; }
-        let w = zc_send0_u64(target, "width");
-        let h = zc_send0_u64(target, "height");
+        let w = zinui_send0_u64(target, "width");
+        let h = zinui_send0_u64(target, "height");
         if x.trunc_i64() >= w || y.trunc_i64() >= h { return 0; }
         let pool = objc_autoreleasePoolPush();
         var pixel: [4]u8 = [];
-        zc_msg_get_bytes(target, view_mut(pixel), x.trunc_i64(), y.trunc_i64());
+        zinui_msg_get_bytes(target, view_mut(pixel), x.trunc_i64(), y.trunc_i64());
         objc_autoreleasePoolPop(pool);
         return ((pixel[2].trunc_u64() << 24) | (pixel[1].trunc_u64() << 16) |
                 (pixel[0].trunc_u64() << 8) | pixel[3].trunc_u64()).trunc_u32();
     }
 }
 
-unsafe fn zc_msg_set_vertex_bytes(encoder: ObjCRef, p: []u8,
+unsafe fn zinui_msg_set_vertex_bytes(encoder: ObjCRef, p: []u8,
                                   length: i64, index: u64) {
     let f: extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, u64) void =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, u64) void);
-    f(encoder, zc_sel("setVertexBytes:length:atIndex:"),
+    f(encoder, zinui_sel("setVertexBytes:length:atIndex:"),
         p, length.trunc_u64(), index);
 }
 
-unsafe fn zc_frame_clear(frame: *HostFrame) {
+unsafe fn zinui_frame_clear(frame: *HostFrame) {
     frame.command_buffer = 0;
     frame.encoder = 0;
     frame.drawable = 0;
@@ -2807,13 +2807,13 @@ unsafe fn zc_frame_clear(frame: *HostFrame) {
     frame.offscreen = 0;
 }
 
-unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRef,
+unsafe fn zinui_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRef,
                         hs: *HostState, target: ObjCRef,
                         clear_mode: i32, clear_rgba: u32,
                         logical_w: i32, logical_h: i32) i32 {
     unsafe {
         let pool = objc_autoreleasePoolPush();
-        zc_frame_clear(frame);
+        zinui_frame_clear(frame);
         if queue == 0 || logical_w < 1 || logical_h < 1 {
             objc_autoreleasePoolPop(pool);
             return 0;
@@ -2828,52 +2828,52 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
                 objc_autoreleasePoolPop(pool);
                 return 0;
             }
-            zc_msg_update_drawable_size(hs);
-            let drawable = zc_send0(hs.layer, "nextDrawable");
+            zinui_msg_update_drawable_size(hs);
+            let drawable = zinui_send0(hs.layer, "nextDrawable");
             if drawable == 0 {
                 objc_autoreleasePoolPop(pool);
                 return 0;
             }
             frame.drawable = objc_retain(drawable);
-            texture = zc_send0(drawable, "texture");
+            texture = zinui_send0(drawable, "texture");
         }
         frame.logical_w = logical_w.trunc_i64();
         frame.logical_h = logical_h.trunc_i64();
-        frame.tex_w = zc_send0_u64(texture, "width");
-        frame.tex_h = zc_send0_u64(texture, "height");
-        let cmd = zc_send0(queue, "commandBuffer");
+        frame.tex_w = zinui_send0_u64(texture, "width");
+        frame.tex_h = zinui_send0_u64(texture, "height");
+        let cmd = zinui_send0(queue, "commandBuffer");
         if cmd == 0 {
             if frame.drawable != 0 { objc_release(frame.drawable); }
             if frame.target_texture != 0 { objc_release(frame.target_texture); }
-            zc_frame_clear(frame);
+            zinui_frame_clear(frame);
             objc_autoreleasePoolPop(pool);
             return 0;
         }
         frame.command_buffer = objc_retain(cmd);
-        let pass = zc_send0(zc_cls("MTLRenderPassDescriptor"),
+        let pass = zinui_send0(zinui_cls("MTLRenderPassDescriptor"),
             "renderPassDescriptor");
-        let attachments = zc_send0(pass, "colorAttachments");
-        let attachment = zc_send1_id_u64(attachments,
+        let attachments = zinui_send0(pass, "colorAttachments");
+        let attachment = zinui_send1_id_u64(attachments,
             "objectAtIndexedSubscript:", 0);
-        zc_send1_void_id(attachment, "setTexture:", texture);
+        zinui_send1_void_id(attachment, "setTexture:", texture);
         var load_action: u64 = 1;
         if clear_mode != 0 { load_action = 2; }
-        zc_send1_void_u64(attachment, "setLoadAction:", load_action);
-        zc_send1_void_u64(attachment, "setStoreAction:", 1);
-        zc_msg_set_clear_color(attachment, clear_rgba.trunc_i64());
-        let encoder = zc_send1_id(frame.command_buffer,
+        zinui_send1_void_u64(attachment, "setLoadAction:", load_action);
+        zinui_send1_void_u64(attachment, "setStoreAction:", 1);
+        zinui_msg_set_clear_color(attachment, clear_rgba.trunc_i64());
+        let encoder = zinui_send1_id(frame.command_buffer,
             "renderCommandEncoderWithDescriptor:", pass);
         if encoder == 0 {
             if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
             if frame.drawable != 0 { objc_release(frame.drawable); }
             if frame.target_texture != 0 { objc_release(frame.target_texture); }
-            zc_frame_clear(frame);
+            zinui_frame_clear(frame);
             objc_autoreleasePoolPop(pool);
             return 0;
         }
         frame.encoder = objc_retain(encoder);
-        zc_msg_set_viewport(frame.encoder, 0, 0, frame.tex_w, frame.tex_h);
-        zc_msg_set_scissor(frame.encoder, 0, 0, frame.tex_w, frame.tex_h);
+        zinui_msg_set_viewport(frame.encoder, 0, 0, frame.tex_w, frame.tex_h);
+        zinui_msg_set_scissor(frame.encoder, 0, 0, frame.tex_w, frame.tex_h);
         let vwbits = logical_w.trunc_u32();
         let vhbits = logical_h.trunc_u32();
         var vs: [8]u8 = [];
@@ -2886,13 +2886,13 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
         vs[6] = ((vhbits >> 16) & 255).trunc_u8();
         vs[7] = ((vhbits >> 24) & 255).trunc_u8();
         let vs_ro: []u8 = vs;
-        zc_msg_set_vertex_bytes(frame.encoder, vs_ro, 8, 1);
+        zinui_msg_set_vertex_bytes(frame.encoder, vs_ro, 8, 1);
         objc_autoreleasePoolPop(pool);
         return 1;
     }
 }
 
-unsafe fn zc_metal_frame_set_scissor(frame: *HostFrame, x: i32, y: i32,
+unsafe fn zinui_metal_frame_set_scissor(frame: *HostFrame, x: i32, y: i32,
                               width: i32, height: i32) {
     if frame == 0 || frame.encoder == 0 { return; }
     let lw = frame.logical_w;
@@ -2908,59 +2908,59 @@ unsafe fn zc_metal_frame_set_scissor(frame: *HostFrame, x: i32, y: i32,
     if y1 > frame.tex_h { y1 = frame.tex_h; }
     if x1 <= x0 || y1 <= y0 { return; }
     let pool = objc_autoreleasePoolPush();
-    zc_msg_set_scissor(frame.encoder, x0, y0, x1 - x0, y1 - y0);
+    zinui_msg_set_scissor(frame.encoder, x0, y0, x1 - x0, y1 - y0);
     objc_autoreleasePoolPop(pool);
 }
 
-unsafe fn zc_metal_frame_bind_pipeline(frame: *HostFrame, pipeline: ObjCRef) {
+unsafe fn zinui_metal_frame_bind_pipeline(frame: *HostFrame, pipeline: ObjCRef) {
     unsafe {
         if frame == 0 || frame.encoder == 0 || pipeline == 0 { return; }
-        zc_send1_void_id(frame.encoder, "setRenderPipelineState:", pipeline);
+        zinui_send1_void_id(frame.encoder, "setRenderPipelineState:", pipeline);
     }
 }
 
-unsafe fn zc_metal_frame_bind_atlas(frame: *HostFrame, texture: ObjCRef) {
+unsafe fn zinui_metal_frame_bind_atlas(frame: *HostFrame, texture: ObjCRef) {
     unsafe {
         if frame == 0 || frame.encoder == 0 || texture == 0 { return; }
-        zc_send2_void_obj_u64(frame.encoder, "setFragmentTexture:atIndex:",
+        zinui_send2_void_obj_u64(frame.encoder, "setFragmentTexture:atIndex:",
             texture, 0);
     }
 }
 
-unsafe fn zc_metal_frame_draw(frame: *HostFrame, buffer: ObjCRef, offset: i64,
+unsafe fn zinui_metal_frame_draw(frame: *HostFrame, buffer: ObjCRef, offset: i64,
                        instances: i32) {
     unsafe {
         if frame == 0 || frame.encoder == 0 || buffer == 0 ||
            instances <= 0 || offset < 0 { return; }
-        let cap = zc_send0_u64(buffer, "length");
+        let cap = zinui_send0_u64(buffer, "length");
         if offset > cap { return; }
-        zc_send3_void_obj_u64_u64(frame.encoder,
+        zinui_send3_void_obj_u64_u64(frame.encoder,
             "setVertexBuffer:offset:atIndex:", buffer, offset.trunc_u64(), 0);
-        zc_send4_void_u64(frame.encoder,
+        zinui_send4_void_u64(frame.encoder,
             "drawPrimitives:vertexStart:vertexCount:instanceCount:",
             3, 0, 6, instances.trunc_u64());
     }
 }
 
-unsafe fn zc_metal_frame_present(frame: *HostFrame) i32 {
+unsafe fn zinui_metal_frame_present(frame: *HostFrame) i32 {
     unsafe {
         if frame == 0 || frame.presented != 0 { return -1; }
         let pool = objc_autoreleasePoolPush();
         frame.presented = 1;
         if frame.encoder != 0 {
-            zc_send0_void(frame.encoder, "endEncoding");
+            zinui_send0_void(frame.encoder, "endEncoding");
         }
         if frame.command_buffer == 0 {
             objc_autoreleasePoolPop(pool);
             return -1;
         }
         if frame.drawable != 0 {
-            zc_send1_void_id(frame.command_buffer, "presentDrawable:",
+            zinui_send1_void_id(frame.command_buffer, "presentDrawable:",
                 frame.drawable);
         }
-        zc_send0_void(frame.command_buffer, "commit");
-        zc_send0_void(frame.command_buffer, "waitUntilCompleted");
-        if zc_send0_u64(frame.command_buffer, "status") == 5 {
+        zinui_send0_void(frame.command_buffer, "commit");
+        zinui_send0_void(frame.command_buffer, "waitUntilCompleted");
+        if zinui_send0_u64(frame.command_buffer, "status") == 5 {
             objc_autoreleasePoolPop(pool);
             return -2;
         }
@@ -2969,24 +2969,24 @@ unsafe fn zc_metal_frame_present(frame: *HostFrame) i32 {
     }
 }
 
-unsafe fn zc_metal_frame_destroy(frame: *HostFrame) {
+unsafe fn zinui_metal_frame_destroy(frame: *HostFrame) {
     unsafe {
         if frame == 0 { return; }
         if frame.encoder != 0 { objc_release(frame.encoder); }
         if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
         if frame.drawable != 0 { objc_release(frame.drawable); }
         if frame.target_texture != 0 { objc_release(frame.target_texture); }
-        zc_frame_clear(frame);
+        zinui_frame_clear(frame);
     }
 }
 
-unsafe fn zc_msg_f64_0(obj: ObjCRef, sel_name: str) f64 {
+unsafe fn zinui_msg_f64_0(obj: ObjCRef, sel_name: str) f64 {
     let f: extern "C" fn(ObjCRef, ObjCRef) f64 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) f64);
-    return f(obj, zc_sel(sel_name));
+    return f(obj, zinui_sel(sel_name));
 }
 
-unsafe fn zc_msg_mouse_event(kind: i64, wx: i64, wy: i64, flags: u64,
+unsafe fn zinui_msg_mouse_event(kind: i64, wx: i64, wy: i64, flags: u64,
                              ts: f64, win_num: i64, click_count: i64,
                              pressure_one: i64) ObjCRef {
     var pressure: f32 = 0.0f;
@@ -2996,13 +2996,13 @@ unsafe fn zc_msg_mouse_event(kind: i64, wx: i64, wy: i64, flags: u64,
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, u64, ZcPoint, u64, f64, i64,
                           ObjCRef, i64, i64, f32) ObjCRef);
-    return f(zc_cls("NSEvent"),
-        zc_sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
-        kind.trunc_u64(), zc_f64_point(wx, wy), flags, ts, win_num, 0, 0,
+    return f(zinui_cls("NSEvent"),
+        zinui_sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+        kind.trunc_u64(), zinui_f64_point(wx, wy), flags, ts, win_num, 0, 0,
         click_count, pressure);
 }
 
-unsafe fn zc_msg_key_event(kind: i64, wx: i64, wy: i64, flags: u64,
+unsafe fn zinui_msg_key_event(kind: i64, wx: i64, wy: i64, flags: u64,
                            ts: f64, win_num: i64, chars: ObjCRef,
                            keycode: i64) ObjCRef {
     let f: extern "C" fn(ObjCRef, ObjCRef, u64, ZcPoint, u64, f64, i64,
@@ -3010,15 +3010,15 @@ unsafe fn zc_msg_key_event(kind: i64, wx: i64, wy: i64, flags: u64,
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, u64, ZcPoint, u64, f64, i64,
                           ObjCRef, ObjCRef, ObjCRef, i8, u16) ObjCRef);
-    return f(zc_cls("NSEvent"),
-        zc_sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
-        kind.trunc_u64(), zc_f64_point(wx, wy), flags, ts, win_num, 0,
+    return f(zinui_cls("NSEvent"),
+        zinui_sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+        kind.trunc_u64(), zinui_f64_point(wx, wy), flags, ts, win_num, 0,
         chars, chars, 0, keycode.trunc_u16());
 }
 
-unsafe fn zc_event_mods(event: ObjCRef) i64 {
+unsafe fn zinui_event_mods(event: ObjCRef) i64 {
     unsafe {
-        let flags = zc_send0_u64(event, "modifierFlags");
+        let flags = zinui_send0_u64(event, "modifierFlags");
         var mods = 0;
         if ((flags & (1 << 17)) != 0) { mods = mods | 1; }
         if ((flags & (1 << 18)) != 0) { mods = mods | 2; }
@@ -3028,80 +3028,80 @@ unsafe fn zc_event_mods(event: ObjCRef) i64 {
     }
 }
 
-unsafe fn zc_mode_name() ObjCRef {
-    return zc_nsstring_utf8("kCFRunLoopDefaultMode");
+unsafe fn zinui_mode_name() ObjCRef {
+    return zinui_nsstring_utf8("kCFRunLoopDefaultMode");
 }
 
-unsafe fn zc_metal_pump_events(hs: *HostState) {
+unsafe fn zinui_metal_pump_events(hs: *HostState) {
     if hs == 0 || hs.app == 0 { return; }
     let pool = objc_autoreleasePoolPush();
-    let mode = zc_mode_name();
-    let past = zc_date_past();
+    let mode = zinui_mode_name();
+    let past = zinui_date_past();
     while (1) {
-        let ev = zc_next_event_dequeue(hs.app, (~0).trunc_u64(), past, mode, 1);
+        let ev = zinui_next_event_dequeue(hs.app, (~0).trunc_u64(), past, mode, 1);
         if ev == 0 { break; }
-        zc_send1_void_id(hs.app, "sendEvent:", ev);
+        zinui_send1_void_id(hs.app, "sendEvent:", ev);
     }
     objc_autoreleasePoolPop(pool);
 }
 
-unsafe fn zc_metal_wait_events(hs: *HostState) {
+unsafe fn zinui_metal_wait_events(hs: *HostState) {
     if hs == 0 || hs.app == 0 { return; }
     let pool = objc_autoreleasePoolPush();
-    let mode = zc_mode_name();
-    let future = zc_date_future();
-    let ev = zc_next_event_dequeue(hs.app, (~0).trunc_u64(), future, mode, 1);
-    if ev != 0 { zc_send1_void_id(hs.app, "sendEvent:", ev); }
+    let mode = zinui_mode_name();
+    let future = zinui_date_future();
+    let ev = zinui_next_event_dequeue(hs.app, (~0).trunc_u64(), future, mode, 1);
+    if ev != 0 { zinui_send1_void_id(hs.app, "sendEvent:", ev); }
     objc_autoreleasePoolPop(pool);
-    zc_metal_pump_events(hs);
+    zinui_metal_pump_events(hs);
 }
 
-unsafe fn zc_metal_wait_events_for(hs: *HostState, milliseconds: i32) {
+unsafe fn zinui_metal_wait_events_for(hs: *HostState, milliseconds: i32) {
     if hs == 0 || hs.app == 0 { return; }
     let pool = objc_autoreleasePoolPush();
-    let mode = zc_mode_name();
-    let until = zc_date_interval_ms(milliseconds.trunc_i64());
-    let ev = zc_next_event_dequeue(hs.app, (~0).trunc_u64(), until, mode, 1);
-    if ev != 0 { zc_send1_void_id(hs.app, "sendEvent:", ev); }
+    let mode = zinui_mode_name();
+    let until = zinui_date_interval_ms(milliseconds.trunc_i64());
+    let ev = zinui_next_event_dequeue(hs.app, (~0).trunc_u64(), until, mode, 1);
+    if ev != 0 { zinui_send1_void_id(hs.app, "sendEvent:", ev); }
     objc_autoreleasePoolPop(pool);
-    zc_metal_pump_events(hs);
+    zinui_metal_pump_events(hs);
 }
 
 // Test hooks: create real NSEvents and feed them through the same translator.
 
-unsafe fn zc_metal_test_mouse(hs: *HostState, kind: i32, x: i32, y: i32) {
+unsafe fn zinui_metal_test_mouse(hs: *HostState, kind: i32, x: i32, y: i32) {
     unsafe {
         if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
         let pool = objc_autoreleasePoolPush();
         var wpt: [2]i64 = [0, 0];
-        zc_msg_view_to_window(hs.view, x.trunc_i64(), y.trunc_i64(),
+        zinui_msg_view_to_window(hs.view, x.trunc_i64(), y.trunc_i64(),
             view_mut(wpt));
-        let info = zc_send0(zc_cls("NSProcessInfo"), "processInfo");
-        let ts = zc_msg_f64_0(info, "systemUptime");
-        let win_num = zc_send0_i64(hs.window, "windowNumber");
-        let move = zc_msg_mouse_event(5, wpt[0], wpt[1], 0, ts, win_num, 0, 0);
-        zc_send1_void_id(hs.view, "mouseMoved:", move);
+        let info = zinui_send0(zinui_cls("NSProcessInfo"), "processInfo");
+        let ts = zinui_msg_f64_0(info, "systemUptime");
+        let win_num = zinui_send0_i64(hs.window, "windowNumber");
+        let move = zinui_msg_mouse_event(5, wpt[0], wpt[1], 0, ts, win_num, 0, 0);
+        zinui_send1_void_id(hs.view, "mouseMoved:", move);
         if kind == 2 || kind == 3 {
             var down_t = 3;
             var up_t = 4;
             if kind == 2 { down_t = 1; up_t = 2; }
-            let down = zc_msg_mouse_event(down_t, wpt[0], wpt[1], 0,
+            let down = zinui_msg_mouse_event(down_t, wpt[0], wpt[1], 0,
                 ts, win_num, 1, 1);
-            let up = zc_msg_mouse_event(up_t, wpt[0], wpt[1], 0,
+            let up = zinui_msg_mouse_event(up_t, wpt[0], wpt[1], 0,
                 ts, win_num, 1, 0);
             if kind == 2 {
-                zc_send1_void_id(hs.view, "mouseDown:", down);
-                zc_send1_void_id(hs.view, "mouseUp:", up);
+                zinui_send1_void_id(hs.view, "mouseDown:", down);
+                zinui_send1_void_id(hs.view, "mouseUp:", up);
             } else {
-                zc_send1_void_id(hs.view, "rightMouseDown:", down);
-                zc_send1_void_id(hs.view, "rightMouseUp:", up);
+                zinui_send1_void_id(hs.view, "rightMouseDown:", down);
+                zinui_send1_void_id(hs.view, "rightMouseUp:", up);
             }
         }
         objc_autoreleasePoolPop(pool);
     }
 }
 
-unsafe fn zc_utf8_encode(cp: i64, buf: []mut u8) i64 {
+unsafe fn zinui_utf8_encode(cp: i64, buf: []mut u8) i64 {
     if cp < 128 {
         if len(buf) > 0 { buf[0] = cp.trunc_u8(); }
         return 1;
@@ -3130,75 +3130,75 @@ unsafe fn zc_utf8_encode(cp: i64, buf: []mut u8) i64 {
     return 4;
 }
 
-unsafe fn zc_metal_test_key(hs: *HostState, keycode: i32, codepoint: i32, mods: i32) {
+unsafe fn zinui_metal_test_key(hs: *HostState, keycode: i32, codepoint: i32, mods: i32) {
     unsafe {
         if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
         let pool = objc_autoreleasePoolPush();
         var wpt: [2]i64 = [0, 0];
-        zc_msg_view_to_window(hs.view, 0, 0, view_mut(wpt));
-        let info = zc_send0(zc_cls("NSProcessInfo"), "processInfo");
-        let ts = zc_msg_f64_0(info, "systemUptime");
-        let win_num = zc_send0_i64(hs.window, "windowNumber");
+        zinui_msg_view_to_window(hs.view, 0, 0, view_mut(wpt));
+        let info = zinui_send0(zinui_cls("NSProcessInfo"), "processInfo");
+        let ts = zinui_msg_f64_0(info, "systemUptime");
+        let win_num = zinui_send0_i64(hs.window, "windowNumber");
         var chars: ObjCRef = 0;
         if codepoint >= 32 && codepoint < 0x10000 {
             var ubuf: [4]u8 = [];
-            let n = zc_utf8_encode(codepoint.trunc_i64(), view_mut(ubuf));
-            chars = zc_nsstring_bytes(ubuf[0..n]);
+            let n = zinui_utf8_encode(codepoint.trunc_i64(), view_mut(ubuf));
+            chars = zinui_nsstring_bytes(ubuf[0..n]);
         } else {
-            chars = zc_ns_utf8_copy_alloc("");
+            chars = zinui_ns_utf8_copy_alloc("");
         }
         var flags: u64 = 0;
         if ((mods & 1) != 0) { flags = flags | (1.trunc_u64() << 17); }
         if ((mods & 2) != 0) { flags = flags | (1.trunc_u64() << 18); }
         if ((mods & 4) != 0) { flags = flags | (1.trunc_u64() << 19); }
         if ((mods & 8) != 0) { flags = flags | (1.trunc_u64() << 20); }
-        let down = zc_msg_key_event(10, wpt[0], wpt[1], flags, ts,
+        let down = zinui_msg_key_event(10, wpt[0], wpt[1], flags, ts,
             win_num, chars, keycode.trunc_i64());
-        let up = zc_msg_key_event(11, wpt[0], wpt[1], flags, ts,
+        let up = zinui_msg_key_event(11, wpt[0], wpt[1], flags, ts,
             win_num, chars, keycode.trunc_i64());
-        zc_send1_void_id(hs.view, "keyDown:", down);
-        zc_send1_void_id(hs.view, "keyUp:", up);
+        zinui_send1_void_id(hs.view, "keyDown:", down);
+        zinui_send1_void_id(hs.view, "keyUp:", up);
         if chars != 0 { objc_release(chars); }
         objc_autoreleasePoolPop(pool);
     }
 }
 
-unsafe fn zc_metal_test_resize(hs: *HostState, width: i32, height: i32) {
+unsafe fn zinui_metal_test_resize(hs: *HostState, width: i32, height: i32) {
     unsafe {
         if hs == 0 || hs.window == 0 { return; }
         let pool = objc_autoreleasePoolPush();
         let f: extern "C" fn(ObjCRef, ObjCRef, ZcSize) void =
             c_fncast(&objc_msgSend,
                 extern "C" fn(ObjCRef, ObjCRef, ZcSize) void);
-        f(hs.window, zc_sel("setContentSize:"),
-            zc_f64_size(width.trunc_i64(), height.trunc_i64()));
-        zc_send0_void(hs.window, "displayIfNeeded");
+        f(hs.window, zinui_sel("setContentSize:"),
+            zinui_f64_size(width.trunc_i64(), height.trunc_i64()));
+        zinui_send0_void(hs.window, "displayIfNeeded");
         objc_autoreleasePoolPop(pool);
     }
 }
 
-unsafe fn zc_metal_test_close(hs: *HostState) {
+unsafe fn zinui_metal_test_close(hs: *HostState) {
     unsafe {
         if hs == 0 || hs.window == 0 { return; }
-        zc_send0_void(hs.window, "close");
+        zinui_send0_void(hs.window, "close");
     }
 }
 
-unsafe fn zc_metal_test_miniaturize(hs: *HostState, flag: i32) {
+unsafe fn zinui_metal_test_miniaturize(hs: *HostState, flag: i32) {
     unsafe {
         if hs == 0 || hs.window == 0 { return; }
         let pool = objc_autoreleasePoolPush();
         if flag != 0 {
-            zc_send1_void_id(hs.window, "miniaturize:", 0);
+            zinui_send1_void_id(hs.window, "miniaturize:", 0);
         } else {
-            zc_send1_void_id(hs.window, "deminiaturize:", 0);
+            zinui_send1_void_id(hs.window, "deminiaturize:", 0);
         }
-        zc_send0_void(hs.window, "displayIfNeeded");
+        zinui_send0_void(hs.window, "displayIfNeeded");
         objc_autoreleasePoolPop(pool);
     }
 }
 
-unsafe fn zc_metal_set_input_state(hs: *HostState, focused: i32, caret: i32,
+unsafe fn zinui_metal_set_input_state(hs: *HostState, focused: i32, caret: i32,
                             x: i32, y: i32, width: i32, height: i32,
                             text: []u8, length: i64) {
     if hs == 0 { return; }
@@ -3225,7 +3225,7 @@ unsafe fn zc_metal_set_input_state(hs: *HostState, focused: i32, caret: i32,
     hs.input_len = n;
 }
 
-unsafe fn zc_metal_test_ime(hs: *HostState, kind: i32, text: str,
+unsafe fn zinui_metal_test_ime(hs: *HostState, kind: i32, text: str,
                      length: i64, caret: i32) {
     if hs == 0 || hs.view == 0 || length < 0 || length > 64 { return; }
     let pool = objc_autoreleasePoolPush();
@@ -3240,9 +3240,9 @@ unsafe fn zc_metal_test_ime(hs: *HostState, kind: i32, text: str,
     var string: ObjCRef = 0;
     if n > 0 {
         let slice: []u8 = buf[0..n];
-        string = zc_nsstring_bytes(slice);
+        string = zinui_nsstring_bytes(slice);
     } else {
-        string = zc_nsstring_utf8("");
+        string = zinui_nsstring_utf8("");
     }
     if kind == 0 {
         let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ZcRange,
@@ -3250,53 +3250,53 @@ unsafe fn zc_metal_test_ime(hs: *HostState, kind: i32, text: str,
             c_fncast(&objc_msgSend,
                 extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ZcRange,
                               ZcRange) void);
-        f(hs.view, zc_sel("setMarkedText:selectedRange:replacementRange:"),
+        f(hs.view, zinui_sel("setMarkedText:selectedRange:replacementRange:"),
             string, ZcRange { location: caret.trunc_u64(), length: 0 },
             ZcRange { location: 0, length: 0 });
     } else if kind == 1 {
         let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ZcRange) void =
             c_fncast(&objc_msgSend,
                 extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ZcRange) void);
-        f(hs.view, zc_sel("insertText:replacementRange:"), string,
+        f(hs.view, zinui_sel("insertText:replacementRange:"), string,
             ZcRange { location: 0, length: 0 });
     } else if kind == 2 {
         let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef) void =
             c_fncast(&objc_msgSend,
                 extern "C" fn(ObjCRef, ObjCRef, ObjCRef) void);
-        f(hs.view, zc_sel("doCommandBySelector:"),
-            zc_sel("cancelOperation:"));
+        f(hs.view, zinui_sel("doCommandBySelector:"),
+            zinui_sel("cancelOperation:"));
     }
     if string != 0 { objc_release(string); }
     objc_autoreleasePoolPop(pool);
 }
 
-unsafe fn zc_metal_test_first_rect(hs: *HostState) i64 {
+unsafe fn zinui_metal_test_first_rect(hs: *HostState) i64 {
     if hs == 0 || hs.view == 0 { return 0; }
     let f: extern "C" fn(ObjCRef, ObjCRef, ZcRange, *ZcRange) ZcRect =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcRange, *ZcRange) ZcRect);
-    let r = f(hs.view, zc_sel("firstRectForCharacterRange:actualRange:"),
+    let r = f(hs.view, zinui_sel("firstRectForCharacterRange:actualRange:"),
         ZcRange { location: 0, length: 0 }, 0);
     if (r.size.width >= 1.0 && r.size.height >= 1.0) { return 1; }
     return 0;
 }
 
-// Placeholder allocator helper replaced by zc_nsstring_utf8 at definition time.
-unsafe fn zc_ns_utf8_copy_alloc(text: str) ObjCRef {
-    return zc_nsstring_utf8(text);
+// Placeholder allocator helper replaced by zinui_nsstring_utf8 at definition time.
+unsafe fn zinui_ns_utf8_copy_alloc(text: str) ObjCRef {
+    return zinui_nsstring_utf8(text);
 }
 
-unsafe fn zc_metal_pasteboard_copy(data: []mut u8, capacity: i64) i64 {
+unsafe fn zinui_metal_pasteboard_copy(data: []mut u8, capacity: i64) i64 {
     unsafe {
         if capacity < 0 { return -1; }
         let pool = objc_autoreleasePoolPush();
-        let pb = zc_send0(zc_cls("NSPasteboard"), "generalPasteboard");
-        let typ = zc_nsstring_utf8("public.utf8-plain-text");
-        let text = zc_send1_id(pb, "stringForType:", typ);
+        let pb = zinui_send0(zinui_cls("NSPasteboard"), "generalPasteboard");
+        let typ = zinui_nsstring_utf8("public.utf8-plain-text");
+        let text = zinui_send1_id(pb, "stringForType:", typ);
         var total = 0;
-        if text != 0 { total = zc_ns_utf8_len(text); }
+        if text != 0 { total = zinui_ns_utf8_len(text); }
         if len(data) > 0 && total > 0 {
-            zc_ns_utf8_copy(text, data);
+            zinui_ns_utf8_copy(text, data);
         }
         objc_autoreleasePoolPop(pool);
         return total;
@@ -3306,38 +3306,38 @@ unsafe fn zc_metal_pasteboard_copy(data: []mut u8, capacity: i64) i64 {
 // ---------------------------------------------------------------------------
 // Event-driven AppKit bridge: dynamic responder/protocol classes in Zincar.
 
-unsafe fn zc_get_host_state() *HostState {
-    if zc_host_state_bits == 0 { return 0; }
+unsafe fn zinui_get_host_state() *HostState {
+    if zinui_host_state_bits == 0 { return 0; }
     var hs: *HostState = 0;
-    hs = c_ptrcast(zc_host_state_bits, *HostState);
+    hs = c_ptrcast(zinui_host_state_bits, *HostState);
     return hs;
 }
 
-unsafe fn zc_send1_bool_obj(obj: ObjCRef, name: str, arg: ObjCRef) i64 {
+unsafe fn zinui_send1_bool_obj(obj: ObjCRef, name: str, arg: ObjCRef) i64 {
     let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef) i8 =
         c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef) i8);
-    let v: i8 = f(obj, zc_sel(name), arg);
+    let v: i8 = f(obj, zinui_sel(name), arg);
     return v.trunc_i64();
 }
 
 
-unsafe fn zc_msg_convert_rect_screen(view: ObjCRef, x: i64, y: i64,
+unsafe fn zinui_msg_convert_rect_screen(view: ObjCRef, x: i64, y: i64,
                                      w: i64, h: i64) ZcRect {
-    let none = zc_f64_rect(0, 0, 0, 0);
+    let none = zinui_f64_rect(0, 0, 0, 0);
     let f1: extern "C" fn(ObjCRef, ObjCRef, ZcRect, ObjCRef) ZcRect =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcRect, ObjCRef) ZcRect);
-    let winrect = f1(view, zc_sel("convertRect:toView:"),
-        zc_f64_rect(x, y, w, h), 0);
-    let win = zc_send0(view, "window");
+    let winrect = f1(view, zinui_sel("convertRect:toView:"),
+        zinui_f64_rect(x, y, w, h), 0);
+    let win = zinui_send0(view, "window");
     if win == 0 { return none; }
     let f2: extern "C" fn(ObjCRef, ObjCRef, ZcRect) ZcRect =
         c_fncast(&objc_msgSend,
             extern "C" fn(ObjCRef, ObjCRef, ZcRect) ZcRect);
-    return f2(win, zc_sel("convertRectToScreen:"), winrect);
+    return f2(win, zinui_sel("convertRectToScreen:"), winrect);
 }
 
-unsafe fn zc_view_clear_marked(hs: *HostState) {
+unsafe fn zinui_view_clear_marked(hs: *HostState) {
     hs.marked_len = 0;
     hs.marked_caret = 0;
     hs.marked_start = 0;
@@ -3346,8 +3346,8 @@ unsafe fn zc_view_clear_marked(hs: *HostState) {
     hs.marked_sel_len = 0;
 }
 
-unsafe fn zc_view_commit_marked(hs: *HostState) {
-    if hs.marked_len <= 0 { zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0); return; }
+unsafe fn zinui_view_commit_marked(hs: *HostState) {
+    if hs.marked_len <= 0 { zinui_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0); return; }
     var buf: [64]u8 = [];
     var i = 0;
     while (i < hs.marked_len) {
@@ -3355,161 +3355,161 @@ unsafe fn zc_view_commit_marked(hs: *HostState) {
         i = i + 1;
     }
     let slice: []u8 = buf[0..hs.marked_len];
-    zc_push_text_event(hs, gui_metal_plan::EV_IME_COMMIT, 0, slice);
-    zc_view_clear_marked(hs);
+    zinui_push_text_event(hs, gui_metal_plan::EV_IME_COMMIT, 0, slice);
+    zinui_view_clear_marked(hs);
 }
 
-unsafe fn zc_view_handle_command(hs: *HostState, selector: ObjCRef) {
-    if selector == zc_sel("cancelOperation:") {
-        zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0);
-        zc_view_clear_marked(hs);
+unsafe fn zinui_view_handle_command(hs: *HostState, selector: ObjCRef) {
+    if selector == zinui_sel("cancelOperation:") {
+        zinui_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0);
+        zinui_view_clear_marked(hs);
     }
 }
 
-export "C" fn zc_cb_view_is_flipped(self: ObjCRef, cmd: ObjCRef) i8 {
+export "C" fn zinui_cb_view_is_flipped(self: ObjCRef, cmd: ObjCRef) i8 {
     return 1;
 }
 
-export "C" fn zc_cb_view_accepts_first(self: ObjCRef, cmd: ObjCRef) i8 {
+export "C" fn zinui_cb_view_accepts_first(self: ObjCRef, cmd: ObjCRef) i8 {
     return 1;
 }
 
-export "C" fn zc_cb_view_make_layer(self: ObjCRef, cmd: ObjCRef) ObjCRef {
-    unsafe { return zc_send0(zc_cls("CAMetalLayer"), "layer"); }
+export "C" fn zinui_cb_view_make_layer(self: ObjCRef, cmd: ObjCRef) ObjCRef {
+    unsafe { return zinui_send0(zinui_cls("CAMetalLayer"), "layer"); }
 }
 
-export "C" fn zc_cb_window_will_start_live_resize(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_window_will_start_live_resize(self: ObjCRef, cmd: ObjCRef,
                                                   note: ObjCRef) void {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 || hs.layer == 0 { return; }
         // Synchronize presented drawables with AppKit's resize transaction only
         // while live-resizing; normal frames stay asynchronous so the first
         // frame appears immediately without an event-loop transaction flush.
-        zc_send1_void_bool(hs.layer, "setPresentsWithTransaction:", 1);
-        zc_gallery_resize_begin();
+        zinui_send1_void_bool(hs.layer, "setPresentsWithTransaction:", 1);
+        zinui_gallery_resize_begin();
     }
 }
 
-export "C" fn zc_cb_window_did_end_live_resize(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_window_did_end_live_resize(self: ObjCRef, cmd: ObjCRef,
                                                note: ObjCRef) void {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 || hs.layer == 0 { return; }
-        zc_send1_void_bool(hs.layer, "setPresentsWithTransaction:", 0);
-        zc_gallery_resize_end();
-        if (zc_gallery_ctx_bits != 0) { zc_gallery_render_now(); }
+        zinui_send1_void_bool(hs.layer, "setPresentsWithTransaction:", 0);
+        zinui_gallery_resize_end();
+        if (zinui_gallery_ctx_bits != 0) { zinui_gallery_render_now(); }
     }
 }
 
-export "C" fn zc_cb_window_will_close(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_window_will_close(self: ObjCRef, cmd: ObjCRef,
                                       note: ObjCRef) void {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 { return; }
         if hs.closed == 0 {
             hs.closed = 1;
-            zc_push_event(hs, gui_metal_plan::EV_CLOSE, 0, 0, 0, 0);
+            zinui_push_event(hs, gui_metal_plan::EV_CLOSE, 0, 0, 0, 0);
         }
     }
 }
 
-export "C" fn zc_cb_window_did_resize(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_window_did_resize(self: ObjCRef, cmd: ObjCRef,
                                       note: ObjCRef) void {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 || hs.view == 0 { return; }
-        zc_msg_update_drawable_size(hs);
+        zinui_msg_update_drawable_size(hs);
         var bounds: [2]i64 = [0, 0];
-        zc_msg_bounds(hs.view, view_mut(bounds));
+        zinui_msg_bounds(hs.view, view_mut(bounds));
         if bounds[0] != hs.last_w || bounds[1] != hs.last_h {
             hs.last_w = bounds[0];
             hs.last_h = bounds[1];
-            if (zc_gallery_ctx_bits == 0 && bounds[0] > 0 && bounds[1] > 0) {
-                zc_push_event(hs, gui_metal_plan::EV_RESIZE,
+            if (zinui_gallery_ctx_bits == 0 && bounds[0] > 0 && bounds[1] > 0) {
+                zinui_push_event(hs, gui_metal_plan::EV_RESIZE,
                     bounds[0], bounds[1], 0, 0);
             }
         }
-        if (zc_gallery_ctx_bits != 0 && bounds[0] > 0 && bounds[1] > 0) {
+        if (zinui_gallery_ctx_bits != 0 && bounds[0] > 0 && bounds[1] > 0) {
             // Retry a skipped drawable; a successful setFrameSize render is
             // already done and this quickly returns redraw == 0.
-            zc_gallery_render_now();
+            zinui_gallery_render_now();
         }
     }
 }
 
 // Render in the view's frame-size update (before AppKit commits the resize
 // transaction) so the drawable matches new layer bounds in the same commit.
-export "C" fn zc_cb_view_set_frame_size(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_view_set_frame_size(self: ObjCRef, cmd: ObjCRef,
                                         size: ZcSize) void {
     unsafe {
-        let imp = class_getMethodImplementation(zc_cls("NSView"),
-            zc_sel("setFrameSize:"));
+        let imp = class_getMethodImplementation(zinui_cls("NSView"),
+            zinui_sel("setFrameSize:"));
         if imp != 0 {
             let f: extern "C" fn(ObjCRef, ObjCRef, ZcSize) void =
                 c_fncast(imp, extern "C" fn(ObjCRef, ObjCRef, ZcSize) void);
             f(self, cmd, size);
         }
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 || hs.view == 0 { return; }
-        if (zc_gallery_ctx_bits == 0) { return; }
-        let w = zc_f64_round_i64(size.width);
-        let h = zc_f64_round_i64(size.height);
+        if (zinui_gallery_ctx_bits == 0) { return; }
+        let w = zinui_f64_round_i64(size.width);
+        let h = zinui_f64_round_i64(size.height);
         if (w < 1 || h < 1) { return; }
         if (w != hs.last_w || h != hs.last_h) {
             hs.last_w = w;
             hs.last_h = h;
-            zc_msg_update_drawable_size(hs);
-            zc_gallery_render_now();
+            zinui_msg_update_drawable_size(hs);
+            zinui_gallery_render_now();
         }
     }
 }
 
-export "C" fn zc_cb_view_do_command(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_view_do_command(self: ObjCRef, cmd: ObjCRef,
                                     selector: ObjCRef) void {
     unsafe {
-        let hs = zc_get_host_state();
-        if hs != 0 { zc_view_handle_command(hs, selector); }
+        let hs = zinui_get_host_state();
+        if hs != 0 { zinui_view_handle_command(hs, selector); }
     }
 }
 
-unsafe fn zc_cb_input_bytes(value: ObjCRef, out: []mut u8) i64 {
+unsafe fn zinui_cb_input_bytes(value: ObjCRef, out: []mut u8) i64 {
     if value == 0 { return 0; }
     var obj = value;
-    if zc_send1_bool_obj(obj, "isKindOfClass:",
-            zc_cls("NSAttributedString")) != 0 {
-        obj = zc_send0(obj, "string");
+    if zinui_send1_bool_obj(obj, "isKindOfClass:",
+            zinui_cls("NSAttributedString")) != 0 {
+        obj = zinui_send0(obj, "string");
         if obj == 0 { return 0; }
     }
-    return zc_ns_utf8_copy(obj, out);
+    return zinui_ns_utf8_copy(obj, out);
 }
 
-export "C" fn zc_cb_view_insert_text(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_view_insert_text(self: ObjCRef, cmd: ObjCRef,
                                      value: ObjCRef,
                                      replacement: ZcRange) void {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 { return; }
         var buf: [64]u8 = [];
-        let n = zc_cb_input_bytes(value, view_mut(buf));
+        let n = zinui_cb_input_bytes(value, view_mut(buf));
         if n > 0 && n <= 64 {
             let slice: []u8 = buf[0..n];
-            zc_push_text_event(hs, gui_metal_plan::EV_IME_COMMIT, 0, slice);
+            zinui_push_text_event(hs, gui_metal_plan::EV_IME_COMMIT, 0, slice);
         } else {
-            zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0);
+            zinui_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0);
         }
-        zc_view_clear_marked(hs);
+        zinui_view_clear_marked(hs);
     }
 }
 
-export "C" fn zc_cb_view_set_marked(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_view_set_marked(self: ObjCRef, cmd: ObjCRef,
                                     value: ObjCRef, selected: ZcRange,
                                     replacement: ZcRange) void {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 { return; }
         var buf: [64]u8 = [];
-        let n = zc_cb_input_bytes(value, view_mut(buf));
+        let n = zinui_cb_input_bytes(value, view_mut(buf));
         if n <= 0 || n > 64 { return; }
         var sel_loc = selected.location.trunc_i64();
         var sel_len = selected.length.trunc_i64();
@@ -3550,30 +3550,30 @@ export "C" fn zc_cb_view_set_marked(self: ObjCRef, cmd: ObjCRef,
         hs.marked_sel_loc = units;
         hs.marked_sel_len = sel_len;
         let slice: []u8 = buf[0..n];
-        zc_push_text_event(hs, gui_metal_plan::EV_IME_PREEDIT, pos, slice);
+        zinui_push_text_event(hs, gui_metal_plan::EV_IME_PREEDIT, pos, slice);
     }
 }
 
-export "C" fn zc_cb_view_unmark_text(self: ObjCRef, cmd: ObjCRef) void {
+export "C" fn zinui_cb_view_unmark_text(self: ObjCRef, cmd: ObjCRef) void {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 { return; }
-        if hs.marked_len > 0 { zc_view_commit_marked(hs); }
-        else { zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0); }
+        if hs.marked_len > 0 { zinui_view_commit_marked(hs); }
+        else { zinui_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0); }
     }
 }
 
-export "C" fn zc_cb_view_has_marked(self: ObjCRef, cmd: ObjCRef) i8 {
+export "C" fn zinui_cb_view_has_marked(self: ObjCRef, cmd: ObjCRef) i8 {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs != 0 && hs.marked_len > 0 { return 1; }
         return 0;
     }
 }
 
-export "C" fn zc_cb_view_marked_range(self: ObjCRef, cmd: ObjCRef) ZcRange {
+export "C" fn zinui_cb_view_marked_range(self: ObjCRef, cmd: ObjCRef) ZcRange {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs != 0 && hs.marked_len > 0 {
             return ZcRange { location: hs.marked_start.trunc_u64(),
                              length: hs.marked_units_len.trunc_u64() };
@@ -3582,9 +3582,9 @@ export "C" fn zc_cb_view_marked_range(self: ObjCRef, cmd: ObjCRef) ZcRange {
     }
 }
 
-export "C" fn zc_cb_view_selected_range(self: ObjCRef, cmd: ObjCRef) ZcRange {
+export "C" fn zinui_cb_view_selected_range(self: ObjCRef, cmd: ObjCRef) ZcRange {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 { return ZcRange { location: 0, length: 0 }; }
         if hs.marked_len > 0 {
             return ZcRange {
@@ -3596,24 +3596,24 @@ export "C" fn zc_cb_view_selected_range(self: ObjCRef, cmd: ObjCRef) ZcRange {
     }
 }
 
-export "C" fn zc_cb_view_valid_attributes(self: ObjCRef, cmd: ObjCRef) ObjCRef {
-    unsafe { return zc_send0(zc_cls("NSArray"), "array"); }
+export "C" fn zinui_cb_view_valid_attributes(self: ObjCRef, cmd: ObjCRef) ObjCRef {
+    unsafe { return zinui_send0(zinui_cls("NSArray"), "array"); }
 }
 
-export "C" unsafe fn zc_cb_view_attributed_substring(
+export "C" unsafe fn zinui_cb_view_attributed_substring(
         self: ObjCRef, cmd: ObjCRef, range: ZcRange,
         actual: *ZcRange) ObjCRef {
     if actual != 0 {
         actual.location = range.location;
         actual.length = range.length;
     }
-    return objc_autorelease(zc_send_alloc_init("NSAttributedString"));
+    return objc_autorelease(zinui_send_alloc_init("NSAttributedString"));
 }
 
-export "C" fn zc_cb_view_character_index(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_view_character_index(self: ObjCRef, cmd: ObjCRef,
                                          point: ZcPoint) u64 {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 { return 0; }
         return hs.input_caret.trunc_u64();
     }
@@ -3621,184 +3621,184 @@ export "C" fn zc_cb_view_character_index(self: ObjCRef, cmd: ObjCRef,
 
 
 
-export "C" unsafe fn zc_cb_view_first_rect(
+export "C" unsafe fn zinui_cb_view_first_rect(
         self: ObjCRef, cmd: ObjCRef, range: ZcRange,
         actual: *ZcRange) ZcRect {
     if actual != 0 {
         actual.location = range.location;
         actual.length = range.length;
     }
-    let hs = zc_get_host_state();
+    let hs = zinui_get_host_state();
     if hs == 0 {
-        return zc_f64_rect(0, 0, 0, 0);
+        return zinui_f64_rect(0, 0, 0, 0);
     }
-    return zc_msg_convert_rect_screen(hs.view, hs.input_x, hs.input_y,
+    return zinui_msg_convert_rect_screen(hs.view, hs.input_x, hs.input_y,
         hs.input_w, hs.input_h);
 }
 
-unsafe fn zc_install_view_methods(cls: ObjCRef) {
-    class_addMethod(cls, zc_sel("isFlipped"),
-        c_fncast(&zc_cb_view_is_flipped, extern "C" fn() void), "c@:");
-    class_addMethod(cls, zc_sel("acceptsFirstResponder"),
-        c_fncast(&zc_cb_view_accepts_first, extern "C" fn() void), "c@:");
-    class_addMethod(cls, zc_sel("makeBackingLayer"),
-        c_fncast(&zc_cb_view_make_layer, extern "C" fn() void), "@@:");
-    class_addMethod(cls, zc_sel("setFrameSize:"),
-        c_fncast(&zc_cb_view_set_frame_size, extern "C" fn() void),
+unsafe fn zinui_install_view_methods(cls: ObjCRef) {
+    class_addMethod(cls, zinui_sel("isFlipped"),
+        c_fncast(&zinui_cb_view_is_flipped, extern "C" fn() void), "c@:");
+    class_addMethod(cls, zinui_sel("acceptsFirstResponder"),
+        c_fncast(&zinui_cb_view_accepts_first, extern "C" fn() void), "c@:");
+    class_addMethod(cls, zinui_sel("makeBackingLayer"),
+        c_fncast(&zinui_cb_view_make_layer, extern "C" fn() void), "@@:");
+    class_addMethod(cls, zinui_sel("setFrameSize:"),
+        c_fncast(&zinui_cb_view_set_frame_size, extern "C" fn() void),
         "v@:{CGSize=dd}");
-    class_addMethod(cls, zc_sel("mouseMoved:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("mouseDragged:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("mouseEntered:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("mouseDown:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("mouseUp:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("rightMouseDown:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("rightMouseUp:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("scrollWheel:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("keyDown:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("keyUp:"),
-        c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("doCommandBySelector:"),
-        c_fncast(&zc_cb_view_do_command, extern "C" fn() void), "v@::");
-    class_addMethod(cls, zc_sel("insertText:replacementRange:"),
-        c_fncast(&zc_cb_view_insert_text, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("mouseMoved:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("mouseDragged:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("mouseEntered:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("mouseDown:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("mouseUp:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("rightMouseDown:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("rightMouseUp:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("scrollWheel:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("keyDown:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("keyUp:"),
+        c_fncast(&zinui_cb_view_responder, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("doCommandBySelector:"),
+        c_fncast(&zinui_cb_view_do_command, extern "C" fn() void), "v@::");
+    class_addMethod(cls, zinui_sel("insertText:replacementRange:"),
+        c_fncast(&zinui_cb_view_insert_text, extern "C" fn() void),
         "v@:@{_NSRange=QQ}");
-    class_addMethod(cls, zc_sel("setMarkedText:selectedRange:replacementRange:"),
-        c_fncast(&zc_cb_view_set_marked, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("setMarkedText:selectedRange:replacementRange:"),
+        c_fncast(&zinui_cb_view_set_marked, extern "C" fn() void),
         "v@:@{_NSRange=QQ}{_NSRange=QQ}");
-    class_addMethod(cls, zc_sel("unmarkText"),
-        c_fncast(&zc_cb_view_unmark_text, extern "C" fn() void), "v@:");
-    class_addMethod(cls, zc_sel("hasMarkedText"),
-        c_fncast(&zc_cb_view_has_marked, extern "C" fn() void), "c@:");
-    class_addMethod(cls, zc_sel("markedRange"),
-        c_fncast(&zc_cb_view_marked_range, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("unmarkText"),
+        c_fncast(&zinui_cb_view_unmark_text, extern "C" fn() void), "v@:");
+    class_addMethod(cls, zinui_sel("hasMarkedText"),
+        c_fncast(&zinui_cb_view_has_marked, extern "C" fn() void), "c@:");
+    class_addMethod(cls, zinui_sel("markedRange"),
+        c_fncast(&zinui_cb_view_marked_range, extern "C" fn() void),
         "{_NSRange=QQ}@:");
-    class_addMethod(cls, zc_sel("selectedRange"),
-        c_fncast(&zc_cb_view_selected_range, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("selectedRange"),
+        c_fncast(&zinui_cb_view_selected_range, extern "C" fn() void),
         "{_NSRange=QQ}@:");
-    class_addMethod(cls, zc_sel("validAttributesForMarkedText"),
-        c_fncast(&zc_cb_view_valid_attributes, extern "C" fn() void), "@@:");
-    class_addMethod(cls, zc_sel("attributedSubstringForProposedRange:actualRange:"),
-        c_fncast(&zc_cb_view_attributed_substring, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("validAttributesForMarkedText"),
+        c_fncast(&zinui_cb_view_valid_attributes, extern "C" fn() void), "@@:");
+    class_addMethod(cls, zinui_sel("attributedSubstringForProposedRange:actualRange:"),
+        c_fncast(&zinui_cb_view_attributed_substring, extern "C" fn() void),
         "@@:{_NSRange=QQ}^{_NSRange=QQ}");
-    class_addMethod(cls, zc_sel("characterIndexForPoint:"),
-        c_fncast(&zc_cb_view_character_index, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("characterIndexForPoint:"),
+        c_fncast(&zinui_cb_view_character_index, extern "C" fn() void),
         "Q@:{CGPoint=dd}");
-    class_addMethod(cls, zc_sel("firstRectForCharacterRange:actualRange:"),
-        c_fncast(&zc_cb_view_first_rect, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("firstRectForCharacterRange:actualRange:"),
+        c_fncast(&zinui_cb_view_first_rect, extern "C" fn() void),
         "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}");
     let proto = objc_getProtocol("NSTextInputClient");
     if proto != 0 { class_addProtocol(cls, proto); }
 }
 
-export "C" fn zc_cb_view_responder(self: ObjCRef, cmd: ObjCRef, event: ObjCRef) void {
+export "C" fn zinui_cb_view_responder(self: ObjCRef, cmd: ObjCRef, event: ObjCRef) void {
     unsafe {
-        let hs = zc_get_host_state();
+        let hs = zinui_get_host_state();
         if hs == 0 || event == 0 { return; }
-        if cmd == zc_sel("keyDown:") {
-            let mods = zc_event_mods(event);
-            let keycode = zc_send0_u64(event, "keyCode");
+        if cmd == zinui_sel("keyDown:") {
+            let mods = zinui_event_mods(event);
+            let keycode = zinui_send0_u64(event, "keyCode");
             hs.key_mods = mods;
-            zc_push_event(hs, gui_metal_plan::EV_KEY, keycode, 1, mods, 0);
+            zinui_push_event(hs, gui_metal_plan::EV_KEY, keycode, 1, mods, 0);
             if ((mods & 10) == 0 && keycode != gui_metal_plan::KEYCODE_F12) {
-                let ctx = zc_send0(self, "inputContext");
-                if ctx != 0 { zc_send1_void_id(ctx, "handleEvent:", event); }
+                let ctx = zinui_send0(self, "inputContext");
+                if ctx != 0 { zinui_send1_void_id(ctx, "handleEvent:", event); }
             }
-        } else if cmd == zc_sel("keyUp:") {
-            zc_push_event(hs, gui_metal_plan::EV_KEY,
-                zc_send0_u64(event, "keyCode"), 0, zc_event_mods(event), 0);
-        } else if cmd == zc_sel("scrollWheel:") {
+        } else if cmd == zinui_sel("keyUp:") {
+            zinui_push_event(hs, gui_metal_plan::EV_KEY,
+                zinui_send0_u64(event, "keyCode"), 0, zinui_event_mods(event), 0);
+        } else if cmd == zinui_sel("scrollWheel:") {
             var dx = 0;
             var dy = 0;
-            if zc_send0_bool(event, "hasPreciseScrollingDeltas") != 0 {
-                dx = zc_msg_double_0(event, "scrollingDeltaX");
-                dy = zc_msg_double_0(event, "scrollingDeltaY");
+            if zinui_send0_bool(event, "hasPreciseScrollingDeltas") != 0 {
+                dx = zinui_msg_double_0(event, "scrollingDeltaX");
+                dy = zinui_msg_double_0(event, "scrollingDeltaY");
             } else {
-                dx = zc_msg_double_0(event, "deltaX");
-                dy = zc_msg_double_0(event, "deltaY");
+                dx = zinui_msg_double_0(event, "deltaX");
+                dy = zinui_msg_double_0(event, "deltaY");
             }
             if dx != 0 || dy != 0 {
-                zc_push_event(hs, gui_metal_plan::EV_SCROLL, dx, dy, 0, 0);
+                zinui_push_event(hs, gui_metal_plan::EV_SCROLL, dx, dy, 0, 0);
             }
         } else {
             if hs.view == 0 { return; }
             var wpt: [2]i64 = [0, 0];
-            zc_msg_event_point(event, view_mut(wpt));
+            zinui_msg_event_point(event, view_mut(wpt));
             var vpt: [2]i64 = [0, 0];
-            zc_msg_convert_point(hs.view, wpt[0], wpt[1], view_mut(vpt));
+            zinui_msg_convert_point(hs.view, wpt[0], wpt[1], view_mut(vpt));
             hs.cursor_x = vpt[0];
             hs.cursor_y = vpt[1];
-            if cmd == zc_sel("mouseMoved:") || cmd == zc_sel("mouseDragged:") ||
-               cmd == zc_sel("mouseEntered:") {
-                zc_push_event(hs, gui_metal_plan::EV_MOVE, vpt[0], vpt[1], 0, 0);
+            if cmd == zinui_sel("mouseMoved:") || cmd == zinui_sel("mouseDragged:") ||
+               cmd == zinui_sel("mouseEntered:") {
+                zinui_push_event(hs, gui_metal_plan::EV_MOVE, vpt[0], vpt[1], 0, 0);
             } else {
                 var button = 0;
-                if cmd == zc_sel("rightMouseDown:") || cmd == zc_sel("rightMouseUp:") {
+                if cmd == zinui_sel("rightMouseDown:") || cmd == zinui_sel("rightMouseUp:") {
                     button = 1;
                 }
                 var down = 0;
-                if cmd == zc_sel("mouseDown:") || cmd == zc_sel("rightMouseDown:") {
+                if cmd == zinui_sel("mouseDown:") || cmd == zinui_sel("rightMouseDown:") {
                     down = 1;
                 }
-                zc_push_event(hs, gui_metal_plan::EV_BUTTON, button, down,
+                zinui_push_event(hs, gui_metal_plan::EV_BUTTON, button, down,
                     vpt[0], vpt[1]);
             }
         }
     }
 }
 
-export "C" fn zc_cb_delegate_will_close(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_delegate_will_close(self: ObjCRef, cmd: ObjCRef,
                                         note: ObjCRef) void {
-    unsafe { zc_cb_window_will_close(self, cmd, note); }
+    unsafe { zinui_cb_window_will_close(self, cmd, note); }
 }
 
-export "C" fn zc_cb_delegate_did_resize(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_delegate_did_resize(self: ObjCRef, cmd: ObjCRef,
                                         note: ObjCRef) void {
-    unsafe { zc_cb_window_did_resize(self, cmd, note); }
+    unsafe { zinui_cb_window_did_resize(self, cmd, note); }
 }
 
-export "C" fn zc_cb_delegate_will_start_live_resize(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_delegate_will_start_live_resize(self: ObjCRef, cmd: ObjCRef,
                                                     note: ObjCRef) void {
-    unsafe { zc_cb_window_will_start_live_resize(self, cmd, note); }
+    unsafe { zinui_cb_window_will_start_live_resize(self, cmd, note); }
 }
 
-export "C" fn zc_cb_delegate_did_end_live_resize(self: ObjCRef, cmd: ObjCRef,
+export "C" fn zinui_cb_delegate_did_end_live_resize(self: ObjCRef, cmd: ObjCRef,
                                                  note: ObjCRef) void {
-    unsafe { zc_cb_window_did_end_live_resize(self, cmd, note); }
+    unsafe { zinui_cb_window_did_end_live_resize(self, cmd, note); }
 }
 
-unsafe fn zc_make_view_class() ObjCRef {
-    let existing = zc_cls("ZcZinuiView");
+unsafe fn zinui_make_view_class() ObjCRef {
+    let existing = zinui_cls("ZcZinuiView");
     if existing != 0 { return existing; }
-    let cls = objc_allocateClassPair(zc_cls("NSView"), "ZcZinuiView", 0);
+    let cls = objc_allocateClassPair(zinui_cls("NSView"), "ZcZinuiView", 0);
     if cls == 0 { return 0; }
-    zc_install_view_methods(cls);
+    zinui_install_view_methods(cls);
     objc_registerClassPair(cls);
     return cls;
 }
 
-unsafe fn zc_make_delegate_class() ObjCRef {
-    let existing = zc_cls("ZcZinuiDelegate");
+unsafe fn zinui_make_delegate_class() ObjCRef {
+    let existing = zinui_cls("ZcZinuiDelegate");
     if existing != 0 { return existing; }
-    let cls = objc_allocateClassPair(zc_cls("NSObject"), "ZcZinuiDelegate", 0);
+    let cls = objc_allocateClassPair(zinui_cls("NSObject"), "ZcZinuiDelegate", 0);
     if cls == 0 { return 0; }
-    class_addMethod(cls, zc_sel("windowWillClose:"),
-        c_fncast(&zc_cb_delegate_will_close, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("windowDidResize:"),
-        c_fncast(&zc_cb_delegate_did_resize, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("windowWillStartLiveResize:"),
-        c_fncast(&zc_cb_delegate_will_start_live_resize, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("windowWillClose:"),
+        c_fncast(&zinui_cb_delegate_will_close, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("windowDidResize:"),
+        c_fncast(&zinui_cb_delegate_did_resize, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zinui_sel("windowWillStartLiveResize:"),
+        c_fncast(&zinui_cb_delegate_will_start_live_resize, extern "C" fn() void),
         "v@:@");
-    class_addMethod(cls, zc_sel("windowDidEndLiveResize:"),
-        c_fncast(&zc_cb_delegate_did_end_live_resize, extern "C" fn() void),
+    class_addMethod(cls, zinui_sel("windowDidEndLiveResize:"),
+        c_fncast(&zinui_cb_delegate_did_end_live_resize, extern "C" fn() void),
         "v@:@");
     let proto = objc_getProtocol("NSWindowDelegate");
     if proto != 0 { class_addProtocol(cls, proto); }

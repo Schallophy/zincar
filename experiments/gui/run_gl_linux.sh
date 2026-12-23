@@ -44,14 +44,14 @@ run_display() {
         timeout 20 "$@"
     fi
 }
-if run_display env ZC_GUI_VALIDATE=1 "$tmp/gui_gl"; then
+if run_display env ZINUI_VALIDATE=1 "$tmp/gui_gl"; then
     echo "PASS: Linux GL rendered-output validation (pixels, clipping, glyphs, layer alpha, repeated frame, input, resize, close)"
 else
     rc=$?
     echo "FAIL: Linux GL rendered-output validation exited $rc"
     exit "$rc"
 fi
-if run_display env ZC_GUI_SMOKE_FRAMES=3 "$tmp/gui_gl"; then
+if run_display env ZINUI_SMOKE_FRAMES=3 "$tmp/gui_gl"; then
     echo "PASS: Linux GLFW + OpenGL 3.3 host smoke (bounded 3-frame run)"
 else
     rc=$?

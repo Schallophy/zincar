@@ -813,7 +813,7 @@ The Linux GL prototype fixes all storage at startup in `hosted_entry`:
 | GL context words (`[32]i64`) | 256 bytes |
 | GPU instance VBO capacity | 98,304 bytes |
 | Glyph texture | 6,144 bytes |
-| Validation readback strip (`[8 * 640 * 4]u8`, only with `ZC_GUI_VALIDATE=1`) | 20,480 bytes on stack |
+| Validation readback strip (`[8 * 640 * 4]u8`, only with `ZINUI_VALIDATE=1`) | 20,480 bytes on stack |
 
 That is about 146 KB of explicit CPU state plus ~104 KB of GPU resources before
 the platform/GL/driver baseline; no hidden per-frame allocations occur. The
@@ -830,17 +830,17 @@ with `/usr/bin/time -v` run inside `xvfb-run -a`:
 
 | Binary (`--safe`, native x86-64) | Mode | Maximum RSS (`time -v`) |
 | --- | --- | --- |
-| default | `ZC_GUI_VALIDATE=1` | 108,028 KB (~105.5 MiB) |
-| default | `ZC_GUI_SMOKE_FRAMES=3` | 107,656 KB (~105.1 MiB) |
-| `--opt` | `ZC_GUI_VALIDATE=1` | 107,680 KB (~105.2 MiB) |
-| `--opt` | `ZC_GUI_SMOKE_FRAMES=3` | 107,440 KB (~104.9 MiB) |
+| default | `ZINUI_VALIDATE=1` | 108,028 KB (~105.5 MiB) |
+| default | `ZINUI_SMOKE_FRAMES=3` | 107,656 KB (~105.1 MiB) |
+| `--opt` | `ZINUI_VALIDATE=1` | 107,680 KB (~105.2 MiB) |
+| `--opt` | `ZINUI_SMOKE_FRAMES=3` | 107,440 KB (~104.9 MiB) |
 
 Example command (binaries built with the documented `emit-c-abi` + `cc`
 recipe into a temp directory):
 
 ```sh
-xvfb-run -a /usr/bin/time -v env ZC_GUI_VALIDATE=1 ./gui_gl_opt
-xvfb-run -a /usr/bin/time -v env ZC_GUI_SMOKE_FRAMES=3 ./gui_gl_opt
+xvfb-run -a /usr/bin/time -v env ZINUI_VALIDATE=1 ./gui_gl_opt
+xvfb-run -a /usr/bin/time -v env ZINUI_SMOKE_FRAMES=3 ./gui_gl_opt
 ```
 
 The Xvfb server process is separate and is not included in these per-client
@@ -1017,14 +1017,14 @@ cc -std=c11 -c experiments/gui/gui_host_shim.c -o /tmp/gui_shim.o
 cc -std=c11 -no-pie /tmp/gui_gl.s /tmp/gui_shim.o \
     -lglfw -lGL -lpthread -ldl -lm -o /tmp/gui_gl
 /tmp/gui_gl                              # interactive: close the window
-ZC_GUI_VALIDATE=1 timeout 20 /tmp/gui_gl # rendered-output + interaction checks
-ZC_GUI_SMOKE_FRAMES=3 /tmp/gui_gl        # bounded startup/present smoke
+ZINUI_VALIDATE=1 timeout 20 /tmp/gui_gl # rendered-output + interaction checks
+ZINUI_SMOKE_FRAMES=3 /tmp/gui_gl        # bounded startup/present smoke
 sh experiments/gui/run_gl_linux.sh       # optional gated check; SKIP if no deps/display
 ```
 
 Without a display but with `xvfb-run`, wrap the two checks as
-`xvfb-run -a timeout 20 env ZC_GUI_VALIDATE=1 /tmp/gui_gl` and
-`xvfb-run -a timeout 20 env ZC_GUI_SMOKE_FRAMES=3 /tmp/gui_gl`.
+`xvfb-run -a timeout 20 env ZINUI_VALIDATE=1 /tmp/gui_gl` and
+`xvfb-run -a timeout 20 env ZINUI_SMOKE_FRAMES=3 /tmp/gui_gl`.
 `run_gl_linux.sh` does exactly this gating and runs both checks.
 
 For the LLVM backend, emit a library translation unit (no `--c-entry`), compile
@@ -1041,12 +1041,12 @@ cursor/button/key/char/scroll/resize/close callback events. This fake-host
 path needs no GLFW/OpenGL development packages and stays in CI.
 
 `sh experiments/gui/run_gl_linux.sh` is the optional real Linux path. It builds
-with `--safe --opt`, runs `ZC_GUI_VALIDATE=1` and then the bounded 3-frame
+with `--safe --opt`, runs `ZINUI_VALIDATE=1` and then the bounded 3-frame
 smoke against real GLFW + OpenGL 3.3 core, under `xvfb-run -a` when no display
 is set, with a 20-second timeout per check. On the environment listed in the
 RSS baseline above both checks pass locally; when the compiler, link libraries
 or display are absent it prints `SKIP` and exits 0. Wired-in validation
-(`ZC_GUI_VALIDATE=1`) covers:
+(`ZINUI_VALIDATE=1`) covers:
 
 1. A deterministic 640x360 `gui_core` scene with clear color, opaque rect,
    rounded rect, border rect, 128/255 layer opacity, a clipped overflowing
@@ -1077,8 +1077,8 @@ Real readback caught one pipeline bug the fake GL stub could not see: the
 instanced attributes were never given `glVertexAttribDivisor(..., 1)`, so the
 quad geometry was scrambled; the Shader/GL setup now sets divisor 1 for all
 three instance attributes and the host stub checks for it. `gui_host_shim.c`
-also gained two validation-only integer push helpers (`zc_host_push_move_px`,
-`zc_host_push_scroll_px`) because hosted Zincar has no f64 literals/locals and
+also gained two validation-only integer push helpers (`zinui_host_push_move_px`,
+`zinui_host_push_scroll_px`) because hosted Zincar has no f64 literals/locals and
 therefore cannot synthesize the f64 cursor/scroll callback arguments; see the
 shim boundary below. **The validation still does not prove hardware-GPU
 behavior, macOS/Metal, Windows or the 50 MB target**; see the memory baseline
@@ -1088,16 +1088,16 @@ caveats above.
 
 Everything except these narrow gaps is pure Zincar:
 
-1. `zc_gl_shader_source(shader, src)` — GLSL source parameters are
+1. `zinui_gl_shader_source(shader, src)` — GLSL source parameters are
    `const GLchar *const *`, a pointer-to-pointer; the current C ABI cannot take
    the address of a local string pointer or form pointer arrays.
-2. `zc_gl_clear_color_rgba(rgba)` — `glClearColor` takes floats; hosted Zincar
+2. `zinui_gl_clear_color_rgba(rgba)` — `glClearColor` takes floats; hosted Zincar
    has f32/f64 transport only (no literals/arithmetic/conversions). The shim
    turns the packed RGBA8 integer into four floats.
-3. `zc_gl_vertex_attrib_ip_offset(index, size, type, stride, offset)` —
+3. `zinui_gl_vertex_attrib_ip_offset(index, size, type, stride, offset)` —
    `glVertexAttribIPointer` takes an integer byte offset as `const void *`;
    the ABI cannot cast an integer offset to a pointer.
-4. `zc_host_push_*` / `zc_host_next_event` — a 128-entry integer event ring.
+4. `zinui_host_push_*` / `zinui_host_next_event` — a 128-entry integer event ring.
    GLFW callbacks need shared callback state, but hosted Zincar callbacks have
    no closures, module globals are scalar-only, and opaque handles cannot be
    created from pointers to caller storage. Pure-Zincar `export "C"` callbacks
@@ -1105,7 +1105,7 @@ Everything except these narrow gaps is pure Zincar:
    unchanged to the shim, which rounds cursor coordinates to pixels and
    remembers the last cursor for button events). Event-to-`gui_core`
    translation remains in Zincar.
-5. `zc_host_push_move_px(x, y)` / `zc_host_push_scroll_px(x, y)` —
+5. `zinui_host_push_move_px(x, y)` / `zinui_host_push_scroll_px(x, y)` —
    validation-only integer ring pushes for synthetic pointer/wheel checks.
    Hosted Zincar has no f64 literals/locals, so it cannot call the f64
    cursor/scroll callbacks or push f64 values itself; these helpers inject the
@@ -1166,11 +1166,11 @@ or manually:
     --module-source experiments/gui/gui_gallery.zcr > /tmp/gui_metal.s
 clang /tmp/gui_metal.s \
     -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal -o /tmp/gui_metal
-ZC_ZINUI_SELFTEST=1 /tmp/gui_metal         # inline assertions; exit 0 on pass
-ZC_ZINUI_SMOKE_FRAMES=3 /tmp/gui_metal     # bounded window/present smoke
-ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stability)
-ZC_ZINUI_DEBUG=1 /tmp/gui_metal            # debug mode: F12 toggles FPS overlay
-ZC_ZINUI_DEBUG=1 ZC_ZINUI_FPS=1 /tmp/gui_metal  # start with FPS overlay visible
+ZINUI_SELFTEST=1 /tmp/gui_metal         # inline assertions; exit 0 on pass
+ZINUI_SMOKE_FRAMES=3 /tmp/gui_metal     # bounded window/present smoke
+ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stability)
+ZINUI_DEBUG=1 /tmp/gui_metal            # debug mode: F12 toggles FPS overlay
+ZINUI_DEBUG=1 ZINUI_FPS=1 /tmp/gui_metal  # start with FPS overlay visible
 /tmp/gui_metal                             # interactive window; close it to exit
 ```
 
@@ -1190,10 +1190,10 @@ ZC_ZINUI_DEBUG=1 ZC_ZINUI_FPS=1 /tmp/gui_metal  # start with FPS overlay visible
   reads `device const int *inst` at `inst + iid * 12`, converts rect/color/opacity to floats
   (`uint` color bits are masked before conversion so 0xRRGGBBAA survives), and maps logical pixels to
   NDC with `constant int2 &viewport`. Fragments use `discard_fragment()`.
-- `hosted_entry`: smoke and interactive mode, plus `ZC_ZINUI_SELFTEST=1`. The loop pumps AppKit
+- `hosted_entry`: smoke and interactive mode, plus `ZINUI_SELFTEST=1`. The loop pumps AppKit
   events, drains the ring into `gui_core`, calls `gui_core::frame`, encodes with
   `gui_gpu::encode` when dirty, and renders via `metal_render`; idle frames block in
-  `zc_metal_wait_events`. Window frames use full redraws (`partial = 0`); partial damage is used on
+  `zinui_metal_wait_events`. Window frames use full redraws (`partial = 0`); partial damage is used on
   persistent offscreen targets.
 
 **Pure-Zincar runtime host (`gui_metal_app.zcr` host section):**
@@ -1243,9 +1243,9 @@ ZC_ZINUI_DEBUG=1 ZC_ZINUI_FPS=1 /tmp/gui_metal  # start with FPS overlay visible
   `MTLViewport` (drawable pixels), `MTLScissorRect` (logical rectangles scaled by
   drawable/logical ratio and clamped inside the host), `MTLClearColor` from packed RGBA8,
   `setVertexBytes` viewport uniform, instanced `drawPrimitives`, `presentDrawable`/
-  `commit`/`waitUntilCompleted`, and `zc_metal_target_read_pixel` (`getBytes` of one pixel
+  `commit`/`waitUntilCompleted`, and `zinui_metal_target_read_pixel` (`getBytes` of one pixel
   converted to 0xRRGGBBAA).
-- Test hooks (`zc_metal_test_*`) synthesize real `NSEvent` objects through direct typed
+- Test hooks (`zinui_metal_test_*`) synthesize real `NSEvent` objects through direct typed
   `objc_msgSend` calls and deliver them through the same dynamic responder methods and direct `NSTextInputClient` IMPs
   (deterministic even when the unbundled process is not frontmost), resize/close/miniaturize
   the real window, or inject one ring event for kinds AppKit cannot easily synthesize (scroll).
@@ -1278,7 +1278,7 @@ Run on 2026-12-22/23 with `experiments/gui/run_metal_macos.sh`:
   it; `setContentSize:(400,240)` delivers resize, core and gpu viewports become 400x240, drawable
   becomes 800x480, and a 50% bar reflows 148 -> 188 px; `[window close]` delivers the close event
   and `should_close` becomes 1 — PASS.
-- **Bounded smoke**: `ZC_ZINUI_SMOKE_FRAMES=3` and `=60` exit 0 after creating the window, presenting
+- **Bounded smoke**: `ZINUI_SMOKE_FRAMES=3` and `=60` exit 0 after creating the window, presenting
   frames and destroying resources; interactive mode waits for events and exits on close.
 - **Desktop integration**: Cmd+A/C/X/V through shared `gui_core::edit_command` / clipboard APIs
   (selection/copy/cut/paste cycles through NSPasteboard including UTF-8), Cmd+Z/Shift+Cmd+Z through
@@ -1286,11 +1286,11 @@ Run on 2026-12-22/23 with `experiments/gui/run_metal_macos.sh`:
   button, I-beam over field, arrow away), IME preedit/commit/cancel through the dynamic
   direct `NSTextInputClient` IMPs into `gui_core::ime_*`, and programmatic
   miniaturize/deminiaturize with visibility flip, skipped frame and recovered render — PASS.
-- **Debug FPS overlay:** `ZC_ZINUI_DEBUG=1` enables debug mode; F12 toggles a
+- **Debug FPS overlay:** `ZINUI_DEBUG=1` enables debug mode; F12 toggles a
   right-aligned FPS readout reserved in the gallery header (hidden by default,
   so normal layout is unchanged). When visible, the loop paces frames with an
   8 ms event wait and reports presented frames over a 0.5 s wall-clock
-  `systemUptime` window; `ZC_ZINUI_FPS=1` starts with it visible for captures.
+  `systemUptime` window; `ZINUI_FPS=1` starts with it visible for captures.
   Ordinary frames do no FPS work when debug mode is off.
 
 **Memory (measured, 50 MB target NOT claimed):** `/usr/bin/time -l` on the smoke binary unless
@@ -1325,8 +1325,8 @@ Building on the window/event path above:
   `gui_core::frame_ext(ui, text, hist)`. Cmd+A/Z/redo go through core key
   events; the app consumes all Command keys and implements copy/cut/paste with
   `gui_core::edit_copy`/`edit_cut`/`edit_paste`. Clipboard bytes cross as
-  explicit UTF-8 buffers through `zc_metal_pasteboard_set` and
-  `zc_metal_pasteboard_copy` (writable byte view); cut records one undo snapshot
+  explicit UTF-8 buffers through `zinui_metal_pasteboard_set` and
+  `zinui_metal_pasteboard_copy` (writable byte view); cut records one undo snapshot
   and paste is an atomic bounded edit.
 - **Cursor shapes.** After each frame the app calls `gui_core::cursor_at(ui, x,
   y)`, so disabled/readonly nodes and scrollbar hits share the same policy as
@@ -1341,13 +1341,13 @@ Building on the window/event path above:
   `gui_core::ime_update_preedit`/`ime_commit`/`ime_cancel` and stores focused
   field text, caret UTF-16 offset and caret rectangle in host state each frame.
   `keyDown:` calls `NSTextInputContext handleEvent:` for non-Command keys.
-- **Minimize / occlusion recovery.** `zc_metal_window_visible` reports
+- **Minimize / occlusion recovery.** `zinui_metal_window_visible` reports
   visible, non-miniaturized and (when the app is active) occlusion-visible;
-  `zc_metal_wait_events_for` waits up to a bounded time. When the layer
+  `zinui_metal_wait_events_for` waits up to a bounded time. When the layer
   returns no drawable, `metal_render` returns `METAL_SKIP` (never a fatal
   error); the interactive loop remembers the skipped frame, polls briefly and
   retries with an invalidated UI until a drawable is available again.
-- Verification in `ZC_ZINUI_SELFTEST=1`: Cmd+A/C/X/V plus shared Cmd+Z and
+- Verification in `ZINUI_SELFTEST=1`: Cmd+A/C/X/V plus shared Cmd+Z and
   Shift+Cmd+Z over synthetic Command-key events (selection/copy/cut/paste
   cycles through NSPasteboard), IME preedit/commit/cancel through the dynamic
   direct `NSTextInputClient` IMPs into `gui_core::ime_*`, cursor kind over
@@ -1470,7 +1470,7 @@ older input path. Concrete next steps:
    arm64. Next for macOS: native NSTextInputClient/delegate callbacks, native
    NSAccessibility bridge, persistent drawable damage, offline metallib and
    live-resize pacing.
-2. Run the Linux GL prototype and its `ZC_GUI_VALIDATE=1` checks on real
+2. Run the Linux GL prototype and its `ZINUI_VALIDATE=1` checks on real
    hardware GPU drivers (not only Xvfb/Mesa llvmpipe) and record the
    driver/hardware max RSS alongside the explicit buffer accounting; keep
    `run_gl_linux.sh` optional/manual only (never required CI). Windows and the
