@@ -8,7 +8,7 @@ fn bits(v: i64) u64 {
     return v.trunc_u64();
 }
 
-fn same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
+fn same(buf: u8[], n: i64, want: scoped readonly u8[]) i64 {
     if (n != len(want)) { return 0; }
     var i = 0;
     while (i < n) {
@@ -19,15 +19,15 @@ fn same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
 }
 
 // Exact text, length helper, NUL helper, and per-case non-truncation.
-fn check(bv: u64, want: scoped []u8) i64 {
+fn check(bv: u64, want: scoped readonly u8[]) i64 {
     var buf: [25]u8 = [];
-    let view = view_mut(buf);
+    let view = buf[0..len(buf)];
     let n = f64_format::format_bits(bv, view);
     if (n <= 0 || n > f64_format::MAX_BYTES) { return 1; }
     if (same(view, n, want) == 0) { return 2; }
     if (f64_format::formatted_len(bv) != n) { return 3; }
     var zbuf: [25]u8 = [];
-    let zview = view_mut(zbuf);
+    let zview = zbuf[0..len(zbuf)];
     let zn = f64_format::format_bits_z(bv, zview);
     if (zn != n) { return 4; }
     if (zbuf[n] != 0 || same(zview, n, want) == 0) { return 5; }
@@ -40,7 +40,7 @@ fn check_api() i64 {
     let n = f64_format::formatted_len(longest);
     if (n != 24) { return 2; }
     var exact: [24]u8 = [];
-    let ev = view_mut(exact);
+    let ev = exact[0..len(exact)];
     if (f64_format::format_bits(longest, ev) != 24) { return 3; }
     if (same(ev, 24, "-1.7976931348623157e+308") == 0) { return 4; }
 
@@ -48,7 +48,7 @@ fn check_api() i64 {
     var guard: [25]u8 = [];
     var i = 0;
     while (i < 25) { guard[i] = 165; i = i + 1; }
-    let gv = view_mut(guard);
+    let gv = guard[0..len(guard)];
     if (f64_format::format_bits(longest, gv[0..23]) != f64_format::ERANGE) { return 5; }
     if (f64_format::format_bits(longest, gv[0..0]) != f64_format::ERANGE) { return 6; }
     i = 0;
@@ -63,7 +63,7 @@ fn check_api() i64 {
         i = i + 1;
     }
     var zexact: [25]u8 = [];
-    let zv = view_mut(zexact);
+    let zv = zexact[0..len(zexact)];
     if (f64_format::format_bits_z(longest, zv) != 24) { return 10; }
     if (zexact[24] != 0 || same(zv, 24, "-1.7976931348623157e+308") == 0) { return 11; }
 

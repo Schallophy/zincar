@@ -139,14 +139,16 @@ validation, and what remains convention) see the
 
 `let` prevents rebinding. For a local record such as `Point { x: 1 }`,
 `let copy = point;` copies the record's value; a `let` record's fields
-cannot be assigned. A fixed array owns its elements; a slice holds a view
-of those elements rather than copying them. To modify elements through
-a view, begin with a writable array and use `view_mut`. For example:
+cannot be assigned. A fixed array owns its elements; `T[]` is a writable
+view and `readonly T[]` is a read-only view over existing elements, without
+copying them. A writable `var` array converts to `T[]` implicitly, and a range
+keeps the source's capability:
 
 ```zincar
 var bytes: [1]u8 = [65];
-let view = view_mut(bytes);
-view[0] = 66; // bytes[0] is now 66
+let view = bytes[0..len(bytes)]; // u8[], writable view of bytes
+view[0] = 66;                    // bytes[0] is now 66
+let ro: readonly u8[] = bytes;   // read-only view
 ```
 
 For checked `?` propagation, use `use std.option;` or

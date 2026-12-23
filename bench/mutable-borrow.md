@@ -51,7 +51,7 @@ not modified. An isolated copy was made under the ignored
   original module);
 - `bjson.zcr`: borrowed variant. State no longer stores the output/scratch
   pointer, capacity or fd. A 32-byte `WState { used, depth, err, flags }` is
-  borrowed at the call site; output/scratch `[]mut u8` slices and fd are
+  borrowed at the call site; output/scratch `u8[]` slices and fd are
   explicit parameters; the three 256-bit maps (`seen`, `kind`, `want`) are
   separate 32-byte caller-owned bitmap slices. All adapted internals are safe
   Zincar and forward `mut st` to direct helpers; no unsafe wrapper is added;

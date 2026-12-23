@@ -2,7 +2,7 @@ use std.args
 use std.io
 use line_reader
 
-fn reject_overlap(reader: mut line_reader::Reader, scratch: []mut u8, out: []mut u8) bool {
+fn reject_overlap(reader: mut line_reader::Reader, scratch: u8[], out: u8[]) bool {
     let fd = reader.fd;
     let pos = reader.pos;
     let end = reader.end;
@@ -19,8 +19,8 @@ fn reject_overlap(reader: mut line_reader::Reader, scratch: []mut u8, out: []mut
     return false;
 }
 
-fn want_line(reader: mut line_reader::Reader, scratch: []mut u8, out: []mut u8,
-             expected: []u8, ending: i64) bool {
+fn want_line(reader: mut line_reader::Reader, scratch: u8[], out: u8[],
+             expected: readonly u8[], ending: i64) bool {
     match (line_reader::next(mut reader, scratch, out)) {
         case Line(n, actual_ending) {
             if (n != len(expected) || actual_ending != ending) { return false; }
@@ -41,7 +41,7 @@ fn overlap_recovery() i64 {
     // two complete records in scratch and the sentinel X still in the fd.
     var reader = line_reader::init(io::STDIN);
     var storage: [16]u8 = [];
-    let bytes = view_mut(storage);
+    let bytes = storage[0..len(storage)];
     let scratch = bytes[4..13];
     if (!reject_overlap(mut reader, scratch, scratch)) { return 20; }
     for (var i = 0; i < len(bytes); i = i + 1) {
@@ -51,7 +51,7 @@ fn overlap_recovery() i64 {
     if (reader.pos != 2 || reader.end != 9) { return 23; }
 
     var saved: [16]u8 = [];
-    slice_copy(view_mut(saved), 0, bytes, 0, len(bytes));
+    slice_copy(saved, 0, bytes, 0, len(bytes));
     let starts: [5]i64 = [4, 2, 11, 6, 1];
     let ends: [5]i64 = [13, 6, 15, 8, 16];
     // Same range, partial overlap in both directions, containment both ways.
@@ -77,8 +77,8 @@ fn error_while_draining(path: str) i64 {
     var reader = line_reader::init(fd);
     var scratch: [16]u8 = [];
     var line: [1]u8 = [];
-    let input = view_mut(scratch);
-    let output = view_mut(line);
+    let input = scratch[0..len(scratch)];
+    let output = line[0..len(line)];
     // The first read from the regular file fills scratch with "\nabcdef".
     // Closing now leaves a buffered overlong prefix but makes the next
     // refill fail. The reader must report that error before any Overlong.
@@ -110,8 +110,8 @@ fn dump(cap: i64) i64 {
     var reader = line_reader::init(io::STDIN);
     var scratch: [3]u8 = [];
     var line: [4]u8 = [];
-    let input = view_mut(scratch);
-    var output = view_mut(line)[0..cap];
+    let input = scratch[0..len(scratch)];
+    var output = line[0..cap];
     if (cap == 0) { output = input[1..1]; }
     var done = false;
     while (!done) {

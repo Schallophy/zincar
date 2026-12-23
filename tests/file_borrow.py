@@ -67,7 +67,7 @@ NEGATIVE = (
      + BODY + 'return 0; }', "cannot close a borrowed file"),
     ('fn pull(f: mut File(read)) i64 { var b:[1]u8=[]; return file_write(f, b); } '
      + BODY + 'return 0; }', "requires a writable file"),
-    ('fn pull(f: mut File(write)) i64 { var b:[1]u8=[]; return file_read(f, view_mut(b)); } '
+    ('fn pull(f: mut File(write)) i64 { var b:[1]u8=[]; return file_read(f, b); } '
      + BODY + 'return 0; }', "requires a readable file"),
     ('fn pull(f: mut File(read)) i64 { let alias=f; return alias; } ' + BODY + 'return 0; }',
      "borrowed file cannot be copied"),

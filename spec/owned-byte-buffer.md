@@ -66,7 +66,7 @@ escape to a value, collection, view, unsafe/generic function, or C ABI.
 `mut owned_bytes` is a parameter form only, not a stand-alone type.
 
 ```zincar
-fn replace(out: mut owned_bytes, data: []u8) i64 {
+fn replace(out: mut owned_bytes, data: readonly u8[]) i64 {
     bytes_clear(out);
     return bytes_append(out, data);
 }
@@ -128,20 +128,20 @@ It guarantees ownership of storage, not that the bytes are valid UTF-8.
 ## Call-scoped read-only view
 
 Use `bytes_view(buffer)` only as an immediate argument to a known safe helper
-parameter declared `src: scoped []u8`. Ordinary byte slices, byte arrays and
+parameter declared `src: scoped readonly u8[]`. Ordinary byte slices, byte arrays and
 literals can still be passed to that helper without changing call syntax.
 
 ```zincar
 use std.json;
 
-fn inspect(src: scoped []u8) i64 {
+fn inspect(src: scoped readonly u8[]) i64 {
     let value = json::parse(src);
     return json::error_code(value);
 }
 
 fn check_record() i64 {
     let line = owned_bytes();
-    let literal: []u8 = "{\"ok\":true}";
+    let literal: readonly u8[] = "{\"ok\":true}";
     if (bytes_append(line, literal) < 0) { return 1; }
     return inspect(bytes_view(line));
 }

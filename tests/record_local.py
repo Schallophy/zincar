@@ -51,7 +51,7 @@ def check():
             ("immutable", "fn f() i64 { let r = Row { tag:1, count:1 }; r.tag = 2; return 0; }", "requires a var binding"),
             ("temporary", "fn f() i64 { (Row { tag:1, count:1 }).tag = 2; return 0; }", "requires a var binding"),
             ("pointer", "struct P { ptr:*u8 } fn f() i64 { let x = P { ptr:0 }; return 0; }", "only support integer and bool fields"),
-            ("slice", "struct P { view:[]u8 } fn f() i64 { let x = P { view:0 }; return 0; }", "only support integer and bool fields"),
+            ("slice", "struct P { view:readonly u8[] } fn f() i64 { let x = P { view:0 }; return 0; }", "only support integer and bool fields"),
             ("str", 'struct P { text:str } fn f() i64 { let x = P { text:"" }; return 0; }', "only support integer and bool fields"),
             ("scalar", "fn f() i64 { let x:i64 = Row { tag:1, count:1 }; return x; }", "record is not a scalar"),
             ("narrow", "fn f() i64 { let r = Row { tag:256, count:0 }; return 0; }", "does not fit u8"),

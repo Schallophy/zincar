@@ -1,7 +1,7 @@
 # Bounded stream I/O
 
 Use `use stream` with `--module-source lib/stream.zcr`. `stream::copy(src, dest, scratch)` copies
-until EOF using a caller-owned, nonempty `[]u8` scratch buffer. Both descriptors
+until EOF using a caller-owned, nonempty `readonly u8[]` scratch buffer. Both descriptors
 are borrowed. `stream::copy_file(path, dest, scratch)` opens and closes its own
 read descriptor, and borrows the output. Neither API requires loading the whole
 file or finding a file size in advance.

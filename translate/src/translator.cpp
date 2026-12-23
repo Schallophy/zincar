@@ -30,7 +30,7 @@ static const char* kReservedWords[] = {
     "mut", "as", "std",
     // builtin names and type names cannot be ordinary identifiers
     "alloc", "len", "ptr", "get8", "get64", "put8", "put64", "panic",
-    "slice_copy", "slice_overlaps", "view_mut", "read_view", "write_view",
+    "slice_copy", "slice_overlaps", "read_view", "write_view",
     "ushr64", "udiv64", "urem64",
     "sys_read", "sys_write", "sys_open", "sys_close", "sys_exit", "sys_fork",
     "sys_execve", "sys_wait4", "sys_pipe", "sys_dup2", "sys_getpid", "sys_mkdir",

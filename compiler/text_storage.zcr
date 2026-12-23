@@ -8,7 +8,7 @@ include "../rt/zcr.zcr";
 const TEXT_STORAGE_HEADER = 16;
 const TEXT_STORAGE_MAX = 9223372036854775807;
 
-fn ts_capacity(slot: []i64) i64 {
+fn ts_capacity(slot: readonly i64[]) i64 {
     let c = slot[2];
     if (c < 0) { return -c; }
     return c;
@@ -17,7 +17,7 @@ fn ts_capacity(slot: []i64) i64 {
 // Slots are disjoint, trusted compiler-owned memory. The caller may only
 // write payload when unique. Header accesses are not atomic; no owner may
 // escape to another thread. No public Zincar syntax exposes these operations.
-unsafe fn ts_release(slot: []mut i64) i64 {
+unsafe fn ts_release(slot: i64[]) i64 {
     let payload = slot[0];
     if (payload != 0) {
         var code = 0;
@@ -37,7 +37,7 @@ unsafe fn ts_release(slot: []mut i64) i64 {
 
 // Retain shares a prepared payload, never allocates. -95 is an internal
 // signal that a nonempty raw owner cannot be retained. dst is empty.
-unsafe fn ts_retain(dst: []mut i64, src: []i64) i64 {
+unsafe fn ts_retain(dst: i64[], src: readonly i64[]) i64 {
     let payload = src[0];
     if (payload != 0) {
         if (src[2] >= 0) { return -95; }
@@ -57,7 +57,7 @@ unsafe fn ts_retain(dst: []mut i64, src: []i64) i64 {
 // live prefix of a raw owner, or detach a shared prepared owner. Already
 // unique prepared storage with sufficient capacity is reused. Capacity and
 // limit are checked before mapping; allocation failure leaves slot unchanged.
-unsafe fn ts_prepare(slot: []mut i64, cap: i64) i64 {
+unsafe fn ts_prepare(slot: i64[], cap: i64) i64 {
     let old_cap = ts_capacity(slot);
     if (cap < old_cap || cap > slot[3] || cap > TEXT_STORAGE_MAX - TEXT_STORAGE_HEADER) { return -34; }
     if (cap == 0) { return 0; }
@@ -87,7 +87,7 @@ unsafe fn ts_prepare(slot: []mut i64, cap: i64) i64 {
 // Move storage, not limits, after the caller validates incoming UTF-8. An
 // unprepared mapping remains unprepared through transfer. This private entry
 // does not detach: the caller chooses whether to prepare/detach before retry.
-unsafe fn ts_swap_unique(dst: []mut i64, src: []mut i64) i64 {
+unsafe fn ts_swap_unique(dst: i64[], src: i64[]) i64 {
     if (ts_capacity(dst) > src[3] || ts_capacity(src) > dst[3]) { return -34; }
     if ((dst[2] < 0 && get64(dst[0] - TEXT_STORAGE_HEADER) != 1) ||
         (src[2] < 0 && get64(src[0] - TEXT_STORAGE_HEADER) != 1)) { return -16; }

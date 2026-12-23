@@ -217,7 +217,7 @@ const GL_ERR_LINK = -13;
 const GL_ERR_GL = -14;
 const GL_ERR_FULL = -15;
 
-// Backend context word offsets (caller-owned []mut i64 of CTX_WORDS).
+// Backend context word offsets (caller-owned i64[] of CTX_WORDS).
 const CTX_WORDS = 32;
 const C_MAGIC = 0;
 const C_VERSION = 1;
@@ -341,7 +341,7 @@ fn window_create(width: i32, height: i32, title: str) Window {
     return window;
 }
 
-fn window_framebuffer_size(window: Window, out: []mut i64) i64 {
+fn window_framebuffer_size(window: Window, out: i64[]) i64 {
     if (window == 0 || len(out) < 2) { return -1; }
     var vw: [1]i32 = [];
     var vh: [1]i32 = [];
@@ -384,7 +384,7 @@ fn window_destroy(window: Window) {
 // ---------------------------------------------------------------------------
 // GL pipeline, upload and draw.
 
-fn ctx_ok(ctx: []mut i64) i64 {
+fn ctx_ok(ctx: i64[]) i64 {
     if (len(ctx) < CTX_WORDS) { return 0; }
     if (ctx[C_MAGIC] != CTX_MAGIC) { return 0; }
     if (ctx[C_VERSION] != 1) { return 0; }
@@ -426,7 +426,7 @@ fn link_program(vertex: u32, fragment: u32) u32 {
     return program;
 }
 
-fn gl_init(ctx: []mut i64, atlas: []mut u8, max_instance_bytes: i64) i64 {
+fn gl_init(ctx: i64[], atlas: u8[], max_instance_bytes: i64) i64 {
     if (len(ctx) < CTX_WORDS) { return GL_ERR_ARG; }
     if (len(atlas) < zinui_gpu::ATLAS_BYTES) { return GL_ERR_ARG; }
     if (max_instance_bytes < zinui_gpu::INST_BYTES || max_instance_bytes > 67108864) {
@@ -590,7 +590,7 @@ fn gl_init(ctx: []mut i64, atlas: []mut u8, max_instance_bytes: i64) i64 {
     return GL_OK;
 }
 
-fn gl_destroy(ctx: []mut i64) {
+fn gl_destroy(ctx: i64[]) {
     if (ctx_ok(ctx) == 0) { return; }
     unsafe {
         let prog_sdf = ctx[C_PROG_SDF];
@@ -623,7 +623,7 @@ fn gl_destroy(ctx: []mut i64) {
     ctx[C_MAGIC] = 0;
 }
 
-fn gl_upload_image(ctx: []mut i64, tex: []u8, tex_off: i64, dims: i64) i64 {
+fn gl_upload_image(ctx: i64[], tex: readonly u8[], tex_off: i64, dims: i64) i64 {
     if (ctx_ok(ctx) == 0) { return GL_ERR_STATE; }
     let tw = zinui_draw::image_src_w(dims);
     let th = zinui_draw::image_src_h(dims);
@@ -641,7 +641,7 @@ fn gl_upload_image(ctx: []mut i64, tex: []u8, tex_off: i64, dims: i64) i64 {
     return GL_OK;
 }
 
-fn gl_render(ctx: []mut i64, state: []mut i64, inst: []mut u8, tex: []u8,
+fn gl_render(ctx: i64[], state: i64[], inst: u8[], tex: readonly u8[],
              partial: i64) i64 {
     if (ctx_ok(ctx) == 0) { return GL_ERR_STATE; }
     if (zinui_gpu::valid(state) == 0 || zinui_gpu::last_error(state) != 0) {
@@ -801,8 +801,8 @@ fn press_key(window: Window, key: i32, mods: i32) {
     zc_on_key(window, key, 0, GLFW_RELEASE.trunc_i32(), mods);
 }
 
-fn clipboard_command(window: Window, ui: []mut i64, text: []mut u8,
-                     hist: []mut i64, cmd: i64) i64 {
+fn clipboard_command(window: Window, ui: i64[], text: u8[],
+                     hist: i64[], cmd: i64) i64 {
     let fid = zinui_core::focus(ui);
     if (fid < 0) { return 0; }
     var clip: [65]u8 = [];
@@ -819,27 +819,27 @@ fn clipboard_command(window: Window, ui: []mut i64, text: []mut u8,
             n = n + 1;
         }
         if (n > 0) {
-            let ro: []u8 = clip;
+            let ro: readonly u8[] = clip;
             zinui_core::edit_paste(ui, text, hist, fid, ro[0..n]);
         }
         return 0;
     }
     var n = 0;
     if (cmd == zinui_core::EDIT_CUT) {
-        n = zinui_core::edit_cut(ui, text, hist, fid, view_mut(clip));
+        n = zinui_core::edit_cut(ui, text, hist, fid, clip);
     } else {
-        n = zinui_core::edit_copy(ui, text, fid, view_mut(clip));
+        n = zinui_core::edit_copy(ui, text, fid, clip);
     }
     if (n > 0) {
         clip[n] = 0;
-        let payload: []u8 = clip;
+        let payload: readonly u8[] = clip;
         unsafe { glfwSetClipboardString(window, payload[0..n + 1]); }
     }
     return 0;
 }
 
-fn update_cursor(window: Window, ui: []mut i64, mouse: []mut i64,
-                 state: []mut i64, arrow: Cursor, ibeam: Cursor,
+fn update_cursor(window: Window, ui: i64[], mouse: i64[],
+                 state: i64[], arrow: Cursor, ibeam: Cursor,
                  hand: Cursor) i64 {
     var kind = zinui_core::cursor_at(ui, mouse[0], mouse[1]);
     if (kind < 0 || kind > 2) { kind = 0; }
@@ -853,9 +853,9 @@ fn update_cursor(window: Window, ui: []mut i64, mouse: []mut i64,
     return 0;
 }
 
-fn drain_events(window: Window, ui: []mut i64, text: []mut u8,
-                hist: []mut i64, gs: []mut i64, mouse: []mut i64,
-                flags: []mut i64) i64 {
+fn drain_events(window: Window, ui: i64[], text: u8[],
+                hist: i64[], gs: i64[], mouse: i64[],
+                flags: i64[]) i64 {
     flags[0] = 0;
     flags[1] = 0;
     flags[2] = 0;
@@ -934,7 +934,7 @@ fn drain_events(window: Window, ui: []mut i64, text: []mut u8,
 // ---------------------------------------------------------------------------
 // Demo scene.
 
-fn build_scene(ui: []mut i64, text: []mut u8) {
+fn build_scene(ui: i64[], text: u8[]) {
     let clear = zinui_draw::rgba(16, 20, 26, 255);
     let ink = zinui_draw::rgba(232, 236, 240, 255);
     let accent = zinui_draw::rgba(64, 120, 190, 255);
@@ -1065,7 +1065,7 @@ fn a11y_enabled() i64 {
     return b != 0 && b != 48;
 }
 
-fn put_text(buf: []mut u8, pos, s: str) i64 {
+fn put_text(buf: u8[], pos, s: str) i64 {
     var i = 0;
     var q = pos;
     while (i < len(s) && q + 1 < len(buf)) {
@@ -1078,7 +1078,7 @@ fn put_text(buf: []mut u8, pos, s: str) i64 {
     return q;
 }
 
-fn put_bytes_esc(buf: []mut u8, pos, p: []u8) i64 {
+fn put_bytes_esc(buf: u8[], pos, p: readonly u8[]) i64 {
     var i = 0;
     var q = pos;
     while (i < len(p) && q + 2 < len(buf)) {
@@ -1100,7 +1100,7 @@ fn put_bytes_esc(buf: []mut u8, pos, p: []u8) i64 {
     return q;
 }
 
-fn put_num(buf: []mut u8, pos, v) i64 {
+fn put_num(buf: u8[], pos, v) i64 {
     var x = v;
     var q = pos;
     if (x < 0) {
@@ -1139,9 +1139,9 @@ fn role_text(role) str {
     return "none";
 }
 
-fn dump_a11y(ui: []mut i64, text: []mut u8) i64 {
+fn dump_a11y(ui: i64[], text: u8[]) i64 {
     var line: [512]u8 = [];
-    let lb = view_mut(line);
+    let lb = line[0..len(line)];
     var id = 0;
     while (id >= 0) {
         var q = 0;
@@ -1296,7 +1296,7 @@ fn framebuffer_hash(vw: i64, vh: i64) i64 {
     return h.trunc_i64();
 }
 
-fn node_rect_is(ui: []mut i64, id: i64, x: i64, y: i64, w: i64, h: i64) bool {
+fn node_rect_is(ui: i64[], id: i64, x: i64, y: i64, w: i64, h: i64) bool {
     let r = zinui_core::node_rect(ui, id);
     return r.x == x && r.y == y && r.w == w && r.h == h;
 }
@@ -1337,7 +1337,7 @@ fn host_ring_empty() bool {
     return false;
 }
 
-fn build_validation_scene(ui: []mut i64, text: []mut u8) i64 {
+fn build_validation_scene(ui: i64[], text: u8[]) i64 {
     let clear = val_clear();
     let ink = val_ink();
     if (zinui_core::set_clear(ui, clear) != 0) { return 1; }
@@ -1454,9 +1454,9 @@ fn build_validation_scene(ui: []mut i64, text: []mut u8) i64 {
 // Frame + encode + GL draw, without swapping: callers read the back buffer
 // with glReadPixels, then swap once all pixel checks pass.
 // Returns 1 when drawn, 0 when clean, negative on error.
-fn validation_draw(ui: []mut i64, text: []mut u8, hist: []mut i64,
-                   gs: []mut i64, inst: []mut u8, gctx: []mut i64,
-                   tex: []u8) i64 {
+fn validation_draw(ui: i64[], text: u8[], hist: i64[],
+                   gs: i64[], inst: u8[], gctx: i64[],
+                   tex: readonly u8[]) i64 {
     let f = zinui_core::frame_ext(ui, text, hist);
     if (f < 0) { return -1; }
     if (f == 0) { return 0; }
@@ -1543,11 +1543,11 @@ fn check_scene_pixels(vw: i64, vh: i64) i64 {
     return 0;
 }
 
-fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
-                  hist: []mut i64, gs: []mut i64, inst: []mut u8,
-                  gctx: []mut i64, tex: []u8, start_vw: i64, start_vh: i64,
+fn run_validation(window: Window, ui: i64[], text: u8[],
+                  hist: i64[], gs: i64[], inst: u8[],
+                  gctx: i64[], tex: readonly u8[], start_vw: i64, start_vh: i64,
                   arrow: Cursor, ibeam: Cursor, hand: Cursor,
-                  cursor_state: []mut i64) i32 {
+                  cursor_state: i64[]) i32 {
     let clear = val_clear();
     let ink = val_ink();
     let rect = val_rect();
@@ -1611,13 +1611,13 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
 
     // Synthetic pointer move: shim ring -> drain_events -> zinui_core -> redraw.
     unsafe { zc_host_push_move_px(50, 120); }
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     if (!host_ring_empty()) { return 136; }
     if (mouse[0] != 50 || mouse[1] != 120) { return 137; }
     let r2 = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (r2 != 1) { return (138 - r2).trunc_i32(); }
     if (zinui_core::hot(ui) != V_BUTTON) { return 139; }
-    update_cursor(window, ui, view_mut(mouse), cursor_state, arrow, ibeam, hand);
+    update_cursor(window, ui, mouse, cursor_state, arrow, ibeam, hand);
     if (cursor_state[0] != zinui_core::CURSOR_HAND) { return 197; }
     let hover_expected = blend_over(zinui_core::COLOR_HOVER, val_accent(), 64);
     if (!near_color(read_pixel(50, 120, vw, vh), hover_expected, 3)) {
@@ -1628,7 +1628,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     // Button press/release through the exported GLFW callback bridge.
     zc_on_mouse_button(window, 0, GLFW_PRESS.trunc_i32(), 0);
     zc_on_mouse_button(window, 0, GLFW_RELEASE.trunc_i32(), 0);
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     if (!host_ring_empty()) { return 141; }
     let r3 = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (r3 != 1) { return (142 - r3).trunc_i32(); }
@@ -1642,7 +1642,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     // TAB key moves focus to the editable field.
     zc_on_key(window, GLFW_KEY_TAB.trunc_i32(), 0, GLFW_PRESS.trunc_i32(), 0);
     zc_on_key(window, GLFW_KEY_TAB.trunc_i32(), 0, GLFW_RELEASE.trunc_i32(), 0);
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     if (!host_ring_empty()) { return 146; }
     let r4 = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (r4 != 1) { return (147 - r4).trunc_i32(); }
@@ -1653,7 +1653,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     // Char callback appends 'B' to the focused field; the redraw must render
     // the new glyph next to 'A' without a golden image.
     zc_on_char(window, 66u32);
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     if (!host_ring_empty()) { return 150; }
     let r5 = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (r5 != 1) { return (151 - r5).trunc_i32(); }
@@ -1667,7 +1667,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     // Host-neutral IME preedit/update/cancel and commit through the shared
     // Zincar core APIs, followed by undo to restore the field text.
     var ime_buf: [3]u8 = [120, 121, 122];
-    let ime_ro: []u8 = ime_buf;
+    let ime_ro: readonly u8[] = ime_buf;
     if (zinui_core::ime_update_preedit(ui, text, ime_ro[0..2], 2) != 0) { return 200; }
     var kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0 || zinui_core::ime_active(ui) == 0 ||
@@ -1683,7 +1683,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 3) { return 203; }
     press_key(window, GLFW_KEY_Z.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 2) { return 204; }
     window_swap(window);
@@ -1691,36 +1691,36 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     // Clipboard shortcuts, history and readonly suppression through the real
     // GLFW callback bridge and the native clipboard.
     press_key(window, GLFW_KEY_A.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0) { return (188 - kd).trunc_i32(); }
     if (zinui_core::text_selection_start(ui, V_FIELD) != 0 ||
         zinui_core::text_selection_end(ui, V_FIELD) != 2) { return 189; }
     press_key(window, GLFW_KEY_C.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     if (!clipboard_is(window, "AB")) { return 190; }
     press_key(window, GLFW_KEY_X.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 0) { return 191; }
     press_key(window, GLFW_KEY_V.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 2) { return 192; }
     let vt = zinui_core::node_text(ui, text, V_FIELD);
     if (len(vt) != 2 || vt[0] != 65 || vt[1] != 66) { return 193; }
     press_key(window, GLFW_KEY_Z.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 0) { return 194; }
     press_key(window, GLFW_KEY_Z.trunc_i32(),
               (GLFW_MOD_CONTROL | GLFW_MOD_SHIFT).trunc_i32());
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 2) { return 195; }
     zinui_core::node_set_readonly(ui, V_FIELD, 1);
     zc_on_char(window, 67u32);
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     kd = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 2) { return 196; }
     zinui_core::node_set_readonly(ui, V_FIELD, 0);
@@ -1731,12 +1731,12 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
         zc_host_push_move_px(178, 124);
         zc_host_push_scroll_px(0, 1);
     }
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     if (!host_ring_empty()) { return 156; }
     let r6 = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (r6 != 1) { return (157 - r6).trunc_i32(); }
     if (zinui_core::hot(ui) != V_FIELD) { return 158; }
-    update_cursor(window, ui, view_mut(mouse), cursor_state, arrow, ibeam, hand);
+    update_cursor(window, ui, mouse, cursor_state, arrow, ibeam, hand);
     if (cursor_state[0] != zinui_core::CURSOR_IBEAM) { return 199; }
     if (zinui_core::wheel_target(ui) != V_FIELD) { return 159; }
     if (zinui_core::wheel_dx(ui) != 0 || zinui_core::wheel_dy(ui) != 1) {
@@ -1746,12 +1746,12 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
 
     // Move away: hover clears, field returns to its base background.
     unsafe { zc_host_push_move_px(350, 300); }
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     if (!host_ring_empty()) { return 161; }
     let r7 = validation_draw(ui, text, hist, gs, inst, gctx, tex);
     if (r7 != 1) { return (162 - r7).trunc_i32(); }
     if (zinui_core::hot(ui) != -1) { return 163; }
-    update_cursor(window, ui, view_mut(mouse), cursor_state, arrow, ibeam, hand);
+    update_cursor(window, ui, mouse, cursor_state, arrow, ibeam, hand);
     if (cursor_state[0] != zinui_core::CURSOR_ARROW) { return 198; }
     if (!expect_at(vw, vh, 230, 130, field_bg, 0)) { return 164; }
     window_swap(window);
@@ -1773,7 +1773,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
         } else {
             window_poll(window);
         }
-        drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+        drain_events(window, ui, text, hist, gs, mouse, flags);
         if (flags[3] != 0) {
             got_resize = 1;
             new_vw = flags[1];
@@ -1784,7 +1784,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     if (got_resize == 0) { return 166; }
     if (!host_ring_empty()) { return 167; }
     var size: [2]i64 = [0, 0];
-    if (window_framebuffer_size(window, view_mut(size)) != 0) { return 168; }
+    if (window_framebuffer_size(window, size) != 0) { return 168; }
     if (size[0] != new_vw || size[1] != new_vh) { return 169; }
     if (new_vw < 320 || new_vh < 160) { return 170; }
     if (new_vw == vw && new_vh == vh) { return 171; }
@@ -1819,7 +1819,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     // Close callback through the shim ring: event consumed, close flag set,
     // and no frame is rendered after close.
     zc_on_close(window);
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    drain_events(window, ui, text, hist, gs, mouse, flags);
     if (!host_ring_empty()) { return 185; }
     if (flags[0] != 1) { return 186; }
     if (zinui_core::frame(ui, text) != 0) { return 187; }
@@ -1835,7 +1835,7 @@ export "C" fn hosted_entry() i32 {
     if (window == 0) { return 10; }
 
     var size: [2]i64 = [640, 360];
-    if (window_framebuffer_size(window, view_mut(size)) != 0) {
+    if (window_framebuffer_size(window, size) != 0) {
         window_destroy(window);
         return 11;
     }
@@ -1855,17 +1855,17 @@ export "C" fn hosted_entry() i32 {
     var gctx: [32]i64 = [];
     if (len(gctx) < CTX_WORDS) { window_destroy(window); return 13; }
 
-    let ui = zinui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 24, 256, 32);
+    let ui = zinui_core::init(ui_mem, text, vw, vh, 24, 256, 32);
     if (len(ui) == 0) { window_destroy(window); return 14; }
-    let hist = zinui_core::edit_init(view_mut(hist_mem), 32, 64);
+    let hist = zinui_core::edit_init(hist_mem, 32, 64);
     if (len(hist) == 0) { window_destroy(window); return 24; }
-    let gs = zinui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 32);
+    let gs = zinui_gpu::init(gpu_mem, inst, vw, vh, 32);
     if (len(gs) == 0) { window_destroy(window); return 15; }
-    if (zinui_gpu::build_atlas(view_mut(atlas)) != 0) {
+    if (zinui_gpu::build_atlas(atlas) != 0) {
         window_destroy(window);
         return 16;
     }
-    if (gl_init(view_mut(gctx), view_mut(atlas), len(inst)) != 0) {
+    if (gl_init(gctx, atlas, len(inst)) != 0) {
         window_destroy(window);
         return 17;
     }
@@ -1873,7 +1873,7 @@ export "C" fn hosted_entry() i32 {
         255, 0, 0, 255,    0, 255, 0, 255,
         0, 0, 255, 255,    255, 255, 255, 255
     ];
-    let image_view: []u8 = image_tex;
+    let image_view: readonly u8[] = image_tex;
     var arrow: Cursor = 0;
     var ibeam: Cursor = 0;
     var hand: Cursor = 0;
@@ -1884,21 +1884,21 @@ export "C" fn hosted_entry() i32 {
     }
     var cursor_state: [1]i64 = [-1];
     if (validate_mode() != 0) {
-        let vr = run_validation(window, view_mut(ui_mem), view_mut(text),
-                                hist, view_mut(gpu_mem), view_mut(inst),
-                                view_mut(gctx), image_view, vw, vh, arrow,
-                                ibeam, hand, view_mut(cursor_state));
+        let vr = run_validation(window, ui_mem, text,
+                                hist, gpu_mem, inst,
+                                gctx, image_view, vw, vh, arrow,
+                                ibeam, hand, cursor_state);
         unsafe {
             if (arrow != 0) { glfwDestroyCursor(arrow); }
             if (ibeam != 0) { glfwDestroyCursor(ibeam); }
             if (hand != 0) { glfwDestroyCursor(hand); }
         }
-        gl_destroy(view_mut(gctx));
+        gl_destroy(gctx);
         window_destroy(window);
         return vr;
     }
-    build_scene(ui, view_mut(text));
-    if (a11y_enabled() != 0) { dump_a11y(ui, view_mut(text)); }
+    build_scene(ui, text);
+    if (a11y_enabled() != 0) { dump_a11y(ui, text); }
 
     var mouse: [2]i64 = [vw / 2, vh / 2];
     var flags: [4]i64 = [];
@@ -1909,28 +1909,28 @@ export "C" fn hosted_entry() i32 {
     while (running != 0) {
         window_poll(window);
         let closed = window_should_close(window);
-        drain_events(window, ui, view_mut(text), hist, gs, view_mut(mouse), view_mut(flags));
+        drain_events(window, ui, text, hist, gs, mouse, flags);
         if (closed != 0 || flags[0] != 0) {
             running = 0;
         } else {
-            let redraw = zinui_core::frame_ext(ui, view_mut(text), hist);
+            let redraw = zinui_core::frame_ext(ui, text, hist);
             if (redraw < 0) {
                 result = 20;
                 running = 0;
             } else {
-                update_cursor(window, ui, view_mut(mouse), view_mut(cursor_state),
+                update_cursor(window, ui, mouse, cursor_state,
                               arrow, ibeam, hand);
                 if (redraw != 0) {
                     let dmg = zinui_core::last_damage(ui);
-                    let rc = zinui_gpu::encode_tex(gs, view_mut(inst),
+                    let rc = zinui_gpu::encode_tex(gs, inst,
                                              zinui_core::draw_cmds(ui),
-                                             view_mut(text), image_view,
+                                             text, image_view,
                                              dmg.x, dmg.y, dmg.w, dmg.h);
                     if (rc != 0) {
                         result = 21;
                         running = 0;
                     } else {
-                        let rr = gl_render(view_mut(gctx), gs, view_mut(inst),
+                        let rr = gl_render(gctx, gs, inst,
                                            image_view, 0);
                         if (rr != 0) {
                             result = 22;
@@ -1960,7 +1960,7 @@ export "C" fn hosted_entry() i32 {
         if (ibeam != 0) { glfwDestroyCursor(ibeam); }
         if (hand != 0) { glfwDestroyCursor(hand); }
     }
-    gl_destroy(view_mut(gctx));
+    gl_destroy(gctx);
     window_destroy(window);
     if (result == 0 && rendered < 1) { return 23; }
     return result;

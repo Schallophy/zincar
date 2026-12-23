@@ -8,11 +8,11 @@ const IMAGE_BASE = 5368709120
 const FILE_ALIGNMENT = 512
 const SECTION_ALIGNMENT = 4096
 
-fn span(src: scoped []u8, at: i64, size: i64) bool {
+fn span(src: scoped readonly u8[], at: i64, size: i64) bool {
     return at >= 0 && size >= 0 && at <= len(src) && size <= len(src) - at
 }
 
-fn little(src: scoped []u8, at: i64, size: i64) i64 {
+fn little(src: scoped readonly u8[], at: i64, size: i64) i64 {
     var word = 0
     for i in 0..size {
         let b: i64 = src[at + i]
@@ -21,13 +21,13 @@ fn little(src: scoped []u8, at: i64, size: i64) i64 {
     return word
 }
 
-fn limit(src: scoped []u8, at: i64, end: i64) i64 {
+fn limit(src: scoped readonly u8[], at: i64, end: i64) i64 {
     var n = at
     while n < end && src[n] != 0 { n = n + 1; }
     return n
 }
 
-fn eq(src: scoped []u8, literal: []u8, insensitive: bool) bool {
+fn eq(src: scoped readonly u8[], literal: readonly u8[], insensitive: bool) bool {
     if len(src) != len(literal) { return false; }
     for i in 0..len(src) {
         var b: i64 = src[i]
@@ -50,7 +50,7 @@ fn max(a: i64, b: i64) i64 {
 
 struct Sections { start: i64, count: i64 }
 
-fn rva_offset(src: scoped []u8, table: Sections, at: i64, size: i64) i64 {
+fn rva_offset(src: scoped readonly u8[], table: Sections, at: i64, size: i64) i64 {
     for i in 0..table.count {
         let section = table.start + i * 40
         let vs = little(src, section + 8, 4)
@@ -70,7 +70,7 @@ fn rva_offset(src: scoped []u8, table: Sections, at: i64, size: i64) i64 {
 
 // Compare names on their decoded ASCII/replacement ordering. Offsets refer
 // to the same immutable input and were checked for an in-range terminator.
-fn compare(src: scoped []u8, a: i64, b: i64) i64 {
+fn compare(src: scoped readonly u8[], a: i64, b: i64) i64 {
     var i = 0
     while true {
         var av: i64 = src[a + i]
@@ -101,7 +101,7 @@ fn append_offset(items: mut owned_bytes, value: i64) i64 {
 
 // Heap sorting only moves offsets. It avoids quadratic insertion costs when
 // checking an unusually large import table. Duplicate names are skipped later.
-fn sift(items: mut owned_bytes, src: scoped []u8, top: i64, count: i64) i64 {
+fn sift(items: mut owned_bytes, src: scoped readonly u8[], top: i64, count: i64) i64 {
     var i = top
     while i < count / 2 {
         var child = i * 2 + 1
@@ -123,7 +123,7 @@ fn sift(items: mut owned_bytes, src: scoped []u8, top: i64, count: i64) i64 {
     return 0
 }
 
-fn sort_imports(items: mut owned_bytes, src: scoped []u8) i64 {
+fn sort_imports(items: mut owned_bytes, src: scoped readonly u8[]) i64 {
     let count = bytes_len(items) / 8
     var top = count / 2
     while top > 0 {
@@ -141,7 +141,7 @@ fn sort_imports(items: mut owned_bytes, src: scoped []u8) i64 {
     return 0
 }
 
-fn imports(src: scoped []u8, table: Sections, opt: i64, names: mut owned_bytes) i64 {
+fn imports(src: scoped readonly u8[], table: Sections, opt: i64, names: mut owned_bytes) i64 {
     let rva = little(src, opt + 120, 4)
     let size = little(src, opt + 124, 4)
     if rva == 0 || size == 0 { return invalid("no import directory"); }
@@ -199,7 +199,7 @@ fn imports(src: scoped []u8, table: Sections, opt: i64, names: mut owned_bytes) 
     return 0
 }
 
-fn relocations(src: scoped []u8, table: Sections, opt: i64, text: i64, image_size: i64) i64 {
+fn relocations(src: scoped readonly u8[], table: Sections, opt: i64, text: i64, image_size: i64) i64 {
     let rva = little(src, opt + 152, 4)
     let size = little(src, opt + 156, 4)
     if rva == 0 || size == 0 {
@@ -237,7 +237,7 @@ fn relocations(src: scoped []u8, table: Sections, opt: i64, text: i64, image_siz
     return count
 }
 
-fn print_name(src: scoped []u8) i64 {
+fn print_name(src: scoped readonly u8[]) i64 {
     var buf: [3]u8 = []
     for i in 0..len(src) {
         let byte = src[i]
@@ -255,9 +255,9 @@ fn print_name(src: scoped []u8) i64 {
     return 0
 }
 
-fn report(src: scoped []u8, table: Sections, names: scoped []u8, opt: i64, relocs: i64) i64 {
+fn report(src: scoped readonly u8[], table: Sections, names: scoped readonly u8[], opt: i64, relocs: i64) i64 {
     var storage: [256]u8 = []
-    let out = strbuf_init(view_mut(storage))
+    let out = strbuf_init(storage)
     strbuf_append(out, "PE-OK: PE32+ x86-64 console, ")
     strbuf_put_i64(out, len(src))
     strbuf_append(out, " bytes, sections")
@@ -297,7 +297,7 @@ fn report(src: scoped []u8, table: Sections, names: scoped []u8, opt: i64, reloc
     return 0
 }
 
-fn check(src: scoped []u8) i64 {
+fn check(src: scoped readonly u8[]) i64 {
     let names = owned_bytes()
     if len(src) < 64 || little(src, 0, 2) != 23117 { return invalid("missing MZ header"); }
     let pe = little(src, 60, 4)
@@ -354,7 +354,7 @@ fn main() i64 {
     let file = file_open_read(args::get(1))
     if file_status(file) != 0 { return invalid("cannot open image"); }
     var storage: [16384]u8 = []
-    let chunk = view_mut(storage)
+    let chunk = storage[0..len(storage)]
     while true {
         let n = file_read(file, chunk)
         if n < 0 { return invalid("cannot read image"); }

@@ -16,7 +16,7 @@ CASES = (
      b"cannot modify a read-only byte snapshot"),
     ("let a=byte_value(); let s=byte_snapshot(a); let pair: [2]u8 = [1, 2]; return bytes_append(s, pair);",
      b"cannot modify a read-only byte snapshot"),
-    ("let a=byte_value(); let escaped: []u8=bytes_view(a); return len(escaped);",
+    ("let a=byte_value(); let escaped: readonly u8[]=bytes_view(a); return len(escaped);",
      b"must not escape"),
     ("let a=byte_value(); return bytes_write(a, 0, bytes_read(a, 0));",
      b"mutably borrowed"),
@@ -113,14 +113,14 @@ def exercise(compiler, root, target, work, *, build, env=None):
     assert failed.returncode == 1 and b"expected a named ByteSnapshot owner" in failed.stderr, failed
 
     source.write_text(
-        "fn probe(a: scoped []u8, v: i64) i64 { return v; }"
+        "fn probe(a: scoped readonly u8[], v: i64) i64 { return v; }"
         "fn main() i64 { let a = byte_value();"
         " return probe(bytes_view(a), bytes_write(a, 0, 42)); }\n",
         encoding="ascii")
     failed = emit(source)
     assert failed.returncode == 1 and b"in use by a scoped byte view" in failed.stderr, failed
     source.write_text(
-        "fn probe(a: scoped []u8, v: i64) i64 { return v; }"
+        "fn probe(a: scoped readonly u8[], v: i64) i64 { return v; }"
         "fn main() i64 { let a=byte_value(); let s=byte_snapshot(a);"
         " return probe(bytes_view(s), bytes_narrow(s, 0, 0)); }\n",
         encoding="ascii")

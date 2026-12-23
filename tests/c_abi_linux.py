@@ -210,8 +210,10 @@ def cstruct_errors(work):
     raw_cases = [
         ('extern "C" struct S { a: u32 : 3; } ' + good,
          b"C bitfields are not supported"),
-        ('extern "C" struct S { a: []u8; } ' + good,
-         b"flexible or incomplete C arrays"),
+        ('extern "C" struct S { a: readonly u8[]; } ' + good,
+         b"C aggregate fields do not support array views"),
+        ('extern "C" struct S { a: u8[]; } ' + good,
+         b"C aggregate fields do not support array views"),
         ('extern "C" struct S { a: [0]u8; } ' + good,
          b"flexible or zero-length C arrays"),
         ('extern "C" struct S { a: **i32; } ' + good,
@@ -634,7 +636,7 @@ def ffi_out_errors(work):
          'export "C" fn z() i64 { let a: [4]u8 = [0, 0, 0, 0]; unsafe { c_fill(a, 4); } return 0; }',
          b"C mutable byte buffer argument requires writable"),
         ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
-         'export "C" fn z() i64 { let a: [2]u8 = [1, 2]; let v: []u8 = a; '
+         'export "C" fn z() i64 { let a: [2]u8 = [1, 2]; let v: readonly u8[] = a; '
          'unsafe { c_fill(v, len(v)); } return 0; }',
          b"C mutable byte buffer argument requires writable"),
         ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
@@ -757,7 +759,7 @@ def ffi_errors(work):
          b"C argument expects opaque handle"),
         (imp + 'export "C" fn f() i64 { let a: [2]W = []; return 0; }',
          b"C handle types are not supported as array elements"),
-        (imp + 'export "C" fn f() i64 { let a: []W = 0; return 0; }',
+        (imp + 'export "C" fn f() i64 { let a: readonly W[] = 0; return 0; }',
          b"C handle types are not supported as array elements"),
         (imp + cb + 'export "C" fn f(v: i64) i64 { let g = &cb; return g(v, 0); }',
          b"C function pointer calls require unsafe"),
@@ -898,7 +900,7 @@ def errors(work):
         ('export "C" fn entry<T>(x: T) T { return x; }', b"C ABI declarations cannot be generic"),
         ('extern "C" fn imp(x) i64; ' + good, b"explicit fixed-width integer or borrowed pointer parameters"),
         ('extern "C" fn imp(x: *i64) i64; ' + good, b"requires unsafe fn"),
-        ('extern "C" fn imp(x: []u8) i64; ' + good, b"explicit fixed-width integer or borrowed pointer parameters"),
+        ('extern "C" fn imp(x: readonly u8[]) i64; ' + good, b"explicit fixed-width integer or borrowed pointer parameters"),
         ('extern "C" fn imp(x: bool) i64; ' + good, b"explicit fixed-width integer or borrowed pointer parameters"),
         ('extern "C" fn imp(); ' + good, b"explicit fixed-width integer or void result"),
         ('extern "C" fn imp() i64 {} ' + good, b"external C declaration has no body"),

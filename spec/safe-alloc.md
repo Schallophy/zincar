@@ -18,8 +18,8 @@ Pick **B: an explicit region/arena, but implemented purely as a library first**.
 - Zero IR / zero ABI / zero backend changes; the `--safe` product is byte-identical to the default mode.
 - Runtime-length allocation, bounds checks, and dynamic array push/index can all be expressed in safe code.
 - The caller owns the storage: `let raw: [REGION_HDR + CAP]u8 = [];`. The header is not part of the usable capacity.
-- The cost: lifetimes and aliasing still rely on convention; the handle is `[]u8`, and safe code can corrupt the header;
-  only byte slices can be allocated, not typed arrays like `[]Node`/`[]i64`.
+- The cost: lifetimes and aliasing still rely on convention; the handle is `u8[]`, and safe code can corrupt the header;
+  only byte slices can be allocated, not typed arrays like `readonly Node[]`/`readonly i64[]`.
 
 Not A (runtime `alloc(n)` + `free`): v0's `alloca` is a **compile-time constant + function frame**,
 and the backend fixes `rsp` for the whole frame; a dynamic stack would overturn value-slot addressing, and heap allocation needs syscalls outside the whitelist.
@@ -32,7 +32,7 @@ Not C (value-semantics Vec/Map): v0 has no struct by value and no generics; the 
 | The n of `alloc(n)` must be a literal/constant; it lowers to an `alloca` immediate and lands in the function frame | `spec/v0.md §3.9`; `alloc_size` (1261) and `emit_alloca` (961) in `compiler/codegen.zcr` |
 | The backend computes all the allocas once on entry; `rsp` is constant inside the function; the same alloca in a loop reuses the same address | `calc_extra` (374) and the comment (371) in `compiler/backend.zcr` |
 | Contents are uninitialized; they die when the function returns; there is no `free` | `spec/v0.md §3.9`; `ir/README.md` (124) |
-| A slice is two i64s, `(ptr,len)`; indexing/ranges are checked at runtime; elements are only 1/8 bytes; there is no `[]struct` | `spec/v0.md §3.18` |
+| A slice is two i64s, `(ptr,len)`; indexing/ranges are checked at runtime; elements are only 1/8 bytes; there is no view of struct elements | `spec/v0.md §3.18` |
 | `--safe` forbids alloc/get*/put*/ptr/sys_*/`*T` indexing/member access/integer→pointer/calling an unsafe fn | `spec/v0.md §3.21`; `tests/safe.sh` |
 | `--safe` **does not check the types of call arguments**: `fn take(p: *u8)` can be called as `take(5)` | measured in this round, see §7.4 |
 | The syscall whitelist is a closed set: read/write/open/close/exit; there is no mmap/brk | `spec/v0.md §3.11` |
@@ -49,7 +49,7 @@ So what "safe allocation" really has to solve is not "how to get yet another blo
 
 ### A. Runtime `alloc(n)` + explicit `free`
 
-**Semantics**: `alloc(n)` takes n bytes from the heap and returns `[]u8` or `*u8`; `free(p)` gives it back.
+**Semantics**: `alloc(n)` takes n bytes from the heap and returns `u8[]` or `*u8` in unsafe code; `free(p)` gives it back.
 The length travels with the value, and safe code only uses slices; after free, old slices dangle.
 
 **Safety boundary**: alloc/free themselves must count as raw (otherwise safe code can create dangling pointers); so
@@ -142,8 +142,8 @@ fn main() i64 {
 
 | API | Semantics | On failure |
 |---|---|---|
-| `region_init(buf: []u8) []u8` | validates `len>=32`, writes `used=0`, `cap=len-32`; returns buf as the handle | trap |
-| `region_alloc(r: []u8, n: i64) []u8` | runtime n; checks `n>=0`, that `used/cap` are sane and `cap-used>=n`; advances the cursor; returns a view | trap |
+| `region_init(buf: u8[]) u8[]` | validates `len>=32`, writes `used=0`, `cap=len-32`; returns buf as the handle | trap |
+| `region_alloc(r: u8[], n: i64) u8[]` | runtime n; checks `n>=0`, that `used/cap` are sane and `cap-used>=n`; advances the cursor; returns a view | trap |
 | `region_used(r) i64` | bytes used | trap |
 | `region_capacity(r) i64` | bytes available (`len-32`) | trap |
 | `region_remaining(r) i64` | remaining | trap |
@@ -160,7 +160,7 @@ Failures all take the existing out-of-range path: write `<file>:<line>: slice ou
 
 | API | Semantics |
 |---|---|
-| `vec_new(r, cap) []u8` | cuts `32 + cap*8` bytes out of the region; returns the whole block view as the handle |
+| `vec_new(r, cap) u8[]` | cuts `32 + cap*8` bytes out of the region; returns the whole block view as the handle |
 | `vec_push(v, x) i64` | appends an i64, returns the index; traps when full or on a bad handle |
 | `vec_get(v, i) i64` | read; traps when out of bounds |
 | `vec_set(v, i, x)` | write; traps when out of bounds |
@@ -173,7 +173,7 @@ corrupts the header, a write never goes past the end of `v`. The handle is not a
 
 - A region is **frame memory**; there is no separate free; `reset` merely zeroes the cursor.
 - Slices cut from it are valid until the frame the region lives in returns; after that they all dangle.
-- Passing across functions (`fn upper(rg, src) []u8`) and returning (`return r[a..b]`) both work,
+- Passing across functions (`fn upper(rg, src) readonly u8[]`) and returning (`return r[a..b]`) both work,
   provided the region is held by the caller.
 - You cannot hide `alloc` inside `region_new`: as soon as that function's frame returns, the backing block is gone.
   Use a fixed-size array in the owner instead.
@@ -205,7 +205,7 @@ corrupts the header, a write never goes past the end of `v`. The handle is not a
 1. Frame escape: the current compiler rejects direct and tracked aliases in safe code, but this is not a full lifetime proof.
 2. After a reset, old slices are still readable and writable = aliasing; there is no generation.
 3. The handle can be indexed by safe code, so the header gets corrupted; the result is data corruption, not an out-of-bounds access.
-4. Passing a read-only string as `[]u8` to `region_init/alloc` tries to write the read-only segment → SIGSEGV.
+4. Passing a read-only string as `readonly u8[]` to `region_init/alloc` tries to write the read-only segment → SIGSEGV.
    This is a gap in the existing slice model, not something region introduces.
 5. The offset returned by `region_alloc` is not guaranteed to be 8-byte aligned; to store a struct/`i64` you must align it yourself.
 
@@ -244,7 +244,7 @@ zjq's hand-written arena today (`new_node`: `p.used + NODE_SIZE > len(p.arena)`,
 - `parser.src = src[0..n]` is already a runtime slice; region does not change it;
 - the output buffer and the dynamic key/value list can use `vec_*`;
 - **but node allocation still has to be unsafe**: `let n: *Node = ptr(block) + off` is a reinterpretation of an integer/byte
-  as `*Node`, and `[]Node` does not exist. Region only solves "byte block + remaining capacity", not "typed allocation".
+  as `*Node`, and `readonly Node[]` does not exist. Region only solves "byte block + remaining capacity", not "typed allocation".
 - Map, Option/Result, and growing beyond CAP with the input length are still missing.
 So region can take zjq's unsafe from "once per node" to "still once per node"; the real
 
@@ -274,7 +274,7 @@ After `region_reset` the old slices are still readable and writable; there is no
 adding an epoch makes it three words, and the ABI has to move. For now it can only go into the API docs.
 ### 7.3 The handle is not opaque
 
-The handle is just `[]u8`. Safe code can do `r[0] = ...` to change the header, and can pass any slice to
+The handle is just `u8[]`. Safe code can do `r[0] = ...` to change the header, and can pass any slice to
 
 `region_alloc`/`vec_push`. Every operation revalidates header lengths/capacities/prefix counts
 and corrupted arithmetic traps, so it never writes out of bounds; corrupted payload semantics
@@ -294,11 +294,11 @@ fn main() i64 { return take(5); }     // --safe accepts it
 
 So any safe API whose handle is a `*T` can be faked with an integer, and the first dereference segfaults.
 
-This is also why this prototype insists on an `[]u8` handle: a slice parameter only accepts a real slice or `0`, and `0` is
+This is also why this prototype insists on a `u8[]` handle: a slice parameter only accepts a real slice or `0`, and `0` is
 rejected at the library entry by `len < HDR`. Until the call-site check is fixed, `*Region`/`*Vec` cannot count as safe.
 ### 7.5 Typed allocation / alignment
 
-`region_alloc` only hands out byte slices. `[]struct` is not supported, and `[]i64` cannot be built from `alloc`
+`region_alloc` only hands out byte slices. Views of struct elements are not supported, and `readonly i64[]` cannot be built from `alloc`
 
 (`spec/v0.md §3.18`), so a dynamic array of structs can only be:
 - done with i64 APIs like `vec_get/vec_set` (this prototype); or

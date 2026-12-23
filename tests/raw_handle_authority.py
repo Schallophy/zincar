@@ -31,7 +31,7 @@ def exercise(compiler, root, target=None, *, env=None):
             assert allowed.returncode == 0, allowed
         prefix = 'include "../lib/dir.zcr";'
         for call in ("dr_next", "dr_close", "dr_close_raw", "dr_type"):
-            body = f"var state:[48]u8=[]; return {call}(view_mut(state));"
+            body = f"var state:[48]u8=[]; return {call}(state);"
             denied = check(body, "--safe")
             assert denied.returncode and b"requires an unsafe context" in denied.stderr, denied
         prefix, call = "", "sys_close(-1)"

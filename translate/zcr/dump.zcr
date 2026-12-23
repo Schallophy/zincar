@@ -445,7 +445,7 @@ fn cm_text(ctx: i64, id: i64) i64 { return tw(ctx, H_COMMENTS, id, CM_W, CM_TEXT
 
 // --- tokenizer over the dump's scoped byte view ---
 
-fn cur_skip(src: scoped []u8, c: mut Cur) {
+fn cur_skip(src: scoped readonly u8[], c: mut Cur) {
     while (c.pos < c.end) {
         let b = src[c.pos];
         if (b == 32 || b == 10 || b == 13 || b == 9) { c.pos = c.pos + 1; }
@@ -453,7 +453,7 @@ fn cur_skip(src: scoped []u8, c: mut Cur) {
     }
 }
 
-fn cur_word(src: scoped []u8, c: mut Cur, lit: scoped []u8) i64 {
+fn cur_word(src: scoped readonly u8[], c: mut Cur, lit: scoped readonly u8[]) i64 {
     cur_skip(src, mut c);
     if (!bytes::starts_with(src[c.pos..c.end], lit)) { return 0; }
     var p = c.pos + len(lit);
@@ -472,7 +472,7 @@ fn cur_hex_digit(b: i64) i64 {
     return 0 - 1;
 }
 
-fn cur_int(src: scoped []u8, c: mut Cur) i64 {
+fn cur_int(src: scoped readonly u8[], c: mut Cur) i64 {
     cur_skip(src, mut c);
     var neg = 0;
     if (c.pos < c.end && src[c.pos] == 45) {
@@ -508,7 +508,7 @@ fn cur_int(src: scoped []u8, c: mut Cur) i64 {
     return v;
 }
 
-fn cur_str(src: scoped []u8, c: mut Cur, ctx: i64) i64 {
+fn cur_str(src: scoped readonly u8[], c: mut Cur, ctx: i64) i64 {
     cur_skip(src, mut c);
     if (c.pos >= c.end || src[c.pos] != 34) { return 0; }
     c.pos = c.pos + 1;
@@ -569,7 +569,7 @@ fn dump_fail(ctx: i64) i64 {
 
 // Parse the dump into ctx tables. Returns 0 on success, negative on malformed
 // input. ctx must point at H_SIZE_BYTES already allocated from its arena.
-fn dump_parse(ctx: i64, src: scoped []u8) i64 {
+fn dump_parse(ctx: i64, src: scoped readonly u8[]) i64 {
     var c = Cur { pos: 0, end: len(src) };
     if (cur_word(src, mut c, "ztrdump") != 1) { return dump_fail(ctx); }
     if (cur_int(src, mut c) != 1) { return dump_fail(ctx); }

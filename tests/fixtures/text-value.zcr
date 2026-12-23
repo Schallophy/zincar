@@ -3,12 +3,12 @@ use std.io
 
 fn make() Text {
     let t = text(13);
-    let hello: []u8 = "A\0\xe4\xb8\xad😀";
+    let hello: readonly u8[] = "A\0\xe4\xb8\xad😀";
     if (text_append(t, hello) != 0) { panic("valid segment rejected"); }
     return t;
 }
 
-fn count(src: scoped []u8) i64 {
+fn count(src: scoped readonly u8[]) i64 {
     match (utf8::count(src)) {
         case Scalars(n) { return n; }
         case Invalid(at) { return -1; }
@@ -16,7 +16,7 @@ fn count(src: scoped []u8) i64 {
     return -2;
 }
 
-fn measure_alias(a: Text, b: Text, raw: scoped []u8) i64 {
+fn measure_alias(a: Text, b: Text, raw: scoped readonly u8[]) i64 {
     return text_len(a) + text_len(b) + len(raw) + count(text_view(a));
 }
 
@@ -32,11 +32,11 @@ fn main() i64 {
     if (measure_alias(a, a, text_view(a)) != 31) { return 10; }
     if (text_append(b, text_view(a)) != 0 || text_len(b) != 9) { return 2; }
 
-    let bad: []u8 = "A\xed\xa0\x80";
+    let bad: readonly u8[] = "A\xed\xa0\x80";
     if (text_append(a, bad) != -84 || text_len(a) != 9) { return 3; }
-    let long: []u8 = "\xe8\xaf\x8d\xe8\xaf\x8d";
+    let long: readonly u8[] = "\xe8\xaf\x8d\xe8\xaf\x8d";
     if (text_append(a, long) != -34 || text_len(a) != 9) { return 4; }
-    let short: []u8 = "\xf4\x8f\xbf";
+    let short: readonly u8[] = "\xf4\x8f\xbf";
     if (text_append(a, short) != -84 || text_len(a) != 9) { return 5; }
     if (text_append(a, "😀") != 0 || text_len(a) != 13 ||
         count(text_view(a)) != 5 || count(text_view(b)) != 4) { return 6; }

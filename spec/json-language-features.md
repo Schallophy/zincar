@@ -70,7 +70,7 @@ In **dependency order**, not alphabetical. Each item is the precondition for the
   `parse_*` fold into one `*P`; the statistics accumulators fold into `*Stats`.
 - **Eliminates**: friction 2 (raw offsets), 4 (globals/context), 5 (parameter list at the ABI limit), 7 (fields
   by convention). The JSON parser now has no byte constants like `N_A/N_B/N_C`.
-- **Limits** (see `spec/v0.md §3.16`): fields support base types, pointers and slices `[]T`
+- **Limits** (see `spec/v0.md §3.16`): fields support base types, pointers and views `T[]`/`readonly T[]`
   (structs by value and array fields are not allowed); a struct must be declared before use
   (except the self-referencing `*Node`). (Since v0.4 slice fields are implemented, and local inference has landed too.)
 

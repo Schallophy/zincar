@@ -8,7 +8,7 @@ fn bits(v: i64) u64 {
     return v.trunc_u64();
 }
 
-fn same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
+fn same(buf: u8[], n: i64, want: scoped readonly u8[]) i64 {
     if (n != len(want)) { return 0; }
     var i = 0;
     while (i < n) {
@@ -19,15 +19,15 @@ fn same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
 }
 
 // Exact text, length helper, NUL helper, and per-case capacity checks.
-fn check(bv: u64, want: scoped []u8) i64 {
+fn check(bv: u64, want: scoped readonly u8[]) i64 {
     var buf: [16]u8 = [];
-    let view = view_mut(buf);
+    let view = buf[0..len(buf)];
     let n = f32_format::format_bits(bv, view);
     if (n <= 0 || n > f32_format::MAX_BYTES) { return 1; }
     if (same(view, n, want) == 0) { return 2; }
     if (f32_format::formatted_len(bv) != n) { return 3; }
     var zbuf: [16]u8 = [];
-    let zview = view_mut(zbuf);
+    let zview = zbuf[0..len(zbuf)];
     let zn = f32_format::format_bits_z(bv, zview);
     if (zn != n) { return 4; }
     if (zbuf[n] != 0 || same(zview, n, want) == 0) { return 5; }
@@ -40,7 +40,7 @@ fn check_api() i64 {
     let n = f32_format::formatted_len(longest);
     if (n != 15) { return 2; }
     var exact: [15]u8 = [];
-    let ev = view_mut(exact);
+    let ev = exact[0..len(exact)];
     if (f32_format::format_bits(longest, ev) != 15) { return 3; }
     if (same(ev, 15, "-1.28031695e-36") == 0) { return 4; }
 
@@ -48,7 +48,7 @@ fn check_api() i64 {
     var guard: [17]u8 = [];
     var i = 0;
     while (i < 17) { guard[i] = 165; i = i + 1; }
-    let gv = view_mut(guard);
+    let gv = guard[0..len(guard)];
     if (f32_format::format_bits(longest, gv[0..14]) != f32_format::ERANGE) { return 5; }
     if (f32_format::format_bits(longest, gv[0..0]) != f32_format::ERANGE) { return 6; }
     i = 0;
@@ -63,7 +63,7 @@ fn check_api() i64 {
         i = i + 1;
     }
     var zexact: [16]u8 = [];
-    let zv = view_mut(zexact);
+    let zv = zexact[0..len(zexact)];
     if (f32_format::format_bits_z(longest, zv) != 15) { return 10; }
     if (zexact[15] != 0 || same(zv, 15, "-1.28031695e-36") == 0) { return 11; }
 
@@ -72,16 +72,16 @@ fn check_api() i64 {
     if (guard[0] != 45 || guard[1] != 48 || guard[2] != 165) { return 13; }
 
     // High 32 bits are ignored (u32 patterns widen implicitly; full words mask).
-    if (same(view_mut(zexact), 0, "") != 1) { return 14; }
+    if (same(zexact, 0, "") != 1) { return 14; }
     var hi: [16]u8 = [];
-    let hv = view_mut(hi);
+    let hv = hi[0..len(hi)];
     if (f32_format::format_bits(0x112233443f800000, hv) != 1 || hi[0] != 49) { return 15; }
     if (f32_format::formatted_len(0x1122334480000000) != 2) { return 16; }
     if (f32_format::format_bits(bits(-1), hv) != 3 || same(hv, 3, "nan") == 0) { return 17; }
 
     // Aliases and invalid descriptor rejection.
     var abuf: [16]u8 = [];
-    let av = view_mut(abuf);
+    let av = abuf[0..len(abuf)];
     if (f32_format::f32_format_bits(0x3f800000, av) != 1 || same(av, 1, "1") == 0) { return 18; }
     if (f32_format::format_bits(0xb8e03aa6, av) != 15 || same(av, 15, "-0.000106920765") == 0) { return 19; }
     if (f32_format::write_bits(-1, 0) >= 0) { return 20; }

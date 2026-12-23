@@ -9,7 +9,7 @@ include "../lib/writer.zcr";
 
 fn report(number: i64, column: i64, message: str) i64 {
     var storage: [256]u8 = [];
-    let out = view_mut(storage);
+    let out = storage[0..len(storage)];
     wr_init(out, io::STDERR);
     wr_str(out, "jsonl-active: line ");
     wr_num(out, number);
@@ -24,7 +24,7 @@ fn report(number: i64, column: i64, message: str) i64 {
     return 1;
 }
 
-fn output(record: scoped []u8, begin: i64, end: i64, replacement: str, number: i64) i64 {
+fn output(record: scoped readonly u8[], begin: i64, end: i64, replacement: str, number: i64) i64 {
     if (io::write_all(io::STDOUT, record[0..begin]) != begin ||
         io::write_text(io::STDOUT, replacement) < 0 ||
         io::write_all(io::STDOUT, record[end..len(record)]) != len(record) - end ||
@@ -34,7 +34,7 @@ fn output(record: scoped []u8, begin: i64, end: i64, replacement: str, number: i
     return 0;
 }
 
-fn transform(record: scoped []u8, number: i64) i64 {
+fn transform(record: scoped readonly u8[], number: i64) i64 {
     let obj = json::parse(record);
     if (obj.kind == json::T_ERROR) {
         return report(number, json::error_pos(obj) + 1, json::error_message(json::error_code(obj)));
@@ -42,7 +42,7 @@ fn transform(record: scoped []u8, number: i64) i64 {
     if (obj.kind != json::T_OBJECT) { return report(number, obj.start + 1, "expected a JSON object"); }
 
     var storage: [json::ITERATOR_BYTES]u8 = [];
-    let iter = view_mut(storage);
+    let iter = storage[0..len(storage)];
     if (json::iter_init(record, obj, iter) < 0) { return report(number, 0, "cannot iterate JSON object"); }
     let key: [6]u8 = [97, 99, 116, 105, 118, 101];
     var members = false;
@@ -74,7 +74,7 @@ fn read_error(number: i64, code: i64) i64 {
     return report(number, 0, "input read failed");
 }
 
-fn process(next: line_reader::GrowingNext, record: scoped []u8, number: i64) i64 {
+fn process(next: line_reader::GrowingNext, record: scoped readonly u8[], number: i64) i64 {
     match (next) {
         case End() { return 0; }
         case Failed(code) { return read_error(number, code); }
@@ -93,7 +93,7 @@ fn filter(file: scoped Input, limit: i64) i64 {
     let line = owned_bytes();
     var number = 1;
     while (1) {
-        let next = line_reader::next_input(mut reader, mut file, view_mut(scratch), mut line, limit);
+        let next = line_reader::next_input(mut reader, mut file, scratch, mut line, limit);
         let status = process(next, bytes_view(line), number);
         if (status >= 0) { return status; }
         number = number + 1;
@@ -101,7 +101,7 @@ fn filter(file: scoped Input, limit: i64) i64 {
     return 0;
 }
 
-fn parse_limit(raw: scoped []u8) i64 {
+fn parse_limit(raw: scoped readonly u8[]) i64 {
     let limit: u64 = line_reader::MAX_LINE_BYTES.trunc_u64();
     match (decimal::parse_u64(raw)) {
         case Value(value) {
@@ -113,7 +113,7 @@ fn parse_limit(raw: scoped []u8) i64 {
     return -1;
 }
 
-fn looks_option(name: scoped []u8) bool {
+fn looks_option(name: scoped readonly u8[]) bool {
     return len(name) > 0 && name[0] == 45;
 }
 

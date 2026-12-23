@@ -8,7 +8,7 @@ const VEC_MAX = 1000000000;
 // The element type is fixed to i64. The handle is the whole view returned by vec_new; safe code
 // can index it but cannot touch anything past the data: every vec_* revalidates cap against len(v), so out-of-bounds writes cannot happen.
 
-fn vec_new(r: []mut u8, cap: i64) []mut u8 {
+fn vec_new(r: u8[], cap: i64) u8[] {
     if (cap < 1 || cap > VEC_MAX) {
         return region_fail_u8(r);
     }
@@ -22,7 +22,7 @@ fn vec_new(r: []mut u8, cap: i64) []mut u8 {
     return blk;
 }
 
-fn vec_ok(v: []mut u8) i64 {
+fn vec_ok(v: u8[]) i64 {
     if (len(v) < VEC_HDR) { return 0; }
     var n = 0;
     var cap = 0;
@@ -34,20 +34,20 @@ fn vec_ok(v: []mut u8) i64 {
     return 1;
 }
 
-fn vec_len(v: []mut u8) i64 {
+fn vec_len(v: u8[]) i64 {
     if (vec_ok(v) == 0) { return region_fail_i64(); }
     unsafe { return get64(ptr(v)); }
     return 0;
 }
 
-fn vec_capacity(v: []mut u8) i64 {
+fn vec_capacity(v: u8[]) i64 {
     if (vec_ok(v) == 0) { return region_fail_i64(); }
     unsafe { return get64(ptr(v) + 8); }
     return 0;
 }
 
 // Append and return the index written to; traps when full.
-fn vec_push(v: []mut u8, x: i64) i64 {
+fn vec_push(v: u8[], x: i64) i64 {
     if (len(v) < VEC_HDR) {
         return region_fail_i64();
     }
@@ -68,7 +68,7 @@ fn vec_push(v: []mut u8, x: i64) i64 {
     return n;
 }
 
-fn vec_get(v: []mut u8, i: i64) i64 {
+fn vec_get(v: u8[], i: i64) i64 {
     if (len(v) < VEC_HDR) {
         return region_fail_i64();
     }
@@ -88,7 +88,7 @@ fn vec_get(v: []mut u8, i: i64) i64 {
     return 0;
 }
 
-fn vec_pop(v: []mut u8) i64 {
+fn vec_pop(v: u8[]) i64 {
     if (len(v) < VEC_HDR) { return region_fail_i64(); }
     var n = 0;
     var cap = 0;
@@ -108,13 +108,13 @@ fn vec_pop(v: []mut u8) i64 {
     return x;
 }
 
-fn vec_last(v: []mut u8) i64 {
+fn vec_last(v: u8[]) i64 {
     let n = vec_len(v);
     if (n < 1) { return region_fail_i64(); }
     return vec_get(v, n - 1);
 }
 
-fn vec_clear(v: []mut u8) {
+fn vec_clear(v: u8[]) {
     if (vec_ok(v) == 0) {
         let z = region_fail_i64();
         return;
@@ -122,7 +122,7 @@ fn vec_clear(v: []mut u8) {
     unsafe { put64(ptr(v), 0); }
 }
 
-fn vec_set(v: []mut u8, i: i64, x: i64) {
+fn vec_set(v: u8[], i: i64, x: i64) {
     if (len(v) < VEC_HDR) {
         let z = region_fail_i64();
         return;

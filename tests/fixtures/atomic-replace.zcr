@@ -1,7 +1,7 @@
 use std.args
 include "../../lib/atomic_file.zcr";
 
-fn outcome(dst: str, mode: i64, data: scoped []u8) i64 {
+fn outcome(dst: str, mode: i64, data: scoped readonly u8[]) i64 {
     match (fl_replace_atomic(dst, mode, data)) {
         case Replaced() { return 0; }
         case Invalid(code) { return 10 - code; }
@@ -18,14 +18,14 @@ fn main() i64 {
     let dst = args::get(1);
     let mode = args::get(2);
     if (mode == "--empty") {
-        let empty: []u8 = 0;
+        let empty: readonly u8[] = 0;
         return outcome(dst, 384, empty);
     }
     if (mode == "--invalid") { return outcome(dst, 512, str_view("invalid")); }
     if (mode == "--small" || mode == "--wait") {
         if (mode == "--wait") {
             var gate: [1]u8 = [];
-            if (read_view(0, view_mut(gate)) != 1) { return 13; }
+            if (read_view(0, gate) != 1) { return 13; }
         }
         let data: [5]u8 = [0, 1, 2, 255, 10];
         return outcome(dst, 384, data);
@@ -33,10 +33,10 @@ fn main() i64 {
     let marker = args::get(2);
     if (marker == 0) { return 11; }
     var buf: [1048576]u8 = [];
-    return patterned(dst, str_view(marker), view_mut(buf));
+    return patterned(dst, str_view(marker), buf);
 }
 
-fn patterned(dst: str, byte: scoped []u8, buf: []mut u8) i64 {
+fn patterned(dst: str, byte: scoped readonly u8[], buf: u8[]) i64 {
     for i in 0..len(buf) { buf[i] = byte[0]; }
     return outcome(dst, 420, buf);
 }

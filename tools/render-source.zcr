@@ -12,13 +12,13 @@ fn identifier_tail(c: i64) bool {
     return identifier_head(c) || (c >= 48 && c <= 57);
 }
 
-fn leading(src: scoped []u8) i64 {
+fn leading(src: scoped readonly u8[]) i64 {
     var i = 0;
     while (i < len(src) && (src[i] == 32 || src[i] == 9)) { i = i + 1; }
     return i;
 }
 
-fn same_at(src: scoped []u8, from: i64, want: scoped []u8) bool {
+fn same_at(src: scoped readonly u8[], from: i64, want: scoped readonly u8[]) bool {
     if (from < 0 || from > len(src) || len(want) > len(src) - from) { return false; }
     var i = 0;
     while (i < len(want)) {
@@ -28,13 +28,13 @@ fn same_at(src: scoped []u8, from: i64, want: scoped []u8) bool {
     return true;
 }
 
-fn update_marker(src: scoped []u8) bool {
-    let marker: []u8 = "// zincar-source-v1: update-i64";
+fn update_marker(src: scoped readonly u8[]) bool {
+    let marker: readonly u8[] = "// zincar-source-v1: update-i64";
     let at = leading(src);
     return len(src) - at == len(marker) && same_at(src, at, marker);
 }
 
-fn write_part(src: scoped []u8) bool {
+fn write_part(src: scoped readonly u8[]) bool {
     return io::write_all(io::STDOUT, src) == len(src);
 }
 
@@ -48,7 +48,7 @@ fn write_ending(ending: i64) bool {
 // rather than to an unrelated expression after an early closing parenthesis.
 // Reject ungrouped operators: x - 1 + 2 is not x -= 1 + 2. The
 // normalized producer groups operators inside the single RHS operand.
-fn one_operand(src: scoped []u8, from: i64, end: i64) bool {
+fn one_operand(src: scoped readonly u8[], from: i64, end: i64) bool {
     var depth = 0;
     var brackets = 0;
     var quote: i64 = 0;
@@ -86,7 +86,7 @@ fn bad_update() Update {
     return Update { lhs_end: -1, op_at: -1, rhs_begin: -1, rhs_end: -1 };
 }
 
-fn read_update(src: scoped []u8, indent: i64) Update {
+fn read_update(src: scoped readonly u8[], indent: i64) Update {
     let start = leading(src);
     if (start != indent || start >= len(src) || !identifier_head(src[start])) { return bad_update(); }
     var end = start + 1;
@@ -110,7 +110,7 @@ fn read_update(src: scoped []u8, indent: i64) Update {
 }
 
 // Zincar owns notation; producers do not need to know either sugar.
-fn render_update(src: scoped []u8, ending: i64, portable: bool, bare: bool, indent: i64) i64 {
+fn render_update(src: scoped readonly u8[], ending: i64, portable: bool, bare: bool, indent: i64) i64 {
     let update = read_update(src, indent);
     if (update.lhs_end < 0) { return -22; }
     if (portable) {
@@ -139,7 +139,7 @@ fn main() i64 {
     let bytes = owned_bytes();
     var pending = -1;
     while (true) {
-        match (line_reader::next_growing(mut reader, view_mut(scratch), mut bytes)) {
+        match (line_reader::next_growing(mut reader, scratch, mut bytes)) {
             case End() {
                 if (pending >= 0) {
                     io::eprintln("render-source: missing update body");

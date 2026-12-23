@@ -9,8 +9,8 @@
 // once region_new returns its own frame is gone and the returned slice dangles immediately.
 // The backing block must be allocated by its owner; this file only carves pieces out of it.
 //
-// The handle is the backing block itself ([]u8), with a 32-byte header: used / cap / reserved.
-// Using []u8 instead of *Region is deliberate: --safe forbids raw pointer parameters on safe
+// The handle is the backing block itself (u8[]), with a 32-byte header: used / cap / reserved.
+// Using u8[] instead of *Region is deliberate: --safe forbids raw pointer parameters on safe
 // functions, while a slice carries its capacity. Safe code can still index the handle
 // directly and corrupt the header, which shares storage with the data. See spec/safe-alloc.md.
 
@@ -18,17 +18,17 @@ const REGION_HDR = 32;
 
 // Two kinds of trap: the slice-returning one uses an out-of-range interval, the i64-returning one a negative index.
 // Trap without manufacturing write authority from an immutable literal.
-fn region_fail_u8(buf: []mut u8) []mut u8 {
+fn region_fail_u8(buf: u8[]) u8[] {
     return buf[1..0];
 }
 
 fn region_fail_i64() i64 {
-    let s: []u8 = "region";
+    let s: readonly u8[] = "region";
     return s[0 - 1];
 }
 
 // Initialize the header and return the same slice as the handle. Traps if the buffer is smaller than the header.
-fn region_init(buf: []mut u8) []mut u8 {
+fn region_init(buf: u8[]) u8[] {
     if (len(buf) < REGION_HDR) {
         return region_fail_u8(buf);
     }
@@ -40,7 +40,7 @@ fn region_init(buf: []mut u8) []mut u8 {
 }
 
 // Carve n bytes (runtime length) out of r. Returns a view of r on success, traps on failure.
-fn region_alloc(r: []mut u8, n: i64) []mut u8 {
+fn region_alloc(r: u8[], n: i64) u8[] {
     if (len(r) < REGION_HDR) {
         return region_fail_u8(r);
     }
@@ -65,7 +65,7 @@ fn region_alloc(r: []mut u8, n: i64) []mut u8 {
 }
 
 // Carve n zeroed bytes; same bounds/trap contract as region_alloc.
-fn region_alloc_zero(r: []mut u8, n: i64) []mut u8 {
+fn region_alloc_zero(r: u8[], n: i64) u8[] {
     let out = region_alloc(r, n);
     var i = 0;
     while (i < n) {
@@ -77,7 +77,7 @@ fn region_alloc_zero(r: []mut u8, n: i64) []mut u8 {
 
 // Validate the header against the actual slice extent before exposing or
 // updating it. Corrupted headers trap instead of producing wrapped counts.
-fn region_ok(r: []mut u8) i64 {
+fn region_ok(r: u8[]) i64 {
     if (len(r) < REGION_HDR) { return 0; }
     var used = 0;
     var cap = 0;
@@ -89,19 +89,19 @@ fn region_ok(r: []mut u8) i64 {
     return 1;
 }
 
-fn region_used(r: []mut u8) i64 {
+fn region_used(r: u8[]) i64 {
     if (region_ok(r) == 0) { return region_fail_i64(); }
     unsafe { return get64(ptr(r)); }
     return 0;
 }
 
-fn region_capacity(r: []mut u8) i64 {
+fn region_capacity(r: u8[]) i64 {
     if (region_ok(r) == 0) { return region_fail_i64(); }
     unsafe { return get64(ptr(r) + 8); }
     return 0;
 }
 
-fn region_remaining(r: []mut u8) i64 {
+fn region_remaining(r: u8[]) i64 {
     if (region_ok(r) == 0) { return region_fail_i64(); }
     var used = 0;
     var cap = 0;
@@ -113,7 +113,7 @@ fn region_remaining(r: []mut u8) i64 {
 }
 
 // Reclaim all the data. Old slices are not invalidated; using one after reset is an alias.
-fn region_reset(r: []mut u8) {
+fn region_reset(r: u8[]) {
     if (region_ok(r) == 0) {
         let z = region_fail_i64();
         return;

@@ -695,8 +695,13 @@ fn owner_slice(g, a, op) {
         return gen_owned_bytes_view(g, a);
     }
     let ty = expr_type(g, a);
-    if (op == 9 && (!tc_is_slice(ty) || !tc_rw_view(ty) || (ty & 15) != 5)) {
-        g_fail(g, n_line(a), "bytes_copy_to requires a writable byte view");
+    if (op == 9) {
+        let byte = (ty & 15) == 5;
+        var writable = tc_is_slice(ty) && tc_rw_view(ty) && byte;
+        if (tc_is_arr(ty) && byte && place_writable(g, a)) { writable = 1; }
+        if (!writable) {
+            g_fail(g, n_line(a), "bytes_copy_to requires a writable byte view");
+        }
     }
     if (op == 4 && ((!tc_is_slice(ty) && !tc_is_arr(ty)) || (ty & 15) != 5)) {
         g_fail(g, n_line(a), "bytes_append requires a byte view or byte array");

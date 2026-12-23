@@ -77,7 +77,7 @@ fn main(hp, sp) i64 {
 
     // --- [1/4] the raw call ------------------------------------------------
     tst_out("[1/4] sys_create: create-or-truncate, write-only, an fd back\n");
-    let data: []u8 = "zincar writes\n";
+    let data: readonly u8[] = "zincar writes\n";
     let fd = sys_create(f1, FILE_READ);
     fl_ok(st, "sys_create returns a non-negative fd", fd >= 0);
     if (fd >= 0) {
@@ -98,7 +98,7 @@ fn main(hp, sp) i64 {
 
     // --- [2/4] truncation, mode, and the paths that must fail --------------
     tst_out("[2/4] truncation, the requested mode, and the failures\n");
-    let b2: []u8 = "ab";
+    let b2: readonly u8[] = "ab";
     let fd2 = sys_create(f1, FILE_READ);
     fl_ok(st, "creating an existing file succeeds", fd2 >= 0);
     if (fd2 >= 0) {
@@ -171,9 +171,9 @@ fn main(hp, sp) i64 {
     tst_path(ap2, scratch, "fl_append_facade.txt");
     let ap_nodir = alloc(1024);
     tst_path(ap_nodir, scratch, "fl_append_nodir/inside.txt");
-    let ra: []u8 = "A";
-    let rb: []u8 = "B";
-    let rc: []u8 = "C";
+    let ra: readonly u8[] = "A";
+    let rb: readonly u8[] = "B";
+    let rc: readonly u8[] = "C";
     let fa = sys_open_append(ap, FILE_READ);
     fl_ok(st, "sys_open_append creates a missing file", fa >= 0);
     let fb = sys_open_append(ap, FILE_READ);
@@ -186,15 +186,15 @@ fn main(hp, sp) i64 {
         sys_close(fb);
     }
     var abuf_storage:[16]u8 = [];
-    let abuf = view_mut(abuf_storage);
+    let abuf = abuf_storage[0..len(abuf_storage)];
     let an = fl_get(ap, abuf);
     fl_ok(st, "each write on either handle lands at the OS end (ABC)",
           an == 3 && abuf[0] == 65 && abuf[1] == 66 && abuf[2] == 67);
     fl_ok(st, "fl_append_str creates a missing file", fl_append_str(ap2, FILE_READ, "one\n") == 0);
-    let two: []u8 = "two\n";
+    let two: readonly u8[] = "two\n";
     fl_ok(st, "fl_append preserves existing bytes", fl_append(ap2, FILE_READ, two) == 0);
     var fbuf_storage:[16]u8 = [];
-    let fbuf = view_mut(fbuf_storage);
+    let fbuf = fbuf_storage[0..len(fbuf_storage)];
     let fcount = fl_get(ap2, fbuf);
     fl_ok(st, "append did not truncate the earlier bytes",
           fcount == 8 && fbuf[0] == 111 && fbuf[1] == 110 && fbuf[2] == 101 && fbuf[3] == 10 &&

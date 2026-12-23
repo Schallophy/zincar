@@ -10,7 +10,7 @@ fn fb_bits(v: i64) u64 {
     return v.trunc_u64();
 }
 
-fn fb_same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
+fn fb_same(buf: u8[], n: i64, want: scoped readonly u8[]) i64 {
     if (n != len(want)) { return 0; }
     var i = 0;
     while (i < n) {
@@ -20,15 +20,15 @@ fn fb_same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
     return 1;
 }
 
-fn fb_one(bv: u64, want: scoped []u8) i64 {
+fn fb_one(bv: u64, want: scoped readonly u8[]) i64 {
     var buf: [25]u8 = [];
-    let view = view_mut(buf);
+    let view = buf[0..len(buf)];
     let n = f64_format::format_bits(bv, view);
     if (n <= 0 || n > f64_format::MAX_BYTES) { return 0; }
     if (fb_same(view, n, want) == 0) { return 0; }
     if (f64_format::formatted_len(bv) != n) { return 0; }
     var zbuf: [25]u8 = [];
-    let zview = view_mut(zbuf);
+    let zview = zbuf[0..len(zbuf)];
     if (f64_format::format_bits_z(bv, zview) != n || zbuf[n] != 0) { return 0; }
     if (fb_same(zview, n, want) == 0) { return 0; }
     return 1;
@@ -85,25 +85,25 @@ fn main(hp, sp) i64 {
     while (i < 25) { guard[i] = 90; i = i + 1; }
     ok = 1;
     if (f64_format::formatted_len(longest) != 24) { ok = 0; }
-    if (f64_format::format_bits(longest, view_mut(guard)[0..23]) != f64_format::ERANGE) { ok = 0; }
+    if (f64_format::format_bits(longest, guard[0..23]) != f64_format::ERANGE) { ok = 0; }
     i = 0;
     while (i < 25) {
         if (guard[i] != 90) { ok = 0; }
         i = i + 1;
     }
-    if (f64_format::format_bits_z(longest, view_mut(guard)[0..24]) != f64_format::ERANGE) { ok = 0; }
+    if (f64_format::format_bits_z(longest, guard[0..24]) != f64_format::ERANGE) { ok = 0; }
     i = 0;
     while (i < 25) {
         if (guard[i] != 90) { ok = 0; }
         i = i + 1;
     }
     var out: [25]u8 = [];
-    if (f64_format::format_bits(longest, view_mut(out)[0..24]) != 24) { ok = 0; }
-    if (fb_same(view_mut(out), 24, "-1.7976931348623157e+308") == 0) { ok = 0; }
+    if (f64_format::format_bits(longest, out[0..24]) != 24) { ok = 0; }
+    if (fb_same(out, 24, "-1.7976931348623157e+308") == 0) { ok = 0; }
     if (out[24] != 0) { ok = 0; }
-    if (f64_format::format_bits_z(longest, view_mut(out)) != 24 || out[24] != 0) { ok = 0; }
-    if (f64_format::format_bits_z(fb_bits(0), view_mut(out)) != 1 || out[1] != 0) { ok = 0; }
-    if (f64_format::format_bits(fb_bits(0), view_mut(guard)[0..0]) != f64_format::ERANGE) { ok = 0; }
+    if (f64_format::format_bits_z(longest, out) != 24 || out[24] != 0) { ok = 0; }
+    if (f64_format::format_bits_z(fb_bits(0), out) != 1 || out[1] != 0) { ok = 0; }
+    if (f64_format::format_bits(fb_bits(0), guard[0..0]) != f64_format::ERANGE) { ok = 0; }
     if (ok != 0) { tst_ok(st, "exact capacity, ERANGE preservation, NUL termination"); }
     else { tst_bad(st, "buffer status contract differs"); }
 
@@ -129,7 +129,7 @@ fn main(hp, sp) i64 {
             ok = 0;
         } else {
             var got: [25]u8 = [];
-            let gotv = view_mut(got);
+            let gotv = got[0..len(got)];
             let n = read_view(rfd, gotv);
             unsafe {
                 sys_close(rfd);

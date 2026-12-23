@@ -6,7 +6,7 @@
 
 ## 1. Surface syntax
 
-`mut` is contextual, as it already is in `[]mut T` and `view_mut(owner)`.
+`mut` is contextual, as it already is in `mut owned_bytes` and call-site `mut owner` borrows.
 
 ```zincar
 struct State { count: i64, total: i64 }

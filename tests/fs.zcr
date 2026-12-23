@@ -75,7 +75,7 @@ fn main(hp, sp) i64 {
     let fmiss = alloc(1024);
     tst_path(fmiss, scratch, "fs_missing.txt");
     var peek_storage:[64]u8 = [];
-    let peek = view_mut(peek_storage);
+    let peek = peek_storage[0..len(peek_storage)];
     tst_mkdir(fdir);
 
     // --- [1/4] the raw call ------------------------------------------------
@@ -103,27 +103,27 @@ fn main(hp, sp) i64 {
 
     // --- [3/4] whole-file reads -------------------------------------------
     tst_out("[3/4] fl_get: a whole file, or -34 when it does not fit\n");
-    let body: []u8 = "zincar read\n";
+    let body: readonly u8[] = "zincar read\n";
     let big = alloc(1024);
     tst_path(big, scratch, "fs_big.txt");
     fs_ok(st, "the read fixture is written", fl_put(big, FILE_READ, body) == 0);
     var r1_storage:[64]u8 = [];
-    let r1 = view_mut(r1_storage);
+    let r1 = r1_storage[0..len(r1_storage)];
     fs_ok(st, "fl_get returns the exact length", fl_get(big, r1) == len(body));
     var same = 1;
     for (var i = 0; i < len(body); i = i + 1) { if (r1[i] != body[i]) { same = 0; } }
     fs_ok(st, "the bytes read back are the bytes written", same != 0);
     var exact_storage:[64]u8 = [];
-    let exact = view_mut(exact_storage);
+    let exact = exact_storage[0..len(exact_storage)];
     fs_ok(st, "a buffer exactly the size of the file is enough", fl_get(big, exact[0..len(body)]) == len(body));
     var small_storage:[4]u8 = [];
-    let small = view_mut(small_storage);
+    let small = small_storage[0..len(small_storage)];
     fs_ok(st, "a buffer one byte short is refused, not truncated", fl_get(big, small) == 0 - 34);
     var empty_storage:[8]u8 = [];
-    let empty = view_mut(empty_storage);
+    let empty = empty_storage[0..len(empty_storage)];
     fs_ok(st, "a missing file returns -2 (ENOENT)", fl_get(fmiss, empty) == 0 - 2);
     var wide_storage:[4096]u8 = [];
-    let wide = view_mut(wide_storage);
+    let wide = wide_storage[0..len(wide_storage)];
     fs_ok(st, "a buffer larger than the file is fine", fl_get(g1, wide) == 3);
     let copy = alloc(1024);
     tst_path(copy, scratch, "fs_copy.txt");

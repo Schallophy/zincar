@@ -50,7 +50,7 @@ that validates, joins and writes command-line arguments.
   unchanged on failure, and an all-empty append returns 0 without mutation.
   Formatting uses stack scratch and copies directly into the owner with no
   intermediate heap string.
-- `text_view(name)` lends initialized bytes to a `scoped []u8` parameter
+- `text_view(name)` lends initialized bytes to a `scoped readonly u8[]` parameter
   without copying or allocating. The view cannot escape or overlap a mutation
   of the same owner. The raw byte mutation and release operations do not
   accept `Text`, even in an unsafe block.
