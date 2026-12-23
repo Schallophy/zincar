@@ -24,8 +24,13 @@ the manifest distinguishes the native format.
 
 ## Consumption
 
-The CI router finds the completed trusted workflow run for the exact verified
-PR base. The native job independently verifies the artifact metadata,
+The CI router prefers a completed successful trusted workflow run for the
+exact verified PR base. While the matrix is still running, a target may use
+its own independently completed successful producer job, with the exact run
+attempt and checkout, proof, publication and pin-recording steps verified.
+Targets with queued, running or unsuccessful producers still use the cold
+path. The native job independently repeats the producer eligibility checks
+and verifies the artifact metadata,
 archive digest, canonical manifest pin, exact host, source identity and
 payload digests. The inventory is compared against the trusted base's
 actual current sources. Only verified executable bytes enter a private
