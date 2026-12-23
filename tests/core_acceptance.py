@@ -155,7 +155,8 @@ def checkout_output(root, output):
     return (parent / output.name).relative_to(root.resolve(strict=True))
 
 
-def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
+def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
+             native_fixture_driver=False):
     windows = sys.platform == "win32"
     system = (sys.platform, platform.machine().lower())
     target = {("win32", "amd64"): "windows-x86_64",
@@ -169,6 +170,23 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
     # the macOS smoke checked optimized output. Keep both existing contracts.
     language_flags = () if windows else ("--opt",)
     started = time.monotonic()
+
+    # Exercise the installed user executable itself for ordinary native fixtures.
+    # Authenticate the isolated installation with the existing read-only validator.
+    # Wrapper-specific acceptance and production checks are unchanged.
+    native_driver = None
+    validate_native = None
+    if native_fixture_driver and compiler is not None and target in ("linux-x86_64", "macos-aarch64"):
+        launcher = runpy.run_path(str(root / "bin/zincar"))
+        validate_native = launcher["validate_native_driver"]
+        path, state, detail = validate_native(root, root / ".build", target)
+        if state == "ok":
+            native_driver = Path(path)
+            print("CORE native fixture entry: validated installed single binary", flush=True)
+        elif state == "absent":
+            print("CORE native fixture entry: single binary absent; testing source wrapper", flush=True)
+        else:
+            raise AssertionError(f"installed native driver {state}: {detail}")
 
     def passed(name):
         print(f"CORE PASS {name} ({time.monotonic() - started:.2f}s elapsed)", flush=True)
@@ -192,7 +210,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         def raw_module_flags(source):
             return ["--module-source=" + module for module in source_modules(source)]
 
-        def build(name, source, *flags, module_sources=()):
+        def build(name, source, *flags, module_sources=(), use_native_fixture=False):
             exe = work / (name + (".exe" if windows else ""))
             output = checkout_output(root, exe) if windows else exe
             listed = []
@@ -205,14 +223,24 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                     listed.append(arg)
             module_flags = tuple(part for module in listed
                                  for part in ("--module-source", module))
-            p = subprocess.run([*cli, "build", source, "--safe", *flags, *module_flags, "-o", output],
-                               cwd=root, env=env, capture_output=True, timeout=90)
+            argv = [*cli, "build", source, "--safe", *flags, *module_flags, "-o", output]
+            # Same argument subset as the source wrapper's native dispatch.
+            # Keep LLVM, other modes and callback users on the wrapper.
+            if native_driver is not None and use_native_fixture and all(flag == "--opt" for flag in flags):
+                argv = [native_driver, "build", "-o", output, "--safe", *flags,
+                        "--target=" + target, "--stdlib-root=" + str(root / "lib"),
+                        *("--module-source=" + item for item in listed), source]
+            p = subprocess.run(argv, cwd=root, env=env, capture_output=True, timeout=90)
             if p.returncode:
                 raise AssertionError(
                     f"{name}: build failed ({p.returncode}): {p.stdout!r} {p.stderr!r}")
             if not exe.is_file():
                 raise AssertionError(f"{name}: driver did not produce {exe}")
             return exe
+
+        def fixture_build(name, source, *flags, module_sources=()):
+            return build(name, source, *flags, module_sources=module_sources,
+                         use_native_fixture=True)
 
         def verify(exe, *args, status=42, data=None, output=b"", errors=b""):
             p = subprocess.run([exe, *args], cwd=work, env=env, input=data,
@@ -227,19 +255,32 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         missing = work / "missing file"
         full.write_bytes(b")")  # defer fixture expects this byte plus one
         empty.write_bytes(b"")
+        if native_driver is not None:
+            # Verify real wrapper dispatch and direct execution for both modes
+            # and explicit modules before running the same fixture corpus.
+            for name, source, flags in (
+                    ("plain", FIXTURES / "record-local.zcr", ()),
+                    ("opt", FIXTURES / "record-local.zcr", ("--opt",)),
+                    ("module", Path("vendor/xxhash/tests/portable.zcr"), ("--opt",))):
+                wrapped = build("wrapper-" + name, source, *flags)
+                direct = fixture_build("direct-" + name, source, *flags)
+                assert wrapped.read_bytes() == direct.read_bytes(), name
+                verify(wrapped)
+                verify(direct)
+            print("CORE native fixture entry: wrapper/direct bytes and execution agree", flush=True)
         for name, source, uses_files in CHECKED:
-            exe = build(name, source, *language_flags)
+            exe = fixture_build(name, source, *language_flags)
             verify(exe, *((full, empty, missing) if uses_files else ()))
             passed(name)
 
         # Exercise both native modes for record field address lowering.
         alternate = ("--opt",) if windows else ()
-        verify(build("borrow-fields-other-mode", FIXTURES / "borrow-fields.zcr", *alternate))
+        verify(fixture_build("borrow-fields-other-mode", FIXTURES / "borrow-fields.zcr", *alternate))
         passed("borrow-fields-other-mode")
 
         native_tcp = runpy.run_path(str(ROOT / "tests" / "local_tcp.py"))["native_run"]
         for mode, flags in (("default", ()), ("opt", ("--opt",))):
-            native = build("local-tcp-" + mode, FIXTURES / "local-tcp.zcr", *flags)
+            native = fixture_build("local-tcp-" + mode, FIXTURES / "local-tcp.zcr", *flags)
             native_tcp(native, target, env=env)
         passed("local-tcp-unsupported" if windows else "local-tcp-native")
 
@@ -247,7 +288,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         option_file.write_bytes(b"*")
         overlong = work / "optional oversized"
         overlong.write_bytes(b"x" * 1025)
-        option = build("option-result", OPTION_RESULT)
+        option = fixture_build("option-result", OPTION_RESULT)
         verify(option, option_file)
         verify(option, empty, status=0)
         verify(option, overlong, status=1)
@@ -255,7 +296,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         verify(option, status=2)
         passed("option-result")
 
-        stdio = build("std-io", STDIO)
+        stdio = fixture_build("std-io", STDIO)
         for data in (b"", b"input", b"a\0b"):
             expected = b"|ok\n\n" + "\u8bcd😀\n\n\u8bcd😀\n\n".encode()
             verify(stdio, status=0, data=data, output=data + expected, errors=b"note\n")
@@ -289,7 +330,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         )
         fstring_err = b"err=3 end=4\nWtextL65535\nraw {pair.a}\n"
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            fstr_exe = build("fstring" + suffix, FSTRING, *flags)
+            fstr_exe = fixture_build("fstring" + suffix, FSTRING, *flags)
             verify(fstr_exe, status=42, output=fstring_out, errors=fstring_err)
         passed("fstring")
         if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
@@ -305,7 +346,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 b"0.3333333333333333 0.5\n"
             )
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-                f64_exe = build("fstring-f64" + suffix, FSTRING_F64, *flags)
+                f64_exe = fixture_build("fstring-f64" + suffix, FSTRING_F64, *flags)
                 verify(f64_exe, status=42, output=fstring_f64_out, errors=b"")
             passed("fstring-f64")
             fstring_f32_out = (
@@ -323,10 +364,10 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 b"0.33333334 0.5\n"
             )
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-                f32_exe = build("fstring-f32" + suffix, FSTRING_F32, *flags)
+                f32_exe = fixture_build("fstring-f32" + suffix, FSTRING_F32, *flags)
                 verify(f32_exe, status=42, output=fstring_f32_out, errors=b"")
             passed("fstring-f32")
-        file_io = build("std-io-file", STDIO_FILE)
+        file_io = fixture_build("std-io-file", STDIO_FILE)
         unicode_file = work / "\u8981\u8fc7\u6ee4 !.txt"
         unicode_file.write_bytes(b")")
         verify(file_io, unicode_file, missing, status=0)
@@ -334,14 +375,14 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         file_owner_in = work / "owned-file-input"
         file_owner_in.write_bytes(b"*")
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            file_owner = build("owned-file" + suffix, FIXTURES / "owned-file.zcr", *flags)
+            file_owner = fixture_build("owned-file" + suffix, FIXTURES / "owned-file.zcr", *flags)
             verify(file_owner, file_owner_in.name, "owned-file-missing", output=b"D")
         passed("owned-file")
 
-        json_exe = build("std-json", JSON)
+        json_exe = fixture_build("std-json", JSON)
         verify(json_exe, status=0, output=b'{"ok":true}\n')
         passed("std-json")
-        verify(build("owned-bytes-view", OWNED_VIEW, *language_flags), output=b'{"name":"Ada","ok":true}')
+        verify(fixture_build("owned-bytes-view", OWNED_VIEW, *language_flags), output=b'{"name":"Ada","ok":true}')
         passed("owned-bytes-view")
 
         # This runs on the actual host, including the source-installed
@@ -349,56 +390,56 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         # The Windows entry must preserve quoting and normalize UTF-16 argv.
         payload = '\u8bcd 😀 "quote" ' + chr(92)
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            verify(build("std-args" + suffix, ARGS, *flags), "with space", "",
+            verify(fixture_build("std-args" + suffix, ARGS, *flags), "with space", "",
                    status=0, output=b"with space\n")
-            verify(build("std-args-many" + suffix, ARGS_MANY, *flags),
+            verify(fixture_build("std-args-many" + suffix, ARGS_MANY, *flags),
                    *(["a"] * 2499), payload)
             passed("std-args" + suffix)
 
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            verify(build("checked-decimal" + suffix, DECIMAL, *flags), "-42")
+            verify(fixture_build("checked-decimal" + suffix, DECIMAL, *flags), "-42")
             passed("checked-decimal" + suffix)
 
         line_reader = exercise("line_reader.py")
         file_borrow = runpy.run_path(str(ROOT / "tests/file_borrow.py"))
         filter_checks = runpy.run_path(str(ROOT / "tests/line_filter.py"))
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            reader = build("line-reader" + suffix, FIXTURES / "line-reader.zcr", *flags)
-            line_filter = build("line-filter" + suffix, LINE_FILTER, *flags)
-            frames = build("jsonl-frames" + suffix, LINE_READER_EXAMPLES / "jsonl-transform.zcr", *flags)
+            reader = fixture_build("line-reader" + suffix, FIXTURES / "line-reader.zcr", *flags)
+            line_filter = fixture_build("line-filter" + suffix, LINE_FILTER, *flags)
+            frames = fixture_build("jsonl-frames" + suffix, LINE_READER_EXAMPLES / "jsonl-transform.zcr", *flags)
             line_reader(reader, line_filter, frames, work, env=env)
             filter_checks["check_native"](line_filter, work, env)
             passed("line-reader" + suffix)
 
         grow_probe = runpy.run_path(str(ROOT / "experiments/growing-line-reader/verify_bench.py"))
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            grow_probe["verify_candidate"](build("growing-lines" + suffix, GROWING_LINE_EXAMPLE, *flags))
+            grow_probe["verify_candidate"](fixture_build("growing-lines" + suffix, GROWING_LINE_EXAMPLE, *flags))
             passed("growing-line-reader" + suffix)
         jsonl_active = exercise("jsonl_active.py")
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            jsonl_active(build("jsonl-active" + suffix, JSONL_ACTIVE, *flags))
+            jsonl_active(fixture_build("jsonl-active" + suffix, JSONL_ACTIVE, *flags))
             passed("jsonl-active" + suffix)
 
         # Linux formerly ran both native modes plus LLVM; the LLVM leg remains
         # a separate richer/platform-specific gate. Run both native modes here.
         jsonl = exercise("jsonl_stats.py")
         for name, flags in (("jsonl", ()), ("jsonl-opt", ("--opt",))):
-            jsonl(build(name, JSONL, *flags))
+            jsonl(fixture_build(name, JSONL, *flags))
             passed(name)
 
-        scan = build("zscan", ZSCAN)
+        scan = fixture_build("zscan", ZSCAN)
         exercise("zscan_smoke.py")(scan, root, work, "native core acceptance", env=env)
         passed("zscan")
         cat_work = work / "zcat smoke"
         cat_work.mkdir()
-        exercise("zcat_smoke.py")(build("zcat", ZCAT), cat_work, env=env)
+        exercise("zcat_smoke.py")(fixture_build("zcat", ZCAT), cat_work, env=env)
         passed("zcat")
-        lock_exe = build("std-lock", Path("tests/fixtures/lock.zcr"), *language_flags)
+        lock_exe = fixture_build("std-lock", Path("tests/fixtures/lock.zcr"), *language_flags)
         exercise("lock.py")(lock_exe, work, env=env)
         passed("std-lock")
         exercise("lock_ir.py")(sys.executable, ROOT, work, env=env)
         passed("ir-std-lock")
-        time_exe = build("std-time", Path("tests/fixtures/time.zcr"), *language_flags)
+        time_exe = fixture_build("std-time", Path("tests/fixtures/time.zcr"), *language_flags)
         exercise("time.py")(time_exe, work, env=env)
         passed("std-time")
         duration = runpy.run_path(str(ROOT / "tests/time_duration.py"))
@@ -410,7 +451,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             module_args = tuple(arg for path in module_paths
                                 for arg in ("--module-source",
                                             str(checkout_output(root, path) if windows else path)))
-            exe = build(name, source_arg, *language_flags, *module_args)
+            exe = fixture_build(name, source_arg, *language_flags, *module_args)
             duration["run"]([exe], work, env, actual_clock)
             passed(name)
         source_installed = compiler is not None
@@ -424,19 +465,19 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         if compiler is None:
             compiler = root / ".build/test/zincar1"
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            verify(build("f64-format" + suffix, F64_FORMAT, *flags), status=42)
+            verify(fixture_build("f64-format" + suffix, F64_FORMAT, *flags), status=42)
             passed("f64-format" + suffix)
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-            verify(build("f32-format" + suffix, F32_FORMAT, *flags), status=42)
+            verify(fixture_build("f32-format" + suffix, F32_FORMAT, *flags), status=42)
             passed("f32-format" + suffix)
         for label, fixture in (("f64-parse", F64_PARSE), ("f32-parse", F32_PARSE),
                                ("math", MATH_FIXTURE), ("transcend", TRANSCEND_FIXTURE)):
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 name = label + suffix
-                verify(build(name, fixture, *flags), status=42)
+                verify(fixture_build(name, fixture, *flags), status=42)
                 passed(name)
                 if not windows:
-                    verify(build(name + "-llvm", fixture, "--backend=llvm", *flags), status=42)
+                    verify(fixture_build(name + "-llvm", fixture, "--backend=llvm", *flags), status=42)
                     passed(name + "-llvm (LLVM)")
         for label, fixture, status in (("checked-int", CHECKED_INT, 0),
                                        ("scalar-conversions", SCALAR_CONVERSIONS, 42),
@@ -445,7 +486,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                        ("u64-ops", U64_OPS, 42)):
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 name = label + suffix
-                verify(build(name, fixture, *flags), status=status)
+                verify(fixture_build(name, fixture, *flags), status=status)
                 ir = work / (name + ".ir")
                 result = subprocess.run(
                     [compiler, fixture.as_posix(), "--safe", "--emit=ir", "--target=" + target,
@@ -463,12 +504,12 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             if label in ("scalar-conversions", "compound-widths") and not windows:
                 for suffix, flags in (("-llvm", ("--backend=llvm",)),
                                       ("-llvm-opt", ("--backend=llvm", "--opt"))):
-                    verify(build(label + suffix, fixture, *flags), status=status)
+                    verify(fixture_build(label + suffix, fixture, *flags), status=status)
                     passed(label + suffix + " (LLVM)")
         if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 name = "f32-typed" + suffix
-                verify(build(name, F32_TYPED, *flags), status=42)
+                verify(fixture_build(name, F32_TYPED, *flags), status=42)
                 passed(name)
                 ir = work / (name + ".ir")
                 result = subprocess.run(
@@ -484,7 +525,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 assert (result.returncode, result.stdout, result.stderr) == (42, b"", b""), result
                 passed(name + " (native and interpreted)")
                 if not windows:
-                    verify(build(name + "-llvm", F32_TYPED, "--backend=llvm", *flags), status=42)
+                    verify(fixture_build(name + "-llvm", F32_TYPED, "--backend=llvm", *flags), status=42)
                     passed(name + "-llvm (LLVM)")
         exercise("std_use.py")(compiler, root, target, work, build=build, env=env,
                                relative=(lambda p: checkout_output(root, p)) if windows else (lambda p: p))
@@ -544,7 +585,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("x86-short-branches")
         xxhash = Path("vendor/xxhash/tests/portable.zcr")
         for name, flags in (("vendor-xxhash", ()), ("vendor-xxhash-opt", ("--opt",))):
-            app = build(name, xxhash, *flags)
+            app = fixture_build(name, xxhash, *flags)
             p = subprocess.run([app], cwd=work, env=env, capture_output=True, timeout=30)
             assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
         if source_installed:
@@ -556,7 +597,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("vendor-xxhash")
         fastlz = Path("vendor/fastlz/tests/portable.zcr")
         for name, flags in (("vendor-fastlz", ()), ("vendor-fastlz-opt", ("--opt",))):
-            app = build(name, fastlz, *flags)
+            app = fixture_build(name, fastlz, *flags)
             p = subprocess.run([app], cwd=work, env=env, capture_output=True, timeout=30)
             assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
         if source_installed:
@@ -603,7 +644,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("source-path-identity")
         exercise("growing_line_reader.py")(compiler, root, target, env=env, workers=growing_ir_workers)
         passed("ir-growing-line-reader")
-        append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
+        append_exe = fixture_build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
         exercise("append.py")(append_exe, work, env=env)
         passed("std-append")
         exercise("atomic_replace.py")(compiler, root, target, work, build, env=env)
@@ -615,6 +656,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
     subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/cli_usage.py"],
                    check=True, timeout=60)
     passed("public-cli")
+    if native_driver is not None:
+        path, state, detail = validate_native(root, root / ".build", target)
+        if state != "ok" or Path(path) != native_driver:
+            raise AssertionError(f"installed native driver changed during acceptance: {state}: {detail}")
+        print("CORE native fixture entry: installation still validated", flush=True)
 
 
 if __name__ == "__main__":

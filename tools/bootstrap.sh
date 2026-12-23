@@ -63,16 +63,21 @@ inventory() (
     sort "$work/inputs" > "$work/sorted"
 )
 inventory
+# Feed the exact sorted inventory to the host hasher in batches; xargs
+# preserves argument boundaries and order, and propagates a failed batch.
+# This does not change any source digest or the manifest format.
+hash_inventory() (
+    cd "$1"
+    while IFS= read -r file; do
+        printf '%s\000' "$file"
+    done < "$work/sorted" > "$work/hash-inputs"
+    case "$target" in
+        linux-*) xargs -0 sha256sum < "$work/hash-inputs" ;;
+        *) xargs -0 shasum -a 256 < "$work/hash-inputs" ;;
+    esac
+)
 if [ "$mode" = --manifest-only ]; then
-    (
-        cd "$root"
-        while IFS= read -r file; do
-            case "$target" in
-                linux-*) sha256sum "$file" ;;
-                *) shasum -a 256 "$file" ;;
-            esac
-        done < "$work/sorted"
-    )
+    hash_inventory "$root"
     exit
 fi
 if [ "$mode" = --verify-sources ]; then
@@ -122,15 +127,7 @@ printf '%s\n' '  Checking and staging text sources...'
     done < "$work/sorted"
 )
 printf '  Staged %s text inputs; no cached tools.\n' "$(wc -l < "$work/sorted" | tr -d ' ')"
-(
-    cd "$staged"
-    while IFS= read -r file; do
-        case "$target" in
-            linux-*) sha256sum "$file" ;;
-            *) shasum -a 256 "$file" ;;
-        esac
-    done < "$work/sorted"
-) > "$work/SOURCE_SHA256SUMS"
+hash_inventory "$staged" > "$work/SOURCE_SHA256SUMS"
 if [ "$verbose" = 1 ]; then
     printf '%s\n' '  Staged source manifest fingerprint:'
     case "$target" in

@@ -127,6 +127,31 @@ class Routing(unittest.TestCase):
         self.write("new-backend.zcr", "unknown")
         self.assertEqual(self.route(*self.merge())[0], ALL)
 
+    def test_narrative_edits_skip_native_jobs(self):
+        path = "docs/ci-phases.md"
+        self.write(path, "original narrative")
+        self.git("add", path)
+        self.git("commit", "-qm", "tracked documentation")
+        self.base = self.git("rev-parse", "HEAD")
+        self.write(path, "updated narrative")
+        head, merge = self.merge()
+        selected, reason = self.route(head, merge, install="receipt")
+        self.assertEqual(selected, set())
+        self.assertIn("native checks not run", reason)
+        self.assertEqual(self.route(head, merge, install="receipt",
+                                    scope_vars={"CI_FORCE_COLD": "true"})[0], ALL)
+        (self.root / "receipt.txt").unlink()
+        self.write(path, "another narrative edit")
+        self.write(LINUX, "native change")
+        self.assertEqual(self.route(*self.merge())[0], {"linux"})
+        (self.root / "receipt.txt").unlink()
+        (self.root / path).unlink()
+        self.assertEqual(self.route(*self.merge())[0], ALL)
+
+    def test_unclassified_or_executable_documentation_stays_full(self):
+        self.write("docs/quickstart.md", "example edit")
+        self.assertEqual(self.route(*self.merge(), install="receipt")[0], ALL)
+
     def test_workflow_and_frozen_changes_force_all(self):
         for path in (".github/workflows/ci.yml", "tools/ci_platforms.py", "bootstrap.lock",
                      "seed/main.zcr", "cc/front/lexer.py", "tests/bootstrap.zcr"):

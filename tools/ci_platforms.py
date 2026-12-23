@@ -27,6 +27,16 @@ NATIVE_ONLY = {
     b"tests/c_abi_windows.py": ("windows",),
 }
 
+# Audited narrative-only documents, neither executable examples nor embedded
+# doc pages nor source-root inputs. Only regular-file edits of these exact
+# paths are neutral; unknown docs, additions/deletions, links and mode changes
+# stay conservative.
+NEUTRAL_DOCS = frozenset({
+    b"docs/ci-phases.md", b"docs/repository-map.md",
+    b"docs/bootstrap-history.md", b"docs/frozen-anchor-artifacts.md",
+    b"docs/native-distribution-plan.md", b"docs/jit-windows.md",
+})
+
 # These run after publication in native acceptance or the full strict suite.
 # Do not admit arbitrary Python/test drivers: launcher, CI, package checks,
 # bootstrap structure, native setup and installation tests remain protected.
@@ -124,10 +134,19 @@ def changed_paths(base, head, merge):
 def choose(event, base=None, head=None, merge=None):
     if event != "pull_request":
         return set(PLATFORMS), "non-PR: full native verification"
+    if os.environ.get("CI_FORCE_COLD") == "true":
+        return set(PLATFORMS), "explicit cold request: all native checks"
     try:
         paths = changed_paths(base, head, merge)
+        neutral = set(paths) & NEUTRAL_DOCS
+        if neutral:
+            if (regular_blobs(base, neutral) == neutral
+                    and regular_blobs(merge, neutral) == neutral):
+                paths = [path for path in paths if path not in neutral]
     except (ValueError, OSError, subprocess.SubprocessError):
         return set(PLATFORMS), "unverified PR diff: full native verification"
+    if not paths:
+        return set(), "verified narrative-only edits: native checks not run"
     if any(path not in NATIVE_ONLY for path in paths):
         return set(PLATFORMS), "shared, frozen, or unclassified change: full native verification"
     return {platform for path in paths for platform in NATIVE_ONLY[path]}, "verified native-only paths"
