@@ -1059,31 +1059,31 @@ fn parse_initializer(p, ann) {
 }
 const AST_TRY_BIND = 48;
 const AST_METHOD = 54;
-fn parse_binding(p, short) {
+fn short_binding_error(p, name, colon) {
+    perr_begin(p, tk_line(colon), tk_col(colon));
+    w("short ':=' declaration is no longer supported; use 'let ");
+    wn(tk_ptr(name), tk_len(name));
+    w(" = ...;' for an immutable binding or 'var ");
+    wn(tk_ptr(name), tk_len(name));
+    w(" = ...;' for a mutable local");
+    perr_end();
+    return 0;
+}
+fn parse_binding(p) {
     let kw = adv(p);
-    var nt = kw;
-    var mutable = 1;
+    var mutable = tk_is_text(kw, "var");
+    let nt = need_ident(p, "(variable name)");
     var tcode = 0;
-    if (short) {
-        let colon = adv(p);
-        let eq = adv(p);
-        if (tk_line(colon) != tk_line(eq) || tk_col(colon) + 1 != tk_col(eq)) {
-            enum_error(p, colon, "write := without whitespace between : and =");
-        }
-    } else {
-        mutable = tk_is_text(kw, "var");
-        nt = need_ident(p, "(variable name)");
-        if (at_op(p, ":")) {
-            adv(p);
-            tcode = parse_type(p);
-        }
-        need_op(p, "=", "(binding must be initialized)");
+    if (at_op(p, ":")) {
+        adv(p);
+        tcode = parse_type(p);
     }
+    need_op(p, "=", "(binding must be initialized)");
     let v = parse_initializer(p, tcode);
     var kind = 5;
     if (eat_op(p, "?")) {
-        if (mutable && !short) {
-            enum_error(p, kw, "? requires an immutable let binding or a short := declaration");
+        if (mutable) {
+            enum_error(p, kw, "? requires an immutable let binding; use let instead of var");
         }
         kind = AST_TRY_BIND;
     }
@@ -1553,7 +1553,7 @@ fn parse_stmt(p) {
         return blk;
     }
     if (at_kw(p, "let") || at_kw(p, "var")) {
-        return parse_binding(p, 0);
+        return parse_binding(p);
     }
     if (at_kw(p, "if")) {
         return parse_if(p);
@@ -1604,11 +1604,12 @@ fn parse_stmt(p) {
     if (at_op(p, "{")) {
         return parse_block(p);
     }
-    // Recognize := at local declaration sites without changing lexer tokens or anchor syntax.
+    // Reject the retired := short declaration with a repair hint. Comments and
+    // whitespace between ':' and '=' are still rejected at the ':' anchor.
     if (tk_kind(t) == 3 && at_op1(p, ":")) {
         let eq = tk(p, 2);
         if (tk_kind(eq) == 5 && tk_is_text(eq, "=")) {
-            return parse_binding(p, 1);
+            short_binding_error(p, t, tk(p, 1));
         }
     }
     // Assignment vs expression statement. `==` is a separate token, so an assignment is never mistaken.
@@ -3466,11 +3467,7 @@ fn ast_dump(p, n, nl) {
     } else if (k == 40) {
         ob(p, "match");
     } else if (k == AST_TRY_BIND) {
-        if (get64(n + 48)) {
-            ob(p, "short? ");
-        } else {
-            ob(p, "let? ");
-        }
+        ob(p, "let? ");
         onb(p, get64(n + 16), get64(n + 24));
         if (get64(n + 56)) {
             ob(p, ": ");

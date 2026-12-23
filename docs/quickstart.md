@@ -137,7 +137,8 @@ validation, and what remains convention) see the
 
 ## Values, views, and errors
 
-`let` prevents rebinding. For a local record such as `Point { x: 1 }`,
+`let` prevents rebinding, while `var` declares a local that may be reassigned.
+Zincar has no `:=` short declaration. For a local record such as `Point { x: 1 }`,
 `let copy = point;` copies the record's value; a `let` record's fields
 cannot be assigned. A fixed array owns its elements; `T[]` is a writable
 view and `readonly T[]` is a read-only view over existing elements, without

@@ -20,7 +20,7 @@ fn main() i64 {
     }
     while @Lfalse@R {}
     if @Ln@R {
-        answer := 40
+        let answer = 40
         n = answer
     }
     if @Lfalse && tick()@R {
