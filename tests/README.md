@@ -44,6 +44,13 @@ The static checks and the Python->seed trust chain run serially first.
 are also merged into one argv dispatch program (`tests/lib/merge_cases.zcr`), so all cases share one executable and pay the
 scan once; each case is still a separate process, so trap / stderr stay isolated. If merging fails it falls back to running case by case.
 
+The f-string fixtures use named case modules and batch entry points. Each batch
+compiles once per compatible mode and backend, then checks all case return
+values and byte-exact stdout and stderr regions. Native, IR, and LLVM batches
+remain separate scheduler jobs; the standalone fixture entry points remain
+available for installed-driver and targeted tests. The unsupported-target
+diagnostics, compile-time rejections, and no-import builder checks stay separate.
+
 Each script's `seed1`/`seed-as`/shell build has a **content-addressed cache** in
 `.cache/zincar-tests/`: unchanged sources are reused, and any change in `seed/`, `compiler/`, `cc/`, `asm0/`
 invalidates it. Force a full rebuild with `rm -rf .cache`.

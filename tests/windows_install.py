@@ -486,7 +486,9 @@ class Publication(unittest.TestCase):
         fixtures = ROOT / "tests/fixtures"
         for source in (*fixtures.joinpath("f64").glob("*.zcr"),
                        *fixtures.joinpath("f32").glob("*.zcr"),
-                       fixtures / "fstring_f32.zcr", fixtures / "math.zcr",
+                       fixtures / "fstring_f32.zcr",
+                       fixtures / "fstring_cases" / "case_fstring_f32.zcr",
+                       fixtures / "math.zcr",
                        fixtures / "transcend_bits.zcr"):
             out = root / source.relative_to(ROOT)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -520,7 +522,8 @@ class Publication(unittest.TestCase):
             cases = (
                 ("f64-llvm-typed", "tests/fixtures/f64/typed.zcr", ["one", "two"], 42, b"", ()),
                 ("f32-llvm-typed", "tests/fixtures/f32/typed.zcr", [], 42, b"", ()),
-                ("f32-llvm-fstring", "tests/fixtures/fstring_f32.zcr", [], 42, None, ()),
+                ("f32-llvm-fstring", "tests/fixtures/fstring_f32.zcr", [], 42, None,
+                 ("--module-source=tests/fixtures/fstring_cases/case_fstring_f32.zcr",)),
                 ("transcend-llvm-bits", "tests/fixtures/transcend_bits.zcr", [], 42, b"",
                  ("--module-source=lib/transcend.zcr",)),
             )

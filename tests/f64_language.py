@@ -231,6 +231,7 @@ def f32_format(work):
             for mode_index, mode in enumerate(([], ["--safe"], ["--raw"])):
                 built = executable(work, f"f32-fstring-{backend}-{opt_index}-{mode_index}")
                 args = [DRIVER, "build", *mode, f"--backend={backend}", *opt,
+                        "--module-source", "tests/fixtures/fstring_cases/case_fstring_f32.zcr",
                         "-o", built, F32_FSTRING]
                 p = run(*args)
                 assert p.returncode == 0, (args, p)
