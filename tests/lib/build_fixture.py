@@ -62,10 +62,11 @@ def copy_verified_cache(root, fixture, target):
         raise ValueError("private prepared checkout does not match its source receipt")
 
 
-def run_split(executable, tools, suite_args, root, directory):
+def run_split(executable, tools, suite_args, root, directory, *, prepared_only=False):
     target = suite_args[0]
     jobs = []
-    for role in ("cold-only", "warm-and-invalidate"):
+    roles = ("warm-and-invalidate",) if prepared_only else ("cold-only", "warm-and-invalidate")
+    for role in roles:
         fixture = directory / (role + "-tree")
         stage(root, fixture, False)
         if (fixture / ".build").exists():
@@ -86,7 +87,7 @@ def run_split(executable, tools, suite_args, root, directory):
 
     # The genuine empty-checkout build and genuine modified-source
     # invalidation use separate fixture trees and run at the same time.
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=len(roles)) as pool:
         futures = [pool.submit(run_job, job) for job in jobs]
         results = [future.result() for future in futures]
     for job, result in zip(jobs, results):
@@ -96,6 +97,10 @@ def run_split(executable, tools, suite_args, root, directory):
     status = next((result for result in results if result != 0), 0)
     if status != 0:
         return status
+    if prepared_only:
+        print("NOT RUN: four independent empty-checkout cold build assertions and cold/warm byte comparison; "
+              "the protected main predecessor producer and full cold suite retain this proof", flush=True)
+        return 0
     cold_image = jobs[0][2] / "h1"
     warm_image = jobs[1][2] / "h1"
     if cold_image.read_bytes() != warm_image.read_bytes():
@@ -107,13 +112,20 @@ def run_split(executable, tools, suite_args, root, directory):
 
 def main():
     executable, tools, scratch, *suite_args = sys.argv[1:]
+    prepared_only = len(suite_args) == 4 and suite_args[-1] == "prepared-only"
+    if prepared_only:
+        suite_args.pop()
+    if len(suite_args) != 3:
+        raise ValueError("invalid build fixture invocation")
     root = Path.cwd().resolve()
     with tempfile.TemporaryDirectory(prefix="build-tree-", dir=scratch) as directory:
         directory = Path(directory).resolve()
         historical = (root / "bootstrap.lock").exists()
         target = suite_args[0]
         if (not historical and target in NATIVE_SUFFIX and cache_valid(root)):
-            return run_split(executable, tools, suite_args, root, directory)
+            return run_split(executable, tools, suite_args, root, directory, prepared_only=prepared_only)
+        if prepared_only:
+            raise ValueError("prepared-only build requires a verified native current checkout")
         # Preserve the complete serial contract when there is no verified
         # prepared pair. Never fabricate a receipt or skip cold validation.
         print("build fixture: no verified prepared pair, using full serial suite", flush=True)

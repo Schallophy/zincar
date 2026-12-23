@@ -249,6 +249,16 @@ def run_supervised(commands, timeout=1800):
                 print(log.read_text(errors="replace"), end="", flush=True)
 
 
+def strict_command(root, jobs):
+    command = [*PY, str(root / "bin/zincar"), "test", "-j", str(jobs), "--strict"]
+    # The native protected-main producer tests the real cold CLI entry;
+    # this lane already reconstructed and verified the exact current pair.
+    # Do not repeat the empty-checkout root during this daily run.
+    if not os.path.lexists(root / "bootstrap.lock"):
+        return ["/usr/bin/env", "ZINCAR_CI_PREPARED_BUILD_ONLY=1", *command]
+    return command
+
+
 def strict(root, target, payload, jobs):
     materialize(root, target, payload)
     before = snapshot(root, target)
@@ -257,8 +267,7 @@ def strict(root, target, payload, jobs):
     # bootstrap seed/anchor chain is the layered cold proof on main, nightly, manual
     # runs and bootstrap-critical PRs, so the fast functional suite omits only
     # that redundant --trust replay.
-    subprocess.run([*PY, str(root / "bin/zincar"), "test",
-                    "-j", str(jobs), "--strict"], cwd=root, check=True)
+    subprocess.run(strict_command(root, jobs), cwd=root, check=True)
     check_unchanged(before, root, target,
                     "strict tests rebuilt or changed a prepared current tool")
 
@@ -355,8 +364,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="zincar-fast-lanes-") as directory:
             logs = Path(directory)
             commands = {
-                "strict": ([*PY, str(args.strict_root / "bin/zincar"), "test",
-                            "-j", str(strict_jobs), "--strict"],
+                "strict": (strict_command(args.strict_root, strict_jobs),
                            args.strict_root, logs / "strict.log"),
                 "installed": ([*PY, str(args.installed_root / "tests/ci_source_install.py"),
                                "accept", target], args.installed_root,

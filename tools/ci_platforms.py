@@ -73,7 +73,8 @@ COLD_PATHS = frozenset({
     b"tools/capacity_gate.py", b"tools/stack_gate.py", b"tools/frame_gate.py",
     b"tools/guard_gate.py", b"tools/ci-intel-anchor.json",
     b"tools/native-trust-gates.sh", b"tools/checkout-bootstrap-cache.sh",
-    b"tests/windows-native.cmd",
+    b"tests/windows-native.cmd", b"tests/build.zcr", b"tests/lib/build_fixture.py",
+    b"tests/runner.zcr", b"tests/lib/suite.zcr",
 })
 
 
