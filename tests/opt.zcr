@@ -397,8 +397,21 @@ fn main(hp, sp) i64 {
     bn = opt_fn_body(ir, n, "rec", body, 65535);
     opt_check(st, "constant IPA arguments fold the specialized body",
               bn > 0 && opt_count(body, bn, "ret 1234") == 1);
+    // Counted-loop unrolling is currently enabled only for the native
+    // x86-64 target (compiler/main_core.zcr). Verify both target policies
+    // on every host, and still execute the overlap case on the host below.
+    r = opt_ir(z1, src, "--target=linux-x86_64", env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
     bn = opt_fn_body(ir, n, "copyf", body, 65535);
-    opt_check(st, "the counted byte-copy loop is unrolled", bn > 0 && opt_count(body, bn, "UL") >= 1);
+    opt_check(st, "native x86-64 counted byte-copy loop is unrolled",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "UL") >= 1);
+    r = opt_ir(z1, src, "--target=macos-aarch64", env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "copyf", body, 65535);
+    opt_check(st, "native ARM64 retains the counted byte-copy loop",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "UL") == 0 &&
+              opt_count(body, bn, "load1[") == 1 && opt_count(body, bn, "store1[") == 1 &&
+              opt_count(body, bn, "br ") == 1);
     opt_rc(st, "runtime IPA, byte store, and overlapping copy result",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
@@ -408,6 +421,5 @@ fn main(hp, sp) i64 {
     opt_rc(st, "runtime masks keep only the low 32 bits",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
-    tst_summary(st, "opt");
-    return 0;
+    return tst_summary(st, "opt");
 }
