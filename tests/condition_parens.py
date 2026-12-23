@@ -64,6 +64,28 @@ fn main() i64 {
 }
 """
 
+ARROW_PROGRAM = """enum Choice { None, Some(i64) }
+var marked: i64 = 0
+fn mark(value: i64) i64 {
+    marked = value
+    return 0
+}
+fn main() i64 {
+    let value = Choice.Some(41)
+    match value {
+        None => return 1
+        Some(found) => {
+            mark(found + 1)
+        }
+    }
+    if (marked != 42) { return 2; }
+    match value {
+        Some(found) => return found + 1
+        None => return 3
+    }
+}
+"""
+
 
 def exercise(compiler, root, target, work, *, build, relative_output, env=None):
     source = work / "condition forms.zcr"
@@ -113,6 +135,12 @@ def exercise(compiler, root, target, work, *, build, relative_output, env=None):
         ("match E.A() { case A() {} }", b"missing match arm B"),
         ("match E.A() { A() {} B(x) {} }", None),
         ("match E.A() { A() {} case B(x) {} }", None),
+        ("match E.A() { A() => { } B(x) => { } }", None),
+        ("match E.A() { A => return 1; B(x) => return x; }", None),
+        ("match E.A() { case A() => return 1; case B(x) => return x; }", None),
+        ("match E.A() { A() = > { } B(x) => { } }", b"Expected '{'"),
+        ("match E.A() { A() => }", b"Expected expression"),
+        ("match E.A() { B() => { } A() => { } }", b"wrong payload count for B"),
         ("match () { case A() {} }", b"Expected expression"),
         ("match (E.A() { case A() {} }", b"Expected ')'(match)"),
         ("match { case A() {} }", b"Expected expression"),
@@ -128,3 +156,11 @@ def exercise(compiler, root, target, work, *, build, relative_output, env=None):
             assert result.returncode == 0 and not result.stderr, result
         else:
             assert result.returncode != 0 and message in result.stderr, result
+
+    for suffix, flags in (("default", ()), ("opt", ("--opt",))):
+        source.write_text(ARROW_PROGRAM, encoding="ascii")
+        result = call(*flags)
+        assert result.returncode == 0 and result.stdout and not result.stderr, result
+        exe = build(f"match-arrow-{suffix}", arg, *flags)
+        ran = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
+        assert (ran.returncode, ran.stdout, ran.stderr) == (42, b"", b""), ran
