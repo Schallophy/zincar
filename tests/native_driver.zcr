@@ -1195,6 +1195,15 @@ fn main(hp, sp) i64 {
     put64(pkg_env + pi * 8, "build"); pi = pi + 1;
     put64(pkg_env + pi * 8, pkgroot1); pi = pi + 1;
     put64(pkg_env + pi * 8, 0);
+    // Independent builds use the same immutable supplied tool pair but distinct
+    // package roots. Wait for the second result before comparing any bytes.
+    let pb2_pid = zcr_fork();
+    if (pb2_pid == 0) {
+        put64(pkg_env + 8 * 8, pkgroot2);
+        let pb2_child = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
+                                     errbuf, 65535, elenp);
+        sys_exit(tst_code(pb2_child));
+    }
     let pb = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
                            errbuf, 65535, elenp);
     let pkg_names = alloc(4 * 8);
@@ -1242,9 +1251,8 @@ fn main(hp, sp) i64 {
         tst_find(out, tst_len(pv), "Clean-environment verification passed") >= 0) {
         tst_ok(st, "package verify passes checksums and clean-environment check/build/run");
     } else { tst_bad(st, "package clean-environment verification failed"); }
-    put64(pkg_env + 8 * 8, pkgroot2);
-    let pb2 = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
-                            errbuf, 65535, elenp);
+    var pb2_code = 127;
+    if (pb2_pid > 0) { pb2_code = tst_wait(pb2_pid); }
     let exe1 = alloc(1024);
     let exe2 = alloc(1024);
     tst_path(exe1, pkg_bin, "zincar");
@@ -1255,7 +1263,7 @@ fn main(hp, sp) i64 {
     tst_path(manifest2, pkgdir2, "native-manifest.json");
     let sums2 = alloc(1024);
     tst_path(sums2, pkgdir2, "SHA256SUMS");
-    if (tst_code(pb2) == 0 && tst_files_equal(exe1, exe2, build_env) != 0 &&
+    if (pb2_code == 0 && tst_files_equal(exe1, exe2, build_env) != 0 &&
         tst_files_equal(manifest, manifest2, build_env) != 0 &&
         tst_files_equal(sums, sums2, build_env) != 0) {
         tst_ok(st, "repeated package build produces byte-identical executable, manifest and sums");
