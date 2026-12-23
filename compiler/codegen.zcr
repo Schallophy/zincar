@@ -1672,12 +1672,38 @@ fn vbump(g, n) {
 }
 // Prefix is at most four bytes; an i64 decimal needs at most 20.
 // str_new synchronously copies the formatted bytes into the IR arena.
-fn numbered_symbol(h, prefix, number) {
+// The canonical pool is still the linked IR arena. This cache is optional
+// and only active while lowering permanent bodies of non-template modules.
+// The separate descriptor leaves the IR header and all earlier state intact.
+fn lowering_name_rebuild(g) {
+    let h = GH(g);
+    let index = g + CODEGEN_STATE_BYTES;
+    var count = 0;
+    var s = strs(h);
+    while (s != 0) { count = count + 1; s = get64(s); }
+    var cap = fn_slot_count(count + 1);
+    if (cap < 64) { cap = 64; }
+    ir_name_index_resize(h, index, cap);
+    put64(index + 24, strs_tail(h));
+    return 0;
+}
+fn lowering_name(g, p, n) {
+    let h = GH(g);
+    let index = g + CODEGEN_STATE_BYTES;
+    if (get64(index + 8) == 0) { return str_new(h, p, n); }
+    // Some helpers still intern directly in the canonical pool. Rebuild from
+    // that authoritative list after an append, before querying the table.
+    if (get64(index + 24) != strs_tail(h)) { lowering_name_rebuild(g); }
+    let r = ir_name_intern(h, index, p, n);
+    put64(index + 24, strs_tail(h));
+    return r;
+}
+fn numbered_symbol(g, prefix, number) {
     let buf = alloc(24);
     let n = zcr_strlen(prefix);
     if (n > 4) { zcr_exit(1); }
     zcr_memcpy(buf, prefix, n);
-    return str_new(h, buf, n + put_dec(buf + n, number));
+    return lowering_name(g, buf, n + put_dec(buf + n, number));
 }
 fn vnew(g, tag, num) {
     let p = vbump(g, 16);
@@ -1726,7 +1752,7 @@ fn new_lab(g) {
     let buf = alloc(24);
     put8(buf, 76);                       // 'L'
     let d = put_dec(buf + 1, n);
-    return str_new(GH(g), buf, 1 + d);
+    return lowering_name(g, buf, 1 + d);
 }
 fn sig_index(g, p, n) {
     let mask = get64(g + 112);
@@ -2228,7 +2254,7 @@ fn gv_add(g, v) {
     if (fp_any(tc)) {
         if (!c_abi(GH(g))) { g_fail(g, line, "float globals require emit-c-abi"); }
         let bits = gv_float_bits(g, iexpr, tc, line);
-        let sym0 = numbered_symbol(GH(g), ".g", GNGV(g));
+        let sym0 = numbered_symbol(g, ".g", GNGV(g));
         var szf = 4;
         if (fp64(tc)) { szf = 8; }
         let initf = alloc(8);
@@ -2262,7 +2288,7 @@ fn gv_add(g, v) {
     else if (tb == 3) { iv = (iv << 32) >> 32; }
     else if (tb == 7) { iv = iv & 4294967295; }
     // The symbol name `.gN` — a different namespace from the `.strN` of strings.
-    let sym = numbered_symbol(GH(g), ".g", GNGV(g));
+    let sym = numbered_symbol(g, ".g", GNGV(g));
     let sz = sizeof_base(tb);
     let init = alloc(8);
     var i = 0;
@@ -3505,7 +3531,7 @@ fn intern(g, p, n) {
         s = get64(s + 0);
         k = k + 1;
     }
-    let sym = numbered_symbol(GH(g), ".str", k);
+    let sym = numbered_symbol(g, ".str", k);
     let z = halloc(GH(g), n + 1);
     zcr_memcpy(z, p, n);
     put8(z + n, 0);
@@ -8137,7 +8163,7 @@ fn gen_concrete_fn(g, sig) {
     put64(g + 152, value_mark);
     // The entry anchor: it only means something when another label really exists.
     if (get64(g + 24) > 1) {
-        prepend_label(g, str_new(GH(g), "L0", 2));
+        prepend_label(g, lowering_name(g, "L0", 2));
     }
     put64(g + 232, 0);                   // end of the function, back to the safe context
     return 0;
@@ -8332,11 +8358,12 @@ fn c_export_with_name(prog, name, len) {
 }
 fn gen_program(g, prog) {
     var signatures = 0;
+    var has_templates = 0;
     var decl = n_child(prog);
     while (decl) {
         let k = n_kind(decl);
         // One declaration plus at most one instance for each type ID in 1..STR_TYPE.
-        if (k == FN_TEMPLATE) { signatures = signatures + 1 + STR_TYPE; }
+        if (k == FN_TEMPLATE) { signatures = signatures + 1 + STR_TYPE; has_templates = 1; }
         else if (k == 2 || k == AST_C_IMPORT || k == AST_C_EXPORT) { signatures = signatures + 1; }
         decl = n_sib(decl);
     }
@@ -8448,6 +8475,10 @@ fn gen_program(g, prog) {
         f = n_sib(f);
     }
     validate_templates(g);
+    // Generic validation can roll the arena back. Keep the existing linear
+    // lookup for any template-bearing module rather than retaining pointers
+    // across those transactions. This is a performance choice, not a limit.
+    if (!has_templates && signatures >= 32) { lowering_name_rebuild(g); }
     // Append an instance before lowering its body so recursive calls reuse
     // the same signature. C imports have signatures but never bodies.
     var idx = 0;
@@ -8458,6 +8489,7 @@ fn gen_program(g, prog) {
         else if (kind == 2 || kind == AST_C_EXPORT) { gen_concrete_fn(g, sig); }
         idx = idx + 1;
     }
+    ir_name_index_release(GH(g), g + CODEGEN_STATE_BYTES);
     fn_meta_free(get64(g + 88), get64(g + 120) * 56);
     fn_meta_free(get64(g + 264), (get64(g + 112) + 1) * 8);
     return 0;
@@ -8489,7 +8521,8 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     }
     let prog = parse_program(p, c_abi(h) != 0);
     // The lowering state (the layout is at the top of this file)
-    let g = alloc(CODEGEN_STATE_BYTES);             // +216 return type; +224 safe mode; +232 unsafe context
+    let g = alloc(CODEGEN_STATE_BYTES + 32);        // +216 return type; +224 safe mode; +232 unsafe context
+    zcr_memset(g + CODEGEN_STATE_BYTES, 0, 32);      // optional permanent-body name table
     put64(g + 0, h);
     put64(g + 8, 0);
     put64(g + 16, 0);
