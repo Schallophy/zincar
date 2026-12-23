@@ -197,14 +197,19 @@ fn find_positive(value: i64) option::Option<i64> {
 
 fn check(value: i64) result::Result<i64,i64> {
     match find_positive(value) {
-        Some(found) { return result::Result<i64,i64>.Ok(found); }
-        None() { return result::Result<i64,i64>.Err(-22); }
+        Some(found) => return result::Result<i64,i64>.Ok(found)
+        None() => return result::Result<i64,i64>.Err(-22)
     }
 }
 ```
 
-Parenthesized match selectors such as `match (value) { ... }` remain
-valid, and arms may still write `case Some(found) { ... }` if preferred.
+A match selector is required after `match`: write `match value { ... }`, not
+`match { ... }`. Each arm is `Variant(bindings) => statement` or
+`Variant(bindings) => { ... }` for multiple statements; a single-statement arm
+ends at the line end or `;`, so no braces or semicolon are needed. A
+zero-payload variant may omit `()`: `None => ...` and `None() => ...` are
+equivalent. Parenthesized selectors such as `match (value) { ... }` remain
+valid, and the older `case Variant() { ... }` arm form is still accepted.
 Wrap an outer record literal selector in parentheses, as in
 `match (Point { x: 1 }.kind) { ... }`.
 

@@ -1039,7 +1039,7 @@ const AST_WHILE_LET = 53;
 fn parse_while_let(p, kw) {
 	let n = nd_new(p, AST_WHILE_LET);
 	put64(n + 8, tk_line(kw));
-	let a = parse_match_pattern(p, need_ident(p, "(while let variant)"));
+	let a = parse_match_pattern(p, need_ident(p, "(while let variant)"), 0);
 	need_op(p, "=", "(while let)");
 	nd_child(n, parse_bin(p, 1, 1));
 	put64(a + 56, parse_block(p));
@@ -3306,8 +3306,9 @@ fn parse_enum(p) {
 	put64(n + 48, size);
 	return n;
 }
-fn parse_match_pattern(p, t) {
+fn parse_match_pattern(p, t, allow_bare) {
 	let a = named_node(p, 41, t);
+	if (allow_bare && !at_op(p, "(")) { return a; }
 	need_op(p, "(", "(variant bindings)");
 	while (!at_op(p, ")")) {
 		nd_child(a, named_node(p, 42, need_ident(p, "(variant binding)")));
@@ -3315,6 +3316,30 @@ fn parse_match_pattern(p, t) {
 	}
 	need_op(p, ")", "(variant bindings)");
 	return a;
+}
+// The lexer keeps `=>` as adjacent `=` and `>` tokens so the frozen lexical
+// differential remains byte-aligned; the parser accepts only contiguous bytes.
+fn at_arrow(p) i64 {
+	let a = tk(p, 0);
+	let b = tk(p, 1);
+	return tk_kind(a) == 5 && tk_is_text(a, "=") &&
+		tk_kind(b) == 5 && tk_is_text(b, ">") &&
+		tk_ptr(b) == tk_ptr(a) + 1;
+}
+fn eat_arrow(p) {
+	if (!at_arrow(p)) { return 0; }
+	adv(p);
+	adv(p);
+	return 1;
+}
+fn parse_match_arm_body(p) {
+	if (eat_arrow(p) == 0) { return parse_block(p); }
+	if (at_op(p, "{")) { return parse_block(p); }
+	let stmt = parse_stmt(p);
+	let body = nd_new(p, 4);
+	put64(body + 8, get64(stmt + 8));
+	nd_child(body, stmt);
+	return body;
 }
 fn parse_match(p) {
 	let n = nd_new(p, 40);
@@ -3328,8 +3353,8 @@ fn parse_match(p) {
 		if (param_dup(get64(selector + 40), tk_ptr(t), tk_len(t))) {
 			enum_error(p, t, "duplicate match arm");
 		}
-		let a = parse_match_pattern(p, t);
-		put64(a + 56, parse_block(p));
+		let a = parse_match_pattern(p, t, 1);
+		put64(a + 56, parse_match_arm_body(p));
 		nd_child(n, a);
 	}
 	adv(p);
