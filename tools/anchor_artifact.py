@@ -320,17 +320,33 @@ def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=No
 
     if native_manifest is not None:
         start = perf_counter()
-        if tools.build_asm(str(compiler3), str(assembler1), label) != 0:
-            raise ValueError("could not reconstruct current optimized assembler")
-        if tools.build_base(str(compiler3), label) != 0:
-            raise ValueError("could not reconstruct current base compiler")
+        modules = tools.live_main_args()
+        stack = tools.tool_stack_args(str(compiler3))
+        source = str(work / "compiler/main.zcr")
+        base_args = [str(compiler3), source, tag, *stack, *modules]
+        opt_args = [str(compiler3), source, "--opt", tag, policy["COMPILER_STACK"], *modules]
+        # All three translations consume the same verified compiler and
+        # immutable source tree. The optimized translation may use compiler3
+        # because the freshly assembled base must be byte-identical to it.
+        # Never publish a checkout receipt until that comparison succeeds.
+        with ThreadPoolExecutor(max_workers=min(3, os.cpu_count() or 1)) as pool:
+            asm_job = pool.submit(tools.build_asm, str(compiler3), str(assembler1), label)
+            base_job = pool.submit(tools.capture_stage, base_args, cwd=str(work))
+            opt_job = pool.submit(tools.capture_stage, opt_args, cwd=str(work))
+            asm_rc = asm_job.result()
+            base_rc, base_cas = base_job.result()
+            opt_rc, opt_cas = opt_job.result()
+            if asm_rc or base_rc or opt_rc:
+                raise ValueError("could not translate current native checkout tools")
+            # Both assemblies depend on the newly built optimized assembler.
+            base_out = pool.submit(tools.assemble_bytes, tools.asm, base_cas, tools.base)
+            opt_out = pool.submit(tools.assemble_bytes, tools.asm, opt_cas, tools.c1)
+            base_status, opt_status = base_out.result(), opt_out.result()
+            if base_status or opt_status:
+                raise ValueError("could not assemble current native checkout tools")
         if Path(tools.base).read_bytes() != compiler3.read_bytes():
             raise ValueError("current base compiler differs from verified pair")
-        modules = tools.live_main_args()
-        argv = [tools.base, str(work / "compiler/main.zcr"), "--opt", tag,
-                policy["COMPILER_STACK"], *modules]
-        if tools.compile_then_assemble(argv, tools.asm, tools.c1, cwd=str(work)):
-            raise ValueError("could not reconstruct current optimized compiler")
+        tools.set_live_main_origin(tools.base, label, modules)
         tools.set_live_main_origin(tools.c1, "opt:" + label, modules)
         subprocess.run(["sh", "tools/checkout-bootstrap-cache.sh", "record",
                         native_manifest], cwd=work, check=True)
