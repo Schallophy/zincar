@@ -177,6 +177,36 @@ module still works with explicit `match`; it does not
 enable `?`. The [language spec](../spec/v0.md#checked-early-return-bindings)
 explains which functions and bindings support propagation.
 
+`std.option` and `std.result` are optional imports. `option::some(value)`
+infers the payload type from its argument; absence uses the explicit full
+constructor, such as `option::Option<i64>.None()`. Result constructors also
+spell out both payload types: `result::Result<i64,i64>.Ok(count)` and
+`result::Result<i64,i64>.Err(-5)`. Explicit generic type arguments are not
+part of call syntax, so cast the payload or bind it with a typed annotation
+when the type would otherwise be ambiguous. `match` is exhaustive and may
+omit selector parentheses like `if` and `while`:
+
+```zincar
+use std.option
+use std.result
+
+fn find_positive(value: i64) option::Option<i64> {
+    if (value <= 0) { return option::Option<i64>.None(); }
+    return option::some(value);
+}
+
+fn check(value: i64) result::Result<i64,i64> {
+    match find_positive(value) {
+        case Some(found) { return result::Result<i64,i64>.Ok(found); }
+        case None() { return result::Result<i64,i64>.Err(-22); }
+    }
+}
+```
+
+Parenthesized match selectors such as `match (value) { ... }` remain
+valid. Wrap an outer record literal selector in parentheses, as in
+`match (Point { x: 1 }.kind) { ... }`.
+
 A call written `receiver.name(args...)` (or `receiver.module::name(args...)`
 for a module function) is static method-call sugar for the existing function
 or builtin call `name(receiver, args...)`; the receiver is evaluated once and
@@ -259,6 +289,13 @@ host behavior.
 `io::read(fd, buffer)` performs one read, may return a short count, returns
 `0` at EOF, and returns a negative error on failure; loop with a remaining
 subview until EOF or the wanted size and retry `-4` on EINTR.
+`io::write_all(fd, bytes)` writes the entire byte view, retrying short writes
+and EINTR; it returns the number of bytes written, which equals `len(bytes)` on
+success (`0` for an empty view), or a negative I/O error. A failed
+`io::write_all` returns the error and may already have written a prefix, so
+test `< 0` or compare with `len(bytes)`. `io::write_text`, `io::write_line`,
+`io::print`, `io::eprint`, `io::println`, `io::eprintln`, and
+`io::write_bytes_line` return `0` on success or a negative I/O error.
 
 A `str` is a NUL-terminated address, not a length-bearing view. Direct
 `text[i]` indexing is a raw pointer subscript and requires `unsafe` under

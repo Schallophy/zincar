@@ -1008,13 +1008,14 @@ fn parse_binding(p) {
 	return n;
 }
 // Keep the original parenthesized path and its diagnostics. An unwrapped
-// condition reserves its outer brace for the statement block.
-fn parse_condition(p, ctx) {
+// condition or selector reserves its outer brace for the statement block.
+fn parse_paren_or_bare(p, ctx) {
 	if (!eat_op(p, "(")) { return parse_bin(p, 1, 1); }
-	let cond = parse_expr(p);
+	let value = parse_expr(p);
 	need_op(p, ")", ctx);
-	return cond;
+	return value;
 }
+fn parse_condition(p, ctx) { return parse_paren_or_bare(p, ctx); }
 fn parse_if(p) {
 	let kw = tk(p, 0);
 	adv(p);
@@ -1174,9 +1175,7 @@ fn parse_for(p) {
 fn parse_switch(p) {
 	let kw = tk(p, 0);
 	adv(p);
-	need_op(p, "(", "(switch expression)");
-	let e = parse_expr(p);
-	need_op(p, ")", "(switch expression)");
+	let e = parse_paren_or_bare(p, "(switch expression)");
 	need_op(p, "{", "(switch body)");
 	let n = nd_new(p, 29);
 	put64(n + 8, tk_line(kw));
@@ -3320,9 +3319,7 @@ fn parse_match_pattern(p, t) {
 fn parse_match(p) {
 	let n = nd_new(p, 40);
 	put64(n + 8, tk_line(adv(p)));
-	need_op(p, "(", "(match)");
-	nd_child(n, parse_expr(p));
-	need_op(p, ")", "(match)");
+	nd_child(n, parse_paren_or_bare(p, "(match)"));
 	need_op(p, "{", "(match)");
 	let selector = get64(n + 32);
 	while (!at_op(p, "}")) {

@@ -423,6 +423,22 @@ and never remove a preexisting newline. With an ordinary `str` argument
 there is no formatting, heap allocation, or extra flush. The text and LF
 are not atomic: a write failure may leave a prefix on the stream.
 
+### Writing byte views (`std.io`)
+
+`io::write(fd, buffer: readonly u8[]) i64` performs one write and returns the
+number of bytes accepted, which may be shorter than `len(buffer)`, or a
+negative errno. An empty view returns `0` without a syscall.
+
+`io::write_all(fd, buffer: scoped readonly u8[]) i64` writes the entire view,
+retrying short writes and `-4` (EINTR). On success it returns the number of
+bytes written, which is exactly `len(buffer)` (and `0` for an empty view,
+without a syscall). Any failure returns the negative errno; bytes before the
+failure may already have been written, so compare the result with
+`len(buffer)` (or check `< 0`) rather than assuming failure means no output.
+It accepts the same read-only byte views as `io::write`, including string
+views and slices. See §3.29 for f-string output, which is not a byte-view
+write.
+
 #### f-string formatted output (`std:io`)
 
 The text argument of `io::print`, `io::println`, `io::eprint`, `io::eprintln`,
