@@ -43,6 +43,9 @@ use gui_gallery
 
 extern "C" opaque ObjCRef;
 extern "C" opaque ObjCPool;
+extern "C" opaque CGColorRef;
+extern "C" fn CGColorCreateSRGB(r: f64, g: f64, b: f64, a: f64) CGColorRef;
+extern "C" fn CGColorRelease(color: CGColorRef) void;
 
 extern "C" fn objc_msgSend() void;
 extern "C" fn sel_registerName(name: str) ObjCRef;
@@ -587,7 +590,8 @@ unsafe fn zc_gallery_render_now() i64 {
             pipe_sdf: ctx.pipe_sdf, pipe_glyph: ctx.pipe_glyph };
         let rr = metal_render(gfc, ctx.atlas, ctx.buffer, ctx.capacity,
             ctx.window, 0, ctx.gs, ctx.inst, cur_w, cur_h, 0);
-        if (rr != METAL_OK && rr != METAL_SKIP) { rc = rr; }
+        if (rr == METAL_SKIP) { gui_core::invalidate(ctx.ui); }
+        else if (rr != METAL_OK) { rc = rr; }
     }
     ctx.rendering = 0;
     return rc;
@@ -700,12 +704,18 @@ unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
                     gui_core::pointer_wheel(ui, mouse[0], mouse[1], av, bv);
                 }
             } else if (kind == gui_metal_plan::EV_RESIZE) {
-                if (av > 0 && bv > 0 && av <= gui_gpu::MAX_VIEWPORT &&
-                    bv <= gui_gpu::MAX_VIEWPORT) {
-                    gui_core::resize_event(ui, av, bv);
-                    gui_gpu::resize(gs, av, bv);
-                    flags[1] = av;
-                    flags[2] = bv;
+                var rw = av;
+                var rh = bv;
+                if (zc_gallery_ctx_bits != 0) {
+                    rw = hs.last_w;
+                    rh = hs.last_h;
+                }
+                if (rw > 0 && rh > 0 && rw <= gui_gpu::MAX_VIEWPORT &&
+                    rh <= gui_gpu::MAX_VIEWPORT) {
+                    gui_core::resize_event(ui, rw, rh);
+                    gui_gpu::resize(gs, rw, rh);
+                    flags[1] = rw;
+                    flags[2] = rh;
                     flags[3] = 1;
                 }
             } else if (kind == gui_metal_plan::EV_CLOSE) {
@@ -1596,6 +1606,9 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     while (running != 0) {
         unsafe { zc_metal_pump_events(app); }
         let closed = win_should_close(window);
+        if (gctx.last_w != window.last_w || gctx.last_h != window.last_h) {
+            unsafe { zc_gallery_render_now(); }
+        }
         drain_events(ui, view_mut(text), hist, app, gs, view_mut(mouse), view_mut(flags));
         if (closed != 0 || flags[0] != 0) {
             running = 0;
@@ -2331,7 +2344,15 @@ unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
         zc_send1_void_bool(layer, "setFramebufferOnly:", 1);
         zc_send1_void_u64(layer, "setMaximumDrawableCount:", 2);
         zc_send1_void_id(layer, "setContentsGravity:",
-            zc_nsstring_utf8("resizeAspect"));
+            zc_nsstring_utf8("topLeft"));
+        let bg = CGColorCreateSRGB(15.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 1.0);
+        if bg != 0 {
+            let fbg: extern "C" fn(ObjCRef, ObjCRef, CGColorRef) void =
+                c_fncast(&objc_msgSend,
+                    extern "C" fn(ObjCRef, ObjCRef, CGColorRef) void);
+            fbg(layer, zc_sel("setBackgroundColor:"), bg);
+            CGColorRelease(bg);
+        }
         let delegate = zc_send0(zc_send0(delegate_cls, "alloc"), "init");
         zc_send1_void_bool(window, "setAcceptsMouseMovedEvents:", 1);
         zc_send1_void_id(window, "makeFirstResponder:", view);
@@ -3275,11 +3296,14 @@ export "C" fn zc_cb_window_did_resize(self: ObjCRef, cmd: ObjCRef,
         if bounds[0] != hs.last_w || bounds[1] != hs.last_h {
             hs.last_w = bounds[0];
             hs.last_h = bounds[1];
-            if bounds[0] > 0 && bounds[1] > 0 {
+            if (zc_gallery_ctx_bits != 0) {
+                // Live gallery resize renders directly in the callback; do
+                // not queue stale resize events behind the tracking loop.
+                if bounds[0] > 0 && bounds[1] > 0 { zc_gallery_render_now(); }
+            } else if bounds[0] > 0 && bounds[1] > 0 {
                 zc_push_event(hs, gui_metal_plan::EV_RESIZE,
                     bounds[0], bounds[1], 0, 0);
             }
-            if (zc_gallery_ctx_bits != 0) { zc_gallery_render_now(); }
         }
     }
 }

@@ -1177,8 +1177,9 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   to absorb extra width and height, and the cards fill the remaining content height. Resizing
   reflows containers without scaling widgets. The window has a 640x360 minimum content size,
   the delegate renders a frame synchronously from `windowDidResize:` during AppKit's
-  live-resize tracking loop, and the layer uses aspect-preserving contents gravity only as a
-  fallback between drawable updates.
+  live-resize tracking loop. Live resize in the gallery does not enqueue stale `EV_RESIZE`
+  records behind AppKit's tracking loop; the layer keeps old drawables top-left anchored over
+  the scene background color between live drawable updates instead of scaling them.
 - `c_ptrcast` carries the `HostState` pointer through one module-level scalar cell so exported
   Zincar callbacks can recover the host state from their `self`/`_cmd` IMP context.
 - Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, two
