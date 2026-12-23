@@ -93,11 +93,20 @@ awk '
 # missing or extra inventory entries.
 staged="$work/source"
 mkdir "$staged"
+# Stage the authenticated inventory in bounded batches. Each worker checks
+# the same regular-file requirement, and the staged manifest is still verified.
 while IFS= read -r source; do
-    [ -f "$source" ] && [ ! -L "$source" ] || exit 1
-    mkdir -p "$staged/${source%/*}"
-    cp "$source" "$staged/$source"
-done < "$work/new.paths"
+    printf '%s\000' "$source"
+done < "$work/new.paths" > "$work/copy-inputs"
+xargs -0 -P 4 -n 32 sh -eu -c '
+    staged=$1
+    shift
+    for source do
+        [ -f "$source" ] && [ ! -L "$source" ] || exit 1
+        mkdir -p "$staged/${source%/*}"
+        cp "$source" "$staged/$source"
+    done
+' sh "$staged" < "$work/copy-inputs"
 (cd "$staged"; sh tools/bootstrap.sh --verify-sources "$work/current.sources")
 while IFS= read -r source; do
     iconv -f UTF-8 -t UTF-8 "$staged/$source" >/dev/null 2>&1 || exit 1
@@ -125,10 +134,17 @@ generation() (
     previous=$1; fresh=$2
     cd "$staged"
     mkdir "$fresh"
-    compile_unit "$previous/zincar1" as > "$fresh/as.cas"
-    native "$previous/zincar-as" "$fresh/as.cas" "--target=$target" > "$fresh/zincar-as"
-    chmod 755 "$fresh/zincar-as"
-    compile_unit "$previous/zincar1" main > "$fresh/main.cas"
+    # Both translations read the same immutable predecessor and staged source
+    # tree. Assemble the compiler only after the new assembler is available.
+    compile_unit "$previous/zincar1" main > "$fresh/main.cas" &
+    main_pid=$!
+    as_status=0
+    (set -e; compile_unit "$previous/zincar1" as > "$fresh/as.cas" &&
+        native "$previous/zincar-as" "$fresh/as.cas" "--target=$target" > "$fresh/zincar-as" &&
+        chmod 755 "$fresh/zincar-as") || as_status=$?
+    main_status=0
+    wait "$main_pid" || main_status=$?
+    [ "$as_status" = 0 ] && [ "$main_status" = 0 ] || exit 1
     native "$fresh/zincar-as" "$fresh/main.cas" "--target=$target" > "$fresh/zincar1"
     chmod 755 "$fresh/zincar1"
 )
