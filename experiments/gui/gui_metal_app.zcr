@@ -63,6 +63,11 @@ extern "C" fn zc_metal_pump_events(app: MApp) void;
 extern "C" fn zc_metal_wait_events(app: MApp) void;
 extern "C" unsafe fn zc_metal_next_event(kind: *i32, a: *i32, b: *i32,
                                          c: *i32, d: *i32) i32;
+extern "C" fn zc_metal_event_text_length() i32;
+extern "C" fn zc_metal_event_text_byte(index: i32) i32;
+extern "C" fn zc_metal_set_input_state(window: MWindow, focused: i32,
+                                       sel_loc: i32, sel_len: i32, caret: i32,
+                                       x: i32, y: i32, width: i32, height: i32) void;
 extern "C" fn zc_metal_device_create() MDevice;
 extern "C" fn zc_metal_device_destroy(device: MDevice) void;
 extern "C" fn zc_metal_device_name(device: MDevice) cstr;
@@ -105,6 +110,9 @@ extern "C" fn zc_metal_phys_footprint() i64;
 extern "C" fn zc_metal_test_mouse(window: MWindow, kind: i32, x: i32, y: i32) void;
 extern "C" fn zc_metal_test_key(window: MWindow, keycode: i32,
                                 codepoint: i32, mods: i32) void;
+extern "C" fn zc_metal_test_ime(window: MWindow, kind: i32, text: str,
+                                length: i64, caret: i32) void;
+extern "C" fn zc_metal_test_first_rect(window: MWindow) i32;
 extern "C" fn zc_metal_test_resize(window: MWindow, width: i32,
                                    height: i32) void;
 extern "C" fn zc_metal_test_close(window: MWindow) void;
@@ -496,6 +504,110 @@ fn update_cursor(ui: []mut i64, mouse: []mut i64) i64 {
     return 0;
 }
 
+// UTF-16 code-unit length of a UTF-8 prefix (for NSTextInputClient ranges).
+fn utf16_prefix(bytes: []u8, byte_count: i64) i64 {
+    var i = 0;
+    var units = 0;
+    var lim = byte_count;
+    if lim > len(bytes) { lim = len(bytes); }
+    if lim < 0 { lim = 0; }
+    while (i < lim) {
+        let b = bytes[i];
+        if (b < 128) {
+            i = i + 1;
+            units = units + 1;
+        } else if ((b & 224) == 192 && i + 1 < lim) {
+            i = i + 2;
+            units = units + 1;
+        } else if ((b & 240) == 224 && i + 2 < lim) {
+            i = i + 3;
+            units = units + 1;
+        } else if ((b & 248) == 240 && i + 3 < lim) {
+            i = i + 4;
+            units = units + 2;
+        } else {
+            return units;
+        }
+    }
+    return units;
+}
+
+// Publish focused-field selection and caret rectangle to NSTextInputClient.
+fn sync_input_state(ui: []mut i64, text: []mut u8, window: MWindow) i64 {
+    var focused: i32 = 0;
+    var sel_loc: i32 = 0;
+    var sel_len: i32 = 0;
+    var caret: i32 = 0;
+    var x: i32 = 0;
+    var y: i32 = 0;
+    var w: i32 = 1;
+    var h: i32 = 9;
+    let id = gui_core::focus(ui);
+    if (id >= 0) {
+        let flags = gui_core::node_flags(ui, id);
+        if ((flags & (gui_core::FLAG_EDITABLE | gui_core::FLAG_READONLY |
+                      gui_core::FLAG_DISABLED | gui_core::FLAG_HIDDEN)) ==
+            gui_core::FLAG_EDITABLE) {
+            let value = gui_core::node_text(ui, text, id);
+            let s0 = gui_core::text_selection_start(ui, id);
+            let s1 = gui_core::text_selection_end(ui, id);
+            let c0 = gui_core::text_caret(ui, id);
+            let u0 = utf16_prefix(value, s0);
+            let u1 = utf16_prefix(value, s1);
+            let uc = utf16_prefix(value, c0);
+            let content = gui_core::node_content_rect(ui, id);
+            var scroll_x = 0;
+            var scroll_y = 0;
+            if ((flags & gui_core::FLAG_MULTILINE) != 0) {
+                scroll_y = gui_core::text_scroll(ui, id);
+            } else {
+                scroll_x = gui_core::text_scroll(ui, id);
+            }
+            var cx = content.x + gui_core::text_caret_pos_x(ui, text, id) - scroll_x;
+            var cy = content.y + gui_core::text_caret_pos_y(ui, text, id) - scroll_y;
+            if (cy < content.y) { cy = content.y; }
+            if (content.h > 0 && cy > content.y + content.h - 9) {
+                cy = content.y + content.h - 9;
+            }
+            focused = 1;
+            sel_loc = u0.trunc_i32();
+            sel_len = (u1 - u0).trunc_i32();
+            caret = uc.trunc_i32();
+            x = cx.trunc_i32();
+            y = cy.trunc_i32();
+        }
+    }
+    unsafe {
+        zc_metal_set_input_state(window, focused, sel_loc, sel_len, caret,
+            x, y, w, h);
+    }
+    return 0;
+}
+
+fn host_frame(ui: []mut i64, text: []mut u8, hist: []mut i64,
+              window: MWindow) i64 {
+    let result = gui_core::frame_ext(ui, text, hist);
+    sync_input_state(ui, text, window);
+    return result;
+}
+
+// Copy the current host event's UTF-8 payload into out.
+fn copy_event_text(out: []mut u8) i64 {
+    var n = 0;
+    unsafe { n = zc_metal_event_text_length(); }
+    if (n < 0) { return -1; }
+    if (n > len(out)) { n = len(out); }
+    var i = 0;
+    while (i < n) {
+        var b = 0;
+        unsafe { b = zc_metal_event_text_byte(i.trunc_i32()); }
+        if (b < 0 || b > 255) { return -1; }
+        out[i] = b.trunc_u8();
+        i = i + 1;
+    }
+    return n;
+}
+
 // ---------------------------------------------------------------------------
 // Input event translation (host ring -> gui_core / gui_gpu).
 
@@ -556,6 +668,22 @@ fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
                 }
             } else if (kind == gui_metal_plan::EV_CHAR) {
                 gui_core::text_event(ui, av);
+            } else if (kind == gui_metal_plan::EV_IME_PREEDIT) {
+                var marked: [64]u8 = [];
+                let n = copy_event_text(view_mut(marked));
+                if (n >= 0) {
+                    gui_core::ime_update_preedit(ui, text, marked[0..n], av);
+                }
+            } else if (kind == gui_metal_plan::EV_IME_COMMIT) {
+                var committed: [64]u8 = [];
+                let n = copy_event_text(view_mut(committed));
+                if (n >= 0) {
+                    gui_core::ime_commit(ui, text, hist, committed[0..n]);
+                } else {
+                    gui_core::ime_cancel(ui);
+                }
+            } else if (kind == gui_metal_plan::EV_IME_CANCEL) {
+                gui_core::ime_cancel(ui);
             } else if (kind == gui_metal_plan::EV_SCROLL) {
                 if (av != 0 || bv != 0) {
                     gui_core::pointer_wheel(ui, mouse[0], mouse[1], av, bv);
@@ -1074,7 +1202,7 @@ fn run_selftest() i32 {
     if (len(wgs) == 0) { say("FAIL: gpu init (window scene)"); return 81; }
     var ids: [8]i64 = [];
     build_interactive_scene(ui, view_mut(text), view_mut(ids));
-    if (gui_core::frame_ext(ui, view_mut(text), hist) != 1) { say("FAIL: window scene frame"); return 82; }
+    if (host_frame(ui, view_mut(text), hist, window) != 1) { say("FAIL: window scene frame"); return 82; }
     var win_target: MTarget = 0;
     unsafe { win_target = zc_metal_target_create(device, 320, 200); }
     if (win_target == 0) { say("FAIL: window readback target"); return 83; }
@@ -1108,7 +1236,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_mouse(window, 1, bx.trunc_i32(), by.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    if (gui_core::frame_ext(ui, view_mut(text), hist) < 0) { say("FAIL: hover frame"); return 90; }
+    if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: hover frame"); return 90; }
     update_cursor(ui, view_mut(mouse));
     if (cursor_kind() != gui_metal_plan::CURSOR_HAND) {
         report_i64("FAIL: hover cursor kind ", cursor_kind());
@@ -1135,7 +1263,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_mouse(window, 2, bx.trunc_i32(), by.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    if (gui_core::frame_ext(ui, view_mut(text), hist) < 0) { say("FAIL: click frame"); return 93; }
+    if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: click frame"); return 93; }
     if (gui_core::clicked(ui) != ids[0] || gui_core::focus(ui) != ids[0]) {
         say("FAIL: button click/focus");
         return 94;
@@ -1154,7 +1282,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_mouse(window, 1, 10, 190); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     wdmg = gui_core::last_damage(ui);
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
@@ -1173,7 +1301,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != ids[1]) { say("FAIL: field click/focus"); return 100; }
     update_cursor(ui, view_mut(mouse));
     if (cursor_kind() != gui_metal_plan::CURSOR_IBEAM) {
@@ -1183,7 +1311,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, 0, 97, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 1) {
         report_i64("FAIL: typed text length ", gui_core::node_text_len(ui, ids[1]));
         return 101;
@@ -1191,7 +1319,7 @@ fn run_selftest() i32 {
     unsafe { let scroll_dy: i32 = (0 - 3).trunc_i32();
     unsafe { zc_metal_test_inject(gui_metal_plan::EV_SCROLL.trunc_i32(), 0, scroll_dy, 0, 0); } }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::wheel_dy(ui) != 0 - 3 || gui_core::wheel_target(ui) != ids[1]) {
         say("FAIL: wheel event translation");
         return 102;
@@ -1200,7 +1328,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_TAB.trunc_i32(), 0, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) == ids[1] || gui_core::focus(ui) < 0) {
         say("FAIL: Tab focus step");
         return 103;
@@ -1208,7 +1336,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_ESCAPE.trunc_i32(), 0, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != -1) { say("FAIL: Escape focus clear"); return 104; }
     say("PASS: Metal key, text, Tab focus and wheel events");
 
@@ -1217,17 +1345,17 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != ids[1]) { say("FAIL: refocus field for clipboard"); return 130; }
     unsafe { zc_metal_test_key(window, 0, 98, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 2) { say("FAIL: field text before clipboard"); return 131; }
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_A.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::text_selection_start(ui, ids[1]) != 0 ||
         gui_core::text_selection_end(ui, ids[1]) != 2) {
         say("FAIL: Cmd+A did not select all");
@@ -1236,7 +1364,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_C.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: Cmd+C did not copy the selection");
         return 133;
@@ -1244,7 +1372,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_X.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 0) {
         say("FAIL: Cmd+X did not cut the selection");
         return 134;
@@ -1252,7 +1380,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_V.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     let pasted = gui_core::node_text(ui, view_mut(text), ids[1]);
     if (len(pasted) != 2 || len(pasted) < 2) {
         say("FAIL: Cmd+V did not paste the text");
@@ -1265,7 +1393,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_Z.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 0) {
         say("FAIL: Cmd+Z did not undo paste");
         return 137;
@@ -1273,7 +1401,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_Z.trunc_i32(), 0, 9); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: Shift+Cmd+Z did not redo paste");
         return 138;
@@ -1282,13 +1410,55 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_key(window, 0, 99, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: readonly field accepted input");
         return 139;
     }
     gui_core::node_set_readonly(ui, ids[1], 0);
     say("PASS: Metal clipboard commands (Cmd+A/C/X/V), undo/redo and readonly input");
+
+    // IME composition through NSTextInputClient protocol methods: preedit stays
+    // out of node text, commit records history, and cancel discards preedit.
+    let ni = "ni";
+    unsafe { zc_metal_test_ime(window, 0, ni, 2, 2); }
+    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    host_frame(ui, view_mut(text), hist, window);
+    if (gui_core::ime_active(ui) == 0 || gui_core::ime_preedit_len(ui) != 2 ||
+        gui_core::node_text_len(ui, ids[1]) != 2) {
+        say("FAIL: IME preedit not visible through core");
+        return 145;
+    }
+    unsafe { zc_metal_test_ime(window, 1, ni, 2, 0); }
+    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    host_frame(ui, view_mut(text), hist, window);
+    if (gui_core::ime_active(ui) != 0 || gui_core::node_text_len(ui, ids[1]) != 4) {
+        say("FAIL: IME commit did not update focused field");
+        return 146;
+    }
+    let composed = gui_core::node_text(ui, view_mut(text), ids[1]);
+    if (composed[2] != 110 || composed[3] != 105) {
+        say("FAIL: IME committed bytes differ");
+        return 147;
+    }
+    let zz = "zz";
+    unsafe { zc_metal_test_ime(window, 0, zz, 2, 2); }
+    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    host_frame(ui, view_mut(text), hist, window);
+    unsafe { zc_metal_test_ime(window, 2, zz, 2, 0); }
+    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    host_frame(ui, view_mut(text), hist, window);
+    if (gui_core::ime_active(ui) != 0 || gui_core::node_text_len(ui, ids[1]) != 4) {
+        say("FAIL: IME cancel did not discard preedit");
+        return 148;
+    }
+    var fr = 0;
+    unsafe { fr = zc_metal_test_first_rect(window); }
+    if (fr == 0) {
+        say("FAIL: firstRectForCharacterRange returned empty rect");
+        return 149;
+    }
+    say("PASS: Metal IME preedit/commit/cancel via NSTextInputClient");
 
     // Resize the real window: AppKit resizes the view, the drawable follows
     // the Retina scale, and gui_core reflows percentage-width nodes.
@@ -1297,7 +1467,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     if (flags[3] == 0) { say("FAIL: resize event not delivered"); return 110; }
-    if (gui_core::frame_ext(ui, view_mut(text), hist) < 0) { say("FAIL: resize frame"); return 111; }
+    if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: resize frame"); return 111; }
     if (gui_core::viewport_w(ui) != 400 || gui_core::viewport_h(ui) != 240) {
         say("FAIL: core viewport after resize");
         return 112;
@@ -1337,7 +1507,7 @@ fn run_selftest() i32 {
     }
     if (win_visible(window) != 0) { say("FAIL: miniaturize did not hide the window"); return 140; }
     gui_core::invalidate(ui);
-    if (gui_core::frame_ext(ui, view_mut(text), hist) < 0) { say("FAIL: minimized frame"); return 141; }
+    if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: minimized frame"); return 141; }
     wdmg = gui_core::last_damage(ui);
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
@@ -1352,7 +1522,7 @@ fn run_selftest() i32 {
     }
     if (win_visible(window) == 0) { say("FAIL: deminiaturize did not restore visibility"); return 143; }
     gui_core::invalidate(ui);
-    gui_core::frame_ext(ui, view_mut(text), hist);
+    host_frame(ui, view_mut(text), hist, window);
     wdmg = gui_core::last_damage(ui);
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
@@ -1455,7 +1625,7 @@ fn run_app(smoke_frames: i64) i32 {
         if (closed != 0 || flags[0] != 0) {
             running = 0;
         } else {
-            let redraw = gui_core::frame_ext(ui, view_mut(text), hist);
+            let redraw = host_frame(ui, view_mut(text), hist, window);
             if (redraw >= 0) { update_cursor(ui, view_mut(mouse)); }
             if (redraw < 0) {
                 result = 20;

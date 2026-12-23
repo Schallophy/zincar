@@ -46,16 +46,16 @@ footprint / 86-90 MB max RSS.
 | `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
 | `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
-| `gui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
+| `gui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection, host event kinds (including IME preedit/commit/cancel) and macOS key-code mapping. |
 | `gui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`) and entry-point names. |
 | `gui_metal_app.zcr` | Pure-Zincar Metal entry (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, demo scene, inline self-test and frame loop. |
-| `gui_metal_host.m` | Minimal Objective-C/AppKit/CAMetalLayer/Metal host boundary: window, event ring, Metal object creation, per-frame encoder/present and one-pixel target readback. |
+| `gui_metal_host.m` | Minimal Objective-C/AppKit/CAMetalLayer/Metal host boundary: window, event ring with bounded UTF-8 payloads, `NSTextInputClient` view implementation and caret state, Metal object creation, per-frame encoder/present and one-pixel target readback. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/gui_editing.zcr` | shared editing/polish companion suite registered as `gui_editing` (154 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor and GPU compatibility; no golden files). |
 | `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
-| `tests/metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `metal` (78 items: MSL source invariants, key/event mapping, Command shortcut/cursor policy, frame planning, scissor intersection; no GPU or golden files). |
+| `tests/metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `metal` (79 items: MSL source invariants, key/event mapping, Command shortcut/cursor policy, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
 
 All modules are local (`use gui_core` etc.) and must be listed explicitly when
@@ -367,8 +367,8 @@ commands. There are no per-frame allocations, timers or OS calls.
   horizontal scrolling inside multiline fields, shaped glyphs/rich text, and
   per-byte Unicode text measurement beyond the ASCII bitmap font. IME/clipboard/
   undo are provided as host-callable shared APIs (see below); the Linux GL host
-  wires clipboard/undo/cursor/readonly, while IME and macOS host wiring remain
-  deferred.
+  wires clipboard/undo/cursor/readonly, and the macOS Metal host now wires
+  native `NSTextInputClient` IME composition into the shared `ime_*` APIs.
 
 ### Button, toggle and slider controls
 
@@ -520,8 +520,15 @@ pass byte buffers; the core never calls the OS.
 - **macOS Metal host integration:** `gui_metal_app.zcr` allocates a bounded
   history arena, uses `frame_ext`, routes Cmd+A/C/X/V/Z/Shift+Z/Y through the
   shared clipboard/history command layer and uses `cursor_at` for cursor
-  policy. Self-test covers undo/redo and readonly input suppression. IME
-  preedit callbacks (`ime_*`) and NSAccessibility export are still future work.
+  policy. `ZcMetalView` implements `NSTextInputClient`; `keyDown:` forwards
+  non-Command/Control events to `NSTextInputContext handleEvent:`, and the
+  host event ring carries bounded UTF-8 payloads for `EV_IME_PREEDIT` /
+  `EV_IME_COMMIT` / `EV_IME_CANCEL`, mapped to `gui_core::ime_*`. Input
+  selection/caret/rect state is published after each frame for `selectedRange`,
+  `markedRange`, `firstRectForCharacterRange:actualRange:` and
+  `characterIndexForPoint:`. Self-test covers real posted key typing through
+  the input context, IME preedit/commit/cancel and first-rect; NSAccessibility
+  export is still future work.
 - **Linux GL host integration:** `gui_gl_app.zcr` allocates a bounded history
   arena, uses `frame_ext`, maps A/C/V/X/Y/Z with Ctrl/Super mods, intercepts
   copy/cut/paste for the GLFW clipboard, and uses `cursor_at` with standard
@@ -711,7 +718,7 @@ Run the suites with:
 ./bin/zincar test gui_widgets --strict --trust  # 195 widget/interaction items
 ./bin/zincar test gui_editing --strict --trust  # 154 editing/polish/a11y items
 ./bin/zincar test gpu --strict --trust          # 110 GPU encoder items
-./bin/zincar test metal --strict --trust        # 78 Metal planning/shader/policy items
+./bin/zincar test metal --strict --trust        # 79 Metal planning/shader/policy items
 python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
                                                 # and host-stub-executes the GL app
 sh experiments/gui/run_gl_linux.sh              # optional real GL check under
@@ -1160,7 +1167,8 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
 
 Environment: macOS 27.2.1 (26B131), Apple A18 Pro (arm64, Metal 4, built-in Retina display,
 `backingScaleFactor` 2), Apple clang 21.0.0, `MTLCreateSystemDefaultDevice` name "Apple A18 Pro".
-Run on 2026-12-22 with `experiments/gui/run_metal_macos.sh`:
+Run on 2026-12-23 (with native `NSTextInputClient` IME composition enabled) using
+`experiments/gui/run_metal_macos.sh`:
 
 - **Offscreen pixel readback** (220x80 target, full frame, 0xRRGGBBAA values): clear color at (1,1);
   solid rect interior = exact RGBA; rounded-rect center = exact RGBA and corner pixel = clear;
@@ -1189,16 +1197,26 @@ Run on 2026-12-22 with `experiments/gui/run_metal_macos.sh`:
   cursor policy (hand over button, I-beam over field, arrow away), and
   programmatic miniaturize/deminiaturize with visibility flip, skipped frame
   and recovered render — PASS.
+- **Native IME composition (`NSTextInputClient`)**: posted key events reach
+  `NSTextInputContext handleEvent:` and commit ordinary text through
+  `insertText:replacementRange:`; `setMarkedText:@"ni"` produces core preedit
+  `ime_active == 1`, `ime_preedit_len == 2` with field text unchanged;
+  `insertText:@"ni"` commits two bytes (`ab` -> `abni`, history recorded);
+  `doCommandBySelector:@selector(cancelOperation:)` discards active preedit
+  `zz` without changing field text; `firstRectForCharacterRange:` returns a
+  non-empty screen rect after focus/caret sync — PASS.
 
 **Memory (measured, 50 MB target NOT claimed):** `/usr/bin/time -l` on the smoke binary unless
 noted:
 
 | Run | Maximum RSS | Peak memory footprint |
 | --- | --- | --- |
-| 3 frames (640x360 window) | 86.2-86.6 MB (86,212,608-86,589,440 B) | 59.3-59.6 MB (59,278,272-59,589,568 B) |
+| 3 frames (640x360 window, 2026-12-23 IME run) | 85.0 MB (89,178,112 B) | 57.5 MB (60,310,464 B) |
+| 60 frames (640x360 window, 2026-12-23 IME run) | 85.3 MB (89,489,408 B) | 57.4 MB (60,212,136 B) |
+| 3 frames (640x360 window, prior range) | 86.2-86.6 MB (86,212,608-86,589,440 B) | 59.3-59.6 MB (59,278,272-59,589,568 B) |
 | 60 frames (640x360 window) | 88.5-88.8 MB (88,555,520-88,768,512 B) | 59.6-63.4 MB (59,585,592-63,374,296 B) |
 | 300 frames (640x360 window) | 88.0 MB (87,998,464 B) | 59.6 MB (59,622,360 B) |
-| Inline self-test (max RSS; `phys_footprint` after setup 14.3-14.6 MB, after frames 55.8-56.1 MB) | 90.2 MB | - |
+| Inline self-test (`phys_footprint`: before setup 1,622,448 B, after setup 14,058,360 B, after frames 57,197,480 B) | 90.2 MB | - |
 | Optional baseline: minimal Objective-C NSWindow + CAMetalLayer + device + 3 clear presents (no Zincar, no shaders) | 75.6 MB (75,612,160 B) | 53.6 MB (53,560,208 B) |
 
 Reading: the floor is the platform — a minimal AppKit window with a CAMetalLayer and three cleared
@@ -1223,6 +1241,19 @@ Building on the window/event path above:
   write NSPasteboard; paste reads `zc_metal_pasteboard_text()` into a bounded
   buffer and calls `edit_paste`; undo/redo call `undo`/`redo` with the
   app-owned history arena.
+- **Native IME (`NSTextInputClient`).** `ZcMetalView` conforms to
+  `NSTextInputClient`. `keyDown:` still pushes `EV_KEY` for navigation and
+  Command shortcuts, then non-Command/Control key events go through
+  `inputContext handleEvent:`. `insertText:replacementRange:`,
+  `setMarkedText:selectedRange:replacementRange:`, `unmarkText` and
+  `doCommandBySelector:` push `EV_IME_PREEDIT` / `EV_IME_COMMIT` /
+  `EV_IME_CANCEL` with bounded UTF-8 payloads; the Zincar event loop maps
+  them to `gui_core::ime_update_preedit` / `ime_commit` / `ime_cancel`.
+  Selection, caret and caret-rect state are synced after each `frame_ext`
+  (`zc_metal_set_input_state`) so `selectedRange`, `markedRange`,
+  `firstRectForCharacterRange:actualRange:` and `characterIndexForPoint:`
+  report live field state. `doCommandBySelector:@selector(cancelOperation:)`
+  cancels composition and discards preedit.
 - **Cursor shapes.** After each `frame_ext`, the app asks
   `gui_core::cursor_at` for the hovered target; the shim applies `NSCursor`
   arrow/I-beam/pointing-hand and records the requested kind for the
@@ -1238,10 +1269,13 @@ Building on the window/event path above:
 - Verification additions in `ZC_ZINUI_SELFTEST=1`: posted Command-key
   events exercise Cmd+A (selection 0..2), Cmd+C (pasteboard "ab", text kept),
   Cmd+X (text cleared, pasteboard kept), Cmd+V (UTF-8 decoded back to "ab"),
-  Cmd+Z undo, Shift+Cmd+Z redo and readonly input suppression; cursor kind is
-  checked for hover over the button (hand), the field (I-beam) and the
-  background (arrow); minimize/deminiaturize checks visibility, the skipped
-  frame and the successful render after restore.
+  Cmd+Z undo, Shift+Cmd+Z redo and readonly input suppression; real posted
+  keyDown events reach `NSTextInputContext` and insert text through
+  `insertText:`; `setMarkedText:`/`insertText:`/cancel map to core preedit,
+  commit and cancel; `firstRectForCharacterRange:` returns a non-empty rect;
+  cursor kind is checked for hover over the button (hand), the field (I-beam)
+  and the background (arrow); minimize/deminiaturize checks visibility, the
+  skipped frame and the successful render after restore.
 
 ### Limits of this first cut
 
@@ -1252,12 +1286,15 @@ Building on the window/event path above:
 - No MSAA; SDF edges are analytic AA and may differ from the software rasterizer by about a pixel at
   rounded/border boundaries. Interiors, flat areas, opaque glyph pixels and clear regions are exact
   and asserted against `gui_sw`/constants.
-- The 5x7 bitmap atlas is the only font path; no shaping/wrapping/IME/dead keys/composition,
-  no multi-touch, drag-and-drop or accessibility. Undo/redo and clipboard commands are wired;
-  the macOS demo scene does not yet include the multiline/scrollbar nodes shown on Linux. Text
-  events carry single UTF-16 code units (BMP); pasted control characters are ignored by
-  single-line fields. Cursor policy is verified by the requested host cursor kind, not by a
-  screen capture of the system cursor.
+- The 5x7 bitmap atlas is the only font path; no shaping/wrapping/dead keys,
+  no multi-touch, drag-and-drop or accessibility. Undo/redo, clipboard commands and
+  `NSTextInputClient` IME composition are wired; the macOS demo scene does not yet
+  include the multiline/scrollbar nodes shown on Linux. Text input carries UTF-8
+  bytes (ordinary keys through `insertText:`, composition through
+  `setMarkedText:`); pasted control characters are ignored by single-line fields.
+  Cursor policy is verified by the requested host cursor kind, not by a screen
+  capture of the system cursor; system IME candidate-window appearance is not
+  screen-captured.
 - Retina is verified at scale 2; non-integer scales round logical scissor rectangles to drawable
   pixels. Live-resize flooding is not stress-tested.
 - Only macOS arm64 is built and linked (`emit-c-abi --c-entry` native support); macOS x86-64 has no
