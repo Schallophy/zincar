@@ -127,10 +127,18 @@ extern "C" fn zc_host_push_scroll(x: f64, y: f64) void;
 extern "C" fn zc_host_push_scroll_px(x: i32, y: i32) void;
 extern "C" fn zc_host_push_resize(width: i32, height: i32) void;
 extern "C" fn zc_host_push_close() void;
+extern "C" fn zc_host_push_preedit(data: cbytes, len: i32, caret: i32) void;
+extern "C" fn zc_host_push_commit(data: cbytes, len: i32) void;
+extern "C" fn zc_host_preedit_len() i32;
+extern "C" fn zc_host_preedit_caret() i32;
+extern "C" fn zc_host_preedit_byte(index: i32) i32;
+extern "C" fn zc_host_commit_len() i32;
+extern "C" fn zc_host_commit_byte(index: i32) i32;
 extern "C" unsafe fn zc_host_next_event(kind: *i32, a: *i32, b: *i32,
                                         c: *i32, d: *i32) i32;
 
 extern "C" fn getenv(name: str) cstr;
+extern "C" fn write(fd: i32, buf: cbytes, n: i64) i64;
 
 // ---------------------------------------------------------------------------
 // Constants (GLFW 3.x, OpenGL 3.3 core).
@@ -204,6 +212,8 @@ const EV_CHAR = 4;
 const EV_SCROLL = 5;
 const EV_RESIZE = 6;
 const EV_CLOSE = 7;
+const EV_PREEDIT = 8;
+const EV_COMMIT = 9;
 
 // Backend status codes.
 const GL_OK = 0;
@@ -803,6 +813,42 @@ fn drain_events(window: Window, ui: []mut i64, text: []mut u8,
                 }
             } else if (kind == EV_CHAR) {
                 gui_core::text_event(ui, av);
+            } else if (kind == EV_PREEDIT) {
+                var ime: [64]u8 = [];
+                var n = 0;
+                var caret = 0;
+                unsafe {
+                    n = zc_host_preedit_len();
+                    caret = zc_host_preedit_caret();
+                }
+                var j = 0;
+                while (j < n && j < 64) {
+                    var b = 0;
+                    unsafe { b = zc_host_preedit_byte(j.trunc_i32()); }
+                    ime[j] = b.trunc_u8();
+                    j = j + 1;
+                }
+                let ro: []u8 = ime;
+                if (j > 0) {
+                    gui_core::ime_update_preedit(ui, text, ro[0..j], caret);
+                } else {
+                    gui_core::ime_cancel(ui);
+                }
+            } else if (kind == EV_COMMIT) {
+                var committed: [64]u8 = [];
+                var n = 0;
+                unsafe { n = zc_host_commit_len(); }
+                var j = 0;
+                while (j < n && j < 64) {
+                    var b = 0;
+                    unsafe { b = zc_host_commit_byte(j.trunc_i32()); }
+                    committed[j] = b.trunc_u8();
+                    j = j + 1;
+                }
+                let ro: []u8 = committed;
+                if (j > 0) {
+                    gui_core::ime_commit(ui, text, hist, ro[0..j]);
+                }
             } else if (kind == EV_SCROLL) {
                 if (av != 0 || bv != 0) {
                     gui_core::pointer_wheel(ui, mouse[0], mouse[1], av, bv);
@@ -940,6 +986,125 @@ fn smoke_limit() i64 {
     }
     if (n < 1 || n > 100000) { return 0; }
     return n;
+}
+
+// ---------------------------------------------------------------------------
+// Optional headless accessibility-tree dump (ZC_GUI_A11Y_DUMP=1).
+// This exposes the shared a11y_* tree as machine-readable lines for host and
+// test integration; it is not a native AT-SPI/D-Bus bridge yet.
+
+fn a11y_enabled() i64 {
+    var p: cstr = 0;
+    unsafe { p = getenv("ZC_GUI_A11Y_DUMP"); }
+    if (p == 0) { return 0; }
+    var b = 0;
+    unsafe { b = p[0]; }
+    return b != 0 && b != 48;
+}
+
+fn put_text(buf: []mut u8, pos, s: str) i64 {
+    var i = 0;
+    var q = pos;
+    while (i < len(s) && q + 1 < len(buf)) {
+        var c = 0;
+        unsafe { c = s[i]; }
+        buf[q] = c.trunc_u8();
+        q = q + 1;
+        i = i + 1;
+    }
+    return q;
+}
+
+fn put_bytes_esc(buf: []mut u8, pos, p: []u8) i64 {
+    var i = 0;
+    var q = pos;
+    while (i < len(p) && q + 2 < len(buf)) {
+        let b = p[i];
+        if (b == 10) {
+            buf[q] = 92;
+            buf[q + 1] = 110;
+            q = q + 2;
+        } else if (b == 34 || b == 92) {
+            buf[q] = 92;
+            buf[q + 1] = b;
+            q = q + 2;
+        } else if (b >= 32) {
+            buf[q] = b;
+            q = q + 1;
+        }
+        i = i + 1;
+    }
+    return q;
+}
+
+fn put_num(buf: []mut u8, pos, v) i64 {
+    var x = v;
+    var q = pos;
+    if (x < 0) {
+        if (q + 1 < len(buf)) { buf[q] = 45; q = q + 1; }
+        x = 0 - x;
+    }
+    var tmp: [24]u8 = [];
+    var k = 0;
+    if (x == 0) {
+        tmp[0] = 48;
+        k = 1;
+    }
+    while (x > 0 && k < 24) {
+        tmp[k] = (48 + x % 10).trunc_u8();
+        x = x / 10;
+        k = k + 1;
+    }
+    while (k > 0 && q + 1 < len(buf)) {
+        k = k - 1;
+        buf[q] = tmp[k];
+        q = q + 1;
+    }
+    return q;
+}
+
+fn role_text(role) str {
+    if (role == gui_core::ROLE_GROUP) { return "group"; }
+    if (role == gui_core::ROLE_LABEL) { return "label"; }
+    if (role == gui_core::ROLE_BUTTON) { return "button"; }
+    if (role == gui_core::ROLE_CHECKBOX) { return "checkbox"; }
+    if (role == gui_core::ROLE_SLIDER) { return "slider"; }
+    if (role == gui_core::ROLE_TEXT_FIELD) { return "text_field"; }
+    if (role == gui_core::ROLE_TEXT_AREA) { return "text_area"; }
+    if (role == gui_core::ROLE_SCROLL) { return "scroll"; }
+    if (role == gui_core::ROLE_GENERIC) { return "generic"; }
+    return "none";
+}
+
+fn dump_a11y(ui: []mut i64, text: []mut u8) i64 {
+    var line: [512]u8 = [];
+    let lb = view_mut(line);
+    var id = 0;
+    while (id >= 0) {
+        var q = 0;
+        q = put_text(lb, q, "a11y id=");
+        q = put_num(lb, q, id);
+        q = put_text(lb, q, " role=");
+        q = put_text(lb, q, role_text(gui_core::a11y_role(ui, id)));
+        q = put_text(lb, q, " name=\"");
+        q = put_bytes_esc(lb, q, gui_core::a11y_name(ui, text, id));
+        q = put_text(lb, q, "\" value=\"");
+        q = put_bytes_esc(lb, q, gui_core::a11y_value_text(ui, text, id));
+        q = put_text(lb, q, "\" number=");
+        q = put_num(lb, q, gui_core::a11y_value(ui, id));
+        q = put_text(lb, q, " disabled=");
+        q = put_num(lb, q, gui_core::a11y_disabled(ui, id));
+        q = put_text(lb, q, " focusable=");
+        q = put_num(lb, q, gui_core::a11y_focusable(ui, id));
+        q = put_text(lb, q, " focused=");
+        q = put_num(lb, q, gui_core::a11y_focused(ui, id));
+        q = put_text(lb, q, " children=");
+        q = put_num(lb, q, gui_core::a11y_child_count(ui, id));
+        if (q + 1 < len(lb)) { lb[q] = 10; q = q + 1; }
+        unsafe { write(1, lb[0..q], q); }
+        id = gui_core::a11y_next(ui, id);
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,11 +1574,39 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     if (!glyph_matches(vw, vh, 118, 114, 66, ink, field_bg)) { return 155; }
     window_swap(window);
 
+    // Host-neutral IME preedit/update/cancel and commit through the shim
+    // event ring, followed by undo to restore the field text.
+    var ime_buf: [3]u8 = [120, 121, 122];
+    unsafe { zc_host_push_preedit(ime_buf[0..2], 2, 2); }
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    var kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || gui_core::ime_active(ui) == 0 ||
+        gui_core::ime_preedit_len(ui) != 2) { return 200; }
+    unsafe { zc_host_push_preedit(ime_buf[0..3], 3, 1); }
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || gui_core::ime_preedit_len(ui) != 3 ||
+        gui_core::ime_preedit_caret(ui) != 1) { return 201; }
+    unsafe { zc_host_push_preedit(ime_buf[0..0], 0, 0); }
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || gui_core::ime_active(ui) != 0) { return 202; }
+    var ime_commit: [1]u8 = [81];
+    unsafe { zc_host_push_commit(ime_commit[0..1], 1); }
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || gui_core::node_text_len(ui, V_FIELD) != 3) { return 203; }
+    press_key(window, GLFW_KEY_Z.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || gui_core::node_text_len(ui, V_FIELD) != 2) { return 204; }
+    window_swap(window);
+
     // Clipboard shortcuts, history and readonly suppression through the real
     // GLFW callback bridge and the native clipboard.
     press_key(window, GLFW_KEY_A.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
     drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
-    var kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
     if (kd < 0) { return (188 - kd).trunc_i32(); }
     if (gui_core::text_selection_start(ui, V_FIELD) != 0 ||
         gui_core::text_selection_end(ui, V_FIELD) != 2) { return 189; }
@@ -1608,6 +1801,7 @@ export "C" fn hosted_entry() i32 {
         return vr;
     }
     build_scene(ui, view_mut(text));
+    if (a11y_enabled() != 0) { dump_a11y(ui, view_mut(text)); }
 
     var mouse: [2]i64 = [vw / 2, vh / 2];
     var flags: [4]i64 = [];

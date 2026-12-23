@@ -534,9 +534,12 @@ pass byte buffers; the core never calls the OS.
   arena, uses `frame_ext`, maps A/C/V/X/Y/Z with Ctrl/Super mods, intercepts
   copy/cut/paste for the GLFW clipboard, and uses `cursor_at` with standard
   GLFW cursor objects. Validation exercises Ctrl+A/C/X/V, undo/redo, readonly
-  suppression and hand/I-beam/arrow cursor state. IME preedit callbacks and
-  accessibility export are not yet wired into the GL host; the demo scene
-  includes a multiline text area and a scrollbar container.
+  suppression, host-neutral IME preedit/update/cancel/commit through the shim
+  event ring and hand/I-beam/arrow cursor state. `ZC_GUI_A11Y_DUMP=1` exports
+  the shared `a11y_*` tree as machine-readable lines (not a native AT-SPI/D-Bus
+  bridge yet). The demo scene includes a multiline text area and a scrollbar
+  container. GLFW has no portable OS IME API, so the IME path is a host-neutral
+  bridge ready for a platform text-input layer rather than a real input method.
 
 ## Draw-list format
 
@@ -1042,7 +1045,9 @@ Everything except these narrow gaps is pure Zincar:
 3. `zc_gl_vertex_attrib_ip_offset(index, size, type, stride, offset)` —
    `glVertexAttribIPointer` takes an integer byte offset as `const void *`;
    the ABI cannot cast an integer offset to a pointer.
-4. `zc_host_push_*` / `zc_host_next_event` — a 128-entry integer event ring.
+4. `zc_host_push_*` / `zc_host_next_event` — a 128-entry integer event ring,
+   plus bounded `zc_host_push_preedit`/`commit` buffers for the host-neutral IME
+   bridge.
    GLFW callbacks need shared callback state, but hosted Zincar callbacks have
    no closures, module globals are scalar-only, and opaque handles cannot be
    created from pointers to caller storage. Pure-Zincar `export "C"` callbacks
