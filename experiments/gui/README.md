@@ -1166,7 +1166,10 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   IMP using the by-value C aggregate ABI for `NSRange`/`NSPoint`/`NSRect`. No
   `forwardInvocation:` or protocol signature forwarding is used. The event pump only dequeues
   `NSApplication` events and calls `sendEvent:`; responder/delegate callbacks push
-  key/mouse/scroll/resize/close/IME events into the shared 256-entry ring.
+  key/mouse/scroll/resize/close/IME events into the shared 256-entry ring. The gallery
+  keeps a 640x360 logical canvas on resize, aspect-fits it into the drawable with centered
+  letterboxing, scales Metal viewport/scissor rects, and maps pointer/IME coordinates back
+  into canvas space instead of reflowing or stretching the layout.
 - `c_ptrcast` carries the `HostState` pointer through one module-level scalar cell so exported
   Zincar callbacks can recover the host state from their `self`/`_cmd` IMP context.
 - Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, two

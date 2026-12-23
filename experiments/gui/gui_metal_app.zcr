@@ -89,6 +89,9 @@ extern "C" struct HostState {
     closed: i64,
     last_w: i64,
     last_h: i64,
+    fit_mode: i64,
+    fit_w: i64,
+    fit_h: i64,
     ev_head: i64,
     ev_tail: i64,
     ev_count: i64,
@@ -133,8 +136,87 @@ extern "C" struct HostFrame {
     logical_h: i64,
     tex_w: i64,
     tex_h: i64,
+    stage_x: i64,
+    stage_y: i64,
+    stage_w: i64,
+    stage_h: i64,
     presented: i64,
     offscreen: i64
+}
+
+// Fit a design canvas into a window while preserving its aspect ratio.
+// Returns the centered stage rectangle in out = [x, y, w, h].
+fn zc_fit_stage(w: i64, h: i64, dw: i64, dh: i64, out: []mut i64) i64 {
+    if (w < 1 || h < 1 || dw < 1 || dh < 1 || len(out) < 4) { return -1; }
+    var sw = 0;
+    var sh = 0;
+    if (w * dh <= h * dw) {
+        sw = w;
+        sh = (w * dh + dw / 2) / dw;
+    } else {
+        sh = h;
+        sw = (h * dw + dh / 2) / dh;
+    }
+    if (sw < 1) { sw = 1; }
+    if (sh < 1) { sh = 1; }
+    if (sw > w) { sw = w; }
+    if (sh > h) { sh = h; }
+    out[0] = (w - sw) / 2;
+    out[1] = (h - sh) / 2;
+    out[2] = sw;
+    out[3] = sh;
+    return 0;
+}
+
+unsafe fn zc_fit_unmap_point(hs: *HostState, x: i64, y: i64, out: []mut i64) i64 {
+    if (hs == 0 || len(out) < 2) { return -1; }
+    if (hs.fit_mode == 0) {
+        out[0] = x;
+        out[1] = y;
+        return 0;
+    }
+    var st: [4]i64 = [0, 0, 0, 0];
+    if (zc_fit_stage(hs.last_w, hs.last_h, hs.fit_w, hs.fit_h,
+                     view_mut(st)) != 0) {
+        out[0] = x;
+        out[1] = y;
+        return -1;
+    }
+    out[0] = ((x - st[0]) * hs.fit_w + st[2] / 2) / st[2];
+    out[1] = ((y - st[1]) * hs.fit_h + st[3] / 2) / st[3];
+    return 0;
+}
+
+unsafe fn zc_fit_map_rect(hs: *HostState, x: i64, y: i64, w: i64, h: i64,
+                          out: []mut i64) i64 {
+    if (hs == 0 || len(out) < 4) { return -1; }
+    if (hs.fit_mode == 0) {
+        out[0] = x;
+        out[1] = y;
+        out[2] = w;
+        out[3] = h;
+        return 0;
+    }
+    var st: [4]i64 = [0, 0, 0, 0];
+    if (zc_fit_stage(hs.last_w, hs.last_h, hs.fit_w, hs.fit_h,
+                     view_mut(st)) != 0) {
+        out[0] = x;
+        out[1] = y;
+        out[2] = w;
+        out[3] = h;
+        return -1;
+    }
+    let x0 = st[0] + (x * st[2] + hs.fit_w / 2) / hs.fit_w;
+    let y0 = st[1] + (y * st[3] + hs.fit_h / 2) / hs.fit_h;
+    let x1 = st[0] + ((x + w) * st[2] + hs.fit_w / 2) / hs.fit_w;
+    let y1 = st[1] + ((y + h) * st[3] + hs.fit_h / 2) / hs.fit_h;
+    out[0] = x0;
+    out[1] = y0;
+    out[2] = x1 - x0;
+    out[3] = y1 - y0;
+    if (w > 0 && out[2] < 1) { out[2] = 1; }
+    if (h > 0 && out[3] < 1) { out[3] = 1; }
+    return 0;
 }
 
 extern "C" fn getenv(name: str) cstr;
@@ -527,9 +609,22 @@ unsafe fn sync_text_input(ui: []mut i64, text: []mut u8, window: *HostState) i64
     if (content.h > 0 && y > content.y + content.h - 9) {
         y = content.y + content.h - 9;
     }
+    var ix = x;
+    var iy = y;
+    var iw: i64 = 1;
+    var ih: i64 = 9;
+    if (window.fit_mode != 0) {
+        var mr: [4]i64 = [0, 0, 0, 0];
+        unsafe { zc_fit_map_rect(window, x, y, 1, 9, view_mut(mr)); }
+        ix = mr[0];
+        iy = mr[1];
+        iw = mr[2];
+        ih = mr[3];
+    }
     unsafe {
         zc_metal_set_input_state(window, 1, caret16.trunc_i32(),
-            x.trunc_i32(), y.trunc_i32(), 1, 9, value, len(value));
+            ix.trunc_i32(), iy.trunc_i32(), iw.trunc_i32(), ih.trunc_i32(),
+            value, len(value));
     }
     return 0;
 }
@@ -586,16 +681,26 @@ unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
             let cv: i64 = c[0];
             let dv: i64 = d[0];
             if (kind == gui_metal_plan::EV_MOVE) {
-                mouse[0] = av;
-                mouse[1] = bv;
-                gui_core::pointer_move(ui, av, bv);
+                var mx = av;
+                var my = bv;
+                var mp: [2]i64 = [0, 0];
+                unsafe { zc_fit_unmap_point(hs, av, bv, view_mut(mp)); }
+                if (hs.fit_mode != 0) { mx = mp[0]; my = mp[1]; }
+                mouse[0] = mx;
+                mouse[1] = my;
+                gui_core::pointer_move(ui, mx, my);
             } else if (kind == gui_metal_plan::EV_BUTTON) {
-                mouse[0] = cv;
-                mouse[1] = dv;
+                var mx = cv;
+                var my = dv;
+                var mp: [2]i64 = [0, 0];
+                unsafe { zc_fit_unmap_point(hs, cv, dv, view_mut(mp)); }
+                if (hs.fit_mode != 0) { mx = mp[0]; my = mp[1]; }
+                mouse[0] = mx;
+                mouse[1] = my;
                 if (bv == 1) {
-                    gui_core::pointer_down(ui, cv, dv, av);
+                    gui_core::pointer_down(ui, mx, my, av);
                 } else if (bv == 0) {
-                    gui_core::pointer_up(ui, cv, dv, av);
+                    gui_core::pointer_up(ui, mx, my, av);
                 }
             } else if (kind == gui_metal_plan::EV_KEY) {
                 if ((cv & gui_metal_plan::MOD_CMD) != 0) {
@@ -650,8 +755,12 @@ unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
             } else if (kind == gui_metal_plan::EV_RESIZE) {
                 if (av > 0 && bv > 0 && av <= gui_gpu::MAX_VIEWPORT &&
                     bv <= gui_gpu::MAX_VIEWPORT) {
-                    gui_core::resize_event(ui, av, bv);
-                    gui_gpu::resize(gs, av, bv);
+                    if (hs.fit_mode != 0) {
+                        gui_core::invalidate(ui);
+                    } else {
+                        gui_core::resize_event(ui, av, bv);
+                        gui_gpu::resize(gs, av, bv);
+                    }
                     flags[1] = av;
                     flags[2] = bv;
                     flags[3] = 1;
@@ -889,6 +998,21 @@ fn near_color(got: i64, want: i64, tol: i64) i64 {
 }
 
 unsafe fn run_selftest() i32 {
+    var fit_wide: [4]i64 = [0, 0, 0, 0];
+    if (zc_fit_stage(800, 600, 640, 360, view_mut(fit_wide)) != 0 ||
+        fit_wide[0] != 0 || fit_wide[1] != 75 ||
+        fit_wide[2] != 800 || fit_wide[3] != 450) {
+        say("FAIL: aspect-fit stage (wide window)");
+        return 21;
+    }
+    var fit_tall: [4]i64 = [0, 0, 0, 0];
+    if (zc_fit_stage(960, 720, 640, 360, view_mut(fit_tall)) != 0 ||
+        fit_tall[0] != 0 || fit_tall[1] != 90 ||
+        fit_tall[2] != 960 || fit_tall[3] != 540) {
+        say("FAIL: aspect-fit stage (tall window)");
+        return 21;
+    }
+    say("PASS: Metal aspect-fit stage keeps gallery aspect ratio");
     report_i64("selftest: phys_footprint before setup = ", phys_footprint());
     var app: *HostState = 0;
     unsafe { app = alloc(sizeof(HostState)); }
@@ -1469,11 +1593,21 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     var queue: ObjCRef = 0;
     unsafe { queue = zc_metal_queue_create(device); }
     if (queue == 0) { report_error(app); return 12; }
+    let design_w: i64 = gui_gallery::DESIGN_W;
+    let design_h: i64 = gui_gallery::DESIGN_H;
     var window: *HostState = 0;
-    unsafe { window = zc_metal_window_create(app, device, 640, 360, "Zinui Gallery"); }
+    unsafe {
+        window = zc_metal_window_create(app, device, design_w.trunc_i32(),
+            design_h.trunc_i32(), "Zinui Gallery");
+    }
     if (window == 0) { report_error(app); return 13; }
-    var vw: i64 = win_width(window);
-    var vh: i64 = win_height(window);
+    unsafe {
+        window.fit_mode = 1;
+        window.fit_w = design_w;
+        window.fit_h = design_h;
+    }
+    let vw = design_w;
+    let vh = design_h;
     if (vw < 1 || vh < 1 || vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
         say("zinui: bad window size");
         return 14;
@@ -1943,6 +2077,9 @@ unsafe fn zc_state_init(hs: *HostState) {
     hs.closed = 0;
     hs.last_w = 0;
     hs.last_h = 0;
+    hs.fit_mode = 0;
+    hs.fit_w = 0;
+    hs.fit_h = 0;
     hs.ev_head = 0;
     hs.ev_tail = 0;
     hs.ev_count = 0;
@@ -2133,15 +2270,16 @@ unsafe fn zc_inv_set_clear_color(attachment: ObjCRef, rgba: i64) {
     zc_send0_void(inv, "invoke");
 }
 
-unsafe fn zc_inv_set_viewport(encoder: ObjCRef, w: i64, h: i64) {
+unsafe fn zc_inv_set_viewport(encoder: ObjCRef, x: i64, y: i64,
+                              w: i64, h: i64) {
     let inv = zc_inv_new(encoder, "setViewport:");
     if inv == 0 { return; }
     var s: *RawSlot = 0;
     s = alloc(sizeof(RawSlot));
     if s == 0 { return; }
     zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, zc_f64_bits_i64(0));
-    zc_slot_put_u64(s, 8, zc_f64_bits_i64(0));
+    zc_slot_put_u64(s, 0, zc_f64_bits_i64(x));
+    zc_slot_put_u64(s, 8, zc_f64_bits_i64(y));
     zc_slot_put_u64(s, 16, zc_f64_bits_i64(w));
     zc_slot_put_u64(s, 24, zc_f64_bits_i64(h));
     zc_slot_put_u64(s, 32, zc_f64_bits_i64(0));
@@ -2972,6 +3110,10 @@ unsafe fn zc_frame_clear(frame: *HostFrame) {
     frame.logical_h = 0;
     frame.tex_w = 0;
     frame.tex_h = 0;
+    frame.stage_x = 0;
+    frame.stage_y = 0;
+    frame.stage_w = 0;
+    frame.stage_h = 0;
     frame.presented = 0;
     frame.offscreen = 0;
 }
@@ -3010,6 +3152,21 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
         frame.logical_h = logical_h.trunc_i64();
         frame.tex_w = zc_send0_u64(texture, "width");
         frame.tex_h = zc_send0_u64(texture, "height");
+        var st: [4]i64 = [0, 0, frame.tex_w, frame.tex_h];
+        if (hs != 0 && hs.fit_mode != 0 && target == 0) {
+            if (zc_fit_stage(frame.tex_w, frame.tex_h,
+                             logical_w.trunc_i64(), logical_h.trunc_i64(),
+                             view_mut(st)) != 0) {
+                st[0] = 0;
+                st[1] = 0;
+                st[2] = frame.tex_w;
+                st[3] = frame.tex_h;
+            }
+        }
+        frame.stage_x = st[0];
+        frame.stage_y = st[1];
+        frame.stage_w = st[2];
+        frame.stage_h = st[3];
         let cmd = zc_send0(queue, "commandBuffer");
         if cmd == 0 {
             if frame.drawable != 0 { objc_release(frame.drawable); }
@@ -3041,8 +3198,10 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
             return 0;
         }
         frame.encoder = objc_retain(encoder);
-        zc_inv_set_viewport(frame.encoder, frame.tex_w, frame.tex_h);
-        zc_inv_set_scissor(frame.encoder, 0, 0, frame.tex_w, frame.tex_h);
+        zc_inv_set_viewport(frame.encoder, frame.stage_x, frame.stage_y,
+            frame.stage_w, frame.stage_h);
+        zc_inv_set_scissor(frame.encoder, frame.stage_x, frame.stage_y,
+            frame.stage_w, frame.stage_h);
         var vs: [2]i32 = [logical_w, logical_h];
         zc_inv_set_vertex_bytes(frame.encoder, ptr(vs), 8, 1);
         objc_autoreleasePoolPop(pool);
@@ -3056,14 +3215,18 @@ unsafe fn zc_metal_frame_set_scissor(frame: *HostFrame, x: i32, y: i32,
     let lw = frame.logical_w;
     let lh = frame.logical_h;
     if lw < 1 || lh < 1 { return; }
-    var x0 = (x.trunc_i64() * frame.tex_w + lw / 2) / lw;
-    var y0 = (y.trunc_i64() * frame.tex_h + lh / 2) / lh;
-    var x1 = ((x.trunc_i64() + width.trunc_i64()) * frame.tex_w + lw / 2) / lw;
-    var y1 = ((y.trunc_i64() + height.trunc_i64()) * frame.tex_h + lh / 2) / lh;
-    if x0 < 0 { x0 = 0; }
-    if y0 < 0 { y0 = 0; }
-    if x1 > frame.tex_w { x1 = frame.tex_w; }
-    if y1 > frame.tex_h { y1 = frame.tex_h; }
+    let sx = frame.stage_x;
+    let sy = frame.stage_y;
+    let sw = frame.stage_w;
+    let sh = frame.stage_h;
+    var x0 = sx + (x.trunc_i64() * sw + lw / 2) / lw;
+    var y0 = sy + (y.trunc_i64() * sh + lh / 2) / lh;
+    var x1 = sx + ((x.trunc_i64() + width.trunc_i64()) * sw + lw / 2) / lw;
+    var y1 = sy + ((y.trunc_i64() + height.trunc_i64()) * sh + lh / 2) / lh;
+    if x0 < sx { x0 = sx; }
+    if y0 < sy { y0 = sy; }
+    if x1 > sx + sw { x1 = sx + sw; }
+    if y1 > sy + sh { y1 = sy + sh; }
     if x1 <= x0 || y1 <= y0 { return; }
     let pool = objc_autoreleasePoolPush();
     zc_inv_set_scissor(frame.encoder, x0, y0, x1 - x0, y1 - y0);
