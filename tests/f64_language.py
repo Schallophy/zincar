@@ -251,9 +251,9 @@ def ir(work):
                                cwd=ROOT, capture_output=True, timeout=120)
             assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (opt, p)
         for label, fixture, modules in (
-            ("f64-parse", "tests/fixtures/f64/parse.zcr", ("lib/f64_parse.zcr",)),
-            ("f32-parse", "tests/fixtures/f32/parse.zcr", ("lib/f32_parse.zcr",)),
-            ("math-bits", "tests/fixtures/math.zcr", ("lib/math.zcr",)),
+            ("f64-parse", "tests/fixtures/f64/parse.zcr", ("lib/f64_parse.zcr", "tests/fixtures/numeric_cases/case_f64_parse.zcr")),
+            ("f32-parse", "tests/fixtures/f32/parse.zcr", ("lib/f32_parse.zcr", "tests/fixtures/numeric_cases/case_f32_parse.zcr")),
+            ("math-bits", "tests/fixtures/math.zcr", ("lib/math.zcr", "tests/fixtures/numeric_cases/case_math.zcr")),
             ("transcend-bits", "tests/fixtures/transcend_bits.zcr", ("lib/transcend.zcr",)),
         ):
             for opt in (False, True):

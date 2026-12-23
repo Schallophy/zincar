@@ -52,6 +52,9 @@ F32_FORMAT = FIXTURES / "f32/format.zcr"
 F32_PARSE = FIXTURES / "f32/parse.zcr"
 MATH_FIXTURE = FIXTURES / "math.zcr"
 TRANSCEND_FIXTURE = FIXTURES / "transcend.zcr"
+NUMERIC_GROUP = FIXTURES / "numeric_cases/group.zcr"
+NUMERIC_MODULES = tuple(FIXTURES / "numeric_cases" / ("case_" + name + ".zcr")
+                        for name in ("f32_parse", "f64_parse", "math", "transcend"))
 CHECKED_INT = FIXTURES / "checked-int.zcr"
 SCALAR_CONVERSIONS = FIXTURES / "scalar-conversions.zcr"
 COMPOUND_WIDTHS = FIXTURES / "compound-widths.zcr"
@@ -87,10 +90,12 @@ SOURCE_MODULES = {
     "tests/fixtures/checked-int.zcr": ("lib/checked_int.zcr",),
     "tests/fixtures/f64/format.zcr": ("lib/f64_format.zcr",),
     "tests/fixtures/f32/format.zcr": ("lib/f32_format.zcr",),
-    "tests/fixtures/f64/parse.zcr": ("lib/f64_parse.zcr",),
-    "tests/fixtures/f32/parse.zcr": ("lib/f32_parse.zcr",),
-    "tests/fixtures/math.zcr": ("lib/math.zcr",),
-    "tests/fixtures/transcend.zcr": ("lib/transcend.zcr",),
+    "tests/fixtures/f64/parse.zcr": ("lib/f64_parse.zcr", NUMERIC_MODULES[1].as_posix()),
+    "tests/fixtures/f32/parse.zcr": ("lib/f32_parse.zcr", NUMERIC_MODULES[0].as_posix()),
+    "tests/fixtures/math.zcr": ("lib/math.zcr", NUMERIC_MODULES[2].as_posix()),
+    "tests/fixtures/transcend.zcr": ("lib/transcend.zcr", NUMERIC_MODULES[3].as_posix()),
+    NUMERIC_GROUP.as_posix(): ("lib/f32_parse.zcr", "lib/f64_parse.zcr", "lib/math.zcr",
+                              "lib/transcend.zcr", *(module.as_posix() for module in NUMERIC_MODULES)),
     "tests/fixtures/decimal.zcr": ("lib/decimal.zcr",),
     "tests/fixtures/local-tcp.zcr": ("lib/decimal.zcr",),
     "tests/fixtures/path-bytes.zcr": ("lib/path_bytes.zcr",),
@@ -131,7 +136,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
             FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
-            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, F32_TYPED, F64_FORMAT, Path("lib/f64_format.zcr"), F32_FORMAT, Path("lib/f32_format.zcr"), Path("lib/shortest_decimal.zcr"), F64_PARSE, F32_PARSE, MATH_FIXTURE, TRANSCEND_FIXTURE, Path("lib/f64_parse.zcr"), Path("lib/f32_parse.zcr"), Path("lib/float_parse.zcr"), Path("lib/float_bigint.zcr"), Path("lib/math.zcr"), Path("lib/transcend.zcr"), U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
+            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, F32_TYPED, F64_FORMAT, Path("lib/f64_format.zcr"), F32_FORMAT, Path("lib/f32_format.zcr"), Path("lib/shortest_decimal.zcr"), F64_PARSE, F32_PARSE, MATH_FIXTURE, TRANSCEND_FIXTURE, NUMERIC_GROUP, *NUMERIC_MODULES, Path("lib/f64_parse.zcr"), Path("lib/f32_parse.zcr"), Path("lib/float_parse.zcr"), Path("lib/float_bigint.zcr"), Path("lib/math.zcr"), Path("lib/transcend.zcr"), U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             FIXTURES / "encoding.zcr",
@@ -613,15 +618,18 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 verify(fixture_build("f32-format" + suffix, F32_FORMAT, *flags), status=42)
                 passed("f32-format" + suffix)
-            for label, fixture in (("f64-parse", F64_PARSE), ("f32-parse", F32_PARSE),
-                                   ("math", MATH_FIXTURE), ("transcend", TRANSCEND_FIXTURE)):
-                for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-                    name = label + suffix
-                    verify(fixture_build(name, fixture, *flags), status=42)
-                    passed(name)
-                    if not windows:
-                        verify(fixture_build(name + "-llvm", fixture, "--backend=llvm", *flags), status=42)
-                        passed(name + "-llvm (LLVM)")
+            # Pure numeric fixtures retain their complete independent case bodies.
+            # One compiled batch per mode verifies all four return 42 with no output.
+            numeric_labels = ("f64-parse", "f32-parse", "math", "transcend")
+            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                verify(fixture_build("numeric-group" + suffix, NUMERIC_GROUP, *flags), status=42)
+                for label in numeric_labels:
+                    passed(label + suffix)
+                if not windows:
+                    verify(fixture_build("numeric-group" + suffix + "-llvm", NUMERIC_GROUP,
+                                         "--backend=llvm", *flags), status=42)
+                    for label in numeric_labels:
+                        passed(label + suffix + "-llvm (LLVM)")
             for label, fixture, status in (("checked-int", CHECKED_INT, 0),
                                            ("scalar-conversions", SCALAR_CONVERSIONS, 42),
                                            ("compound-widths", COMPOUND_WIDTHS, 42),
