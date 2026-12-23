@@ -2,7 +2,7 @@
 
 Covers non-ASCII bytes followed by 0-9, a-f, A-F, quote/backslash characters, and the
 terminating NUL. The fixture calls a C callback for every byte including the trailing NUL.
-Run natively on Linux x86-64, macOS arm64 and Windows x64 (see CI steps).
+Run natively on Linux x86-64, macOS arm64/x86-64 and Windows x64 (see CI steps).
 """
 import os, platform, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -31,6 +31,8 @@ def host_target():
     machine = platform.machine().lower()
     if system == "Darwin" and machine == "arm64":
         return "macos-aarch64", ["-target", "arm64-apple-macos14"]
+    if system == "Darwin" and machine == "x86_64":
+        return "macos-x86_64", ["-target", "x86_64-apple-macos14"]
     if system == "Linux" and machine in ("x86_64", "amd64"):
         return "linux-x86_64", []
     if system == "Windows" and machine in ("amd64", "x86_64"):
@@ -95,7 +97,7 @@ def main(argv):
             "windows-x86_64": ["--target=x86_64-pc-windows-msvc"],
         }[target]
     elif len(argv) != 0:
-        sys.stderr.write("usage: c_abi_strings.py [--target linux-x86_64|macos-aarch64|windows-x86_64]\n")
+        sys.stderr.write("usage: c_abi_strings.py [--target linux-x86_64|macos-aarch64|macos-x86_64|windows-x86_64]\n")
         return 2
     clang = find_clang()
     if sys.platform == "win32" and cwd_driver_needs_cmd():

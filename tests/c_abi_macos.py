@@ -1,4 +1,4 @@
-"""Darwin arm64 C ABI: execute on macOS or cross-assemble without claiming execution."""
+"""Darwin C ABI: execute on macOS or cross-assemble without claiming execution."""
 import argparse
 import os
 import platform
@@ -10,10 +10,10 @@ from c_abi_linux import (DRIVER, EXPECTED_EXPORTS, MODULES, SRC, check_ordinary_
                          emit_named, run)
 
 
-def macho_external_symbols(path):
+def macho_external_symbols(path, cpu):
     data = path.read_bytes()
-    magic, cpu, _, kind, commands = struct.unpack_from("<5I", data)
-    assert (magic, cpu, kind) == (0xFEEDFACF, 0x0100000C, 1), path
+    magic, actual_cpu, _, kind, commands = struct.unpack_from("<5I", data)
+    assert (magic, actual_cpu, kind) == (0xFEEDFACF, cpu, 1), path
     pos = 32
     result = {}
     for _ in range(commands):
@@ -29,9 +29,11 @@ def macho_external_symbols(path):
     return result
 
 
-def check(work, clang, emit_only):
-    target = ["-target", "arm64-apple-macos14"]
-    flags = ["--target=macos-aarch64", "--safe"]
+def check(work, clang, emit_only, arch):
+    target = ["-target", arch + "-apple-macos14"]
+    target_flag = "--target=macos-" + ("aarch64" if arch == "arm64" else "x86_64")
+    cpu = 0x0100000C if arch == "arm64" else 0x01000007
+    flags = [target_flag, "--safe"]
     for backend in ("native", "llvm"):
         for opt in (False, True):
             emit = [DRIVER, "emit-c-abi", *flags, "--backend=" + backend]
@@ -48,6 +50,8 @@ def check(work, clang, emit_only):
                 ("ffi_smoke", "_z_handle_identity", "_c_open"),
                 ("ffi_out", "_z_out_i32", "_c_out_i32"),
             ):
+                if stem == "darwin_packed" and arch != "arm64":
+                    continue  # Packed stack slots are specific to AAPCS64 Darwin.
                 asm = work / (stem + (".s" if backend == "native" else ".ll"))
                 obj = work / (stem + ".o")
                 text = run(work, [*emit, SRC / (stem + ".zcr")])
@@ -59,7 +63,7 @@ def check(work, clang, emit_only):
                 asm.write_bytes(text)
                 level = "-O2" if opt else "-O0"
                 run(work, [clang, *target, level, "-c", asm, "-o", obj])
-                exports = macho_external_symbols(obj)
+                exports = macho_external_symbols(obj, cpu)
                 assert exports.get(public) is True and exports.get(external) is False, exports
                 assert "_main" not in exports and "_start" not in exports, exports
                 if emit_only:
@@ -72,7 +76,7 @@ def check(work, clang, emit_only):
                     run(work, [clang, *target, "-std=c11", "-Wall", "-Wextra", "-Werror",
                                clevel, SRC / (stem + ".c"), obj, "-o", exe])
                     run(work, [exe])
-            print(f"Darwin arm64 C ABI {backend} {level}: " +
+            print(f"Darwin {arch} C ABI {backend} {level}: " +
                   ("Mach-O cross-object PASS" if emit_only else "native C interop PASS"))
     for backend in ("native", "llvm"):
         for opt in (False, True):
@@ -87,13 +91,13 @@ def check(work, clang, emit_only):
                  MODULES / "ffi_modules.c"),
             ):
                 emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / entry,
-                                     backend, opt, "--target=macos-aarch64")
+                                     backend, opt, target_flag)
                 src = work / (entry[:-4] + ".s" if backend == "native"
                               else entry[:-4] + ".ll")
                 obj = work / (entry[:-4] + ".o")
                 src.write_bytes(emitted)
                 run(work, [clang, *target, level, "-c", src, "-o", obj])
-                exports = macho_external_symbols(obj)
+                exports = macho_external_symbols(obj, cpu)
                 expected_symbols = {("_" + name): True for name in expected}
                 expected_symbols.update({("_" + name): False for name in missing})
                 assert exports == expected_symbols, exports
@@ -103,24 +107,24 @@ def check(work, clang, emit_only):
                     run(work, [clang, *target, "-std=c11", "-Wall", "-Wextra", "-Werror",
                                "-O2", host, obj, "-o", exe])
                     run(work, [exe])
-                print(f"Darwin arm64 named module C ABI {entry} {backend} {level}: " +
+                print(f"Darwin {arch} named module C ABI {entry} {backend} {level}: " +
                       ("Mach-O cross-object PASS" if emit_only else "link+call PASS"))
-    # The C probes carry static assertions for the same four-target layout
-    # table; cross-compile them for Intel macOS as well (hosted emit-c-abi
-    # still rejects --target=macos-x86_64 by contract).
+    # The C probes carry static assertions for the same four-target layout table.
     run(work, [clang, "-target", "x86_64-apple-macos14", "-std=c11",
                "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-O2", "-c",
                SRC / "cstructs.c", "-o", work / "cstructs-macx.o"])
     if not emit_only:
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
-                                  target_flag="--target=macos-aarch64")
+                                  target_flag=target_flag)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emit-only", action="store_true")
+    parser.add_argument("--arch", choices=("arm64", "x86_64"))
     args = parser.parse_args()
-    if not args.emit_only and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
-        parser.error("native execution needs macOS arm64; use --emit-only for cross-object checks")
+    arch = args.arch or (platform.machine() if platform.system() == "Darwin" else "arm64")
+    if not args.emit_only and (platform.system(), platform.machine()) != ("Darwin", arch):
+        parser.error("native execution needs the matching macOS architecture; use --emit-only for cross-object checks")
     with tempfile.TemporaryDirectory(prefix="zincar-c-abi-darwin-") as d:
-        check(Path(d), os.environ.get("CLANG", "clang"), args.emit_only)
+        check(Path(d), os.environ.get("CLANG", "clang"), args.emit_only, arch)

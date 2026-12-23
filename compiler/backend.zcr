@@ -110,6 +110,11 @@ fn bon(g,n){
 }
 // A name from the string pool: emitted verbatim, without quotes
 fn bo_sym(g,p){
+  let h=get64(g);
+  if(macho_intel_text(g)&&c_abi(h)){
+    let d=c_sig(h,p);
+    if(d&& !c_indirect(d)){bo(g,"_");}
+  }
   bo_raw(g,sdata(p),slen(p));
   return 0;
 }
@@ -119,10 +124,28 @@ fn e_global_sym(g,sym){
   let pfx=c_fnaddr_pfx();
   let pl=zcr_strlen(pfx);
   if(slen(sym)>pl&&zcr_strncmp(sdata(sym),pfx,pl)==0){
+    if(macho_intel_text(g)&&c_abi(get64(g))){bo(g,"_");}
     bo_raw(g,sdata(sym)+pl,slen(sym)-pl);
   }else{
     bo_sym(g,sym);
   }
+  return 0;
+}
+fn e_global_address(g,sym){
+  let pfx=c_fnaddr_pfx();
+  let pl=zcr_strlen(pfx);
+  bo_beg(g);
+  if(macho_intel_text(g)&&c_abi(get64(g))&&slen(sym)>pl&&zcr_strncmp(sdata(sym),pfx,pl)==0){
+    // Function addresses may resolve to symbols in a dynamic library.
+    bo(g,"mov rax, [rip + ");e_global_sym(g,sym);bo(g,"@GOTPCREL]");
+  }else{
+    if(elf_text(g)||e_win_c(get64(g))){bo(g,"movabs rax, OFFSET ");}
+    else if(macho_intel_text(g)){bo(g,"lea rax, [rip + ");}
+    else{bo(g,"mov rax, ");}
+    e_global_sym(g,sym);
+    if(macho_intel_text(g)){bo(g,"]");}
+  }
+  bo_end(g);
   return 0;
 }
 fn bo_beg(g){bo(g,"    ");}
@@ -1880,14 +1903,7 @@ fn e_inst_rg(g,f,x){
     return 0;
   }
   if(k==12){// Global
-    let gsym=i_f1(x);
-    bo_beg(g);
-    if(elf_text(g)||e_win_c(get64(g))){bo(g,"movabs rax, OFFSET ");}
-    else if(macho_intel_text(g)){bo(g,"lea rax, [rip + ");}
-    else{bo(g,"mov rax, ");}
-    e_global_sym(g,gsym);
-    if(macho_intel_text(g)){bo(g,"]");}
-    bo_end(g);
+    e_global_address(g,i_f1(x));
     e_rg_put_rax(g,i_dst(x));
     return 0;
   }
@@ -2011,14 +2027,7 @@ fn e_inst(g,f,x){
     return 0;
   }
   if(k==12){// Global
-    let gsym=i_f1(x);
-    bo_beg(g);
-    if(elf_text(g)||e_win_c(get64(g))){bo(g,"movabs rax, OFFSET ");}
-    else if(macho_intel_text(g)){bo(g,"lea rax, [rip + ");}
-    else{bo(g,"mov rax, ");}
-    e_global_sym(g,gsym);
-    if(macho_intel_text(g)){bo(g,"]");}
-    bo_end(g);
+    e_global_address(g,i_f1(x));
     e_svd(g,i_dst(x),"rax");
     return 0;
   }
@@ -3586,7 +3595,7 @@ fn e_c_header(g,h){
   var d=c_exports(h);
   while(d!=0){
     bo(g,".globl ");bo_sym(g,get64(d+8));bo_end(g);
-    if(!is_windows(h)){bo(g,".type ");bo_sym(g,get64(d+8));bo(g,", @function\n");}
+    if(!is_windows(h)&& !macho_intel_text(g)){bo(g,".type ");bo_sym(g,get64(d+8));bo(g,", @function\n");}
     d=get64(d);
   }
   d=c_imports(h);
@@ -3657,7 +3666,7 @@ fn be_run(h,mainf,stack,model,guard,sink){
     ng_fatal(g,1);
   }
   e_data(g);
-  if(c_abi(h)&& !is_windows(h)&& !is_arm_target(h)){bo(g,".section .note.GNU-stack,\"\",@progbits\n");}
+  if(c_abi(h)&& !is_windows(h)&& !is_arm_target(h)&& !macho_intel_text(g)){bo(g,".section .note.GNU-stack,\"\",@progbits\n");}
   bo_flush(g);
   return 0;
 }

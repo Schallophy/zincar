@@ -35,7 +35,7 @@ fn usage(){
   zcr_eprintln("");
   zcr_eprintln("  --emit=ir / --emit=asm / --emit=elf-asm / --emit=coff-asm / --emit=macho-intel-asm / --emit=llvm; --opt enables optimization");
   zcr_eprintln("  --backend=native (default) / llvm");
-  zcr_eprintln("  --c-abi  hosted Linux/Windows x86-64 or macOS arm64 C ABI object source");
+  zcr_eprintln("  --c-abi  hosted Linux/Windows x86-64 or macOS C ABI object source");
   zcr_eprintln("  --no-regalloc disables register allocation in --opt (for debugging)");
   zcr_eprintln("  --no-inline   disable inlining in --opt (for debugging)");
   zcr_eprintln("  --no-licm     disable loop-invariant code motion in --opt (for debugging)");
@@ -293,10 +293,11 @@ fn compiler_main(h,sp){
   var hosted_mode=1;
   if(is_windows(h)){hosted_mode=2;}
   if(is_arm_target(h)){hosted_mode=0;}
-  if(hosted&&((get64(h+136)!=TGT_LINUX&& !is_windows(h)&& !is_arm_target(h))||do_ir||measure||
+  if(is_macos(h)){hosted_mode=3;}
+  if(hosted&&((get64(h+136)!=TGT_LINUX&& !is_windows(h)&& !is_arm_target(h)&& !is_macos(h))||do_ir||measure||
       stack_report||stack_guard||stack!=0||
       (get64(h+168)!=hosted_mode&&get64(h+160)!=BACKEND_LLVM))){
-    zcr_eprintln("zincar1: --c-abi needs Linux ELF, Windows COFF, macOS arm64 assembly or LLVM; the host owns the stack");
+    zcr_eprintln("zincar1: --c-abi needs Linux ELF, Windows COFF, macOS assembly or LLVM; the host owns the stack");
     return 2;
   }
   if(host_runtime&&(hosted==0||get64(h+136)!=TGT_WIN||get64(h+160)!=BACKEND_NATIVE)){

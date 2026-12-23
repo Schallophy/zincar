@@ -496,7 +496,7 @@ def hosted_emit(work):
         implicit = run(work, args)
         explicit = run(work, [*args, "--target=linux-x86_64"])
         assert implicit == explicit and all(s in implicit for s in expected), backend
-        run(work, [*args, "--target=macos-x86_64"], reject=True, message=b"emit-c-abi needs")
+        run(work, [*args, "--target=linux-aarch64"], reject=True, message=b"emit-c-abi needs")
     manifest.unlink()
     asm = run(work, [DRIVER, "emit-c-abi", SRC / "interop.zcr"])
     assert b'.note.GNU-stack' in asm
@@ -913,8 +913,8 @@ def errors(work):
             message=b"external C calls require unsafe")
     f.write_text(good)
     run(work, [DRIVER, "check", f], reject=True, message=b"require emit-c-abi")
-    run(work, [DRIVER, "emit-elf-asm", f], reject=True, message=b"require emit-c-abi")
-    for flag in ["--target=macos-x86_64", "--stack=auto", "--stack-guard"]:
+    run(work, [DRIVER, "emit-elf-asm", f, "--target=linux-x86_64"], reject=True, message=b"require emit-c-abi")
+    for flag in ["--target=linux-aarch64", "--stack=auto", "--stack-guard"]:
         run(work, [DRIVER, "emit-c-abi", f, flag], reject=True, message=b"emit-c-abi needs")
     print("C declarations, calls and unsupported modes: PASS")
 

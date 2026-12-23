@@ -393,15 +393,14 @@ with the gap instead of faking a build:
 - **Intel macOS (`macos-x86_64`):** ordinary compilation, source installation
   and the installed Intel Mach-O JIT runner (`tools/jit_macos_intel.c`) exist,
   and `bin/zincar`/`zincar-as` build native Intel tools. What is missing for
-  the standalone driver is hosted C ABI support for `macos-x86_64`: the
-  compiler currently accepts `--c-abi` only for Linux x86-64, macOS arm64 and
-  Windows x86-64. Making the target straightforward requires (1) x86-64
-  Mach-O C ABI emission and symbol/underscore/PIC/unwind handling validated by
-  the bidirectional C host/object tests in `tests/c_abi_macos.py` on native
-  Intel (Rosetta only smoke), (2) a host C target branch with x86-64 SysV
+  the standalone driver begins with hosted C ABI support for `macos-x86_64`.
+  Hosted source emission now supports Intel Mach-O in both backends, with
+  the bidirectional C host/object tests in `tests/c_abi_macos.py` selected
+  by the native macOS architecture (Rosetta only smoke). Remaining work
+  includes a host C target branch with x86-64 SysV
   stack switching and in-memory Mach-O mapping/commit (reusing the Intel JIT
   runner's validated layout, with W^X protections and no temporary file), and
-  (3) native Intel CI execution of the clean-environment acceptance. The
+  native Intel CI execution of the clean-environment acceptance. The
   packaging script already rejects `Darwin/x86_64` with this message.
 - **Linux AArch64 (`linux-aarch64`):** cross-emitted AArch64 ELFs, the
   cross-installed compiler/assembler/JIT package and installed JIT checks are

@@ -210,7 +210,7 @@ def usage(success=False):
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
         "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--opt] > file.s\n"
         "       zincar emit-coff-asm [file] --target=windows-aarch64 [--opt] > file.s\n"
-        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n"
+        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64|macos-x86_64] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n"
         "       zincar stack-report [file] [--target=T] [--opt] [--safe|--raw] [--stack=NMiB|compiler|auto]\n"
         "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--trust] [--keep-scratch]\n"
         "       --safe / --raw  checked subset (default) / raw mode; mutually exclusive\n"
@@ -1680,8 +1680,8 @@ def main(argv):
         sys.exit(2)
 
     if cmd == "emit-c-abi":
-        if target not in ("linux-x86_64", "windows-x86_64", "macos-aarch64") or stack is not None or stack_guard or llvm_o:
-            sys.stderr.write("zincar: emit-c-abi needs Linux/Windows x86-64 or macOS arm64, no stack or linker options\n")
+        if target not in ("linux-x86_64", "windows-x86_64", "macos-aarch64", "macos-x86_64") or stack is not None or stack_guard or llvm_o:
+            sys.stderr.write("zincar: emit-c-abi needs Linux/Windows x86-64 or macOS, no stack or linker options\n")
             sys.exit(2)
         if c_entry and (backend != "native" or target not in ("linux-x86_64", "macos-aarch64")):
             sys.stderr.write("zincar: emit-c-abi --c-entry needs native Linux x86-64 or macOS arm64 output\n")
@@ -1693,7 +1693,7 @@ def main(argv):
         tools = Tools(host, bootstrap)
         tools.ensure_tools()
         mode = "--emit=llvm" if backend == "llvm" else (
-            "--emit=coff-asm" if target == "windows-x86_64" else "--emit=elf-asm" if target == "linux-x86_64" else "--emit=asm")
+            "--emit=coff-asm" if target == "windows-x86_64" else "--emit=elf-asm" if target == "linux-x86_64" else "--emit=macho-intel-asm" if target == "macos-x86_64" else "--emit=asm")
         flags = list(module_sources) + (["--opt"] if opt else []) + (["--safe"] if safe else []) + (["--c-entry"] if c_entry else [])
         sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi", source_cwd, stdlib_arg()] + flags))
 

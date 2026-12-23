@@ -9,7 +9,7 @@ case "$target" in
                              cabi-common cabi-native-plain cabi-native-opt cabi-llvm-plain cabi-llvm-opt
                              cabi-hosted cabi-float) ;;
     macos-aarch64) specific=(mac-native mac-abi mac-cross) ;;
-    macos-x86_64) specific=(intel-parity) ;;
+    macos-x86_64) specific=(intel-parity intel-abi) ;;
     *) echo "Unsupported POSIX CI target: $target" >&2; exit 2 ;;
 esac
 export CI_TARGET="$target"
@@ -114,6 +114,10 @@ run_task() {
             ;;
         intel-parity)
             python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --seed-parity
+            ;;
+        intel-abi)
+            python3 -B tests/c_abi_macos.py
+            python3 -B tests/c_abi_strings.py
             ;;
         *) echo "Unknown extra task: $1" >&2; exit 2 ;;
     esac
