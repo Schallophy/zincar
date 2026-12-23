@@ -278,6 +278,14 @@ fn main(hp, sp) i64 {
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
     let py = zcr_argv(sp, 5);
+    var cold_only = 0;
+    var prepared = 0;
+    if (argc > 6) {
+        let role = zcr_argv(sp, 6);
+        if (zcr_strcmp(role, "cold-only") == 0) { cold_only = 1; }
+        else if (zcr_strcmp(role, "warm-and-invalidate") == 0) { prepared = 1; }
+        else { return 2; }
+    }
     let st = alloc(16);
     tst_reset(st);
 
@@ -333,9 +341,22 @@ fn main(hp, sp) i64 {
     let stats = alloc(8);
     put64(stats, 0);
 
-    tst_out("[1/8] Cold start: when .build/zincar1 is missing, one command produces an executable\n");
+    if (prepared != 0) {
+        tst_out("[1/8] Prepared start: verified cached tools produce an executable\n");
+    } else {
+        tst_out("[1/8] Cold start: when .build/zincar1 is missing, one command produces an executable\n");
+    }
     sys_mkdir(".build", 511);
     let historical = sys_access("bootstrap.lock", 0) == 0;
+    if (historical != 0 && (prepared != 0 || cold_only != 0)) { return 2; }
+    var prepared_mtime = 0 - 1;
+    if (prepared != 0) {
+        prepared_mtime = bz_mtime(py, mtimepy, c1, env);
+        if (prepared_mtime < 0) {
+            tst_bad(st, "prepared compiler is absent");
+            return tst_summary(st, "build");
+        }
+    }
     if (historical != 0) {
         // Preload seed1 / seed-as from the test cache: the full Python -> seed chain is
         // bootstrap's job, this suite proves the wrapper's own "from seed to zincar1/as".
@@ -408,13 +429,20 @@ fn main(hp, sp) i64 {
     var r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     var en = get64(stats);
     if (tst_code(r) == 0) {
-        if (historical != 0) {
+        if (prepared != 0) {
+            if (bz_mtime(py, mtimepy, c1, env) == prepared_mtime) {
+                tst_ok(st, "Prepared build reused the verified current compiler");
+            } else {
+                tst_bad(st, "Prepared build unexpectedly rebuilt the compiler");
+            }
+        } else if (historical != 0) {
             tst_ok(st, "Cold build succeeded (legacy seed reuses the test cache)");
+
         } else {
             tst_ok(st, "Cold build succeeded directly from the native source root");
         }
     } else {
-        bz_baddiag(st, "cold build failed", ebuf, en);
+        bz_baddiag(st, "initial build failed", ebuf, en);
     }
     if (bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
         tst_ok(st, "the native fallback build creates no temporary files beside the output");
@@ -423,7 +451,7 @@ fn main(hp, sp) i64 {
     }
     let h1n = tst_read(h1, obuf, CAP - 1);
     if (h1n <= 0) {
-        tst_out("\nbuild FAIL (cold build produced no output, subsequent steps skipped)\n");
+        tst_out("\nbuild FAIL (initial build produced no output, subsequent steps skipped)\n");
         return 1;
     }
 
@@ -466,6 +494,8 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "Incorrect output");
     }
+
+    if (cold_only != 0) { return tst_summary(st, "build cold"); }
 
     var before = bz_mtime(py, mtimepy, c1, env);
     put64(av + 0, build);
