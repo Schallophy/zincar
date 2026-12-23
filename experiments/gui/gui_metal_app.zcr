@@ -248,6 +248,27 @@ struct MetalFrameCtx {
     pipe_glyph: ObjCRef
 }
 
+// Shared state for rendering synchronously from the window live-resize
+// callback, where AppKit's tracking loop runs outside the main frame loop.
+struct GalleryRuntime {
+    ui: []mut i64,
+    text: []mut u8,
+    hist: []mut i64,
+    gs: []mut i64,
+    inst: []mut u8,
+    window: *HostState,
+    device: ObjCRef,
+    queue: ObjCRef,
+    pipe_sdf: ObjCRef,
+    pipe_glyph: ObjCRef,
+    atlas: ObjCRef,
+    buffer: ObjCRef,
+    capacity: i64,
+    last_w: i64,
+    last_h: i64,
+    rendering: i64
+}
+
 fn make_library(device: ObjCRef) ObjCRef {
     var library: ObjCRef = 0;
     unsafe {
@@ -634,6 +655,42 @@ unsafe fn host_frame(ui: []mut i64, text: []mut u8, hist: []mut i64,
     let result = gui_core::frame_ext(ui, text, hist);
     sync_text_input(ui, text, window);
     return result;
+}
+
+// Synchronous redraw used by the live-resize delegate callback. The normal
+// frame loop blocks inside AppKit's resize tracking loop, so the callback
+// must present a new aspect-fitted drawable itself.
+unsafe fn zc_gallery_render_now() i64 {
+    if (zc_gallery_ctx_bits == 0) { return 0; }
+    let ctx: *GalleryRuntime = c_ptrcast(zc_gallery_ctx_bits, *GalleryRuntime);
+    if (ctx == 0 || ctx.window == 0 || ctx.window.view == 0) { return 0; }
+    if (ctx.rendering != 0) { return 0; }
+    ctx.rendering = 1;
+    var rc: i64 = 0;
+    if (ctx.last_w != ctx.window.last_w || ctx.last_h != ctx.window.last_h) {
+        ctx.last_w = ctx.window.last_w;
+        ctx.last_h = ctx.window.last_h;
+        gui_core::invalidate(ctx.ui);
+    }
+    let redraw = host_frame(ctx.ui, ctx.text, ctx.hist, ctx.window);
+    if (redraw <= 0) {
+        ctx.rendering = 0;
+        return redraw;
+    }
+    let cur_w = gui_gpu::viewport_w(ctx.gs);
+    let cur_h = gui_gpu::viewport_h(ctx.gs);
+    let dmg = gui_core::last_damage(ctx.ui);
+    rc = gui_gpu::encode(ctx.gs, ctx.inst, gui_core::draw_cmds(ctx.ui),
+        ctx.text, dmg.x, dmg.y, dmg.w, dmg.h);
+    if (rc == 0) {
+        let gfc = MetalFrameCtx { device: ctx.device, queue: ctx.queue,
+            pipe_sdf: ctx.pipe_sdf, pipe_glyph: ctx.pipe_glyph };
+        let rr = metal_render(gfc, ctx.atlas, ctx.buffer, ctx.capacity,
+            ctx.window, 0, ctx.gs, ctx.inst, cur_w, cur_h, 0);
+        if (rr != METAL_OK && rr != METAL_SKIP) { rc = rr; }
+    }
+    ctx.rendering = 0;
+    return rc;
 }
 
 unsafe fn copy_event_text(hs: *HostState, out: []mut u8) i64 {
@@ -1559,6 +1616,7 @@ unsafe fn run_selftest() i32 {
     report_i64("selftest: phys_footprint after frames = ", phys_footprint());
     unsafe { zc_metal_target_destroy(win_target); }
     unsafe { zc_metal_target_destroy(target); }
+    unsafe { zc_gallery_ctx_bits = 0; }
     unsafe { zc_metal_buffer_destroy(buffer); }
     unsafe { zc_metal_texture_destroy(atlas_tex); }
     unsafe { zc_metal_pipeline_destroy(pipe_sdf); }
@@ -1641,6 +1699,26 @@ unsafe fn run_app(smoke_frames: i64) i32 {
         say("zinui: gallery build");
         return 19;
     }
+    var gctx: *GalleryRuntime = 0;
+    unsafe { gctx = alloc(sizeof(GalleryRuntime)); }
+    if (gctx == 0) { say("zinui: gallery context"); return 24; }
+    gctx.ui = ui;
+    gctx.text = view_mut(text);
+    gctx.hist = hist;
+    gctx.gs = gs;
+    gctx.inst = view_mut(inst);
+    gctx.window = window;
+    gctx.device = device;
+    gctx.queue = queue;
+    gctx.pipe_sdf = pipe_sdf;
+    gctx.pipe_glyph = pipe_glyph;
+    gctx.atlas = atlas_tex;
+    gctx.buffer = buffer;
+    gctx.capacity = capacity;
+    gctx.last_w = window.last_w;
+    gctx.last_h = window.last_h;
+    gctx.rendering = 0;
+    unsafe { zc_gallery_ctx_bits = c_ptrcast(gctx, i64); }
     var mouse: [2]i64 = [vw / 2, vh / 2];
     var flags: [4]i64 = [];
     var iterations = 0;
@@ -1738,6 +1816,7 @@ export "C" fn hosted_entry() i32 {
 
 var zc_cursor_kind_global: i64 = 0;
 var zc_host_state_bits: i64 = 0;
+var zc_gallery_ctx_bits: i64 = 0;
 
 unsafe fn zc_bitlen_u64(v: u64) i64 {
     if (v == 0) { return 0; }
@@ -2747,6 +2826,8 @@ unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
         zc_send1_void_u64(layer, "setPixelFormat:", 80);
         zc_send1_void_bool(layer, "setFramebufferOnly:", 1);
         zc_send1_void_u64(layer, "setMaximumDrawableCount:", 2);
+        zc_send1_void_id(layer, "setContentsGravity:",
+            zc_nsstring_utf8("resizeAspect"));
         let delegate = zc_send0(zc_send0(delegate_cls, "alloc"), "init");
         zc_send1_void_bool(window, "setAcceptsMouseMovedEvents:", 1);
         zc_send1_void_id(window, "makeFirstResponder:", view);
@@ -3913,6 +3994,7 @@ export "C" fn zc_cb_window_did_resize(self: ObjCRef, cmd: ObjCRef,
                 zc_push_event(hs, gui_metal_plan::EV_RESIZE,
                     bounds[0], bounds[1], 0, 0);
             }
+            if (hs.fit_mode != 0) { zc_gallery_render_now(); }
         }
     }
 }

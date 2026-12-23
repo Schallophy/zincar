@@ -1169,7 +1169,10 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   key/mouse/scroll/resize/close/IME events into the shared 256-entry ring. The gallery
   keeps a 640x360 logical canvas on resize, aspect-fits it into the drawable with centered
   letterboxing, scales Metal viewport/scissor rects, and maps pointer/IME coordinates back
-  into canvas space instead of reflowing or stretching the layout.
+  into canvas space instead of reflowing or stretching the layout. The window delegate also
+  renders a frame synchronously from `windowDidResize:` (during AppKit's live-resize tracking
+  loop) and the layer uses aspect-preserving contents gravity as a fallback, so dragging never
+  stretches the existing drawable between frames.
 - `c_ptrcast` carries the `HostState` pointer through one module-level scalar cell so exported
   Zincar callbacks can recover the host state from their `self`/`_cmd` IMP context.
 - Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, two
