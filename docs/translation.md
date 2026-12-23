@@ -579,7 +579,7 @@ vendor/fastlz/tests/check-lock.sh      # FastLZ provenance, zero-patch and featu
 vendor/fastlz/tests/run.sh             # conversion, four Zincar builds, 1298 differential/edge lines
 BENCH_REPS=3 vendor/fastlz/tests/bench.sh 500 65536 # full benchmark matrix, checksums verified
 ./bin/zincar test safe                 # checked language tests
-./bin/zincar test -j 4 --strict --trust
+./bin/zincar test --trust
 ```
 
 `translate/tests/run.sh` includes deterministic randomized differential tests

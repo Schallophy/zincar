@@ -144,7 +144,7 @@ class TestReceipt(unittest.TestCase):
         with patch("subprocess.run", side_effect=record):
             TRIAL["strict"](self.strict, self.receipt)
         self.assertEqual(calls[0][-3:], ["tests/ci_source_install.py", "verify", "macos-x86_64"])
-        self.assertEqual(calls[1][-5:], ["test", "-j", "4", "--trust", "--strict"])
+        self.assertEqual(calls[1][-4:], ["test", "-j", "4", "--trust"])
 
     def test_invalid_receipt_does_not_run_cached_or_fallback_test(self):
         self.publish()

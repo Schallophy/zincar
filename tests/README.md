@@ -7,14 +7,14 @@ The reason is in `ARCHITECTURE.md` §2 CLI-Only Contract Tests: if tests depend 
 ## Running the tests
 
 ```sh
-./bin/zincar test              # full run (parallel by default, 2x cores, at most 12 lanes)
+./bin/zincar test              # full strict run (parallel by default, 2x cores, at most 12 lanes)
 ./bin/zincar test --fast       # quick mode: front / backend / selfhost
 ./bin/zincar test --cached     # inputs unchanged and the last full run passed: return at once
 ./bin/zincar test -j 1         # serial
 ./bin/zincar test ir           # run a single suite
 ./bin/zincar test --list       # names the runner knows
 ./bin/zincar test --trust      # also run the bootstrap seed (seed -> anchors -> three generations); CI does
-./bin/zincar test --strict     # fail while any legacy shell suite remains
+./bin/zincar test --fast --strict  # smoke suite plus the static legacy-shell gate
 ./bin/zincar test --keep-scratch  # retain and print the /tmp/zcr-run-<pid> scratch directory
 ```
 

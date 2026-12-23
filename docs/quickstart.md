@@ -307,7 +307,7 @@ source shown above.
 the compiler, assembler, installed script tools, and (when Clang is available)
 the standalone native driver on Linux x86-64 and Apple Silicon.
 List suites with `./bin/zincar test --list`. Run the strict
-  suite and trust checks with `./bin/zincar test -j 4 --strict --trust`.
+  suite and trust checks with `./bin/zincar test --trust`.
   The full suite uses host developer tools such as Clang; see the repository's
   [workflows](../.github/workflows) and [macOS notes](../MAC.md).
 - **Windows:** `python tools/bootstrap.py --cold` runs the native source

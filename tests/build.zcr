@@ -970,13 +970,24 @@ fn main(hp, sp) i64 {
             put64(av + 72, 0);
             r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
             let strict_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
-            tst_rm(legacy);
+
             if (tst_code(r) == 2 &&
                 tst_find(obuf, tst_len(r), "strict:") >= 0 &&
                 strict_before >= 0 && strict_after == strict_before) {
                 tst_ok(st, "runner strict failure cleans its scratch directory");
             } else {
                 tst_bad(st, "runner strict failure left its scratch directory");
+            }
+            put64(av + 56, 0);
+            r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+            let default_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+            tst_rm(legacy);
+            if (tst_code(r) == 2 &&
+                tst_find(obuf, tst_len(r), legacy) >= 0 &&
+                strict_before >= 0 && default_after == strict_before) {
+                tst_ok(st, "runner default full test rejects legacy shell suites");
+            } else {
+                tst_bad(st, "runner default full test did not enforce strict gate");
             }
         } else {
             tst_bad(st, "cannot write the legacy shell fixture");

@@ -33,7 +33,7 @@ From a checkout of the intended commit:
 ```sh
 # Linux/macOS: clean source provenance, then the independent test suite.
 sh tools/bootstrap.sh --cold
-./bin/zincar test -j 4 --strict --trust
+./bin/zincar test --trust
 ```
 
 On Windows, run `pwsh -File tools/bootstrap.ps1 -Cold` and
