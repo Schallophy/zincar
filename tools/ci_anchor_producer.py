@@ -83,9 +83,12 @@ def produce_native(proof, target, head, parent, artifact):
         for name in names:
             if (pair / name).read_bytes() != (ROOT / ".build/test" / name).read_bytes():
                 raise ValueError("independent POSIX root tools disagree")
-    for gate in proof["GATES"]:
-        subprocess.run([*PY, "tools/" + gate, target, str(compiler), str(assembler)],
-                       cwd=ROOT, check=True)
+    if windows:
+        for gate in proof["GATES"]:
+            subprocess.run([*PY, "tools/" + gate, target, str(compiler), str(assembler)],
+                           cwd=ROOT, check=True)
+    else:
+        proof["native_posix_gates"](ROOT, target, compiler, assembler)
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT):
         raise ValueError("native predecessor source changed during proof")
     source_manifest = proof["read_regular"](pair / "SOURCE_SHA256SUMS", proof["MAX_MANIFEST"])
