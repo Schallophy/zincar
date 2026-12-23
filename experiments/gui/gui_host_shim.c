@@ -29,7 +29,6 @@
  */
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 
 /* ---- OpenGL wrapper boundaries ---------------------------------------- */
 
@@ -68,16 +67,8 @@ enum {
     ZC_EV_CHAR = 4,
     ZC_EV_SCROLL = 5,
     ZC_EV_RESIZE = 6,
-    ZC_EV_CLOSE = 7,
-    ZC_EV_PREEDIT = 8,
-    ZC_EV_COMMIT = 9
+    ZC_EV_CLOSE = 7
 };
-
-static uint8_t zc_ime_preedit[64];
-static int32_t zc_ime_preedit_len;
-static int32_t zc_ime_preedit_caret;
-static uint8_t zc_ime_commit[64];
-static int32_t zc_ime_commit_len;
 
 typedef struct {
     int32_t kind;
@@ -149,41 +140,6 @@ void zc_host_push_resize(int32_t width, int32_t height) {
 
 void zc_host_push_close(void) {
     zc_push(ZC_EV_CLOSE, 0, 0, 0, 0);
-}
-
-/* Host-neutral IME bridge: a future platform text-input layer can call these
- * with marked/preedit bytes and committed text; the ring carries the lengths
- * and the buffers are read by the Zincar host in order. */
-void zc_host_push_preedit(const uint8_t *data, int32_t len, int32_t caret) {
-    if (len < 0) { len = 0; }
-    if (len > 64) { len = 64; }
-    if (caret < 0) { caret = 0; }
-    if (caret > len) { caret = len; }
-    if (data && len > 0) { memcpy(zc_ime_preedit, data, (size_t)len); }
-    zc_ime_preedit_len = len;
-    zc_ime_preedit_caret = caret;
-    zc_push(ZC_EV_PREEDIT, len, caret, 0, 0);
-}
-
-void zc_host_push_commit(const uint8_t *data, int32_t len) {
-    if (len < 0) { len = 0; }
-    if (len > 64) { len = 64; }
-    if (data && len > 0) { memcpy(zc_ime_commit, data, (size_t)len); }
-    zc_ime_commit_len = len;
-    zc_push(ZC_EV_COMMIT, len, 0, 0, 0);
-}
-
-int32_t zc_host_preedit_len(void) { return zc_ime_preedit_len; }
-int32_t zc_host_preedit_caret(void) { return zc_ime_preedit_caret; }
-int32_t zc_host_preedit_byte(int32_t index) {
-    if (index < 0 || index >= zc_ime_preedit_len) { return 0; }
-    return zc_ime_preedit[index];
-}
-
-int32_t zc_host_commit_len(void) { return zc_ime_commit_len; }
-int32_t zc_host_commit_byte(int32_t index) {
-    if (index < 0 || index >= zc_ime_commit_len) { return 0; }
-    return zc_ime_commit[index];
 }
 
 int32_t zc_host_next_event(int32_t *kind, int32_t *a, int32_t *b,

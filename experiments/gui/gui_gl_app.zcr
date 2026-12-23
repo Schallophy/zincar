@@ -127,13 +127,6 @@ extern "C" fn zc_host_push_scroll(x: f64, y: f64) void;
 extern "C" fn zc_host_push_scroll_px(x: i32, y: i32) void;
 extern "C" fn zc_host_push_resize(width: i32, height: i32) void;
 extern "C" fn zc_host_push_close() void;
-extern "C" fn zc_host_push_preedit(data: cbytes, len: i32, caret: i32) void;
-extern "C" fn zc_host_push_commit(data: cbytes, len: i32) void;
-extern "C" fn zc_host_preedit_len() i32;
-extern "C" fn zc_host_preedit_caret() i32;
-extern "C" fn zc_host_preedit_byte(index: i32) i32;
-extern "C" fn zc_host_commit_len() i32;
-extern "C" fn zc_host_commit_byte(index: i32) i32;
 extern "C" unsafe fn zc_host_next_event(kind: *i32, a: *i32, b: *i32,
                                         c: *i32, d: *i32) i32;
 
@@ -212,8 +205,6 @@ const EV_CHAR = 4;
 const EV_SCROLL = 5;
 const EV_RESIZE = 6;
 const EV_CLOSE = 7;
-const EV_PREEDIT = 8;
-const EV_COMMIT = 9;
 
 // Backend status codes.
 const GL_OK = 0;
@@ -813,42 +804,6 @@ fn drain_events(window: Window, ui: []mut i64, text: []mut u8,
                 }
             } else if (kind == EV_CHAR) {
                 gui_core::text_event(ui, av);
-            } else if (kind == EV_PREEDIT) {
-                var ime: [64]u8 = [];
-                var n = 0;
-                var caret = 0;
-                unsafe {
-                    n = zc_host_preedit_len();
-                    caret = zc_host_preedit_caret();
-                }
-                var j = 0;
-                while (j < n && j < 64) {
-                    var b = 0;
-                    unsafe { b = zc_host_preedit_byte(j.trunc_i32()); }
-                    ime[j] = b.trunc_u8();
-                    j = j + 1;
-                }
-                let ro: []u8 = ime;
-                if (j > 0) {
-                    gui_core::ime_update_preedit(ui, text, ro[0..j], caret);
-                } else {
-                    gui_core::ime_cancel(ui);
-                }
-            } else if (kind == EV_COMMIT) {
-                var committed: [64]u8 = [];
-                var n = 0;
-                unsafe { n = zc_host_commit_len(); }
-                var j = 0;
-                while (j < n && j < 64) {
-                    var b = 0;
-                    unsafe { b = zc_host_commit_byte(j.trunc_i32()); }
-                    committed[j] = b.trunc_u8();
-                    j = j + 1;
-                }
-                let ro: []u8 = committed;
-                if (j > 0) {
-                    gui_core::ime_commit(ui, text, hist, ro[0..j]);
-                }
             } else if (kind == EV_SCROLL) {
                 if (av != 0 || bv != 0) {
                     gui_core::pointer_wheel(ui, mouse[0], mouse[1], av, bv);
@@ -1574,26 +1529,22 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
     if (!glyph_matches(vw, vh, 118, 114, 66, ink, field_bg)) { return 155; }
     window_swap(window);
 
-    // Host-neutral IME preedit/update/cancel and commit through the shim
-    // event ring, followed by undo to restore the field text.
+    // Host-neutral IME preedit/update/cancel and commit through the shared
+    // Zincar core APIs, followed by undo to restore the field text.
     var ime_buf: [3]u8 = [120, 121, 122];
-    unsafe { zc_host_push_preedit(ime_buf[0..2], 2, 2); }
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    let ime_ro: []u8 = ime_buf;
+    if (gui_core::ime_update_preedit(ui, text, ime_ro[0..2], 2) != 0) { return 200; }
     var kd = validation_draw(ui, text, hist, gs, inst, gctx);
     if (kd < 0 || gui_core::ime_active(ui) == 0 ||
         gui_core::ime_preedit_len(ui) != 2) { return 200; }
-    unsafe { zc_host_push_preedit(ime_buf[0..3], 3, 1); }
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (gui_core::ime_update_preedit(ui, text, ime_ro[0..3], 1) != 0) { return 201; }
     kd = validation_draw(ui, text, hist, gs, inst, gctx);
     if (kd < 0 || gui_core::ime_preedit_len(ui) != 3 ||
         gui_core::ime_preedit_caret(ui) != 1) { return 201; }
-    unsafe { zc_host_push_preedit(ime_buf[0..0], 0, 0); }
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    gui_core::ime_cancel(ui);
     kd = validation_draw(ui, text, hist, gs, inst, gctx);
     if (kd < 0 || gui_core::ime_active(ui) != 0) { return 202; }
-    var ime_commit: [1]u8 = [81];
-    unsafe { zc_host_push_commit(ime_commit[0..1], 1); }
-    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (gui_core::ime_commit(ui, text, hist, ime_ro[0..1]) != 0) { return 203; }
     kd = validation_draw(ui, text, hist, gs, inst, gctx);
     if (kd < 0 || gui_core::node_text_len(ui, V_FIELD) != 3) { return 203; }
     press_key(window, GLFW_KEY_Z.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
