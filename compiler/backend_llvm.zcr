@@ -2430,6 +2430,10 @@ fn ll_c_signature(g, d, imported) {
         if (imported || darwin) { bo(g, " "); ll_c_extend(g, tc); }
         if (!imported) { bo_num(g, " %c", i); }
     }
+    if (c_variadic(d)) {
+        if (get64(d + 16) > 0) { bo(g, ", "); }
+        bo(g, "...");
+    }
     bo(g, ")");
 }
 
@@ -3057,6 +3061,10 @@ fn ll_c_agg_import(g, h, d) {
         ll_c_plan_param_type(g, h, d, plan, i, 0, 1);
         i = i + 1;
     }
+    if (c_variadic(d)) {
+        if (nplan > 0) { bo(g, ", "); }
+        bo(g, "...");
+    }
     bo(g, ")\n");
     bo(g, "define internal i64 ");
     ll_fname(g, h, sym);
@@ -3304,6 +3312,10 @@ fn ll_c_agg_export(g, h, d) {
         ll_c_plan_param_type(g, h, d, plan, i, 1, 0);
         i = i + 1;
     }
+    if (c_variadic(d)) {
+        if (nplan > 0) { bo(g, ", "); }
+        bo(g, "...");
+    }
     bo(g, ")");
     ll_c_func_open(g, h);
     ll_c_agg_export_buffers(g, h, d, plan, n);
@@ -3337,6 +3349,56 @@ fn ll_c_call_head(g, h, d) {
     }
     return 0;
 }
+fn ll_c_plan_call_type(g, h, d, plan, idx) {
+    let mode = ll_plan_mode(plan, idx);
+    let src = ll_plan_src(plan, idx);
+    if (mode == LL_PLAN_SRET) {
+        bo(g, "ptr");
+        return 0;
+    }
+    if (mode == LL_PLAN_SCALAR) {
+        ll_c_ty(g, c_param(d, src));
+        return 0;
+    }
+    let tc = c_param(d, src);
+    let ad = c_agg_find(h, tc);
+    if (mode == LL_PLAN_BYVAL) {
+        bo(g, "ptr");
+    } else if (mode == LL_PLAN_PTR) {
+        bo(g, "ptr");
+    } else if (mode == LL_PLAN_HFA) {
+        bo(g, "["); bon(g, c_agg_hfa_count(ad)); bo(g, " x ");
+        if (c_agg_hfa_kind(ad) == 1) { bo(g, "float"); } else { bo(g, "double"); }
+        bo(g, "]");
+    } else if (mode == LL_PLAN_NONHFA) {
+        if (c_agg_npieces(ad) == 2) { bo(g, "[2 x i64]"); } else { bo(g, "i64"); }
+    } else if (mode == LL_PLAN_WIN) {
+        bo(g, "i"); bon(g, c_agg_piece_size(ad, 0) * 8);
+    } else {
+        ll_c_piece_ty(g, ad, ll_plan_piece(plan, idx));
+    }
+    return 0;
+}
+fn ll_c_call_head_agg(g, h, d, plan) {
+    if (!c_variadic(d)) { bo(g, " %target("); return 0; }
+    let fixed = c_var_fixed(d);
+    let nplan = ll_plan_n(plan);
+    var first = 1;
+    bo(g, " (");
+    var i = 0;
+    while (i < nplan) {
+        let src = ll_plan_src(plan, i);
+        if (src < 0 || src < fixed) {
+            if (!first) { bo(g, ", "); }
+            first = 0;
+            ll_c_plan_call_type(g, h, d, plan, i);
+        }
+        i = i + 1;
+    }
+    if (!first) { bo(g, ", "); }
+    bo(g, "...) %target(");
+    return 0;
+}
 fn ll_c_agg_icall(g, h, d) {
     let plan = ll_c_plan(h, d);
     let nplan = ll_plan_n(plan);
@@ -3368,14 +3430,15 @@ fn ll_c_agg_icall(g, h, d) {
     if (rtd) { bo(g, "  %dst = inttoptr i64 %c"); bon(g, sret_word); bo(g, " to ptr\n"); }
     bo(g, "  ");
     if (rtd && sret_c) {
-        bo(g, "call void %target(");
+        bo(g, "call void");
+        ll_c_call_head_agg(g, h, d, plan);
         ll_c_emit_call_args(g, h, d, plan, 1);
         bo(g, ")\n  ret i64 0\n}\n\n");
         return 0;
     }
     bo(g, "%cr = call ");
     ll_c_emit_ret_prefix(g, h, d, 1);
-    ll_c_call_head(g, h, d);
+    ll_c_call_head_agg(g, h, d, plan);
     ll_c_emit_call_args(g, h, d, plan, 1);
     bo(g, ")\n");
     if (rtd) {

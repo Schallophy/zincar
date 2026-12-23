@@ -109,10 +109,11 @@ syscalls unless this explicit driver mode is selected. See
   Stack analysis, guards and reservation flags don't apply to a C-owned stack.
 * `extern "C" fn name(a: i64, b: i64) i64;` declares a function with no
   Zincar body. `export "C" fn name(a: i64) i64 { ... }` defines one with
-  external linkage. A trailing `, ...` in an import parameter list is a real
-  variadic marker (see Variadic C functions below). At least one export is
-  required; no Zincar `main`. Declarations share the ordinary function
-  namespace and arity checks (variadic imports use a minimum fixed arity).
+  external linkage. A trailing `, ...` in an import, export or function-pointer
+  parameter list is a real variadic marker (see Variadic C functions below).
+  At least one export is required; no Zincar `main`. Declarations share the
+  ordinary function namespace and arity checks (variadic calls use a minimum
+  fixed arity).
   Private helpers stay local to the object. Each public or imported name is
   its exact spelling in C source. Mach-O applies the usual single leading
   underscore at the object-symbol level. No aliases, overloads,
@@ -149,13 +150,16 @@ syscalls unless this explicit driver mode is selected. See
 
 ## Borrowed pointer parameters
 
-A single pointer to one of the eight fixed-width integers can cross as a
-**nullable, synchronous borrow for the duration of the call**. Both declarations
-with pointer parameters require `unsafe fn`, and Zincar calls must be in an
-unsafe context. For example:
+Pointers to fixed-width integers (`*iN`/`*uN`), floats (`*f32`/`*f64`) and
+explicit `extern "C"` structs/unions, including multiple pointer levels such
+as `**i32` and `***u8` (up to the parser depth limit of 15), can cross as
+**nullable, synchronous borrows for the duration of the call**. Both
+declarations with pointer parameters require `unsafe fn`, and Zincar calls
+must be in an unsafe context. For example:
 
 ```zincar
 extern "C" unsafe fn c_bump(p: *u32) void;
+extern "C" unsafe fn c_set_out(out: **i32, v: *i32) i32;
 
 export "C" unsafe fn z_update(p: *u32) u32 {
     if (p == 0) { return 0; }
@@ -181,25 +185,39 @@ Zincar code must check for null before dereferencing a parameter if null is poss
 
 An original, unchanged C export parameter can be compared with literal zero
 or indexed with literal `[0]`. The parameter can also be forwarded unchanged to
-a C declaration with the same pointer type. Another accepted argument form is
-`ptr(a)` directly on a `var` binding of an explicitly initialized,
-nonempty fixed array with exactly matching elements, or the direct-argument
-form `&a` on such a writable fixed array. For a named writable scalar local
-(`var x: iN/uN`), `&x` is also accepted as a direct C-call argument for the
-matching `*iN`/`*uN` parameter; see below. The array owner cannot be
-rebound; its elements are writable. A read-only `let` array cannot supply this
-borrow. Raw pointers from integer casts, aliases, pointer arithmetic, strings
-and slices are outside this interface; general scalar pointer-to-pointer and
-address-of pointer expressions remain outside it. Literal zero is not a C
-pointer argument; C may pass null into Zincar and Zincar may forward that
-original parameter. These restrictions govern the pointer interface, not
-arbitrary raw arithmetic in unrelated `unsafe` code.
+a C declaration with the same pointer type. A multi-level pointer follows the
+same rule at each level: for `p: **i32`, `p[0]` is an `*i32` value that can be
+forwarded to another C call, indexed as `p[0][i]`, or written to the pointer
+slot with `p[0] = q` when `q` has type `*i32`.
 
-### Writable local scalar addresses
+Other accepted pointer argument forms are:
 
-The only Zincar-side address-of form for a scalar is `&name`, accepted directly
-as a `*iN`/`*uN` C argument when `name` is a writable `var` local of exactly the
-same fixed-width integer type:
+* `ptr(a)` or `&a` on a `var` binding of an explicitly initialized, nonempty
+  fixed array with exactly matching elements (`&a` decays to its first
+  element for the C argument).
+* `&x` on a writable `var` local scalar, pointer local or float local whose
+  type matches the pointer's element type; see below.
+* A pointer field read from a C aggregate, an indexed pointer value such as
+  `p[0]` for `p: **T`, a local pointer variable, or an explicit `c_ptrcast`
+  result whose static type matches the parameter pointer type.
+
+The array owner cannot be rebound; its elements are writable. A read-only
+`let` array cannot supply this borrow. Literal zero is not a scalar C pointer
+argument; C may pass null into Zincar and Zincar may forward that original
+parameter. These forms govern the pointer interface; arbitrary pointer
+arithmetic remains explicit unsafe code. Pointer locals and `&` expressions
+are rejected in ordinary safe functions when used as raw address operations
+without an unsafe context, matching the ordinary `--safe` boundary.
+
+### Address-of and writable local storage
+
+In hosted modules `&` is the general address-of operator for a writable `var`
+local scalar, pointer local, float local or `extern "C"` aggregate value, for
+a field or element of a memory lvalue (for example `&p.field` through a
+`*Name` pointer or `&p[i]`), and for a C function name. Its result has the
+corresponding pointer type (`*iN`, `**iN`, `*f64`, `*Name`, ...), so the
+address can be bound to a local pointer variable, passed to C, compared with
+`0`, indexed, or written through in an unsafe context:
 
 ```zincar
 extern "C" unsafe fn c_get_size(out: *i32) void;
@@ -211,22 +229,18 @@ export "C" fn read_size() i64 {
 }
 ```
 
-The compiler stages the current value in a naturally aligned, call-scoped frame
-slot, passes its address, and copies the written value back immediately after
-the call returns. Width and signedness follow the declared integer type (C
-writes through a matching `intN_t *`/`uintN_t *`), and the written low bits are
-sign- or zero-extended according to the type on read. `&name` is not a general
-address expression: it cannot be bound, stored, returned, passed to an ordinary
-Zincar function, or used outside a direct C-call argument. The target must be a
-`var` local scalar; `let`, parameters, globals, mismatched widths and `&` on a
-non-scalar are rejected. The same call cannot pass `&name` more than once,
-preventing ambiguous aliasing between two out slots. The pointer and staged
-storage are only valid for that synchronous call; C must not retain or free
-them. Calls to `export "C"` functions with `*iN` parameters accept the same form,
-and a C export body can take `&x` of its own local scalar when calling a C
-import. Writable float locals use the same staging path with `*f32`/`*f64`
-parameters (`double *`/`float *`).
-
+The compiler gives an address-taken local its own naturally aligned frame slot
+and keeps subsequent reads and writes in sync with that slot; C receives its
+actual address for the synchronous call. The same call cannot pass `&name`
+more than once, preventing ambiguous aliasing between two out slots. Address-
+of a `let` binding, a parameter, a bitfield, or an unsupported value is
+rejected, as is returning the address of a local. Storing a local address into
+a C aggregate field is rejected in safe mode. The pointer is only valid for
+the lifetime of the local frame; as with every borrowed pointer, C must not
+retain or free it after the call. Writable float locals use the same path for
+`*f32`/`*f64` parameters (`float *`/`double *`). Calls to `export "C"`
+functions accept the same forms, and a C export body can take `&x` of its own
+local scalar when calling a C import.
 
 ### Borrowed results from C exports
 
@@ -314,46 +328,97 @@ extern "C" unsafe fn fill(p: *Descriptor) void;
 
 Field types may be `i8/i16/i32/i64`, `u8/u16/u32/u64`, `bool` (`_Bool`),
 `f32`, `f64`, `str`, `cstr`, `cbytes`, `cstrs`, an `extern "C" opaque`
-handle, an `extern "C" fn(...) R` function pointer, one pointer level (`*T`)
-to a fixed-width integer or an earlier complete C struct/union, an earlier
-named C struct/union by value, or a fixed `[N]T` array of any accepted field
-type. Nested by-value types must refer to an earlier complete declaration;
-pointer fields may refer to the current type (self-referential links). Field
-separators are `,` or `;`; the trailing `;` after `}` is optional. C aggregate
-declarations use `extern "C"` only (`export "C" struct` is rejected), share
-the nominal type namespace with ordinary records/enums/opaque handles, and
-work inside named modules like opaque handles (`self::Name` /
-`module::Name`).
+handle, an `extern "C" fn(...) R` function pointer, any pointer depth up to 15
+(`*T`, `**T`, ...) to a fixed-width integer, float (`*f32`/`*f64`, including
+multiple levels) or an earlier complete C struct/union, an earlier named C
+struct/union by value, a fixed `[N]T` array of any accepted field type, a
+flexible trailing array `[]T`, or a zero-length `[0]T` array. Nested by-value
+types must refer to an earlier complete declaration; pointer fields may refer
+to the current type (self-referential links). Field separators are `,` or
+`;`; the trailing `;` after `}` is optional. C aggregate declarations use
+`extern "C"` only (`export "C" struct` is rejected), share the nominal type
+namespace with ordinary records/enums/opaque handles, and work inside named
+modules like opaque handles (`self::Name` / `module::Name`).
 
-Field types may also include `*f32` and `*f64` borrowed float pointers.
 `extern "C" enum Name { A, B = 5 }` declares a 32-bit C `int` enum type
 (`Name` is usable as `i32` in signatures and fields) and integer constants:
 each enumerator is available unqualified and qualified as `Name.A`. Explicit
 values are compile-time integer expressions and must fit the C `int` range.
 
-Unsupported C constructs are rejected with diagnostics: bitfields,
-flexible or zero-length arrays (`[]T`, `[0]T`), anonymous nested
-struct/union/enum fields, pointers deeper than one level, pointers to `bool`,
+C bitfields are written `name: integer-type : width` (for example
+`flags: u32 : 5;`). The field type must be `i8`/`u8`/`i16`/`u16`/`i32`/`u32`/
+`i64`/`u64`/`bool`; `width` is an integer literal from `0` through the type's
+bit width. Reads zero-extend unsigned fields and sign-extend signed fields;
+writes truncate to the declared width, and read-modify-write preserves
+neighboring bits. A zero-width field is a named padding marker: it cannot be
+read, written or passed to `offsetof`, and resets the bit allocation run
+according to the target ABI. Bitfields are supported in structs and unions,
+including packed and explicitly aligned aggregates.
+
+A flexible array member `data: []T` is allowed only as the last field of an
+`extern "C"` struct with at least one other field, and its element must be a
+complete field type. It has zero size in `sizeof` and layout; its field offset
+is aligned to the element type and pointer-based indexing `p.data[i]` accesses
+the caller-provided trailing storage without a compile-time bound. A flexible
+member is not allowed in a union. A zero-length array `[0]T` follows the C
+compiler extension: it has zero size, contributes element alignment to
+following field offsets, and is usable in structs and unions. Both forms are
+layout/field features; a by-value flexible aggregate has no portable C value
+representation, so pass flexible aggregates through pointers.
+
+`__declspec(align(N))` has the same alignment effect as
+`__attribute__((aligned(N)))`; `__declspec(dllimport)` and
+`__declspec(dllexport)` are accepted as linkage markers on C declarations.
+Attributes may appear before the aggregate name, after the name, or after the
+closing brace; the GCC spelling `__attribute__((packed))` and
+`__attribute__((aligned(N)))` is also accepted in those positions. `N` must be
+a power of two from 1 through 128. Unknown attributes are rejected.
+
+Unsupported C constructs are rejected with diagnostics: anonymous nested
+struct/union/enum fields, pointers to `bool`, pointer depth beyond 15,
 ordinary Zincar record fields inside extern aggregates, extern aggregates by
-value inside ordinary records, `__declspec` attributes, and layout cycles.
-GCC `__attribute__((packed))` and `__attribute__((aligned(N)))` are supported
-on external C struct/union declarations (before the name, after the name, or
-after the closing brace).
+value inside ordinary records, invalid bitfield types/widths, misplaced
+flexible arrays, unknown attributes, and layout cycles.
 
 ### Layout and compile-time queries
 
-All four supported ABI families use the same natural-alignment rules for
-this supported subset: `i8/u8/bool` size/align 1, `i16/u16` 2, `i32/u32/f32`
-4, `i64/u64/f64` 8, pointers/`str`/handles/function pointers 8; an array has
-element stride `sizeof(T)` and element alignment; a struct places each field
-at the next multiple of its alignment, then rounds the total size up to the
-struct alignment (tail padding); a union places every field at offset 0 and
-has the largest field size rounded up to the largest field alignment.
+All four supported ABI families use natural alignment for ordinary fields:
+`i8/u8/bool` size/align 1, `i16/u16` 2, `i32/u32/f32` 4, `i64/u64/f64` 8,
+pointers/`str`/handles/function pointers 8; an array has element stride
+`sizeof(T)` and element alignment; a struct places each field at the next
+multiple of its alignment, then rounds the total size up to the struct
+alignment (tail padding); a union places every field at offset 0 and has the
+largest field size rounded up to the largest field alignment.
 `__attribute__((packed))` removes inter-field padding and lowers the
-alignment to 1; `aligned(N)` raises the aggregate alignment to at least `N`
-(and rounds the total size to it), with `1 <= N <= 128` a power of two.
-Packed fields keep their declared size and are placed consecutively. There
-are no hidden Rust/Zincar niche optimizations and no trailing header words.
+alignment to 1 (packed is not accepted in `__declspec`); `aligned(N)` /
+`__declspec(align(N))` raises the aggregate alignment to at least `N` (and
+rounds the total size to it), with `1 <= N <= 128` a power of two.
+
+Bitfield layout follows the C compiler for each target family:
+
+* **Linux x86-64 and macOS (SysV/Clang rules):** non-packed bitfields are
+  packed from low bits upward into allocation units aligned to the declared
+  type; a field that would cross its unit boundary advances to the next unit.
+  Zero-width fields advance to the next boundary of their declared type.
+  `packed` packs bitfields bit-contiguously across field types (zero-width
+  fields still advance to their type boundary). Non-packed unions place every
+  bitfield at bit 0 and contribute the declared type's size; packed unions use
+  `ceil(max_width / 8)` bytes.
+* **Windows x86-64 (MSVC/Clang rules):** adjacent bitfields of the same
+  declared type share an allocation unit and advance to the next aligned unit
+  when full; a field of a different type starts a new aligned unit. Non-packed
+  zero-width fields terminate a bitfield run and align the next field to the
+  declared type; ordinary fields after a bitfield run begin after the full
+  allocation unit. `packed` removes alignment between units while keeping
+  per-type allocation units (a unit still occupies its declared type size).
+  Union bitfields use the declared type's size but do not contribute struct or
+  union alignment beyond ordinary fields; packed union bitfield size still
+  uses the declared type size.
+
+Packed ordinary fields keep their declared size and are placed consecutively.
+Flexible arrays have zero size; zero-length arrays have zero size but their
+element alignment participates in the containing layout. There are no hidden
+Rust/Zincar niche optimizations and no trailing header words.
 
 | Target | ABI | Supported layout |
 |---|---|---|
@@ -384,45 +449,51 @@ available only in hosted C ABI compilation (`emit-c-abi`), except existing
 
 ### Borrowed C aggregate pointers and field access
 
-A pointer `*Name` to an external C struct/union is a **nullable, synchronous
-borrow** with the same C-call lifetime rules as `*uN` pointer parameters:
-declarations of imports and exports with `*Name` parameters require
-`unsafe fn`, and C calls require an unsafe context. A C export may return
-`*Name borrows(param)` (the original same-type parameter or `null`), and a C
-import may declare `*Name borrows(param)` for the same checked tail
-forwarding rule as scalar pointer borrows. The C pointer is a single word on
-all targets and both backends.
+A pointer `*Name` (or a deeper pointer such as `**Name`) to an external C
+struct/union is a **nullable, synchronous borrow** with the same C-call
+lifetime rules as `*uN` pointer parameters: declarations of imports and
+exports with such pointer parameters require `unsafe fn`, and C calls require
+an unsafe context. A C export may return the same pointer type with
+`borrows(param)` (the original same-type parameter or `null`), and a C import
+may declare it with `borrows(param)` for the same checked tail forwarding rule
+as scalar pointer borrows. The C pointer is a single word on all targets and
+both backends, regardless of depth.
 
 In an unsafe context (including the body of an `unsafe fn` C export)
-`p.field` reads a scalar/float/pointer/string/handle field with the correct
-width and signed/unsigned extension; assignment to a field stores the
-declared width. Nested access `p.inner.x` and array fields `p.arr[i]` use the
-computed offsets and C strides, with bounds checks against the compile-time
-array length. An aggregate-valued field expression is an lvalue address of
-type `*Inner` (not a by-value value), so it can be used as the base of `.`
+`p.field` on a `*Name` lvalue reads a scalar/float/pointer/string/handle or
+bitfield field with the correct width and signed/unsigned extension;
+assignment to a field stores the declared width (or updates the bit range).
+Nested access `p.inner.x` and array fields `p.arr[i]` use the computed offsets
+and C strides, with bounds checks against the compile-time array length.
+Flexible array fields use the caller-provided trailing storage without a
+compile-time bound. An aggregate-valued field expression is an lvalue address
+of type `*Inner` (not a by-value value), so it can be used as the base of `.`
 or `[i]` or passed directly as a matching `*Name` C argument; assigning an
 aggregate field or array as a whole is rejected. Pointer field reads load the
-pointer value and pointer field writes store it; a pointer field read may be
-passed to a matching C pointer parameter. A borrowed pointer parameter cannot
-escape as a local alias or return value; writing a borrowed pointer into a C
-aggregate pointer field is an explicit unsafe store, transfers no ownership
-and relies on the caller's lifetime contract. In `--safe` mode, field access
-and field writes through a raw pointer require an unsafe context; `--raw`
-permits them without the extra unsafe mark, while C import calls still
-require their existing unsafe call-site rule. Addresses from the current
-Zincar function's own `alloc`/local arrays cannot be stored into C aggregate
-fields in safe mode.
+pointer value and pointer field writes store it; pointer fields of any depth
+may be read, written, forwarded to matching C parameters, or have their
+address taken with `&` for a memory lvalue. A borrowed pointer parameter
+cannot escape as a direct local alias or return value; writing a borrowed
+pointer into a C aggregate pointer field or pointer slot is an explicit unsafe
+store, transfers no ownership and relies on the caller's lifetime contract.
+In `--safe` mode, field access and field writes through a raw pointer require
+an unsafe context; `--raw` permits them without the extra unsafe mark, while
+C import calls still require their existing unsafe call-site rule. Addresses
+from the current Zincar function's own `alloc`/local storage or `&` of a local
+cannot be stored into C aggregate fields in safe mode.
 
-For C import calls, `*Name` parameters accept a forwarded original
-same-type parameter, a same-type pointer field/lvalue expression or local
-pointer value, or literal `0` (null); a non-null pointer must be naturally
-aligned and point to a live initialized C object of that exact type. For C exports, `p: *Name` may be
-`0`; the body must check for null before dereferencing. The callee must not
+For C import calls, `*Name` (and deeper `**Name`) parameters accept a
+forwarded original same-type parameter, a same-type pointer field/lvalue
+expression or local pointer value, `&` of a matching local/memory lvalue, or
+literal `0` (null for aggregate pointers; scalar pointers reject literal zero
+as described above); a non-null pointer must be naturally aligned and point to
+a live initialized C object of that exact type. For C exports, `p: *Name` may
+be `0`; the body must check for null before dereferencing. The callee must not
 retain or free the pointer after the call; no ownership, length, aliasing or
 lifetime guarantee is added, and the compiler cannot verify C's storage or
-retention. Function-pointer types `extern "C" fn(T1, ...) R` accept `*Name`
-parameters for callbacks and indirect calls; pointer results in function
-pointer types remain rejected.
+retention. Function-pointer types `extern "C" fn(T1, ...) R` accept `*T`/`*Name`
+parameters and pointer results at any supported depth for callbacks and
+indirect calls.
 
 ### By-value C aggregate values
 
@@ -526,10 +597,13 @@ generic word blob:
   `byval`/`sret` with named `%zcr.cagg.N` memory types) around the internal
   word-based functions. The native backends implement the same classifications
   directly in their ABI thunks.
-* By-value aggregate support, packed/aligned layouts, C enum declarations,
-  hosted float values and direct variadic calls are present on all three
-  hosted targets and both backends. Unsupported constructs are rejected with
-  diagnostics rather than approximated.
+* By-value aggregate support, packed/aligned layouts, bitfields, flexible and
+  zero-length arrays, `__declspec` markers, C enum declarations, hosted float
+  values (globals, arrays, slices and ordinary record fields),
+  multi-level/address-of pointers and variadic exports, function-pointer types
+  and aggregate arguments/results are present on all three hosted targets and
+  both backends. Unsupported constructs are rejected with diagnostics rather
+  than approximated.
 
 ## C strings and byte buffers
 
@@ -656,20 +730,25 @@ export "C" unsafe fn open_value(fail: i32) i64 {
   the slot; Zincar must not retain `p` or assume the written handle's ownership.
 * `out` slots have the same pointer representation on all three hosted targets
   and both backends; no hidden width conversion is performed. General
-  `int **` scalar slots, arrays of out pointers, and pointer-to-pointer values
-  outside this explicit handle-slot form remain unsupported.
+  `int **`/`T **` scalar and pointer slots use ordinary multi-level pointer
+  types and `&local` address-of instead of `out`; `out T` itself remains the
+  explicit handle-slot convenience form.
 
 ## C function pointers and callbacks
 
 A C function-pointer type is spelled `extern "C" fn(T1, ..., Tn) R` (empty
-`()` or `(void)` for no parameters, and `void` as the result). Parameter and
-result types may be fixed-width integers, `f32`/`f64`, `str` parameters,
-`cstr`, `cbytes`, opaque handles, extern `"C"` struct/union values by value
-and nested C function pointers; borrowed `*T` pointers, `mut cbytes`, `cstrs`,
-`out` slots, ordinary records, arrays and `str` results are rejected for now. A
-function-pointer value is a nullable pointer-sized handle: it may be copied,
-stored in locals, parameters, returns and fixed record fields, compared with
-literal `0` or the same type, and passed to or returned from C.
+`()` or `(void)` for no parameters, `void` as the result, and an optional
+trailing `, ...` for a variadic function pointer). Parameter and result types
+may be fixed-width integers, `f32`/`f64`, `str` parameters, `cstr`, `cbytes`,
+opaque handles, pointers to integers/floats/C aggregates at any supported
+depth, extern `"C"` struct/union values by value and nested C function
+pointers; `mut cbytes`, `cstrs`, `out` slots, ordinary records, arrays and
+`str` results are rejected. A function-pointer value is a nullable
+pointer-sized handle: it may be copied, stored in locals, parameters, returns
+and fixed record fields, compared with literal `0` or the same type, and
+passed to or returned from C. Pointer results in a function-pointer type are
+raw pointer values with no `borrows` annotation; their lifetime is governed by
+the C contract.
 
 `&name` takes the C ABI address of an `extern "C"` or `export "C"` function
 whose signature matches the pointer type; it is rejected for ordinary Zincar
@@ -724,10 +803,11 @@ arguments and C float forwarding rules. Each call lowers to a backend thunk
 that converts the internal word convention to the target C ABI, including
 `f32`/`f64` registers and stack slots, so the same source works with the
 native and LLVM backends on Linux x86-64, macOS arm64 and Windows x64.
-Function pointers have no captures/closures, no generic functions, no
-variadic function-pointer types, and no nullable-call check: call only after
-checking `f != 0`. A `void` function-pointer call is a statement; float
-results are ordinary values.
+Function pointers have no captures/closures, no generic functions, and no
+nullable-call check: call only after checking `f != 0`. A `void`
+function-pointer call is a statement; float and aggregate results are ordinary
+values. Variadic function-pointer types use the same fixed-arity check and
+default promotions as variadic imports/exports (see below).
 
 ## Hosted floating values and C transport
 
@@ -740,15 +820,19 @@ an `f32` destination or be used with an `f32` operand. There are no implicit
 conversions between integers, `f32` and `f64`.
 
 Values may be bound with `let`/`var`, passed to and returned from ordinary
-and C functions, stored in C aggregate fields, read/written through `*f32`
-and `*f64` borrowed pointers (including aggregate pointer fields and
-`&local` staging for writable float locals), and used with IEEE arithmetic
-(`+ - * /`), comparisons, unary minus, and the existing conversion builtins
-(`f32_from_bits`, `f32_to_bits`, `f32_from_i64`, `i64_from_f32`,
+and C functions, stored in C aggregate fields, ordinary Zincar record fields
+(`f32`/`f64` fields with natural 4/8-byte alignment in that record's hosted
+layout), typed globals (`var g: f64 = ...`, including `f32`), fixed arrays
+and slices (`[N]f32`, `[N]f64`, `[]f32`, `[]mut f64`), read/written through
+`*f32`/`*f64` and deeper float pointers (including aggregate pointer fields
+and `&local` address-of for writable float locals), and used with IEEE
+arithmetic (`+ - * /`), comparisons, unary minus, and the existing conversion
+builtins (`f32_from_bits`, `f32_to_bits`, `f32_from_i64`, `i64_from_f32`,
 `f64_from_bits`, `f64_to_bits`, `f64_from_i64`, `i64_from_f64`,
-`f32_from_f64`, `f64_from_f32`). Float globals, float arrays/slices and
-float fields in ordinary Zincar records remain unsupported; use C aggregate
-fields or scalar locals.
+`f32_from_f64`, `f64_from_f32`). Float global initializers must be constant
+float expressions (decimal literals, unary minus, and constant `+ - * /`).
+Standalone builds keep their existing restrictions; these hosted-only forms
+require `emit-c-abi`.
 
 LLVM public signatures and calls use real `float` and `double`. Only the
 private shim bitcasts to/from the internal word convention; it does not
@@ -767,31 +851,49 @@ quiet-NaN payloads and mixed GP/SSE plus stack arguments.
 
 ## Variadic C functions
 
-An import may end its fixed parameter list with `...`:
+Imports, exports and C function-pointer types may end their fixed parameter
+list with `...`, with at least one fixed parameter:
 
 ```zincar
 extern "C" fn c_sum(count: i32, ...) i64;
 extern "C" fn c_text(tag: str, ...) i32;
+extern "C" fn c_take_cb(cb: extern "C" fn(i32, ...) i64) i64;
+
+export "C" fn z_log(tag: i32, ...) i32 {
+    return tag + 1;
+}
 
 export "C" fn total() i64 {
     unsafe { return c_sum(3, 10i32, 20i32, 30i32); }
 }
 ```
 
+A variadic export exposes only its fixed named parameters to the Zincar body;
+it uses the target C variadic ABI so C callers may pass additional arguments,
+which are ignored by the body (there is no `va_list` reader syntax in this
+interface). A variadic function-pointer value can be assigned `&` of a
+variadic import/export with the same signature, stored and called directly;
+calls require at least the fixed count and check the fixed argument types.
+
 Calls require at least the fixed parameter count; extra arguments follow C
 default promotions: `f32` is promoted to `f64`, 8/16-bit integers and `bool`
 to `i32`, and `str`/pointers/handles keep pointer representation. Extra
-arguments must be scalar, float, string, handle or pointer values; aggregate
-variadic arguments and variadic aggregate results are rejected explicitly.
-Variadic `export "C"` definitions and variadic function-pointer types are
-also rejected; declare a typed wrapper when a host entry point needs one.
+arguments may be scalar, float, string, handle, pointer or by-value
+`extern "C"` aggregate values, and fixed parameters or results may also be
+by-value C aggregates. Aggregate variadic arguments use the target C ABI
+(SysV register/stack classification or by-value memory; AAPCS64 stack slots
+with by-value small aggregates and pointers to large copies; Win64 scalar
+widths or pointers), and aggregate results return through the target register
+or hidden result pointer. All three hosted targets and both backends support
+this subset, including variadic exports and variadic function-pointer types.
 
 Each variadic call site raises a per-call ABI thunk for its actual promoted
 argument types. Native x86-64 sets the SysV `%al` vector-argument count and
 duplicates floating-point varargs into GP registers on Win64; native macOS
-arm64 places variadic arguments in 8-byte stack slots after fixed arguments;
-LLVM emits real variadic call types. All three hosted targets and both
-backends support this subset.
+arm64 places anonymous variadic arguments in 8-byte stack slots after fixed
+arguments (copying small aggregate bytes and passing large aggregates by
+pointer); LLVM emits real variadic call types with fixed parameter types
+followed by `...`.
 
 ## Building and linking a pure-Zincar hosted app
 
@@ -884,15 +986,18 @@ to explicit `extern "C"` structs/unions cross as single pointer-sized words
 under the contracts above; by-value `extern "C"` structs/unions cross through
 the target classification and typed wrappers described above. Explicit C
 aggregates and their `sizeof`/`alignof`/`offsetof` layout queries are
-hosted-only and never affect ordinary Zincar records. General
-pointer-to-pointer scalar borrows, variadic exports/function-pointer types,
-aggregate variadic arguments and float globals/ordinary-record float fields
-still remain outside this interface.
+hosted-only and never affect ordinary Zincar records. Hosted modules also
+support arbitrary-depth scalar/float/C-struct pointers, general address-of
+for writable locals and memory lvalues, bitfields, flexible/zero-length array
+fields, `__declspec` alignment/linkage markers, float globals/arrays/slices
+and ordinary-record float fields, variadic exports/function-pointer types and
+aggregate variadic arguments/results; variadic exports expose only fixed
+named parameters and do not provide a `va_list` reader.
 
 Future FFI extensions needed for a full GPU/windowing stack, in suggested
-order: owned/allocator and threading contracts, variadic exports or typed
-varargs wrappers where needed, and WebGPU/wasm linear-memory or host-import
-bindings. A pure-Zincar
+order: owned/allocator and threading contracts, variadic argument consumption
+(`va_list`) where a host entry point needs to read extra arguments, and
+WebGPU/wasm linear-memory or host-import bindings. A pure-Zincar
 GLFW/OpenGL or SDL3/WebGPU prototype can already be built on the current
 milestone by linking system libraries and using opaque handles, extern C
 struct/union pointers with field access and layout queries, by-value C

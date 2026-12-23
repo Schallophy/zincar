@@ -196,10 +196,13 @@ descriptors with `sizeof`/`alignof`/`offsetof` and pointer-field access,
 `extern "C" fn(...)` function pointers with `export "C"` callbacks cover the
 GUI/GPU binding surface; named-module `extern "C"`/`export "C"` declarations
 keep their exact C symbol names. By-value C aggregates (including array
-fields), C enums, packed/aligned layouts, hosted float values/pointers and
-direct variadic calls are supported as documented in the same specification;
-general scalar pointer-to-pointer arrays, variadic exports/function-pointer
-types and Objective-C remain future extensions.
+fields), C enums, packed/aligned layouts, bitfields, flexible/zero-length
+arrays, `__declspec` markers, hosted float values/pointers/globals, arrays,
+slices and ordinary-record fields, arbitrary-depth scalar/float/struct
+pointers, general address-of, variadic exports/function-pointer types and
+aggregate variadic arguments/results are supported as documented in the same
+specification; Objective-C messaging and `va_list` readers for variadic
+exports remain future extensions.
 
 ### Experimental standalone startup arguments
 
