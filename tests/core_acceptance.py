@@ -61,6 +61,9 @@ STDIO = FIXTURES / "stdio-first.zcr"
 FSTRING = FIXTURES / "fstring.zcr"
 FSTRING_F64 = FIXTURES / "fstring_f64.zcr"
 FSTRING_F32 = FIXTURES / "fstring_f32.zcr"
+FSTRING_GROUP = FIXTURES / "fstring_cases/group.zcr"
+FSTRING_MODULES = tuple(FIXTURES / "fstring_cases" / ("case_" + name + ".zcr")
+                        for name in ("fstring", "fstring_f32", "fstring_f64"))
 JSON = FIXTURES / "json.zcr"
 UTC_TIMESTAMP = FIXTURES / "time_timestamp.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
@@ -77,6 +80,10 @@ JSONL = PROJECT / "zjsonl.zcr"
 ZSCAN = PROJECT / "zscan.zcr"
 ZCAT = Path("examples/zcat.zcr")
 SOURCE_MODULES = {
+    FSTRING.as_posix(): (FSTRING_MODULES[0].as_posix(),),
+    FSTRING_F32.as_posix(): (FSTRING_MODULES[1].as_posix(),),
+    FSTRING_F64.as_posix(): (FSTRING_MODULES[2].as_posix(),),
+    FSTRING_GROUP.as_posix(): tuple(module.as_posix() for module in FSTRING_MODULES),
     "tests/fixtures/checked-int.zcr": ("lib/checked_int.zcr",),
     "tests/fixtures/f64/format.zcr": ("lib/f64_format.zcr",),
     "tests/fixtures/f32/format.zcr": ("lib/f32_format.zcr",),
@@ -119,7 +126,7 @@ SOURCE_MODULES = {
 
 def windows_sources():
     """Additional inputs absent from the source-only bootstrap staging list."""
-    return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, FSTRING, FSTRING_F64, FSTRING_F32, ARGS, ARGS_MANY, JSONL, ZSCAN,
+    return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, FSTRING, FSTRING_F64, FSTRING_F32, FSTRING_GROUP, *FSTRING_MODULES, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
@@ -460,10 +467,6 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 b"CDE built=61\n"
             )
             fstring_err = b"err=3 end=4\nWtextL65535\nraw {pair.a}\n"
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-                fstr_exe = fixture_build("fstring" + suffix, FSTRING, *flags)
-                verify(fstr_exe, status=42, output=fstring_out, errors=fstring_err)
-            passed("fstring")
             if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
                 fstring_f64_out = (
                     b"0.3333333333333333\n"
@@ -476,10 +479,6 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                     b"0.0001 1e-05 1e+16\n"
                     b"0.3333333333333333 0.5\n"
                 )
-                for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-                    f64_exe = fixture_build("fstring-f64" + suffix, FSTRING_F64, *flags)
-                    verify(f64_exe, status=42, output=fstring_f64_out, errors=b"")
-                passed("fstring-f64")
                 fstring_f32_out = (
                     b"0.33333334\n"
                     b"4.2\n"
@@ -494,10 +493,24 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                     b"ABorder=1:1:0.5\n"
                     b"0.33333334 0.5\n"
                 )
+                cases = ((b"fstring", fstring_out, fstring_err),
+                         (b"fstring_f32", fstring_f32_out, b""),
+                         (b"fstring_f64", fstring_f64_out, b""))
+                group_out = b"".join(b"BEGIN " + name + b"\n" + out + b"END " + name + b"\n"
+                                     for name, out, _ in cases)
+                group_err = b"".join(b"BEGIN " + name + b"\n" + err + b"END " + name + b"\n"
+                                     for name, _, err in cases)
                 for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-                    f32_exe = fixture_build("fstring-f32" + suffix, FSTRING_F32, *flags)
-                    verify(f32_exe, status=42, output=fstring_f32_out, errors=b"")
+                    group_exe = fixture_build("fstring-group" + suffix, FSTRING_GROUP, *flags)
+                    verify(group_exe, status=42, output=group_out, errors=group_err)
+                passed("fstring")
+                passed("fstring-f64")
                 passed("fstring-f32")
+            else:
+                for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                    fstr_exe = fixture_build("fstring" + suffix, FSTRING, *flags)
+                    verify(fstr_exe, status=42, output=fstring_out, errors=fstring_err)
+                passed("fstring")
             file_io = fixture_build("std-io-file", STDIO_FILE)
             unicode_file = work / "\u8981\u8fc7\u6ee4 !.txt"
             unicode_file.write_bytes(b")")

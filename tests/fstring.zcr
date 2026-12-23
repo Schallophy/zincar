@@ -101,6 +101,33 @@ fn fs_cap(argv, env, ob, oc, eb, ec, stat) i64 {
 
 // Compile + assemble src into bin. mode: 0 checked, 1 checked + --opt, 2 unchecked.
 // Returns 0 on success, 1 compiler failed, 2 assembler failed.
+fn fs_add_modules(av, k, src) i64 {
+    if (fs_str_is(src, "tests/fixtures/fstring.zcr")) {
+        put64(av + k * 8, "--module-source=tests/fixtures/fstring_cases/case_fstring.zcr");
+        return k + 1;
+    }
+    if (fs_str_is(src, "tests/fixtures/fstring_f32.zcr")) {
+        put64(av + k * 8, "--module-source=tests/fixtures/fstring_cases/case_fstring_f32.zcr");
+        return k + 1;
+    }
+    if (fs_str_is(src, "tests/fixtures/fstring_f64.zcr")) {
+        put64(av + k * 8, "--module-source=tests/fixtures/fstring_cases/case_fstring_f64.zcr");
+        return k + 1;
+    }
+    if (fs_str_is(src, "tests/fixtures/fstring_cases/group_pair.zcr")) {
+        put64(av + k * 8, "--module-source=tests/fixtures/fstring_cases/case_fstring.zcr");
+        put64(av + (k + 1) * 8, "--module-source=tests/fixtures/fstring_cases/case_fstring_f32.zcr");
+        return k + 2;
+    }
+    if (fs_str_is(src, "tests/fixtures/fstring_cases/group.zcr")) {
+        put64(av + k * 8, "--module-source=tests/fixtures/fstring_cases/case_fstring.zcr");
+        put64(av + (k + 1) * 8, "--module-source=tests/fixtures/fstring_cases/case_fstring_f32.zcr");
+        put64(av + (k + 2) * 8, "--module-source=tests/fixtures/fstring_cases/case_fstring_f64.zcr");
+        return k + 3;
+    }
+    return k;
+}
+
 fn fs_build(z1, zas, env, tflag, stdlib, src, cas, bin, mode, eb, ecap, stat) i64 {
     let cbuf = alloc(CAS_CAP);
     let av = alloc(12 * 8);
@@ -111,6 +138,7 @@ fn fs_build(z1, zas, env, tflag, stdlib, src, cas, bin, mode, eb, ecap, stat) i6
     put64(av + k * 8, stdlib); k = k + 1;
     if (mode != 2) { put64(av + k * 8, "--safe"); k = k + 1; }
     if (mode == 1) { put64(av + k * 8, "--opt"); k = k + 1; }
+    k = fs_add_modules(av, k, src);
     put64(av + k * 8, 0);
     var r = fs_cap(av, env, cbuf, CAS_CAP - 1, eb, ecap - 1, stat);
     if (tst_code(r) != 0) { return 1; }
@@ -139,6 +167,7 @@ fn fs_emit(z1, env, tflag, stdlib, src, outpath, what, mode, eb, ecap, stat) i64
     put64(av + k * 8, what); k = k + 1;
     put64(av + k * 8, "--safe"); k = k + 1;
     if (mode == 1) { put64(av + k * 8, "--opt"); k = k + 1; }
+    k = fs_add_modules(av, k, src);
     put64(av + k * 8, 0);
     let r = fs_cap(av, env, cbuf, CAS_CAP - 1, eb, ecap - 1, stat);
     if (tst_code(r) != 0) { return 1; }
@@ -174,6 +203,73 @@ fn fs_run_check(st, desc, bin, env, want_code, want_out, want_err, ob, oc, eb, e
     let r = fs_cap(av, env, ob, oc - 1, eb, ec - 1, stat);
     return fs_check_output(st, desc, tst_code(r), want_code,
         ob, tst_len(r), want_out, eb, get64(stat), want_err);
+}
+
+fn fs_group_expected(dst, first, second, third, with_f64) i64 {
+    var n = tst_append(dst, 0, "BEGIN fstring\n");
+    n = tst_append(dst, n, first);
+    n = tst_append(dst, n, "END fstring\nBEGIN fstring_f32\n");
+    n = tst_append(dst, n, second);
+    n = tst_append(dst, n, "END fstring_f32\n");
+    if (with_f64) {
+        n = tst_append(dst, n, "BEGIN fstring_f64\n");
+        n = tst_append(dst, n, third);
+        n = tst_append(dst, n, "END fstring_f64\n");
+    }
+    put8(dst + n, 0);
+    return n;
+}
+
+// A complete batch verifies each case's return value in the entry point and
+// all three exact output regions here. Mark all cases failed on a batch error.
+fn fs_native_group(st, z1, zas, env, tflag, stdlib, scratch, ob, eb, stat) i64 {
+    let cas = alloc(1024);
+    let bin = alloc(1024);
+    fs_path(cas, scratch, "fstring_group", ".cas");
+    fs_path(bin, scratch, "fstring_group", ".bin");
+    let expected_out = alloc(OUT_CAP);
+    let expected_err = alloc(ERR_CAP);
+    fs_group_expected(expected_out, fs_want_out(), fs_want_f32_out(), fs_want_f64_out(), 1);
+    fs_group_expected(expected_err, fs_want_err(), "", "", 1);
+    var mode = 0;
+    while (mode < 3) {
+        var basic_label = "fixture mode 0";
+        var f32_label = "f32 f-string default";
+        var f64_label = "f64 f-string default";
+        if (mode == 1) {
+            basic_label = "fixture mode --opt";
+            f32_label = "f32 f-string --opt";
+            f64_label = "f64 f-string --opt";
+        }
+        var src = "tests/fixtures/fstring_cases/group.zcr";
+        if (mode == 2) {
+            src = "tests/fixtures/fstring_cases/group_pair.zcr";
+            basic_label = "fixture mode unchecked";
+            f32_label = "f32 f-string unchecked";
+            fs_group_expected(expected_out, fs_want_out(), fs_want_f32_out(), "", 0);
+            fs_group_expected(expected_err, fs_want_err(), "", "", 0);
+        }
+        var ok = 0;
+        if (fs_build(z1, zas, env, tflag, stdlib, src,
+                     cas, bin, mode, eb, ERR_CAP - 1, stat) == 0) {
+            ok = fs_run_check(st, basic_label, bin, env, 42, expected_out, expected_err,
+                              ob, OUT_CAP, eb, ERR_CAP, stat);
+        } else {
+            tst_bad(st, basic_label);
+            tst_out("      grouped native build: ");
+            tst_outn(eb, tst_first_line(eb, get64(stat)));
+            tst_out("\n");
+        }
+        if (ok != 0) {
+            tst_ok(st, f32_label);
+            if (mode < 2) { tst_ok(st, f64_label); }
+        } else {
+            tst_bad(st, f32_label);
+            if (mode < 2) { tst_bad(st, f64_label); }
+        }
+        mode = mode + 1;
+    }
+    return 0;
 }
 
 fn fs_interp_check(st, desc, python, irpath, env, want_code, want_out, want_err,
@@ -231,6 +327,81 @@ fn fs_llvm_check(st, clang, target, llpath, binpath, env, buf, cap, eb, ec, stat
     let rr = fs_cap(rav, env, ob, oc - 1, eb, ec - 1, stat);
     return fs_check_output(st, desc, tst_code(rr), 42,
         ob, tst_len(rr), want_out, eb, get64(stat), want_err);
+}
+
+fn fs_ir_group(st, z1, env, tflag, stdlib, scratch, python, ob, eb, stat) i64 {
+    let irpath = alloc(1024);
+    fs_path(irpath, scratch, "fstring_group_pair", ".ir");
+    let expected_out = alloc(OUT_CAP);
+    let expected_err = alloc(ERR_CAP);
+    fs_group_expected(expected_out, fs_want_out(), fs_want_f32_out(), "", 0);
+    fs_group_expected(expected_err, fs_want_err(), "", "", 0);
+    var mode = 0;
+    while (mode < 2) {
+        var basic_label = "IR interpreter default";
+        var f32_label = "f32 f-string IR interpreter default";
+        if (mode == 1) {
+            basic_label = "IR interpreter --opt";
+            f32_label = "f32 f-string IR interpreter --opt";
+        }
+        var ok = 0;
+        if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_cases/group_pair.zcr",
+                    irpath, "--emit=ir", mode, eb, ERR_CAP - 1, stat) == 0) {
+            ok = fs_interp_check(st, basic_label, python, irpath, env, 42,
+                                 expected_out, expected_err, ob, OUT_CAP, eb, ERR_CAP, stat);
+        } else {
+            tst_bad(st, basic_label);
+            tst_out("      grouped IR emission: ");
+            tst_outn(eb, tst_first_line(eb, get64(stat)));
+            tst_out("\n");
+        }
+        if (ok != 0) { tst_ok(st, f32_label); }
+        else { tst_bad(st, f32_label); }
+        mode = mode + 1;
+    }
+    return 0;
+}
+
+fn fs_llvm_group(st, z1, env, tflag, stdlib, scratch, clang, target, ob, eb, cbuf, stat) i64 {
+    let llpath = alloc(1024);
+    let llbin = alloc(1024);
+    fs_path(llpath, scratch, "fstring_group", ".ll");
+    fs_path(llbin, scratch, "fstring_group", ".llbin");
+    let expected_out = alloc(OUT_CAP);
+    let expected_err = alloc(ERR_CAP);
+    fs_group_expected(expected_out, fs_want_out(), fs_want_f32_out(), fs_want_f64_out(), 1);
+    fs_group_expected(expected_err, fs_want_err(), "", "", 1);
+    var mode = 0;
+    while (mode < 2) {
+        var basic_label = "LLVM default";
+        var f32_label = "f32 f-string LLVM default";
+        var f64_label = "f64 f-string LLVM default";
+        if (mode == 1) {
+            basic_label = "LLVM --opt";
+            f32_label = "f32 f-string LLVM --opt";
+            f64_label = "f64 f-string LLVM --opt";
+        }
+        var ok = 0;
+        if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_cases/group.zcr",
+                    llpath, "--emit=llvm", mode, eb, ERR_CAP - 1, stat) == 0) {
+            ok = fs_llvm_check(st, clang, target, llpath, llbin, env, cbuf, CAS_CAP,
+                               eb, ERR_CAP, stat, basic_label, expected_out, expected_err, ob, OUT_CAP);
+        } else {
+            tst_bad(st, basic_label);
+            tst_out("      grouped LLVM emission: ");
+            tst_outn(eb, tst_first_line(eb, get64(stat)));
+            tst_out("\n");
+        }
+        if (ok != 0) {
+            tst_ok(st, f32_label);
+            tst_ok(st, f64_label);
+        } else {
+            tst_bad(st, f32_label);
+            tst_bad(st, f64_label);
+        }
+        mode = mode + 1;
+    }
+    return 0;
 }
 
 fn fs_norm(buf, n, scratch) i64 {
@@ -358,7 +529,9 @@ fn main(hp, sp) i64 {
         part = zcr_argv(sp, 6);
         if (fs_str_is(part, "basic") == 0 && fs_str_is(part, "basic-format") == 0 &&
             fs_str_is(part, "basic-literals") == 0 && fs_str_is(part, "f64") == 0 &&
-            fs_str_is(part, "f32") == 0 && fs_str_is(part, "reject") == 0) {
+            fs_str_is(part, "f32") == 0 && fs_str_is(part, "reject") == 0 &&
+            fs_str_is(part, "group-native") == 0 && fs_str_is(part, "group-ir") == 0 &&
+            fs_str_is(part, "group-llvm") == 0 && fs_str_is(part, "f64-grouped") == 0) {
             tst_out("unknown fstring shard\n");
             return 2;
         }
@@ -368,6 +541,7 @@ fn main(hp, sp) i64 {
     let tools = zcr_argv(sp, 1);
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
+    let grouped = fs_supports_float(target) != 0 && (all != 0 || fs_str_is(part, "f64-grouped") != 0);
     let path = zcr_argv(sp, 4);
     let python = zcr_argv(sp, 5);
     let st = alloc(16);
@@ -412,6 +586,31 @@ fn main(hp, sp) i64 {
         tst_path(clang, "/usr/local/bin", "clang");
         have_clang = 1;
     }
+    let native_group = fs_str_is(part, "group-native");
+    let ir_group = fs_str_is(part, "group-ir");
+    let llvm_group = fs_str_is(part, "group-llvm");
+    if (fs_supports_float(target) != 0) {
+        if (all != 0 || native_group != 0) {
+            tst_out("[Native batch] f-string integer and floating cases\n");
+            fs_native_group(st, z1, zas, env, tflag, stdlib, scratch, ob, eb, stat);
+        }
+        if (all != 0 || ir_group != 0) {
+            tst_out("[IR batch] f-string integer and f32 cases\n");
+            fs_ir_group(st, z1, env, tflag, stdlib, scratch, python, ob, eb, stat);
+        }
+        if (all != 0 || llvm_group != 0) {
+            if (have_clang != 0 && fs_str_is(target, "windows-x86_64") == 0 && fs_str_is(target, "windows-aarch64") == 0) {
+                tst_out("[LLVM batch] f-string integer and floating cases\n");
+                fs_llvm_group(st, z1, env, tflag, stdlib, scratch, clang, target, ob, eb, cbuf, stat);
+            } else {
+                tst_out("  SKIP LLVM execution (clang unavailable or unsupported target)\n");
+            }
+        }
+    } else if (native_group != 0 || ir_group != 0 || llvm_group != 0) {
+        tst_out("  SKIP f-string grouped execution (unsupported float target)\n");
+    }
+    if (native_group != 0 || ir_group != 0 || llvm_group != 0) { return tst_summary(st, "fstring"); }
+
     if (all != 0 || fs_str_is(part, "basic") != 0 || fs_str_is(part, "basic-format") != 0) {
     tst_out("[1/5] Positive fixture: native default, --opt and unchecked\n");
     let cas = alloc(1024);
@@ -419,6 +618,7 @@ fn main(hp, sp) i64 {
     fs_path(cas, scratch, "fstring_fixture", ".cas");
     fs_path(bin, scratch, "fstring_fixture", ".bin");
     mode = 0;
+    if (grouped) { mode = 3; }
     while (mode < 3) {
         var label = "fixture mode 0";
         if (mode == 1) { label = "fixture mode --opt"; }
@@ -447,7 +647,7 @@ fn main(hp, sp) i64 {
     fs_path(llpath, scratch, "fstring_fixture", ".ll");
     fs_path(llbin, scratch, "fstring_fixture", ".llbin");
     mode = 0;
-    while (mode < 2) {
+    while (mode < 2 && !grouped) {
         var label = "IR interpreter default";
         if (mode == 1) { label = "IR interpreter --opt"; }
         if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring.zcr",
@@ -466,7 +666,7 @@ fn main(hp, sp) i64 {
     if (have_clang != 0 && fs_str_is(target, "windows-x86_64") == 0 &&
         fs_str_is(target, "windows-aarch64") == 0) {
         mode = 0;
-        while (mode < 2) {
+        while (mode < 2 && !grouped) {
             var label = "LLVM default";
             if (mode == 1) { label = "LLVM --opt"; }
             if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring.zcr",
@@ -482,8 +682,8 @@ fn main(hp, sp) i64 {
             }
             mode = mode + 1;
         }
-    } else {
-        tst_ok(st, "LLVM execution skipped (clang unavailable or unsupported target)");
+    } else if (!grouped) {
+        tst_out("  SKIP LLVM execution (clang unavailable or unsupported target)\n");
     }
 
     }
@@ -559,7 +759,7 @@ fn main(hp, sp) i64 {
 
     }
 
-    if (all != 0 || fs_str_is(part, "f64") != 0) {
+    if (all != 0 || fs_str_is(part, "f64") != 0 || fs_str_is(part, "f64-grouped") != 0) {
     tst_out("[3/5] Numeric fd sinks\n");
     let numsrc = alloc(1024);
     fs_path(numsrc, scratch, "fdnums", ".zcr");
@@ -622,6 +822,7 @@ fn main(hp, sp) i64 {
         fs_path(f64bin, scratch, "fstring_f64", ".bin");
         let f64want = fs_want_f64_out();
         mode = 0;
+        if (grouped) { mode = 2; }
         while (mode < 2) {
             var label = "f64 f-string default";
             if (mode == 1) { label = "f64 f-string --opt"; }
@@ -644,7 +845,7 @@ fn main(hp, sp) i64 {
             fs_path(f64ll, scratch, "fstring_f64", ".ll");
             fs_path(f64llbin, scratch, "fstring_f64", ".llbin");
             mode = 0;
-            while (mode < 2) {
+            while (mode < 2 && !grouped) {
                 var label = "f64 f-string LLVM default";
                 if (mode == 1) { label = "f64 f-string LLVM --opt"; }
                 if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_f64.zcr",
@@ -676,6 +877,7 @@ fn main(hp, sp) i64 {
         fs_path(f32bin, scratch, "fstring_f32", ".bin");
         let f32want = fs_want_f32_out();
         mode = 0;
+        if (grouped) { mode = 3; }
         while (mode < 3) {
             var label = "f32 f-string default";
             if (mode == 1) { label = "f32 f-string --opt"; }
@@ -695,7 +897,7 @@ fn main(hp, sp) i64 {
         let f32ir = alloc(1024);
         fs_path(f32ir, scratch, "fstring_f32", ".ir");
         mode = 0;
-        while (mode < 2) {
+        while (mode < 2 && !grouped) {
             var label = "f32 f-string IR interpreter default";
             if (mode == 1) { label = "f32 f-string IR interpreter --opt"; }
             if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_f32.zcr",
@@ -717,7 +919,7 @@ fn main(hp, sp) i64 {
             fs_path(f32ll, scratch, "fstring_f32", ".ll");
             fs_path(f32llbin, scratch, "fstring_f32", ".llbin");
             mode = 0;
-            while (mode < 2) {
+            while (mode < 2 && !grouped) {
                 var label = "f32 f-string LLVM default";
                 if (mode == 1) { label = "f32 f-string LLVM --opt"; }
                 if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_f32.zcr",
