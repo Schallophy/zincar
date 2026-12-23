@@ -46,7 +46,7 @@ viewer. Source installation does not automatically build this optional tool,
 and the current launchers do not have a `zincar doc` subcommand. The native
 `doc_cli::dispatch` module can be reused by a future native command driver.
 
-Run `./bin/zincar test docs --strict` on Linux or macOS to verify the standalone
+Run `./bin/zincar test docs` on Linux or macOS to verify the standalone
 binary in a separate working directory, with no compiler or Python in PATH.
 
 ## Optional description catalogs

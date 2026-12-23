@@ -497,6 +497,9 @@ fn main(hp, sp) i64 {
         i = i + 1;
     }
 
+    // Full runs enforce the legacy-suite gate; smoke mode remains explicit.
+    if (fast == 0) { strict = 1; }
+
     // The independent trust run always exercises the genuine cold fixture.
     if (trust != 0 || sys_access("bootstrap.lock", 0) == 0) { prepared_build_only = 0; }
     let count = table_lines();
@@ -649,7 +652,7 @@ fn main(hp, sp) i64 {
 
     // Named suites run alone; fast mode is the old ~2 s smoke path: only the fast
     // suites, no static checks, no seed assembler and no bootstrap self-host.
-    // --strict still runs the static phase.
+    // Full mode is strict by default; --fast --strict still runs the static phase.
     if (has_names == 0 && (fast == 0 || strict != 0)) {
     // Serial pre-phase: static checks, seed assembler, bootstrap self-host.
     let find_av = alloc(16 * 8);
@@ -695,6 +698,20 @@ fn main(hp, sp) i64 {
     put64(find_av + 32, 0);
     let srbuf = alloc(65536);
     strict_n = run_find(find_av, env, srbuf, 65536, strictout, 4096);
+
+    if (strict != 0 && strict_n > 0) {
+        tst_out("strict: ");
+        tst_putn(strict_n);
+        tst_out(" shell scripts remain under tests/:\n");
+        var z = 0;
+        while (z < strict_n) {
+            tst_out("  ");
+            tst_out(get64(strictout + z * 8));
+            tst_out("\n");
+            z = z + 1;
+        }
+        return runner_finish(2, scratch, env, keep_scratch);
+    }
 
     let tool_av = alloc(4096 * 8);
     let tool_bin = alloc(256);
@@ -979,19 +996,6 @@ fn main(hp, sp) i64 {
         }
     }
 
-    if (strict != 0 && strict_n > 0) {
-        tst_out("strict: ");
-        tst_putn(strict_n);
-        tst_out(" shell scripts remain under tests/:\n");
-        var z = 0;
-        while (z < strict_n) {
-            tst_out("  ");
-            tst_out(get64(strictout + z * 8));
-            tst_out("\n");
-            z = z + 1;
-        }
-        return runner_finish(2, scratch, env, keep_scratch);
-    }
     if (failures == 0) {
         tst_out("all passed\n");
         return runner_finish(0, scratch, env, keep_scratch);

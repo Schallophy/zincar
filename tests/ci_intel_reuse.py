@@ -270,7 +270,7 @@ def strict(root, receipt):
         used = True
     try:
         # Never copy a test runner/result or replace trust with a receipt.
-        subprocess.run([*PY, str(root / "bin/zincar"), "test", "-j", "4", "--trust", "--strict"],
+        subprocess.run([*PY, str(root / "bin/zincar"), "test", "-j", "4", "--trust"],
                        cwd=root, check=True)
     finally:
         if used:

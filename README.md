@@ -151,7 +151,7 @@ an incompatible predecessor take the genuine cold path. The explicit
 source-only cold and audit commands never consume this development cache.
 
 On Linux/macOS, the separate contributor check is
-`./bin/zincar test -j 4 --strict --trust`. Windows runs its own native
+`./bin/zincar test --trust`. Windows runs its own native
 [installation/recovery suite](docs/ci-phases.md). See the
 [maintainer workflow](docs/repository-map.md#verify-a-change) for the
 difference between cold provenance and normal tests.

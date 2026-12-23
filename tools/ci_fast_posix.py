@@ -255,7 +255,7 @@ def run_supervised(commands, timeout=1800):
 
 
 def strict_command(root, jobs):
-    command = [*PY, str(root / "bin/zincar"), "test", "-j", str(jobs), "--strict"]
+    command = [*PY, str(root / "bin/zincar"), "test", "-j", str(jobs)]
     # The native protected-main producer tests the real cold CLI entry;
     # this lane already reconstructed and verified the exact current pair.
     # Do not repeat the empty-checkout root during this daily run.

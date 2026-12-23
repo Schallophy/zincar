@@ -100,7 +100,7 @@ base commit and resolves exact-base predecessor coordinates:
   byte-identical. The cold installation test exercises the same scheduler.
 
 On POSIX hosts the fast step prepares the independent strict and installed
-checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
+checkouts, then runs the strict functional suite (`bin/zincar test`,
 without the independent cold-root replay) and the clean installed
 CLI/JIT/core acceptance concurrently in bounded lanes. One worker is
 reserved for the predominantly serial installed lane; the remaining workers
@@ -198,9 +198,9 @@ The cold proof runs the existing phases on all four platforms:
   and Python 3.12 zscan smoke. Compare the resulting current compiler and
   assembler bytes before accepting either lane. Keep the clean source install
   and installed JIT/core
-  acceptance, full `bin/zincar test -j 4 --trust --strict`, and extra tests.
+  acceptance, full `bin/zincar test --trust -j 4`, and extra tests.
 - macOS arm64: source-only cold bootstrap, clean source install with installed
-  JIT/core acceptance, full `--trust --strict`, and extra tests.
+  JIT/core acceptance, full `--trust`, and extra tests.
 - macOS x86-64: the same-job Intel cold verification/preparation path,
   verified live installation/rebuild, independent strict/trust suite and Intel
   seed/Mach-O parity.
