@@ -8,8 +8,10 @@ case "$target" in
                              linux-values linux-storage linux-objects linux-contracts linux-codegen linux-cross
                              cabi-common cabi-native-plain cabi-native-opt cabi-llvm-plain cabi-llvm-opt
                              cabi-hosted cabi-float) ;;
-    macos-aarch64) specific=(mac-native mac-abi mac-cross) ;;
-    macos-x86_64) specific=(intel-parity intel-abi) ;;
+    # Balance independent groups without increasing the shared worker budget.
+    macos-aarch64) specific=(mac-driver mac-abi-emit mac-native mac-storage
+                             mac-intel mac-darwin-abi mac-cross) ;;
+    macos-x86_64) specific=(intel-parity mac-darwin-abi) ;;
     *) echo "Unsupported POSIX CI target: $target" >&2; exit 2 ;;
 esac
 export CI_TARGET="$target"
@@ -84,24 +86,32 @@ run_task() {
             python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as macos-aarch64
             python3 -I -B tests/safe_buffer.py
             python3 -I -B tests/borrow.py
+            ;;
+        mac-storage)
             python3 -I -B tests/owned_bytes.py
             python3 -I -B tests/scoped_bytes.py
             python3 -I -B tests/json_writer.py
             python3 -I -B tests/macho_asm_compat.py .build/test/zincar1 .build/test/zincar-as --self-build
             ;;
-        mac-abi)
+        mac-driver)
             python3 -I -B tests/linux_elf_driver.py --external-only .build/mkexe.macos-aarch64 .build/test/zincar1 .build/test/zincar-as
+            ;;
+        mac-intel)
             if arch -x86_64 /usr/bin/true 2>/dev/null; then
                 python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --rosetta-smoke
                 python3 -I -B tests/startup_args.py --intel-rosetta
             else
                 echo "::notice::Rosetta unavailable; no Intel Mach-O or startup Args execution performed"
             fi
+            ;;
+        mac-abi-emit)
             python3 -I -B tests/c_abi_linux.py --emit-only
             python3 -I -B tests/startup_args.py --llvm-only
+            python3 tests/zjq_smoke.py
+            ;;
+        mac-darwin-abi)
             python3 -B tests/c_abi_macos.py
             python3 -B tests/c_abi_strings.py
-            python3 tests/zjq_smoke.py
             ;;
         mac-cross)
             python3 -I -B tests/hosted_startup.py .build/test/zincar1
@@ -114,10 +124,6 @@ run_task() {
             ;;
         intel-parity)
             python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --seed-parity
-            ;;
-        intel-abi)
-            python3 -B tests/c_abi_macos.py
-            python3 -B tests/c_abi_strings.py
             ;;
         *) echo "Unknown extra task: $1" >&2; exit 2 ;;
     esac
