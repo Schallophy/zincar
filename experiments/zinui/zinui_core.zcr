@@ -214,6 +214,10 @@ const H_IME_NODE = 43;
 const H_IME_CARET = 44;
 const H_BAR_NODE = 45;
 const H_BAR_GRAB = 46;
+const H_RESIZE_PENDING = 47;
+const H_RESIZE_ACTIVE = 48;
+const H_RESIZE_TARGET_W = 49;
+const H_RESIZE_TARGET_H = 50;
 
 // Node word offsets.
 const N_PARENT = 0;
@@ -472,6 +476,10 @@ pub fn init(mem: i64[], text: u8[], width: i64, height: i64,
     mem[self::H_IME_CARET] = 0;
     mem[self::H_BAR_NODE] = -1;
     mem[self::H_BAR_GRAB] = 0;
+    mem[self::H_RESIZE_PENDING] = 0;
+    mem[self::H_RESIZE_ACTIVE] = 0;
+    mem[self::H_RESIZE_TARGET_W] = width;
+    mem[self::H_RESIZE_TARGET_H] = height;
 
     // Root node 0: a column container filling the viewport, clipping to it.
     let root = node_off;
@@ -662,14 +670,65 @@ pub fn invalidate(ui: i64[]) i64 {
     return 0;
 }
 
-pub fn resize(ui: i64[], width: i64, height: i64) i64 {
+fn set_resize_target(ui: i64[], width: i64, height: i64) i64 {
     if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (width < 0 || height < 0) { return self::ERR_ARG; }
+    ui[self::H_RESIZE_TARGET_W] = width;
+    ui[self::H_RESIZE_TARGET_H] = height;
+    ui[self::H_RESIZE_PENDING] = 1;
+    return 0;
+}
+
+fn apply_pending_resize(ui: i64[]) i64 {
+    if (ui[self::H_RESIZE_PENDING] == 0) { return 0; }
+    let width = ui[self::H_RESIZE_TARGET_W];
+    let height = ui[self::H_RESIZE_TARGET_H];
+    ui[self::H_RESIZE_PENDING] = 0;
     if (width < 0 || height < 0) { return self::ERR_ARG; }
     if (width == ui[self::H_VW] && height == ui[self::H_VH]) { return 0; }
     ui[self::H_VW] = width;
     ui[self::H_VH] = height;
     self::mark_full_dirty(ui);
     return 0;
+}
+
+// Immediate atomic viewport update. Pending coalesced targets are discarded.
+pub fn resize(ui: i64[], width: i64, height: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (width < 0 || height < 0) { return self::ERR_ARG; }
+    ui[self::H_RESIZE_PENDING] = 0;
+    ui[self::H_RESIZE_TARGET_W] = width;
+    ui[self::H_RESIZE_TARGET_H] = height;
+    if (width == ui[self::H_VW] && height == ui[self::H_VH]) { return 0; }
+    ui[self::H_VW] = width;
+    ui[self::H_VH] = height;
+    self::mark_full_dirty(ui);
+    return 0;
+}
+
+// Begin interactive resize. Platforms may call this from live-resize start.
+pub fn resize_begin(ui: i64[]) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    ui[self::H_RESIZE_ACTIVE] = 1;
+    return 0;
+}
+
+// End interactive resize with the authoritative final viewport size.
+pub fn resize_end(ui: i64[], width: i64, height: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (width < 0 || height < 0) { return self::ERR_ARG; }
+    ui[self::H_RESIZE_ACTIVE] = 0;
+    return self::set_resize_target(ui, width, height);
+}
+
+pub fn resize_active(ui: i64[]) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    return ui[self::H_RESIZE_ACTIVE];
+}
+
+pub fn resize_pending(ui: i64[]) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    return ui[self::H_RESIZE_PENDING];
 }
 
 // ---------------------------------------------------------------------------
@@ -1885,8 +1944,11 @@ pub fn text_event(ui: i64[], codepoint: i64) i64 {
     return self::event_push(ui, self::EV_TEXT, codepoint, 0, 0, 0, 0, 0, 0);
 }
 
+// Coalesced resize notification: only the latest target survives until the
+// next frame. No event-ring slot is consumed, so a long live-resize drag
+// cannot overflow the ring or replay an older size later.
 pub fn resize_event(ui: i64[], width: i64, height: i64) i64 {
-    return self::event_push(ui, self::EV_RESIZE, width, height, 0, 0, 0, 0, 0);
+    return self::set_resize_target(ui, width, height);
 }
 
 // ---------------------------------------------------------------------------
@@ -2765,15 +2827,12 @@ fn handle_text(ui: i64[], text: u8[], hist: i64[], cp: i64) {
 }
 
 fn handle_resize(ui: i64[], width: i64, height: i64) {
-    if (width < 0 || height < 0) { return; }
-    if (width == ui[self::H_VW] && height == ui[self::H_VH]) { return; }
-    ui[self::H_VW] = width;
-    ui[self::H_VH] = height;
-    self::mark_full_dirty(ui);
+    self::set_resize_target(ui, width, height);
 }
 
 fn handle_event(ui: i64[], text: u8[], hist: i64[],
-                kind: i64, a: i64, b: i64, c: i64, d: i64) {
+                kind: i64, a: i64, b: i64, c: i64, d: i64,
+                preserve_resize: i64) {
     if (kind == self::EV_POINTER_MOVE) {
         self::handle_pointer_move(ui, a, b);
     } else if (kind == self::EV_POINTER_DOWN) {
@@ -2787,7 +2846,7 @@ fn handle_event(ui: i64[], text: u8[], hist: i64[],
     } else if (kind == self::EV_TEXT) {
         self::handle_text(ui, text, hist, a);
     } else if (kind == self::EV_RESIZE) {
-        self::handle_resize(ui, a, b);
+        if (preserve_resize == 0) { self::handle_resize(ui, a, b); }
     }
 }
 
@@ -3470,6 +3529,8 @@ pub fn frame_ext(ui: i64[], text: u8[], hist: i64[]) i64 {
     ui[self::H_WHEEL_DY] = 0;
     ui[self::H_WHEEL_SCROLL] = -1;
     ui[self::H_ERR] = 0;
+    let explicit_resize = ui[self::H_RESIZE_PENDING];
+    self::apply_pending_resize(ui);
     // Fresh layout makes hit testing and damage valid even when events are
     // queued before the first frame.
     if (ui[self::H_DIRTY] != 0) { self::relayout(ui, text); }
@@ -3486,8 +3547,9 @@ pub fn frame_ext(ui: i64[], text: u8[], hist: i64[]) i64 {
         if (next >= cap) { next = 0; }
         ui[self::H_EV_HEAD] = next;
         ui[self::H_EV_COUNT] = ui[self::H_EV_COUNT] - 1;
-        self::handle_event(ui, text, hist, kind, a, b, c, d);
+        self::handle_event(ui, text, hist, kind, a, b, c, d, explicit_resize);
     }
+    self::apply_pending_resize(ui);
     if (ui[self::H_DIRTY] == 0) {
         self::frame_finish_damage(ui);
         ui[self::H_FRAME] = ui[self::H_FRAME] + 1;

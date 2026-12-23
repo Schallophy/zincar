@@ -174,27 +174,65 @@ fn c_imports(h) { return get64(c_abi(h)); }
 fn c_exports(h) { return get64(c_abi(h) + 8); }
 fn c_icalls(h) { if (!c_abi(h)) { return 0; } return get64(c_abi(h) + 32); }
 fn c_icall_count(h) { if (!c_abi(h)) { return 0; } return get64(c_abi(h) + 40); }
-fn c_indirect(d) { return get64(d + 32 + 8 * get64(d + 16)); }
+fn c_indirect(d) { return get64(d + 32 + 8 * get64(d + 16)) & 1; }
+fn c_variadic(d) { return d != 0 && (get64(d + 32 + 8 * get64(d + 16)) & 2) != 0; }
+fn c_var_fixed(d) { if (!c_variadic(d)) { return get64(d + 16); } return get64(d + 40 + 8 * get64(d + 16)); }
+// By-value C aggregate descriptors. The frontend classifies each extern "C"
+// struct/union for the active target and stores the plan here so both native
+// and LLVM backends lower the exact C ABI without duplicating layout logic.
+// Record: [next, type, size, align, hfa_kind, hfa_count, ret_indirect,
+//          arg_kind, npieces, pieces[4] (kind, offset, size, pad)].
+fn c_aggs(h) { if (!c_abi(h)) { return 0; } return get64(c_abi(h) + 48); }
+fn c_agg_find(h, tc) {
+    var d = c_aggs(h);
+    while (d) {
+        if (get64(d + 8) == tc) { return d; }
+        d = get64(d);
+    }
+    return 0;
+}
+fn c_agg_size(d) { return get64(d + 16); }
+fn c_agg_align(d) { return get64(d + 24); }
+fn c_agg_hfa_kind(d) { return get64(d + 32); }
+fn c_agg_hfa_count(d) { return get64(d + 40); }
+fn c_agg_ret_indirect(d) { return get64(d + 48); }
+fn c_agg_arg_kind(d) { return get64(d + 56); }
+fn c_agg_npieces(d) { return get64(d + 64); }
+fn c_agg_piece_kind(d, i) { return get64(d + 72 + i * 32); }
+fn c_agg_piece_off(d, i) { return get64(d + 80 + i * 32); }
+fn c_agg_piece_size(d, i) { return get64(d + 88 + i * 32); }
+const C_AGG_PIECE_INT = 0;
+const C_AGG_PIECE_SSE8 = 1;
+const C_AGG_PIECE_F32 = 2;
+const C_AGG_PIECE_F64 = 3;
 fn c_register(h, sym, arity, exported, rt) {
     let list = c_abi(h) + 8 * exported;
-    let d = halloc(h, 40 + 8 * arity);
+    let d = halloc(h, 48 + 8 * arity);
     put64(d, get64(list));
     put64(d + 8, sym);
     put64(d + 16, arity);
     put64(d + 24, rt);
     put64(d + 32 + 8 * arity, 0);
+    put64(d + 40 + 8 * arity, arity);
     put64(list, d);
     return d;
 }
 fn c_register_indirect(h, sym, arity, rt) {
-    let d = halloc(h, 40 + 8 * arity);
+    let d = halloc(h, 48 + 8 * arity);
     put64(d, get64(c_abi(h) + 32));
     put64(d + 8, sym);
     put64(d + 16, arity);
     put64(d + 24, rt);
     put64(d + 32 + 8 * arity, 1);
+    put64(d + 40 + 8 * arity, arity);
     put64(c_abi(h) + 32, d);
     put64(c_abi(h) + 40, get64(c_abi(h) + 40) + 1);
+    return d;
+}
+fn c_register_indirect_var(h, sym, arity, rt, fixed) {
+    let d = c_register_indirect(h, sym, arity, rt);
+    put64(d + 32 + 8 * arity, 3);
+    put64(d + 40 + 8 * arity, fixed);
     return d;
 }
 
@@ -663,7 +701,6 @@ fn ir_float(op) { return ir_f64(op) || ir_f32(op); }
 // targets (native and LLVM) and Windows x86-64 (native and standalone LLVM).
 // The hosted C ABI float transport remains a distinct representation.
 fn ordinary_f64(h) {
-    if (c_abi(h)) { return 0; }
     let t = get64(h + 136);
     return t == 0 || t == 1 || t == 2 || t == 3;
 }

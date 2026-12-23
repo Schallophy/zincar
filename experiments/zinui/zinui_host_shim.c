@@ -38,12 +38,12 @@ extern void glClearColor(float r, float g, float b, float a);
 extern void glVertexAttribIPointer(uint32_t index, int32_t size, uint32_t type,
                                    int32_t stride, const void *pointer);
 
-void zc_gl_shader_source(uint32_t shader, const char *src) {
+void zinui_gl_shader_source(uint32_t shader, const char *src) {
     const char *one = src;
     glShaderSource(shader, 1, &one, NULL);
 }
 
-void zc_gl_clear_color_rgba(uint32_t c) {
+void zinui_gl_clear_color_rgba(uint32_t c) {
     float r = (float)((c >> 24) & 255u) / 255.0f;
     float g = (float)((c >> 16) & 255u) / 255.0f;
     float b = (float)((c >> 8) & 255u) / 255.0f;
@@ -51,7 +51,7 @@ void zc_gl_clear_color_rgba(uint32_t c) {
     glClearColor(r, g, b, a);
 }
 
-void zc_gl_vertex_attrib_ip_offset(uint32_t index, int32_t size, uint32_t type,
+void zinui_gl_vertex_attrib_ip_offset(uint32_t index, int32_t size, uint32_t type,
                                    int32_t stride, int64_t offset) {
     glVertexAttribIPointer(index, size, type, stride,
                            (const void *)(uintptr_t)offset);
@@ -61,13 +61,13 @@ void zc_gl_vertex_attrib_ip_offset(uint32_t index, int32_t size, uint32_t type,
 
 /* Event kinds shared with zinui_gl_app.zcr. */
 enum {
-    ZC_EV_MOVE = 1,
-    ZC_EV_BUTTON = 2,
-    ZC_EV_KEY = 3,
-    ZC_EV_CHAR = 4,
-    ZC_EV_SCROLL = 5,
-    ZC_EV_RESIZE = 6,
-    ZC_EV_CLOSE = 7
+    ZINUI_EV_MOVE = 1,
+    ZINUI_EV_BUTTON = 2,
+    ZINUI_EV_KEY = 3,
+    ZINUI_EV_CHAR = 4,
+    ZINUI_EV_SCROLL = 5,
+    ZINUI_EV_RESIZE = 6,
+    ZINUI_EV_CLOSE = 7
 };
 
 typedef struct {
@@ -78,80 +78,80 @@ typedef struct {
     int32_t d;
 } ZcHostEvent;
 
-#define ZC_HOST_EVENT_CAP 128
-static ZcHostEvent zc_events[ZC_HOST_EVENT_CAP];
-static int32_t zc_head;
-static int32_t zc_tail;
-static int32_t zc_count;
-static int32_t zc_cursor_x;
-static int32_t zc_cursor_y;
+#define ZINUI_HOST_EVENT_CAP 128
+static ZcHostEvent zinui_events[ZINUI_HOST_EVENT_CAP];
+static int32_t zinui_head;
+static int32_t zinui_tail;
+static int32_t zinui_count;
+static int32_t zinui_cursor_x;
+static int32_t zinui_cursor_y;
 
-static int32_t zc_round_coord(double v) {
+static int32_t zinui_round_coord(double v) {
     return (int32_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
 }
 
-static void zc_push(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
-    if (zc_count >= ZC_HOST_EVENT_CAP) { return; }
-    zc_events[zc_tail].kind = kind;
-    zc_events[zc_tail].a = a;
-    zc_events[zc_tail].b = b;
-    zc_events[zc_tail].c = c;
-    zc_events[zc_tail].d = d;
-    zc_tail = (zc_tail + 1) % ZC_HOST_EVENT_CAP;
-    zc_count++;
+static void zinui_push(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
+    if (zinui_count >= ZINUI_HOST_EVENT_CAP) { return; }
+    zinui_events[zinui_tail].kind = kind;
+    zinui_events[zinui_tail].a = a;
+    zinui_events[zinui_tail].b = b;
+    zinui_events[zinui_tail].c = c;
+    zinui_events[zinui_tail].d = d;
+    zinui_tail = (zinui_tail + 1) % ZINUI_HOST_EVENT_CAP;
+    zinui_count++;
 }
 
-void zc_host_push_cursor(double x, double y) {
-    zc_cursor_x = zc_round_coord(x);
-    zc_cursor_y = zc_round_coord(y);
-    zc_push(ZC_EV_MOVE, zc_cursor_x, zc_cursor_y, 0, 0);
+void zinui_host_push_cursor(double x, double y) {
+    zinui_cursor_x = zinui_round_coord(x);
+    zinui_cursor_y = zinui_round_coord(y);
+    zinui_push(ZINUI_EV_MOVE, zinui_cursor_x, zinui_cursor_y, 0, 0);
 }
 
 /* Validation-only integer equivalents of the f64 cursor/scroll callbacks. */
-void zc_host_push_move_px(int32_t x, int32_t y) {
-    zc_cursor_x = x;
-    zc_cursor_y = y;
-    zc_push(ZC_EV_MOVE, x, y, 0, 0);
+void zinui_host_push_move_px(int32_t x, int32_t y) {
+    zinui_cursor_x = x;
+    zinui_cursor_y = y;
+    zinui_push(ZINUI_EV_MOVE, x, y, 0, 0);
 }
 
-void zc_host_push_scroll_px(int32_t x, int32_t y) {
-    zc_push(ZC_EV_SCROLL, x, y, 0, 0);
+void zinui_host_push_scroll_px(int32_t x, int32_t y) {
+    zinui_push(ZINUI_EV_SCROLL, x, y, 0, 0);
 }
 
-void zc_host_push_button(int32_t button, int32_t action) {
-    zc_push(ZC_EV_BUTTON, button, action, zc_cursor_x, zc_cursor_y);
+void zinui_host_push_button(int32_t button, int32_t action) {
+    zinui_push(ZINUI_EV_BUTTON, button, action, zinui_cursor_x, zinui_cursor_y);
 }
 
-void zc_host_push_key(int32_t key, int32_t action, int32_t mods) {
-    zc_push(ZC_EV_KEY, key, action, mods, 0);
+void zinui_host_push_key(int32_t key, int32_t action, int32_t mods) {
+    zinui_push(ZINUI_EV_KEY, key, action, mods, 0);
 }
 
-void zc_host_push_char(uint32_t codepoint) {
-    zc_push(ZC_EV_CHAR, (int32_t)codepoint, 0, 0, 0);
+void zinui_host_push_char(uint32_t codepoint) {
+    zinui_push(ZINUI_EV_CHAR, (int32_t)codepoint, 0, 0, 0);
 }
 
-void zc_host_push_scroll(double x, double y) {
-    zc_push(ZC_EV_SCROLL, zc_round_coord(x), zc_round_coord(y), 0, 0);
+void zinui_host_push_scroll(double x, double y) {
+    zinui_push(ZINUI_EV_SCROLL, zinui_round_coord(x), zinui_round_coord(y), 0, 0);
 }
 
-void zc_host_push_resize(int32_t width, int32_t height) {
-    zc_push(ZC_EV_RESIZE, width, height, 0, 0);
+void zinui_host_push_resize(int32_t width, int32_t height) {
+    zinui_push(ZINUI_EV_RESIZE, width, height, 0, 0);
 }
 
-void zc_host_push_close(void) {
-    zc_push(ZC_EV_CLOSE, 0, 0, 0, 0);
+void zinui_host_push_close(void) {
+    zinui_push(ZINUI_EV_CLOSE, 0, 0, 0, 0);
 }
 
-int32_t zc_host_next_event(int32_t *kind, int32_t *a, int32_t *b,
+int32_t zinui_host_next_event(int32_t *kind, int32_t *a, int32_t *b,
                            int32_t *c, int32_t *d) {
-    if (zc_count == 0) { return 0; }
-    const ZcHostEvent *ev = &zc_events[zc_head];
+    if (zinui_count == 0) { return 0; }
+    const ZcHostEvent *ev = &zinui_events[zinui_head];
     *kind = ev->kind;
     *a = ev->a;
     *b = ev->b;
     *c = ev->c;
     *d = ev->d;
-    zc_head = (zc_head + 1) % ZC_HOST_EVENT_CAP;
-    zc_count--;
+    zinui_head = (zinui_head + 1) % ZINUI_HOST_EVENT_CAP;
+    zinui_count--;
     return 1;
 }

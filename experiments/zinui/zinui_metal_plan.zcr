@@ -7,7 +7,7 @@ module zinui_metal_plan;
 use zinui_gpu
 use zinui_core
 
-// Host event kinds shared with zinui_metal_host.m.
+// Host event kinds shared with the pure-Zincar Metal host.
 pub const EV_MOVE = 1;
 pub const EV_BUTTON = 2;
 pub const EV_KEY = 3;
@@ -26,6 +26,14 @@ pub const KEYCODE_KEYPAD_ENTER = 76;
 pub const KEYCODE_TAB = 48;
 pub const KEYCODE_DELETE = 51;
 pub const KEYCODE_SPACE = 49;
+pub const KEYCODE_F12 = 111;
+pub const KEYCODE_LEFT = 123;
+pub const KEYCODE_RIGHT = 124;
+pub const KEYCODE_DOWN = 125;
+pub const KEYCODE_UP = 126;
+pub const KEYCODE_FORWARD_DELETE = 117;
+pub const KEYCODE_HOME = 115;
+pub const KEYCODE_END = 119;
 
 // Host modifier bits (bit 8 is Command; bits 1/2/4 match zinui_core MOD_*).
 pub const MOD_SHIFT = 1;
@@ -35,10 +43,10 @@ pub const MOD_CMD = 8;
 
 // macOS key codes for the Command shortcuts.
 pub const KEYCODE_A = 0;
-pub const KEYCODE_Z = 6;
 pub const KEYCODE_X = 7;
 pub const KEYCODE_C = 8;
 pub const KEYCODE_V = 9;
+pub const KEYCODE_Z = 6;
 pub const KEYCODE_Y = 16;
 
 // Editing commands handled by the app for an editable focused node.
@@ -50,7 +58,7 @@ pub const EDIT_PASTE = 4;
 pub const EDIT_UNDO = 5;
 pub const EDIT_REDO = 6;
 
-// Cursor shape requests passed to zc_metal_set_cursor.
+// Cursor shape requests passed to zinui_metal_set_cursor.
 pub const CURSOR_ARROW = 0;
 pub const CURSOR_IBEAM = 1;
 pub const CURSOR_HAND = 2;
@@ -60,7 +68,7 @@ pub const PIPELINE_SDF = 0;
 pub const PIPELINE_GLYPH = 1;
 pub const PIPELINE_IMAGE = 2;
 
-// Clear modes passed to zc_metal_frame_begin.
+// Clear modes passed to zinui_metal_frame_begin.
 pub const CLEAR_LOAD = 0;
 pub const CLEAR_FULL = 1;
 
@@ -94,11 +102,27 @@ pub fn map_key(keycode: i64) i64 {
     if (keycode == self::KEYCODE_TAB) { return zinui_core::KEY_TAB; }
     if (keycode == self::KEYCODE_DELETE) { return zinui_core::KEY_BACKSPACE; }
     if (keycode == self::KEYCODE_SPACE) { return zinui_core::KEY_SPACE; }
+    if (keycode == self::KEYCODE_LEFT) { return zinui_core::KEY_LEFT; }
+    if (keycode == self::KEYCODE_RIGHT) { return zinui_core::KEY_RIGHT; }
+    if (keycode == self::KEYCODE_DOWN) { return zinui_core::KEY_DOWN; }
+    if (keycode == self::KEYCODE_UP) { return zinui_core::KEY_UP; }
+    if (keycode == self::KEYCODE_FORWARD_DELETE) { return zinui_core::KEY_DELETE; }
+    if (keycode == self::KEYCODE_HOME) { return zinui_core::KEY_HOME; }
+    if (keycode == self::KEYCODE_END) { return zinui_core::KEY_END; }
     return -1;
 }
 
-// Map a Command-modified key code to an editing command (0 when none). The
-// app consumes these keys instead of forwarding them to zinui_core.
+// Map a macOS hardware key code to the shared zinui_core editing key.
+pub fn command_key(keycode: i64) i64 {
+    if (keycode == self::KEYCODE_A) { return zinui_core::KEY_A; }
+    if (keycode == self::KEYCODE_C) { return zinui_core::KEY_C; }
+    if (keycode == self::KEYCODE_X) { return zinui_core::KEY_X; }
+    if (keycode == self::KEYCODE_V) { return zinui_core::KEY_V; }
+    if (keycode == self::KEYCODE_Z) { return zinui_core::KEY_Z; }
+    if (keycode == self::KEYCODE_Y) { return zinui_core::KEY_Y; }
+    return -1;
+}
+
 pub fn edit_action(keycode: i64, mods: i64) i64 {
     if ((mods & self::MOD_CMD) == 0) { return self::EDIT_NONE; }
     if (keycode == self::KEYCODE_A) { return self::EDIT_SELECT_ALL; }

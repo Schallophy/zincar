@@ -1,0 +1,42 @@
+// Hosted C FFI: typed C function-pointer reinterpretation.
+extern "C" fn c_fn_symbol() void;
+extern "C" fn strlen(s: str) u64;
+extern "C" struct CastBox { value: i64 }
+extern "C" unsafe fn c_cast_value(p: *CastBox) i64;
+extern "C" unsafe fn c_call_fnptr(target: extern "C" fn(i32) i64, arg: i32) i64;
+
+export "C" fn z_fncast_call(arg: i32) i64 {
+    var f: extern "C" fn(i32) i64 = 0;
+    unsafe { f = c_fncast(&c_fn_symbol, extern "C" fn(i32) i64); }
+    if (f == 0) { return -1; }
+    unsafe { return f(arg); }
+}
+
+export "C" fn z_fncast_forward(arg: i32) i64 {
+    var g: extern "C" fn(i32) i64 = 0;
+    unsafe { g = c_fncast(&c_fn_symbol, extern "C" fn(i32) i64); }
+    unsafe { return c_call_fnptr(g, arg); }
+}
+
+export "C" fn z_fncast_null() i64 {
+    var f: extern "C" fn(i32) i64 = 0;
+    unsafe { f = c_fncast(0, extern "C" fn(i32) i64); }
+    if (f == 0) { return 1; }
+    return 0;
+}
+
+export "C" fn z_fncast_libc() u64 {
+    var f: extern "C" fn(str) u64 = 0;
+    unsafe { f = c_fncast(&strlen, extern "C" fn(str) u64); }
+    if (f == 0) { return 0; }
+    unsafe { return f("zincar"); }
+}
+
+export "C" unsafe fn z_ptrcast_roundtrip(p: *CastBox) i64 {
+    var bits: u64 = 0;
+    bits = c_ptrcast(p, u64);
+    var q: *CastBox = 0;
+    q = c_ptrcast(bits, *CastBox);
+    if (q == 0) { return -1; }
+    return c_cast_value(q);
+}

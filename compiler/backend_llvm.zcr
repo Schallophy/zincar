@@ -2430,6 +2430,10 @@ fn ll_c_signature(g, d, imported) {
         if (imported || darwin) { bo(g, " "); ll_c_extend(g, tc); }
         if (!imported) { bo_num(g, " %c", i); }
     }
+    if (c_variadic(d)) {
+        if (get64(d + 16) > 0) { bo(g, ", "); }
+        bo(g, "...");
+    }
     bo(g, ")");
 }
 
@@ -2468,10 +2472,1004 @@ fn ll_c_func_open(g, h) {
     bo(g, " {\nentry:\n");
 }
 
+// ---------------------------------------------------------------- C aggregates
+// Clang-style ABI coercion for by-value extern "C" structs/unions. The
+// frontend descriptor supplies exact target classification; these wrappers
+// emit typed scalar/array/struct arguments and sret/byval attributes so LLVM
+// lays out registers, stack slots and unwind metadata exactly like C.
+fn ll_is_sysv(h) {
+    let t = ll_target(h);
+    return t == TGT_LINUX || t == TGT_MACOS;
+}
+fn ll_c_has_agg(h, d) {
+    if (c_agg_find(h, c_ret(d)) != 0) { return 1; }
+    var i = 0;
+    let n = get64(d + 16);
+    while (i < n) {
+        if (c_agg_find(h, c_param(d, i)) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn ll_c_agg_mem_ref(g, ad) {
+    bo(g, "%zcr.cagg.");
+    bon(g, get64(ad + 8) >> 8);
+    return 0;
+}
+fn ll_c_agg_types(g, h) {
+    var d = c_aggs(h);
+    if (d == 0) { return 0; }
+    while (d) {
+        let size = c_agg_size(d);
+        let align = c_agg_align(d);
+        var n = size / align;
+        if (n < 1) { n = 1; }
+        bo(g, "%zcr.cagg.");
+        bon(g, get64(d + 8) >> 8);
+        bo(g, " = type { [");
+        bon(g, n);
+        bo(g, " x i");
+        bon(g, align * 8);
+        bo(g, "] }\n");
+        d = get64(d);
+    }
+    bo(g, "\n");
+    return 0;
+}
+fn ll_c_piece_ty(g, ad, i) {
+    let k = c_agg_piece_kind(ad, i);
+    if (k == C_AGG_PIECE_SSE8) { bo(g, "double"); }
+    else if (k == C_AGG_PIECE_F32) { bo(g, "float"); }
+    else if (k == C_AGG_PIECE_F64) { bo(g, "double"); }
+    else {
+        var bits = c_agg_piece_size(ad, i) * 8;
+        if (bits < 8) { bits = 8; }
+        bo(g, "i");
+        bon(g, bits);
+    }
+    return 0;
+}
+fn ll_c_agg_ret_ty(g, h, ad) {
+    if (c_agg_ret_indirect(ad)) { bo(g, "void"); return 0; }
+    let np = c_agg_npieces(ad);
+    if (np <= 0) { bo(g, "void"); return 0; }
+    if (np == 1) { ll_c_piece_ty(g, ad, 0); return 0; }
+    if (ll_is_sysv(h)) {
+        bo(g, "{ ");
+        var i = 0;
+        while (i < np) {
+            if (i) { bo(g, ", "); }
+            ll_c_piece_ty(g, ad, i);
+            i = i + 1;
+        }
+        bo(g, " }");
+        return 0;
+    }
+    if (ll_target(h) == TGT_ARM) {
+        if (c_agg_hfa_kind(ad) != 0) {
+            bo(g, "[");
+            bon(g, np);
+            bo(g, " x ");
+            if (c_agg_hfa_kind(ad) == 1) { bo(g, "float"); } else { bo(g, "double"); }
+            bo(g, "]");
+        } else if (np == 2) {
+            bo(g, "[2 x i64]");
+        } else {
+            ll_c_piece_ty(g, ad, 0);
+        }
+        return 0;
+    }
+    ll_c_piece_ty(g, ad, 0);
+    return 0;
+}
+const LL_PLAN_SCALAR = 0;
+const LL_PLAN_SPLIT = 1;
+const LL_PLAN_BYVAL = 2;
+const LL_PLAN_PTR = 3;
+const LL_PLAN_HFA = 4;
+const LL_PLAN_NONHFA = 5;
+const LL_PLAN_WIN = 6;
+const LL_PLAN_SRET = 7;
+fn ll_plan_n(p) { return get64(p); }
+fn ll_plan_src(p, i) { return get64(p + 8 + i * 24); }
+fn ll_plan_mode(p, i) { return get64(p + 16 + i * 24); }
+fn ll_plan_piece(p, i) { return get64(p + 24 + i * 24); }
+fn ll_plan_put(p, k, src, mode, piece) {
+    put64(p + 8 + k * 24, src);
+    put64(p + 16 + k * 24, mode);
+    put64(p + 24 + k * 24, piece);
+    return 0;
+}
+fn ll_c_plan_mode_for_src(p, src) {
+    let n = ll_plan_n(p);
+    var i = 0;
+    while (i < n) {
+        if (ll_plan_src(p, i) == src) { return ll_plan_mode(p, i); }
+        i = i + 1;
+    }
+    return -1;
+}
+fn ll_c_plan_uses_buffer(p, src) {
+    let m = ll_c_plan_mode_for_src(p, src);
+    if (m == LL_PLAN_SPLIT || m == LL_PLAN_HFA || m == LL_PLAN_NONHFA || m == LL_PLAN_WIN) { return 1; }
+    return 0;
+}
+fn ll_c_plan_sysv(h, d, p) {
+    var k = 0;
+    let rtd = c_agg_find(h, c_ret(d));
+    var gp = 0;
+    var sse = 0;
+    if (rtd && c_agg_ret_indirect(rtd)) {
+        ll_plan_put(p, k, 0 - 1, LL_PLAN_SRET, 0);
+        k = k + 1;
+        gp = 1;
+    }
+    let n = get64(d + 16);
+    var i = 0;
+    while (i < n) {
+        let tc = c_param(d, i);
+        let ad = c_agg_find(h, tc);
+        if (ad == 0) {
+            ll_plan_put(p, k, i, LL_PLAN_SCALAR, 0);
+            k = k + 1;
+            if (c_float(tc)) { sse = sse + 1; } else { gp = gp + 1; }
+        } else if (c_agg_arg_kind(ad) == 1) {
+            ll_plan_put(p, k, i, LL_PLAN_BYVAL, 0);
+            k = k + 1;
+        } else {
+            let np = c_agg_npieces(ad);
+            var ng = 0;
+            var ns = 0;
+            var q = 0;
+            while (q < np) {
+                if (c_agg_piece_kind(ad, q) == C_AGG_PIECE_SSE8) { ns = ns + 1; }
+                else { ng = ng + 1; }
+                q = q + 1;
+            }
+            if (gp + ng <= 6 && sse + ns <= 8) {
+                gp = gp + ng;
+                sse = sse + ns;
+                q = 0;
+                while (q < np) {
+                    ll_plan_put(p, k, i, LL_PLAN_SPLIT, q);
+                    k = k + 1;
+                    q = q + 1;
+                }
+            } else {
+                ll_plan_put(p, k, i, LL_PLAN_BYVAL, 0);
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    put64(p, k);
+    return p;
+}
+fn ll_c_plan_other(h, d, p) {
+    var k = 0;
+    let rtd = c_agg_find(h, c_ret(d));
+    if (rtd && c_agg_ret_indirect(rtd)) {
+        ll_plan_put(p, k, 0 - 1, LL_PLAN_SRET, 0);
+        k = k + 1;
+    }
+    let arm = ll_target(h) == TGT_ARM;
+    let n = get64(d + 16);
+    var i = 0;
+    while (i < n) {
+        let tc = c_param(d, i);
+        let ad = c_agg_find(h, tc);
+        if (ad == 0) { ll_plan_put(p, k, i, LL_PLAN_SCALAR, 0); }
+        else if (arm) {
+            if (c_agg_arg_kind(ad) == 2) { ll_plan_put(p, k, i, LL_PLAN_PTR, 0); }
+            else if (c_agg_hfa_kind(ad) != 0) { ll_plan_put(p, k, i, LL_PLAN_HFA, 0); }
+            else { ll_plan_put(p, k, i, LL_PLAN_NONHFA, 0); }
+        } else {
+            if (c_agg_arg_kind(ad) == 2) { ll_plan_put(p, k, i, LL_PLAN_PTR, 0); }
+            else { ll_plan_put(p, k, i, LL_PLAN_WIN, 0); }
+        }
+        k = k + 1;
+        i = i + 1;
+    }
+    put64(p, k);
+    return p;
+}
+fn ll_c_plan(h, d) {
+    let p = alloc((2 * IR_ARGS_MAX + 2) * 24 + 8);
+    if (ll_is_sysv(h)) { return ll_c_plan_sysv(h, d, p); }
+    return ll_c_plan_other(h, d, p);
+}
+fn ll_c_plan_param_type(g, h, d, p, idx, with_name, imported) {
+    let mode = ll_plan_mode(p, idx);
+    let src = ll_plan_src(p, idx);
+    if (mode == LL_PLAN_SRET) {
+        let ad = c_agg_find(h, c_ret(d));
+        bo(g, "ptr sret(");
+        ll_c_agg_mem_ref(g, ad);
+        bo(g, ") align ");
+        bon(g, c_agg_align(ad));
+        if (with_name) { bo(g, " %p"); bon(g, idx); }
+        return 0;
+    }
+    if (mode == LL_PLAN_SCALAR) {
+        let tc = c_param(d, src);
+        ll_c_ty(g, tc);
+        if (imported || ll_target(h) == TGT_ARM) {
+            bo(g, " ");
+            ll_c_extend(g, tc);
+        }
+        if (with_name) { bo(g, " %p"); bon(g, idx); }
+        return 0;
+    }
+    let tc = c_param(d, src);
+    let ad = c_agg_find(h, tc);
+    if (mode == LL_PLAN_BYVAL) {
+        bo(g, "ptr byval(");
+        ll_c_agg_mem_ref(g, ad);
+        bo(g, ") align ");
+        bon(g, c_agg_align(ad));
+    } else if (mode == LL_PLAN_PTR) {
+        bo(g, "ptr");
+    } else if (mode == LL_PLAN_HFA) {
+        bo(g, "[");
+        bon(g, c_agg_hfa_count(ad));
+        bo(g, " x ");
+        if (c_agg_hfa_kind(ad) == 1) { bo(g, "float"); } else { bo(g, "double"); }
+        bo(g, "]");
+    } else if (mode == LL_PLAN_NONHFA) {
+        if (c_agg_npieces(ad) == 2) { bo(g, "[2 x i64]"); } else { bo(g, "i64"); }
+    } else if (mode == LL_PLAN_WIN) {
+        bo(g, "i");
+        bon(g, c_agg_piece_size(ad, 0) * 8);
+    } else {
+        ll_c_piece_ty(g, ad, ll_plan_piece(p, idx));
+    }
+    if (with_name) { bo(g, " %p"); bon(g, idx); }
+    return 0;
+}
+fn ll_c_emit_ret_prefix(g, h, d, imported) {
+    let rt = c_ret(d);
+    let ad = c_agg_find(h, rt);
+    if (ad) {
+        ll_c_agg_ret_ty(g, h, ad);
+        return 0;
+    }
+    let darwin = ll_target(h) == TGT_ARM;
+    if (!imported || darwin) { ll_c_extend(g, rt); }
+    ll_c_ty(g, rt);
+    return 0;
+}
+fn ll_c_load_off(g, ptrname, off, ty, out) {
+    if (off == 0) {
+        bo(g, "  %"); bo(g, out); bo(g, " = load "); bo(g, ty);
+        bo(g, ", ptr %"); bo(g, ptrname); bo(g, "\n");
+        return 0;
+    }
+    bo(g, "  %g"); bo(g, out); bo(g, " = getelementptr i8, ptr %"); bo(g, ptrname);
+    bo(g, ", i64 "); bon(g, off); bo(g, "\n");
+    bo(g, "  %"); bo(g, out); bo(g, " = load "); bo(g, ty);
+    bo(g, ", ptr %g"); bo(g, out); bo(g, "\n");
+    return 0;
+}
+fn ll_c_store_off(g, ptrname, off, ty, val, tag) {
+    if (off == 0) {
+        bo(g, "  store "); bo(g, ty); bo(g, " "); bo(g, val);
+        bo(g, ", ptr %"); bo(g, ptrname); bo(g, "\n");
+        return 0;
+    }
+    bo(g, "  %gs"); bon(g, tag); bo(g, " = getelementptr i8, ptr %"); bo(g, ptrname);
+    bo(g, ", i64 "); bon(g, off); bo(g, "\n");
+    bo(g, "  store "); bo(g, ty); bo(g, " "); bo(g, val);
+    bo(g, ", ptr %gs"); bon(g, tag); bo(g, "\n");
+    return 0;
+}
+fn ll_c_piece_ty_name(ad, i) {
+    let k = c_agg_piece_kind(ad, i);
+    if (k == C_AGG_PIECE_SSE8 || k == C_AGG_PIECE_F64) { return 1; }
+    if (k == C_AGG_PIECE_F32) { return 2; }
+    return 0;
+}
+fn ll_c_emit_piece_ty(g, ad, i) {
+    let t = ll_c_piece_ty_name(ad, i);
+    if (t == 1) { bo(g, "double"); return 0; }
+    if (t == 2) { bo(g, "float"); return 0; }
+    bo(g, "i"); bon(g, c_agg_piece_size(ad, i) * 8);
+    return 0;
+}
+fn ll_c_emit_ret_from_buf(g, h, ad, buf) {
+    let np = c_agg_npieces(ad);
+    if (np == 1) {
+        let t = ll_c_piece_ty_name(ad, 0);
+        var ty = "i64";
+        if (t == 1) { ty = "double"; }
+        else if (t == 2) { ty = "float"; }
+        else {
+            var bits = c_agg_piece_size(ad, 0) * 8;
+            if (bits == 8) { ty = "i8"; }
+            else if (bits == 16) { ty = "i16"; }
+            else if (bits == 32) { ty = "i32"; }
+        }
+        bo(g, "  %crv = load "); bo(g, ty); bo(g, ", ptr %"); bo(g, buf);
+        bo(g, "\n  ret "); bo(g, ty); bo(g, " %crv\n");
+        return 0;
+    }
+    if (ll_is_sysv(h)) {
+        var t0 = "i64";
+        if (ll_c_piece_ty_name(ad, 0) == 1) { t0 = "double"; }
+        var t1 = "i64";
+        if (ll_c_piece_ty_name(ad, 1) == 1) { t1 = "double"; }
+        ll_c_load_off(g, buf, c_agg_piece_off(ad, 0), t0, "cr0");
+        ll_c_load_off(g, buf, c_agg_piece_off(ad, 1), t1, "cr1");
+        bo(g, "  %crs0 = insertvalue { "); bo(g, t0); bo(g, ", "); bo(g, t1);
+        bo(g, " } undef, "); bo(g, t0); bo(g, " %cr0, 0\n");
+        bo(g, "  %crs1 = insertvalue { "); bo(g, t0); bo(g, ", "); bo(g, t1);
+        bo(g, " } %crs0, "); bo(g, t1); bo(g, " %cr1, 1\n");
+        bo(g, "  ret { "); bo(g, t0); bo(g, ", "); bo(g, t1); bo(g, " } %crs1\n");
+        return 0;
+    }
+    if (c_agg_hfa_kind(ad) != 0) {
+        let cnt = c_agg_hfa_count(ad);
+        var es = 4;
+        var ty = "float";
+        if (c_agg_hfa_kind(ad) == 2) { es = 8; ty = "double"; }
+        var j = 0;
+        while (j < cnt) {
+            if (j == 0) {
+                bo(g, "  %crh0 = load "); bo(g, ty); bo(g, ", ptr %"); bo(g, buf); bo(g, "\n");
+            } else {
+                bo(g, "  %crg"); bon(g, j); bo(g, " = getelementptr i8, ptr %"); bo(g, buf);
+                bo(g, ", i64 "); bon(g, j * es); bo(g, "\n");
+                bo(g, "  %crh"); bon(g, j); bo(g, " = load "); bo(g, ty);
+                bo(g, ", ptr %crg"); bon(g, j); bo(g, "\n");
+            }
+            bo(g, "  %cra"); bon(g, j); bo(g, " = insertvalue [");
+            bon(g, cnt); bo(g, " x "); bo(g, ty); bo(g, "] ");
+            if (j == 0) { bo(g, "undef, "); }
+            else { bo(g, "%cra"); bon(g, j - 1); bo(g, ", "); }
+            bo(g, ty); bo(g, " %crh"); bon(g, j); bo(g, ", "); bon(g, j); bo(g, "\n");
+            j = j + 1;
+        }
+        bo(g, "  ret ["); bon(g, cnt); bo(g, " x "); bo(g, ty); bo(g, "] %cra");
+        bon(g, cnt - 1); bo(g, "\n");
+        return 0;
+    }
+    if (np == 2) {
+        ll_c_load_off(g, buf, c_agg_piece_off(ad, 0), "i64", "cr0");
+        ll_c_load_off(g, buf, c_agg_piece_off(ad, 1), "i64", "cr1");
+        bo(g, "  %crs0 = insertvalue [2 x i64] undef, i64 %cr0, 0\n");
+        bo(g, "  %crs1 = insertvalue [2 x i64] %crs0, i64 %cr1, 1\n");
+        bo(g, "  ret [2 x i64] %crs1\n");
+        return 0;
+    }
+    return 0;
+}
+fn ll_c_store_result_pieces(g, h, ad, dst, val) {
+    let np = c_agg_npieces(ad);
+    if (np == 1) {
+        let t = ll_c_piece_ty_name(ad, 0);
+        var ty = "i64";
+        if (t == 1) { ty = "double"; }
+        else if (t == 2) { ty = "float"; }
+        else {
+            var bits = c_agg_piece_size(ad, 0) * 8;
+            if (bits == 8) { ty = "i8"; }
+            else if (bits == 16) { ty = "i16"; }
+            else if (bits == 32) { ty = "i32"; }
+        }
+        bo(g, "  store "); bo(g, ty); bo(g, " "); bo(g, val); bo(g, ", ptr %"); bo(g, dst); bo(g, "\n");
+        return 0;
+    }
+    if (ll_is_sysv(h)) {
+        var t0 = "i64";
+        if (ll_c_piece_ty_name(ad, 0) == 1) { t0 = "double"; }
+        var t1 = "i64";
+        if (ll_c_piece_ty_name(ad, 1) == 1) { t1 = "double"; }
+        bo(g, "  %crx0 = extractvalue { "); bo(g, t0); bo(g, ", "); bo(g, t1);
+        bo(g, " } "); bo(g, val); bo(g, ", 0\n");
+        bo(g, "  %crx1 = extractvalue { "); bo(g, t0); bo(g, ", "); bo(g, t1);
+        bo(g, " } "); bo(g, val); bo(g, ", 1\n");
+        ll_c_store_off(g, dst, c_agg_piece_off(ad, 0), t0, "%crx0", 90);
+        ll_c_store_off(g, dst, c_agg_piece_off(ad, 1), t1, "%crx1", 91);
+        return 0;
+    }
+    if (c_agg_hfa_kind(ad) != 0) {
+        let cnt = c_agg_hfa_count(ad);
+        var es = 4;
+        var ty = "float";
+        if (c_agg_hfa_kind(ad) == 2) { es = 8; ty = "double"; }
+        var j = 0;
+        while (j < cnt) {
+            bo(g, "  %crx"); bon(g, j); bo(g, " = extractvalue [");
+            bon(g, cnt); bo(g, " x "); bo(g, ty); bo(g, "] "); bo(g, val); bo(g, ", ");
+            bon(g, j); bo(g, "\n");
+            if (j == 0) {
+                bo(g, "  store "); bo(g, ty); bo(g, " %crx0, ptr %"); bo(g, dst); bo(g, "\n");
+            } else {
+                bo(g, "  %crsg"); bon(g, j); bo(g, " = getelementptr i8, ptr %"); bo(g, dst);
+                bo(g, ", i64 "); bon(g, j * es); bo(g, "\n");
+                bo(g, "  store "); bo(g, ty); bo(g, " %crx"); bon(g, j);
+                bo(g, ", ptr %crsg"); bon(g, j); bo(g, "\n");
+            }
+            j = j + 1;
+        }
+        return 0;
+    }
+    if (np == 2) {
+        bo(g, "  %crx0 = extractvalue [2 x i64] "); bo(g, val); bo(g, ", 0\n");
+        bo(g, "  %crx1 = extractvalue [2 x i64] "); bo(g, val); bo(g, ", 1\n");
+        ll_c_store_off(g, dst, 0, "i64", "%crx0", 90);
+        ll_c_store_off(g, dst, 8, "i64", "%crx1", 91);
+        return 0;
+    }
+    return 0;
+}
+
+fn ll_c_convert_arg(g, h, d, plan, idx, word_off, sret_word) {
+    let mode = ll_plan_mode(plan, idx);
+    let src = ll_plan_src(plan, idx);
+    if (mode == LL_PLAN_SRET) {
+        bo(g, "  %a"); bon(g, idx); bo(g, " = inttoptr i64 %c"); bon(g, sret_word); bo(g, " to ptr\n");
+        return 0;
+    }
+    let w = src + word_off;
+    if (mode == LL_PLAN_SCALAR) {
+        let tc = c_param(d, src);
+        if (c_ptrlike(tc)) {
+            bo(g, "  %a"); bon(g, idx); bo(g, " = inttoptr i64 %c"); bon(g, w); bo(g, " to ptr\n");
+        } else if (tc == C_F32) {
+            bo(g, "  %fb"); bon(g, idx); bo(g, " = trunc i64 %c"); bon(g, w); bo(g, " to i32\n");
+            bo(g, "  %a"); bon(g, idx); bo(g, " = bitcast i32 %fb"); bon(g, idx); bo(g, " to float\n");
+        } else if (tc == C_F64) {
+            bo(g, "  %a"); bon(g, idx); bo(g, " = bitcast i64 %c"); bon(g, w); bo(g, " to double\n");
+        } else if (c_bits(tc) != 64) {
+            bo(g, "  %a"); bon(g, idx); bo(g, " = trunc i64 %c"); bon(g, w);
+            bo(g, " to "); ll_c_ty(g, tc); bo(g, "\n");
+        }
+        return 0;
+    }
+    let tc = c_param(d, src);
+    let ad = c_agg_find(h, tc);
+    if (mode == LL_PLAN_BYVAL || mode == LL_PLAN_PTR) {
+        bo(g, "  %a"); bon(g, idx); bo(g, " = inttoptr i64 %c"); bon(g, w); bo(g, " to ptr\n");
+    } else if (mode == LL_PLAN_SPLIT) {
+        let piece = ll_plan_piece(plan, idx);
+        var ty = "i64";
+        if (c_agg_piece_kind(ad, piece) == C_AGG_PIECE_SSE8) { ty = "double"; }
+        bo(g, "  %ap"); bon(g, idx); bo(g, " = inttoptr i64 %c"); bon(g, w); bo(g, " to ptr\n");
+        let off = c_agg_piece_off(ad, piece);
+        if (off == 0) {
+            bo(g, "  %a"); bon(g, idx); bo(g, " = load "); bo(g, ty);
+            bo(g, ", ptr %ap"); bon(g, idx); bo(g, "\n");
+        } else {
+            bo(g, "  %gp"); bon(g, idx); bo(g, " = getelementptr i8, ptr %ap"); bon(g, idx);
+            bo(g, ", i64 "); bon(g, off); bo(g, "\n");
+            bo(g, "  %a"); bon(g, idx); bo(g, " = load "); bo(g, ty);
+            bo(g, ", ptr %gp"); bon(g, idx); bo(g, "\n");
+        }
+    } else if (mode == LL_PLAN_HFA) {
+        let cnt = c_agg_hfa_count(ad);
+        var es = 4;
+        var ty = "float";
+        if (c_agg_hfa_kind(ad) == 2) { es = 8; ty = "double"; }
+        bo(g, "  %ap"); bon(g, idx); bo(g, " = inttoptr i64 %c"); bon(g, w); bo(g, " to ptr\n");
+        var j = 0;
+        while (j < cnt) {
+            if (j == 0) {
+                bo(g, "  %he"); bon(g, idx); bo(g, "_0 = load "); bo(g, ty);
+                bo(g, ", ptr %ap"); bon(g, idx); bo(g, "\n");
+            } else {
+                bo(g, "  %hg"); bon(g, idx); bo(g, "_"); bon(g, j);
+                bo(g, " = getelementptr i8, ptr %ap"); bon(g, idx); bo(g, ", i64 ");
+                bon(g, j * es); bo(g, "\n");
+                bo(g, "  %he"); bon(g, idx); bo(g, "_"); bon(g, j); bo(g, " = load ");
+                bo(g, ty); bo(g, ", ptr %hg"); bon(g, idx); bo(g, "_"); bon(g, j); bo(g, "\n");
+            }
+            let vname = "%he";
+            // Emit the insertvalue chain; final value is %a<idx>.
+            if (j == cnt - 1) {
+                bo(g, "  %a"); bon(g, idx); bo(g, " = insertvalue [");
+            } else {
+                bo(g, "  %ha"); bon(g, idx); bo(g, "_"); bon(g, j); bo(g, " = insertvalue [");
+            }
+            bon(g, cnt); bo(g, " x "); bo(g, ty); bo(g, "] ");
+            if (j == 0) { bo(g, "undef, "); }
+            else if (j == cnt - 1) { bo(g, "%ha"); bon(g, idx); bo(g, "_"); bon(g, j - 1); bo(g, ", "); }
+            else { bo(g, "%ha"); bon(g, idx); bo(g, "_"); bon(g, j - 1); bo(g, ", "); }
+            bo(g, ty); bo(g, " %he"); bon(g, idx); bo(g, "_"); bon(g, j);
+            bo(g, ", "); bon(g, j); bo(g, "\n");
+            j = j + 1;
+        }
+    } else if (mode == LL_PLAN_NONHFA) {
+        bo(g, "  %ap"); bon(g, idx); bo(g, " = inttoptr i64 %c"); bon(g, w); bo(g, " to ptr\n");
+        if (c_agg_npieces(ad) == 2) {
+            bo(g, "  %ne"); bon(g, idx); bo(g, "_0 = load i64, ptr %ap"); bon(g, idx); bo(g, "\n");
+            bo(g, "  %ng"); bon(g, idx); bo(g, "_1 = getelementptr i8, ptr %ap"); bon(g, idx); bo(g, ", i64 8\n");
+            bo(g, "  %ne"); bon(g, idx); bo(g, "_1 = load i64, ptr %ng"); bon(g, idx); bo(g, "_1\n");
+            bo(g, "  %ns"); bon(g, idx); bo(g, "_0 = insertvalue [2 x i64] undef, i64 %ne");
+            bon(g, idx); bo(g, "_0, 0\n");
+            bo(g, "  %a"); bon(g, idx); bo(g, " = insertvalue [2 x i64] %ns"); bon(g, idx);
+            bo(g, "_0, i64 %ne"); bon(g, idx); bo(g, "_1, 1\n");
+        } else {
+            bo(g, "  %a"); bon(g, idx); bo(g, " = load i64, ptr %ap"); bon(g, idx); bo(g, "\n");
+        }
+    } else if (mode == LL_PLAN_WIN) {
+        bo(g, "  %ap"); bon(g, idx); bo(g, " = inttoptr i64 %c"); bon(g, w); bo(g, " to ptr\n");
+        bo(g, "  %a"); bon(g, idx); bo(g, " = load i"); bon(g, c_agg_piece_size(ad, 0) * 8);
+        bo(g, ", ptr %ap"); bon(g, idx); bo(g, "\n");
+    }
+    return 0;
+}
+fn ll_c_emit_call_args(g, h, d, plan, word_off) {
+    let nplan = ll_plan_n(plan);
+    var i = 0;
+    while (i < nplan) {
+        if (i) { bo(g, ", "); }
+        let mode = ll_plan_mode(plan, i);
+        let src = ll_plan_src(plan, i);
+        if (mode == LL_PLAN_SRET) {
+            let ad = c_agg_find(h, c_ret(d));
+            bo(g, "ptr sret("); ll_c_agg_mem_ref(g, ad); bo(g, ") align ");
+            bon(g, c_agg_align(ad)); bo(g, " %a"); bon(g, i);
+        } else if (mode == LL_PLAN_SCALAR) {
+            let tc = c_param(d, src);
+            ll_c_ty(g, tc); bo(g, " "); ll_c_extend(g, tc);
+            if (c_ptrlike(tc) || c_float(tc) || c_bits(tc) != 64) {
+                bo(g, " %a"); bon(g, i);
+            } else {
+                bo(g, " %c"); bon(g, src + word_off);
+            }
+        } else {
+            let tc = c_param(d, src);
+            let ad = c_agg_find(h, tc);
+            if (mode == LL_PLAN_BYVAL) {
+                bo(g, "ptr byval("); ll_c_agg_mem_ref(g, ad); bo(g, ") align ");
+                bon(g, c_agg_align(ad));
+            } else if (mode == LL_PLAN_PTR) {
+                bo(g, "ptr");
+            } else if (mode == LL_PLAN_HFA) {
+                bo(g, "["); bon(g, c_agg_hfa_count(ad)); bo(g, " x ");
+                if (c_agg_hfa_kind(ad) == 1) { bo(g, "float"); } else { bo(g, "double"); }
+                bo(g, "]");
+            } else if (mode == LL_PLAN_NONHFA) {
+                if (c_agg_npieces(ad) == 2) { bo(g, "[2 x i64]"); } else { bo(g, "i64"); }
+            } else if (mode == LL_PLAN_WIN) {
+                bo(g, "i"); bon(g, c_agg_piece_size(ad, 0) * 8);
+            } else {
+                ll_c_piece_ty(g, ad, ll_plan_piece(plan, i));
+            }
+            bo(g, " %a"); bon(g, i);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn ll_c_agg_import(g, h, d) {
+    let plan = ll_c_plan(h, d);
+    let nplan = ll_plan_n(plan);
+    let sym = get64(d + 8);
+    let n = get64(d + 16);
+    let rt = c_ret(d);
+    let rtd = c_agg_find(h, rt);
+    let sret_c = rtd && c_agg_ret_indirect(rtd);
+    bo(g, "declare ");
+    ll_c_emit_ret_prefix(g, h, d, 1);
+    bo(g, " ");
+    ll_name(g, sym);
+    bo(g, "(");
+    var i = 0;
+    while (i < nplan) {
+        if (i) { bo(g, ", "); }
+        ll_c_plan_param_type(g, h, d, plan, i, 0, 1);
+        i = i + 1;
+    }
+    if (c_variadic(d)) {
+        if (nplan > 0) { bo(g, ", "); }
+        bo(g, "...");
+    }
+    bo(g, ")\n");
+    bo(g, "define internal i64 ");
+    ll_fname(g, h, sym);
+    bo(g, "(");
+    var nwords = n;
+    if (rtd) { nwords = nwords + 1; }
+    i = 0;
+    while (i < nwords) {
+        if (i) { bo(g, ", "); }
+        bo(g, "i64 %c"); bon(g, i);
+        i = i + 1;
+    }
+    bo(g, ")");
+    ll_c_func_open(g, h);
+    var word_off = 0;
+    if (rtd) { word_off = 1; }
+    i = 0;
+    while (i < nplan) {
+        ll_c_convert_arg(g, h, d, plan, i, word_off, 0);
+        i = i + 1;
+    }
+    if (rtd) { bo(g, "  %dst = inttoptr i64 %c0 to ptr\n"); }
+    bo(g, "  ");
+    if (rtd && sret_c) {
+        bo(g, "call void ");
+        ll_name(g, sym);
+        bo(g, "(");
+        ll_c_emit_call_args(g, h, d, plan, word_off);
+        bo(g, ")\n  ret i64 0\n}\n\n");
+        return 0;
+    }
+    bo(g, "%cr = call ");
+    ll_c_emit_ret_prefix(g, h, d, 1);
+    bo(g, " ");
+    ll_name(g, sym);
+    bo(g, "(");
+    ll_c_emit_call_args(g, h, d, plan, word_off);
+    bo(g, ")\n");
+    if (rtd) {
+        ll_c_store_result_pieces(g, h, rtd, "dst", "%cr");
+        bo(g, "  ret i64 0\n}\n\n");
+        return 0;
+    }
+    if (rt == C_VOID) {
+        bo(g, "  ret i64 0\n}\n\n");
+        return 0;
+    }
+    if (c_float(rt)) {
+        ll_c_float_convert(g, rt, 0, "%cr", "  %v", -1);
+        bo(g, "  ret i64 %v\n}\n\n");
+    } else if (c_ptrlike(rt)) {
+        bo(g, "  %v = ptrtoint ptr %cr to i64\n  ret i64 %v\n}\n\n");
+    } else if (c_bits(rt) == 64) {
+        bo(g, "  ret i64 %cr\n}\n\n");
+    } else {
+        if (c_signed(rt)) { bo(g, "  %v = sext "); } else { bo(g, "  %v = zext "); }
+        ll_c_ty(g, rt); bo(g, " %cr to i64\n  ret i64 %v\n}\n\n");
+    }
+    return 0;
+}
+fn ll_c_agg_export_buffers(g, h, d, plan, n) {
+    var i = 0;
+    while (i < n) {
+        let tc = c_param(d, i);
+        let ad = c_agg_find(h, tc);
+        if (ad && ll_c_plan_uses_buffer(plan, i)) {
+            var pad = (c_agg_size(ad) + 7) / 8 * 8;
+            if (pad < 8) { pad = 8; }
+            bo(g, "  %agg"); bon(g, i); bo(g, " = alloca i8, i64 ");
+            bon(g, pad); bo(g, ", align "); bon(g, c_agg_align(ad)); bo(g, "\n");
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn ll_c_agg_export_sret(g, rtd, sret_c) {
+    if (rtd == 0) { return 0; }
+    if (sret_c) {
+        bo(g, "  %wsret = ptrtoint ptr %p0 to i64\n");
+        return 0;
+    }
+    var pad = (c_agg_size(rtd) + 7) / 8 * 8;
+    if (pad < 8) { pad = 8; }
+    bo(g, "  %resbuf = alloca i8, i64 "); bon(g, pad);
+    bo(g, ", align "); bon(g, c_agg_align(rtd)); bo(g, "\n");
+    bo(g, "  %wsret = ptrtoint ptr %resbuf to i64\n");
+    return 0;
+}
+fn ll_c_agg_export_scalar_arg(g, d, src, idx) {
+    let tc = c_param(d, src);
+    if (c_ptrlike(tc)) {
+        bo(g, "  %w"); bon(g, src); bo(g, " = ptrtoint ptr %p"); bon(g, idx); bo(g, " to i64\n");
+    } else if (tc == C_F32) {
+        bo(g, "  %fb"); bon(g, src); bo(g, " = bitcast float %p"); bon(g, idx); bo(g, " to i32\n");
+        bo(g, "  %w"); bon(g, src); bo(g, " = zext i32 %fb"); bon(g, src); bo(g, " to i64\n");
+    } else if (tc == C_F64) {
+        bo(g, "  %w"); bon(g, src); bo(g, " = bitcast double %p"); bon(g, idx); bo(g, " to i64\n");
+    } else if (c_bits(tc) == 64) {
+        bo(g, "  %w"); bon(g, src); bo(g, " = add i64 %p"); bon(g, idx); bo(g, ", 0\n");
+    } else {
+        bo(g, "  %w"); bon(g, src); bo(g, " = ");
+        if (c_signed(tc)) { bo(g, "sext "); } else { bo(g, "zext "); }
+        ll_c_ty(g, tc); bo(g, " %p"); bon(g, idx); bo(g, " to i64\n");
+    }
+    return 0;
+}
+fn ll_c_agg_export_split_arg(g, h, d, plan, idx, src) {
+    let ad = c_agg_find(h, c_param(d, src));
+    let piece = ll_plan_piece(plan, idx);
+    var ty = "i64";
+    if (c_agg_piece_kind(ad, piece) == C_AGG_PIECE_SSE8) { ty = "double"; }
+    bo(g, "  %ap"); bon(g, idx); bo(g, " = getelementptr i8, ptr %agg"); bon(g, src);
+    bo(g, ", i64 "); bon(g, c_agg_piece_off(ad, piece)); bo(g, "\n");
+    bo(g, "  store "); bo(g, ty); bo(g, " %p"); bon(g, idx);
+    bo(g, ", ptr %ap"); bon(g, idx); bo(g, "\n");
+    return 0;
+}
+fn ll_c_agg_export_hfa_arg(g, h, d, idx, src) {
+    let ad = c_agg_find(h, c_param(d, src));
+    let cnt = c_agg_hfa_count(ad);
+    var es = 4;
+    var ty = "float";
+    if (c_agg_hfa_kind(ad) == 2) { es = 8; ty = "double"; }
+    var j = 0;
+    while (j < cnt) {
+        bo(g, "  %he"); bon(g, idx); bo(g, "_"); bon(g, j);
+        bo(g, " = extractvalue ["); bon(g, cnt); bo(g, " x "); bo(g, ty);
+        bo(g, "] %p"); bon(g, idx); bo(g, ", "); bon(g, j); bo(g, "\n");
+        bo(g, "  %ap"); bon(g, idx); bo(g, "_"); bon(g, j);
+        bo(g, " = getelementptr i8, ptr %agg"); bon(g, src); bo(g, ", i64 ");
+        bon(g, j * es); bo(g, "\n");
+        bo(g, "  store "); bo(g, ty); bo(g, " %he"); bon(g, idx); bo(g, "_"); bon(g, j);
+        bo(g, ", ptr %ap"); bon(g, idx); bo(g, "_"); bon(g, j); bo(g, "\n");
+        j = j + 1;
+    }
+    return 0;
+}
+fn ll_c_agg_export_nonhfa_arg(g, h, d, idx, src) {
+    let ad = c_agg_find(h, c_param(d, src));
+    if (c_agg_npieces(ad) == 2) {
+        var j = 0;
+        while (j < 2) {
+            bo(g, "  %ne"); bon(g, idx); bo(g, "_"); bon(g, j);
+            bo(g, " = extractvalue [2 x i64] %p"); bon(g, idx); bo(g, ", "); bon(g, j); bo(g, "\n");
+            bo(g, "  %ap"); bon(g, idx); bo(g, "_"); bon(g, j);
+            bo(g, " = getelementptr i8, ptr %agg"); bon(g, src); bo(g, ", i64 ");
+            bon(g, j * 8); bo(g, "\n");
+            bo(g, "  store i64 %ne"); bon(g, idx); bo(g, "_"); bon(g, j);
+            bo(g, ", ptr %ap"); bon(g, idx); bo(g, "_"); bon(g, j); bo(g, "\n");
+            j = j + 1;
+        }
+    } else {
+        bo(g, "  store i64 %p"); bon(g, idx); bo(g, ", ptr %agg"); bon(g, src); bo(g, "\n");
+    }
+    return 0;
+}
+fn ll_c_agg_export_args(g, h, d, plan, nplan) {
+    var i = 0;
+    while (i < nplan) {
+        let mode = ll_plan_mode(plan, i);
+        let src = ll_plan_src(plan, i);
+        if (mode == LL_PLAN_SCALAR) {
+            ll_c_agg_export_scalar_arg(g, d, src, i);
+        } else if (mode == LL_PLAN_SPLIT) {
+            ll_c_agg_export_split_arg(g, h, d, plan, i, src);
+        } else if (mode == LL_PLAN_BYVAL || mode == LL_PLAN_PTR) {
+            bo(g, "  %w"); bon(g, src); bo(g, " = ptrtoint ptr %p"); bon(g, i); bo(g, " to i64\n");
+        } else if (mode == LL_PLAN_HFA) {
+            ll_c_agg_export_hfa_arg(g, h, d, i, src);
+        } else if (mode == LL_PLAN_NONHFA) {
+            ll_c_agg_export_nonhfa_arg(g, h, d, i, src);
+        } else if (mode == LL_PLAN_WIN) {
+            let ad = c_agg_find(h, c_param(d, src));
+            bo(g, "  store i"); bon(g, c_agg_piece_size(ad, 0) * 8);
+            bo(g, " %p"); bon(g, i); bo(g, ", ptr %agg"); bon(g, src); bo(g, "\n");
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn ll_c_agg_export_words(g, h, d, plan, n) {
+    var i = 0;
+    while (i < n) {
+        let ad = c_agg_find(h, c_param(d, i));
+        if (ad && ll_c_plan_uses_buffer(plan, i)) {
+            bo(g, "  %w"); bon(g, i); bo(g, " = ptrtoint ptr %agg"); bon(g, i); bo(g, " to i64\n");
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn ll_c_agg_export_call(g, h, sym, n, rtd) {
+    bo(g, "  %r = call i64 ");
+    ll_fname(g, h, sym);
+    bo(g, "(");
+    var first = 1;
+    if (rtd) { bo(g, "i64 %wsret"); first = 0; }
+    var i = 0;
+    while (i < n) {
+        if (first == 0) { bo(g, ", "); }
+        first = 0;
+        bo(g, "i64 %w"); bon(g, i);
+        i = i + 1;
+    }
+    bo(g, ")\n");
+    return 0;
+}
+fn ll_c_agg_export_finish(g, h, rt, rtd, sret_c) {
+    if (rtd) {
+        if (sret_c) { bo(g, "  ret void\n}\n\n"); return 0; }
+        ll_c_emit_ret_from_buf(g, h, rtd, "resbuf");
+        bo(g, "}\n\n");
+        return 0;
+    }
+    if (rt == C_VOID) { bo(g, "  ret void\n}\n\n"); return 0; }
+    if (c_float(rt)) {
+        ll_c_float_convert(g, rt, 1, "%r", "  %v", -1);
+        bo(g, "  ret "); ll_c_ty(g, rt); bo(g, " %v\n}\n\n");
+    } else if (c_ptrlike(rt)) {
+        bo(g, "  %v = inttoptr i64 %r to ptr\n  ret ptr %v\n}\n\n");
+    } else if (c_bits(rt) == 64) {
+        bo(g, "  ret i64 %r\n}\n\n");
+    } else {
+        bo(g, "  %v = trunc i64 %r to "); ll_c_ty(g, rt);
+        bo(g, "\n  ret "); ll_c_ty(g, rt); bo(g, " %v\n}\n\n");
+    }
+    return 0;
+}
+fn ll_c_agg_export(g, h, d) {
+    let plan = ll_c_plan(h, d);
+    let nplan = ll_plan_n(plan);
+    let sym = get64(d + 8);
+    let n = get64(d + 16);
+    let rt = c_ret(d);
+    let rtd = c_agg_find(h, rt);
+    let sret_c = rtd && c_agg_ret_indirect(rtd);
+    bo(g, "define ");
+    ll_c_emit_ret_prefix(g, h, d, 0);
+    bo(g, " ");
+    ll_name(g, sym);
+    bo(g, "(");
+    var i = 0;
+    while (i < nplan) {
+        if (i) { bo(g, ", "); }
+        ll_c_plan_param_type(g, h, d, plan, i, 1, 0);
+        i = i + 1;
+    }
+    if (c_variadic(d)) {
+        if (nplan > 0) { bo(g, ", "); }
+        bo(g, "...");
+    }
+    bo(g, ")");
+    ll_c_func_open(g, h);
+    ll_c_agg_export_buffers(g, h, d, plan, n);
+    ll_c_agg_export_sret(g, rtd, sret_c);
+    ll_c_agg_export_args(g, h, d, plan, nplan);
+    ll_c_agg_export_words(g, h, d, plan, n);
+    ll_c_agg_export_call(g, h, sym, n, rtd);
+    ll_c_agg_export_finish(g, h, rt, rtd, sret_c);
+    return 0;
+}
+fn ll_c_vararg_fixed_types(g, h, d) {
+    let fixed = c_var_fixed(d);
+    var i = 0;
+    while (i < fixed) {
+        if (i) { bo(g, ", "); }
+        let tc = c_param(d, i);
+        if (c_float(tc)) { ll_c_ty(g, tc); }
+        else if (c_ptrlike(tc)) { bo(g, "ptr"); }
+        else { ll_c_ty(g, tc); }
+        i = i + 1;
+    }
+    return 0;
+}
+fn ll_c_call_head(g, h, d) {
+    if (c_variadic(d)) {
+        bo(g, " (");
+        ll_c_vararg_fixed_types(g, h, d);
+        bo(g, ", ...) %target(");
+    } else {
+        bo(g, " %target(");
+    }
+    return 0;
+}
+fn ll_c_plan_call_type(g, h, d, plan, idx) {
+    let mode = ll_plan_mode(plan, idx);
+    let src = ll_plan_src(plan, idx);
+    if (mode == LL_PLAN_SRET) {
+        bo(g, "ptr");
+        return 0;
+    }
+    if (mode == LL_PLAN_SCALAR) {
+        ll_c_ty(g, c_param(d, src));
+        return 0;
+    }
+    let tc = c_param(d, src);
+    let ad = c_agg_find(h, tc);
+    if (mode == LL_PLAN_BYVAL) {
+        bo(g, "ptr");
+    } else if (mode == LL_PLAN_PTR) {
+        bo(g, "ptr");
+    } else if (mode == LL_PLAN_HFA) {
+        bo(g, "["); bon(g, c_agg_hfa_count(ad)); bo(g, " x ");
+        if (c_agg_hfa_kind(ad) == 1) { bo(g, "float"); } else { bo(g, "double"); }
+        bo(g, "]");
+    } else if (mode == LL_PLAN_NONHFA) {
+        if (c_agg_npieces(ad) == 2) { bo(g, "[2 x i64]"); } else { bo(g, "i64"); }
+    } else if (mode == LL_PLAN_WIN) {
+        bo(g, "i"); bon(g, c_agg_piece_size(ad, 0) * 8);
+    } else {
+        ll_c_piece_ty(g, ad, ll_plan_piece(plan, idx));
+    }
+    return 0;
+}
+fn ll_c_call_head_agg(g, h, d, plan) {
+    if (!c_variadic(d)) { bo(g, " %target("); return 0; }
+    let fixed = c_var_fixed(d);
+    let nplan = ll_plan_n(plan);
+    var first = 1;
+    bo(g, " (");
+    var i = 0;
+    while (i < nplan) {
+        let src = ll_plan_src(plan, i);
+        if (src < 0 || src < fixed) {
+            if (!first) { bo(g, ", "); }
+            first = 0;
+            ll_c_plan_call_type(g, h, d, plan, i);
+        }
+        i = i + 1;
+    }
+    if (!first) { bo(g, ", "); }
+    bo(g, "...) %target(");
+    return 0;
+}
+fn ll_c_agg_icall(g, h, d) {
+    let plan = ll_c_plan(h, d);
+    let nplan = ll_plan_n(plan);
+    let sym = get64(d + 8);
+    let n = get64(d + 16);
+    let rt = c_ret(d);
+    let rtd = c_agg_find(h, rt);
+    let sret_c = rtd && c_agg_ret_indirect(rtd);
+    let sret_word = n + 1;
+    bo(g, "define internal i64 ");
+    ll_fname(g, h, sym);
+    bo(g, "(");
+    var nwords = n + 1;
+    if (rtd) { nwords = nwords + 1; }
+    var i = 0;
+    while (i < nwords) {
+        if (i) { bo(g, ", "); }
+        bo(g, "i64 %c"); bon(g, i);
+        i = i + 1;
+    }
+    bo(g, ")");
+    ll_c_func_open(g, h);
+    bo(g, "  %target = inttoptr i64 %c0 to ptr\n");
+    i = 0;
+    while (i < nplan) {
+        ll_c_convert_arg(g, h, d, plan, i, 1, sret_word);
+        i = i + 1;
+    }
+    if (rtd) { bo(g, "  %dst = inttoptr i64 %c"); bon(g, sret_word); bo(g, " to ptr\n"); }
+    bo(g, "  ");
+    if (rtd && sret_c) {
+        bo(g, "call void");
+        ll_c_call_head_agg(g, h, d, plan);
+        ll_c_emit_call_args(g, h, d, plan, 1);
+        bo(g, ")\n  ret i64 0\n}\n\n");
+        return 0;
+    }
+    bo(g, "%cr = call ");
+    ll_c_emit_ret_prefix(g, h, d, 1);
+    ll_c_call_head_agg(g, h, d, plan);
+    ll_c_emit_call_args(g, h, d, plan, 1);
+    bo(g, ")\n");
+    if (rtd) {
+        ll_c_store_result_pieces(g, h, rtd, "dst", "%cr");
+        bo(g, "  ret i64 0\n}\n\n");
+        return 0;
+    }
+    if (rt == C_VOID) { bo(g, "  ret i64 0\n}\n\n"); return 0; }
+    if (c_float(rt)) {
+        ll_c_float_convert(g, rt, 0, "%cr", "  %v", -1);
+        bo(g, "  ret i64 %v\n}\n\n");
+    } else if (c_ptrlike(rt)) {
+        bo(g, "  %v = ptrtoint ptr %cr to i64\n  ret i64 %v\n}\n\n");
+    } else if (c_bits(rt) == 64) {
+        bo(g, "  ret i64 %cr\n}\n\n");
+    } else {
+        if (c_signed(rt)) { bo(g, "  %v = sext "); } else { bo(g, "  %v = zext "); }
+        ll_c_ty(g, rt); bo(g, " %cr to i64\n  ret i64 %v\n}\n\n");
+    }
+    return 0;
+}
 fn ll_c_wrappers(g, h, imported) {
     var d = c_exports(h);
     if (imported) { d = c_imports(h); }
     while (d) {
+        if (ll_c_has_agg(h, d)) {
+            if (imported) { ll_c_agg_import(g, h, d); }
+            else { ll_c_agg_export(g, h, d); }
+            d = get64(d);
+            continue;
+        }
         let sym = get64(d + 8);
         let arity = get64(d + 16);
         let rt = c_ret(d);
@@ -2547,6 +3545,11 @@ fn ll_c_wrappers(g, h, imported) {
 fn ll_c_icall_wrappers(g, h) {
     var d = c_icalls(h);
     while (d) {
+        if (ll_c_has_agg(h, d)) {
+            ll_c_agg_icall(g, h, d);
+            d = get64(d);
+            continue;
+        }
         let sym = get64(d + 8);
         let arity = get64(d + 16);
         let rt = c_ret(d);
@@ -2578,7 +3581,14 @@ fn ll_c_icall_wrappers(g, h) {
         if (rt != C_VOID) { bo(g, "%r = "); }
         bo(g, "call ");
         if (rt != C_VOID && ll_target(h) == TGT_ARM) { ll_c_extend(g, rt); }
-        ll_c_ty(g, rt); bo(g, " %target(");
+        ll_c_ty(g, rt);
+        if (c_variadic(d)) {
+            bo(g, " (");
+            ll_c_vararg_fixed_types(g, h, d);
+            bo(g, ", ...) %target(");
+        } else {
+            bo(g, " %target(");
+        }
         for (var i = 0; i < arity; i = i + 1) {
             if (i) { bo(g, ", "); }
             let tc = c_param(d, i);
@@ -2857,6 +3867,7 @@ fn ll_emit_module(h) {
     }
     if (c_abi(h)) {
         if (is_windows(h)) { bo(g, "declare void @llvm.trap()\n"); }
+        ll_c_agg_types(g, h);
         ll_c_wrappers(g, h, 1);
         ll_c_wrappers(g, h, 0);
         ll_c_icall_wrappers(g, h);

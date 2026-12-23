@@ -195,10 +195,14 @@ descriptors with `sizeof`/`alignof`/`offsetof` and pointer-field access,
 `mut cbytes` buffers, `out` handle slots, `cstrs` string-pointer arrays and
 `extern "C" fn(...)` function pointers with `export "C"` callbacks cover the
 Zinui/GPU binding surface; named-module `extern "C"`/`export "C"` declarations
-keep their exact C symbol names. By-value C aggregates and C enums, general
-scalar pointer-to-pointer arrays, typed dynamic-loader casts, variadics/
-Objective-C and hosted ordinary float arithmetic remain documented future
-extensions in the same specification.
+keep their exact C symbol names. By-value C aggregates (including array
+fields), C enums, packed/aligned layouts, bitfields, flexible/zero-length
+arrays, `__declspec` markers, hosted float values/pointers/globals, arrays,
+slices and ordinary-record fields, arbitrary-depth scalar/float/struct
+pointers, general address-of, variadic exports/function-pointer types and
+aggregate variadic arguments/results are supported as documented in the same
+specification; Objective-C messaging and `va_list` readers for variadic
+exports remain future extensions.
 
 ### Experimental standalone startup arguments
 

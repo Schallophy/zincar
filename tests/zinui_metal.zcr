@@ -128,23 +128,46 @@ fn metal_test_desktop(st) i64 {
     m_chk(st, zinui_metal_plan::MOD_SHIFT == 1 && zinui_metal_plan::MOD_CTRL == 2 &&
               zinui_metal_plan::MOD_ALT == 4 && zinui_metal_plan::MOD_CMD == 8,
           "modifier bits match zinui_core MOD_* and the host Command bit");
-    m_chk(st, zinui_metal_plan::edit_action(0, 8) == zinui_metal_plan::EDIT_SELECT_ALL,
-          "Cmd+A maps to select-all");
-    m_chk(st, zinui_metal_plan::edit_action(8, 8) == zinui_metal_plan::EDIT_COPY,
-          "Cmd+C maps to copy");
-    m_chk(st, zinui_metal_plan::edit_action(7, 8) == zinui_metal_plan::EDIT_CUT,
-          "Cmd+X maps to cut");
-    m_chk(st, zinui_metal_plan::edit_action(9, 8) == zinui_metal_plan::EDIT_PASTE,
-          "Cmd+V maps to paste");
+    m_chk(st, zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_A) == zinui_core::KEY_A &&
+              zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_C) == zinui_core::KEY_C &&
+              zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_X) == zinui_core::KEY_X &&
+              zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_V) == zinui_core::KEY_V,
+          "macOS clipboard key codes map to shared zinui_core keys");
+    m_chk(st, zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_A),
+                                     zinui_metal_plan::MOD_CMD) == zinui_core::EDIT_SELECT_ALL &&
+              zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_C),
+                                     zinui_metal_plan::MOD_CMD) == zinui_core::EDIT_COPY &&
+              zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_X),
+                                     zinui_metal_plan::MOD_CMD) == zinui_core::EDIT_CUT &&
+              zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_V),
+                                     zinui_metal_plan::MOD_CMD) == zinui_core::EDIT_PASTE,
+          "Command clipboard shortcuts use shared edit_command");
+    m_chk(st, zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_Z),
+                                     zinui_metal_plan::MOD_CMD) == zinui_core::EDIT_UNDO &&
+              zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_Z),
+                                     zinui_metal_plan::MOD_CMD | zinui_metal_plan::MOD_SHIFT) ==
+                  zinui_core::EDIT_REDO &&
+              zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_Y),
+                                     zinui_metal_plan::MOD_CMD) == zinui_core::EDIT_REDO,
+          "Command undo and redo shortcuts use shared edit_command");
+    m_chk(st, zinui_metal_plan::command_key(53) < 0 &&
+              zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_A), 0) ==
+                  zinui_core::EDIT_NONE &&
+              zinui_core::edit_command(zinui_metal_plan::command_key(zinui_metal_plan::KEYCODE_A),
+                                     zinui_metal_plan::MOD_SHIFT) == zinui_core::EDIT_NONE,
+          "unknown, plain and Shift-only keys are not editing commands");
+    m_chk(st, zinui_metal_plan::edit_action(0, 8) == zinui_metal_plan::EDIT_SELECT_ALL &&
+              zinui_metal_plan::edit_action(8, 8) == zinui_metal_plan::EDIT_COPY &&
+              zinui_metal_plan::edit_action(7, 8) == zinui_metal_plan::EDIT_CUT &&
+              zinui_metal_plan::edit_action(9, 8) == zinui_metal_plan::EDIT_PASTE,
+          "legacy edit_action mapping agrees with shared edit_command");
     m_chk(st, zinui_metal_plan::edit_action(0, 0) == zinui_metal_plan::EDIT_NONE &&
-              zinui_metal_plan::edit_action(0, 1) == zinui_metal_plan::EDIT_NONE,
-          "plain or Shift-modified letters are not shortcuts");
-    m_chk(st, zinui_metal_plan::edit_action(6, 8) == zinui_metal_plan::EDIT_UNDO &&
+              zinui_metal_plan::edit_action(0, 1) == zinui_metal_plan::EDIT_NONE &&
+              zinui_metal_plan::edit_action(6, 8) == zinui_metal_plan::EDIT_UNDO &&
               zinui_metal_plan::edit_action(6, 9) == zinui_metal_plan::EDIT_REDO &&
-              zinui_metal_plan::edit_action(16, 8) == zinui_metal_plan::EDIT_REDO,
-          "Cmd+Z, Shift+Cmd+Z and Cmd+Y map to undo/redo");
-    m_chk(st, zinui_metal_plan::edit_action(53, 8) == zinui_metal_plan::EDIT_NONE,
-          "Cmd+Escape is not an edit command");
+              zinui_metal_plan::edit_action(16, 8) == zinui_metal_plan::EDIT_REDO &&
+              zinui_metal_plan::edit_action(53, 8) == zinui_metal_plan::EDIT_NONE,
+          "plain, Shift, undo/redo and Escape edit_action results");
     m_chk(st, zinui_metal_plan::cursor_for_node(0) == zinui_metal_plan::CURSOR_ARROW,
           "plain node keeps the arrow cursor");
     m_chk(st, zinui_metal_plan::cursor_for_node(zinui_core::FLAG_INTERACTIVE) == zinui_metal_plan::CURSOR_HAND,

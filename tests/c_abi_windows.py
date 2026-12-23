@@ -29,8 +29,9 @@ def verify_unwind(clang, target, flags, source, obj, work, tag):
     if unwind <= sections:
         return
     # Windows x64 frameless leaf/thunk functions are unwound by simulating
-    # a return. Optimized float-only forwarding legitimately has no table.
-    assert tag == "float_bridge-llvm-1" and not unwind & sections, (tag, sections)
+    # a return. Optimized float forwarding and function-pointer casts
+    # legitimately have no table; verify those functions are pure tail thunks.
+    assert tag in ("float_bridge-llvm-1", "fncast-llvm-1") and not unwind & sections, (tag, sections)
     assembly = invoke([clang, target, *flags, "-S", source, "-o", "-"], work)
     instructions = []
     for raw in assembly.decode("ascii").splitlines():
@@ -38,9 +39,14 @@ def verify_unwind(clang, target, flags, source, obj, work, tag):
         if line and not line.startswith(".") and not line.endswith(":"):
             insn = " ".join(line.split()).replace("retq", "ret").replace("jmpq ", "jmp ")
             instructions.append(insn)
-    assert sorted(instructions) == sorted(
-        ["ret", "jmp c_f32", "jmp c_f64", "jmp c_mix", "jmp c_split"]
-    ), (tag, "no unwind data for non-leaf code", instructions)
+    if tag == "float_bridge-llvm-1":
+        assert sorted(instructions) == sorted(
+            ["ret", "jmp c_f32", "jmp c_f64", "jmp c_mix", "jmp c_split"]
+        ), (tag, "no unwind data for non-leaf code", instructions)
+    else:
+        assert instructions and not any(
+            x.startswith("call") or x.startswith("push") or "rsp" in x
+            for x in instructions), (tag, "no unwind data for non-leaf code", instructions)
     print("Windows hosted C ABI:", tag, "frameless leaf/tail calls verified", flush=True)
 
 
@@ -93,8 +99,8 @@ def verify(repo, fixtures, cmd, env):
                 assert p.returncode == 1 and not p.stdout and b"unsafe" in p.stderr, p
         finally:
             unsafe.unlink()
-        for name in ("windows_positions", "pointers", "cstructs", "float_bridge", "ffi_smoke",
-                     "ffi_out"):
+        for name in ("windows_positions", "pointers", "fncast", "cstructs", "aggregates",
+                     "extended", "float_bridge", "ffi_smoke", "ffi_out"):
             for backend in ("native", "llvm"):
                 for opt in (False, True):
                     flags = ["--opt"] if opt else []

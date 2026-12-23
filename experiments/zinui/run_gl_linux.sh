@@ -32,7 +32,8 @@ cd "$root"
     --module-source experiments/zinui/zinui_draw.zcr \
     --module-source experiments/zinui/zinui_font.zcr \
     --module-source experiments/zinui/zinui_core.zcr \
-    --module-source experiments/zinui/zinui_gpu.zcr > "$tmp/zinui_gl.s"
+    --module-source experiments/zinui/zinui_gpu.zcr \
+    --module-source experiments/zinui/zinui_gallery.zcr > "$tmp/zinui_gl.s"
 "$cc" -std=c11 -c experiments/zinui/zinui_host_shim.c -o "$tmp/zinui_shim.o"
 "$cc" -std=c11 -no-pie "$tmp/zinui_gl.s" "$tmp/zinui_shim.o" \
     -lglfw -lGL -lpthread -ldl -lm -o "$tmp/zinui_gl"
@@ -43,21 +44,21 @@ run_display() {
         timeout 20 "$@"
     fi
 }
-if run_display env ZC_ZINUI_VALIDATE=1 "$tmp/zinui_gl"; then
+if run_display env ZINUI_VALIDATE=1 "$tmp/zinui_gl"; then
     echo "PASS: Linux GL rendered-output validation (pixels, clipping, glyphs, layer alpha, image textures, repeated frame, input, resize, close)"
 else
     rc=$?
     echo "FAIL: Linux GL rendered-output validation exited $rc"
     exit "$rc"
 fi
-if run_display env ZC_ZINUI_SMOKE_FRAMES=3 "$tmp/zinui_gl"; then
+if run_display env ZINUI_SMOKE_FRAMES=3 "$tmp/zinui_gl"; then
     echo "PASS: Linux GLFW + OpenGL 3.3 host smoke (bounded 3-frame run)"
 else
     rc=$?
     echo "FAIL: Linux GLFW + OpenGL 3.3 host smoke exited $rc"
     exit "$rc"
 fi
-if run_display env ZC_ZINUI_SMOKE_FRAMES=1 ZC_ZINUI_A11Y_DUMP=1 "$tmp/zinui_gl" > "$tmp/a11y.log"; then
+if run_display env ZINUI_SMOKE_FRAMES=1 ZINUI_A11Y_DUMP=1 "$tmp/zinui_gl" > "$tmp/a11y.log"; then
     if grep -Fq 'role=text_field' "$tmp/a11y.log" &&
        grep -Fq 'role=text_area' "$tmp/a11y.log" &&
        grep -Fq 'role=scroll' "$tmp/a11y.log"; then

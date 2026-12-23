@@ -100,6 +100,16 @@ def reject_cabi(path, target, backend, message):
     assert p.returncode and not p.stdout and message in p.stderr, p
 
 
+def accept_cabi(path, target, backend):
+    if WINDOWS_CLI and target != "windows-x86_64":
+        emit = "llvm" if backend == "llvm" else "elf-asm" if target == "linux-x86_64" else "asm"
+        p = run(compiler_tool(), checkout_arg(path), f"--target={target}", f"--emit={emit}",
+                "--c-abi", "--safe")
+    else:
+        p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
+    assert p.returncode == 0 and p.stdout and not p.stderr, (target, backend, p)
+
+
 def host_target():
     system = platform.system()
     machine = platform.machine().lower()
@@ -197,7 +207,7 @@ def f64_diagnostics(work):
     path.write_text('export "C" fn value() i64 { return i64_from_f64(f64_from_i64(42)); }')
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):
-            reject_cabi(path, target, backend, b"ordinary f64 requires standalone")
+            accept_cabi(path, target, backend)
 
 
 def f32(work):
@@ -307,9 +317,13 @@ def f32_diagnostics(work):
         ("fn main(x:f32) i64{return 0;}", b"main cannot take f32"),
         ("var g:f32=0; fn main() i64{return 0;}", b"f32 globals are not supported"),
         ("struct S{x:f32} fn main() i64{return 0;}", b"f32 fields are not supported"),
+        ("var g:f64=0; fn main() i64{return 0;}", b"f64 globals are not supported"),
+        ("struct S{x:f64} fn main() i64{return 0;}", b"f64 fields are not supported"),
+        ("fn main() i64{let a:[2]f64=[];return 0;}", b"Unknown type f64"),
+        ("fn main() i64{let p:f64[]=0;return 0;}", b"f64 views are not supported"),
         ("enum E { V(f32) } fn main() i64{return 0;}", b"f32 payloads are not supported"),
         ("fn main() i64{let a:[2]f32=[];return 0;}", b"Unknown type f32"),
-        ("fn main() i64{let p:*f32=0;return 0;}", b"Unknown type f32"),
+        ("fn main() i64{let p:*f32=0;return 0;}", b"C float pointers require emit-c-abi"),
         ("fn main() i64{let p:f32[]=0;return 0;}", b"f32 views are not supported"),
         ("fn id<T>(x:T) T{return x;} fn main() i64{let x=id(f32_from_i64(1));return 0;}",
          b"requires a known scalar argument"),
@@ -352,7 +366,7 @@ def f32_diagnostics(work):
     path.write_text('export "C" fn value() i64 { return i64_from_f32(f32_from_i64(42)); }')
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):
-            reject_cabi(path, target, backend, b"ordinary f32 requires standalone")
+            accept_cabi(path, target, backend)
 
 
 GROUPS = {

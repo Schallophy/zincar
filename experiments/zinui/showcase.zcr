@@ -1,0 +1,76 @@
+// showcase.zcr — headless control gallery rendered by the Zinui software
+// backend. The scene itself is shared with the Metal and GL demos through
+// zinui_gallery.zcr. Build and run:
+//
+//   ./bin/zincar build experiments/zinui/showcase.zcr --safe \
+//       --module-source experiments/zinui/zinui_draw.zcr \
+//       --module-source experiments/zinui/zinui_font.zcr \
+//       --module-source experiments/zinui/zinui_core.zcr \
+//       --module-source experiments/zinui/zinui_sw.zcr \
+//       --module-source experiments/zinui/zinui_gallery.zcr \
+//       -o /tmp/zinui-showcase
+//   /tmp/zinui-showcase /tmp/zinui-showcase.ppm
+use std.args;
+use std.io;
+use zinui_draw;
+use zinui_core;
+use zinui_sw;
+use zinui_gallery;
+
+const WIDTH = 640;
+const HEIGHT = 360;
+
+fn write_ppm(path: str, fb: readonly u8[]) i64 {
+    let hdr: readonly u8[] = "P6\n640 360\n255\n";
+    let hdr_len = len(hdr);
+    let pixels = WIDTH * HEIGHT;
+    var ppm: [15 + WIDTH * HEIGHT * 3]u8 = [];
+    let out = ppm[0..len(ppm)];
+    var i = 0;
+    while (i < hdr_len) {
+        out[i] = hdr[i];
+        i = i + 1;
+    }
+    var p = 0;
+    while (p < pixels) {
+        out[hdr_len + p * 3] = fb[p * 4];
+        out[hdr_len + p * 3 + 1] = fb[p * 4 + 1];
+        out[hdr_len + p * 3 + 2] = fb[p * 4 + 2];
+        p = p + 1;
+    }
+    let file = file_open_truncate(path, 420);
+    if (file_status(file) < 0) { return file_status(file); }
+    let count = hdr_len + pixels * 3;
+    let written = file_write_all(file, out[0..count]);
+    let closed = file_close_checked(file);
+    if (written < 0) { return written; }
+    if (written != count) { return 0 - 5; }
+    return closed;
+}
+
+fn main() i64 {
+    var mem: [12000]i64 = [];
+    var text: [8192]u8 = [];
+    let ta = text[0..len(text)];
+    let ui = zinui_core::init(mem, ta, WIDTH, HEIGHT, 96, 512, 32);
+    if (len(ui) == 0) { return 1; }
+    if (zinui_gallery::build(ui, ta) != 0) { return 2; }
+    if (zinui_core::frame(ui, ta) < 0) { return 2; }
+    var fb: [WIDTH * HEIGHT * 4]u8 = [];
+    let image_tex: [16]u8 = [
+        255, 0, 0, 255,    0, 255, 0, 255,
+        0, 0, 255, 255,    255, 255, 255, 255
+    ];
+    if (zinui_sw::render_ex(zinui_core::draw_cmds(ui), ta, image_tex, fb, WIDTH, HEIGHT) != 0) {
+        return 3;
+    }
+    let fb_ro: readonly u8[] = fb;
+    let sum = zinui_draw::fnv1a64(fb_ro);
+    if (args::count() >= 2) {
+        if (write_ppm(args::get(1), fb_ro) != 0) { return 4; }
+    }
+    if (io::println(f"zinui-showcase: {WIDTH}x{HEIGHT} nodes={zinui_core::node_count(ui)} cmds={zinui_core::draw_count(ui)} checksum={sum}") != 0) {
+        return 5;
+    }
+    return 0;
+}

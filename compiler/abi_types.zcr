@@ -5,6 +5,24 @@ const C_VOID = 13;
 // Contextual signature codes, not ordinary Zincar numeric types.
 const C_F32 = 14;
 const C_F64 = 2062;
+// C float pointers use the same (depth << 4) | base encoding as integer
+// pointers; C_F64 carries bit 11 to distinguish double from float.
+const C_PTR_F32 = (1 << 4) | C_F32;
+const C_PTR_F64 = (1 << 4) | C_F64;
+const C_F64_ELEM_FLAG = 128;
+const C_F64_PTR_FLAG = 2048;
+fn c_ptr_depth_raw(tc) {
+    if (tc == 0) { return 0; }
+    let low = tc & 15;
+    if (low == 10 || low == 11) { return (tc >> 4) & 15; }
+    if ((tc & 256) != 0) { return 0; }
+    if (low == 12 || low == 13 || low == 15) { return 0; }
+    return (tc >> 4) & 15;
+}
+fn c_fptr(tc) {
+    return (tc & 15) == 14 && c_ptr_depth_raw(tc) >= 1;
+}
+fn c_float_ptr64(tc) { return (tc & C_F64_PTR_FLAG) != 0; }
 // C string/byte borrowed pointer handles and function-pointer handles live in
 // the base-13 family with tags above the descriptor ids. Named opaque types
 // use base 12 with id+1 in bits 12+ (code 12 alone is the generic TYPE_PARAM).
@@ -26,10 +44,16 @@ const C_CFT_MAX = 256;
 const C_TYPE_MAX_BYTES = 1073741824;
 fn c_float(tc) { return tc == C_F32 || tc == C_F64; }
 fn c_int(tc) { return tc >= 1 && tc <= 8; }
-// One pointer level to an exact integer type (borrowed scalar pointers).
-fn c_ptr(tc) { return tc >= 17 && tc <= 24; }
-// One pointer level to a named C struct/union (the layout is checked in codegen).
-fn c_struct_ptr(tc) { return (tc & 15) == 10 && ((tc >> 4) & 15) == 1; }
+// One or more pointer levels to an exact integer type (borrowed scalar pointers).
+fn c_ptr(tc) {
+    let b = tc & 15;
+    if (b < 1 || b > 8) { return 0; }
+    return c_ptr_depth_raw(tc) >= 1;
+}
+// One or more pointer levels to a named C struct/union (the layout is checked in codegen).
+fn c_struct_ptr(tc) {
+    return (tc & 15) == 10 && c_ptr_depth_raw(tc) >= 1;
+}
 fn c_opaque(tc) { return (tc & 15) == 12 && tc != 12 && (tc & C_SLOT_FLAG) == 0; }
 fn c_fnptr(tc) {
     return (tc & 15) == 13 && (tc & C_SLOT_FLAG) == 0 &&
@@ -56,7 +80,7 @@ fn c_out_handle(tc) {
 // byte address), opaque handles, C string/byte handles, out handle slots and
 // function pointers.
 fn c_ptrlike(tc) {
-    return c_ptr(tc) || c_struct_ptr(tc) || c_handle(tc) || c_out_handle(tc) || tc == 15;
+    return c_ptr(tc) || c_struct_ptr(tc) || c_fptr(tc) || c_handle(tc) || c_out_handle(tc) || tc == 15;
 }
 fn c_opaque_id(tc) { return (tc >> 12) - 1; }
 fn c_fnptr_id(tc) { return (tc >> 12) - 1; }

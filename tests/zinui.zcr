@@ -482,6 +482,66 @@ fn g_test_hit_focus(st) {
     g_chk(st, zinui_core::resize(ui2, 140, 90) == 0 && zinui_core::is_dirty(ui2) == 0, "same-size resize is a no-op");
     g_chk(st, zinui_core::resize(ui2, -1, 10) == zinui_core::ERR_ARG, "negative resize rejected");
 
+    // Coalesced resize: only the latest target survives and no event-ring slots
+    // are consumed by a burst of window-resize notifications.
+    let ev_before = zinui_core::pending_events(ui2);
+    g_chk(st, zinui_core::resize_event(ui2, 120, 70) == 0 &&
+              zinui_core::resize_event(ui2, 200, 130) == 0 &&
+              zinui_core::resize_event(ui2, 160, 100) == 0,
+          "burst of resize notifications accepted");
+    g_chk(st, zinui_core::pending_events(ui2) == ev_before &&
+              zinui_core::resize_pending(ui2) == 1,
+          "resize notifications coalesce outside the event ring");
+    g_chk(st, zinui_core::frame(ui2, text) == 1,
+          "coalesced resize rebuilds once");
+    g_chk(st, zinui_core::viewport_w(ui2) == 160 && zinui_core::viewport_h(ui2) == 100 &&
+              zinui_core::resize_pending(ui2) == 0,
+          "latest resize target wins");
+    g_chk(st, g_rect_is(zinui_core::last_damage(ui2), 0, 0, 160, 100) == 1,
+          "coalesced resize damages the full new viewport");
+
+    // Interactive resize lifecycle: begin keeps updates pending until the
+    // authoritative end size, and end clears the active flag.
+    g_chk(st, zinui_core::resize_begin(ui2) == 0 && zinui_core::resize_active(ui2) == 1,
+          "resize_begin marks interactive resize active");
+    zinui_core::resize_event(ui2, 180, 110);
+    g_chk(st, zinui_core::frame(ui2, text) == 1 &&
+              zinui_core::viewport_w(ui2) == 180 && zinui_core::resize_active(ui2) == 1,
+          "intermediate live resize updates viewport and stays active");
+    g_chk(st, zinui_core::resize_end(ui2, 190, 120) == 0 &&
+              zinui_core::resize_active(ui2) == 0 && zinui_core::resize_pending(ui2) == 1,
+          "resize_end submits final size and ends active state");
+    g_chk(st, zinui_core::frame(ui2, text) == 1 &&
+              zinui_core::viewport_w(ui2) == 190 && zinui_core::viewport_h(ui2) == 120,
+          "final resize size applied on next frame");
+
+    // A stale raw EV_RESIZE already in the queue cannot override a newer
+    // coalesced resize_event target.
+    zinui_core::event_push(ui2, zinui_core::EV_RESIZE, 100, 50, 0, 0, 0, 0, 0);
+    zinui_core::resize_event(ui2, 200, 140);
+    g_chk(st, zinui_core::frame(ui2, text) == 1 &&
+              zinui_core::viewport_w(ui2) == 200 && zinui_core::viewport_h(ui2) == 140,
+          "stale queued resize cannot override newer target");
+
+    // Fixed-size controls stay anchored while only auto/flex containers grow.
+    var mem5: [512]i64 = [];
+    var text5: [128]u8 = [];
+    let ui5 = zinui_core::init(mem5, text5, 80, 50, 4, 16, 4);
+    let header5 = zinui_core::node_add(ui5, 0, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_FIXED, 10);
+    let flex5 = zinui_core::node_add(ui5, 0, zinui_core::KIND_BOX,
+        zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_AUTO, 0);
+    let _ = flex5;
+    g_chk(st, zinui_core::frame(ui5, text5) == 1 &&
+              g_rect_is(zinui_core::node_rect(ui5, header5), 0, 0, 30, 10) == 1,
+          "fixed control starts at top-left");
+    zinui_core::resize_event(ui5, 80, 90);
+    zinui_core::frame(ui5, text5);
+    g_chk(st, g_rect_is(zinui_core::node_rect(ui5, header5), 0, 0, 30, 10) == 1,
+          "fixed control keeps its size and position across resize");
+    g_chk(st, g_rect_is(zinui_core::node_rect(ui5, flex5), 0, 10, 80, 80) == 1,
+          "auto container absorbs the extra height");
+
     // Hiding a node clears hot/active/focus state in its subtree.
     zinui_core::pointer_down(ui2, 10, 25, 0);
     zinui_core::pointer_up(ui2, 10, 25, 0);

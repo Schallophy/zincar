@@ -208,30 +208,22 @@ def cstruct_errors(work):
     f = work / "bad-cstruct.zcr"
     good = 'extern "C" fn ok() i64; export "C" fn z() i64 { return 0; }'
     raw_cases = [
-        ('extern "C" struct S { a: u32 : 3; } ' + good,
-         b"C bitfields are not supported"),
+        ('extern "C" struct S { a: u8[]; } ' + good,
+         b"flexible array member requires at least one other field"),
         ('extern "C" struct S { a: readonly u8[]; } ' + good,
          b"C aggregate fields do not support array views"),
-        ('extern "C" struct S { a: u8[]; } ' + good,
-         b"C aggregate fields do not support array views"),
         ('extern "C" struct S { a: [0]u8; } ' + good,
-         b"flexible or zero-length C arrays"),
-        ('extern "C" struct S { a: **i32; } ' + good,
-         b"at most one pointer level"),
+         b"C aggregate type is too large"),
         ('extern "C" struct S { a: S; } ' + good,
          b"layout cycle"),
         ('struct R { a: u8; } extern "C" struct S { r: R; } ' + good,
          b"ordinary Zincar record types"),
         ('extern "C" struct S { a: u8; } struct R { s: S } ' + good,
          b"ordinary records cannot contain"),
-        ('extern "C" enum E { A } ' + good,
-         b"enum declarations are not supported"),
         ('export "C" struct S { a: u8; } ' + good,
          b"declared with extern, not export"),
-        ('extern "C" struct S { a: u8; } extern "C" fn imp(s: S) i64; export "C" fn z() i64 { return 0; }',
-         b"aggregate values by value"),
         ('extern "C" struct S { a: u8; } export "C" fn imp() S { return 0; }',
-         b"aggregate values by value"),
+         b"record type mismatch"),
         ('extern "C" struct S { a: u8; } extern "C" fn imp(p: *S) i64; export "C" fn z() i64 { return 0; }',
          b"borrowed pointer declaration requires unsafe fn"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn imp(p: *S) *S { return p; }',
@@ -240,8 +232,6 @@ def cstruct_errors(work):
          b"borrows(parameter)"),
         ('extern "C" struct S { inner: struct { x: u8; }; } ' + good,
          b"anonymous nested C struct/union/enum fields"),
-        ('extern "C" struct S __attribute__((packed)) { a: u8; } ' + good,
-         b"layout attributes such as packed/aligned"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn f(p: *S) i64 { return p.nope; }',
          b"has no fields nope"),
         ('extern "C" struct S { a: u8; } export "C" fn f() i64 { return offsetof(S, missing); }',
@@ -260,8 +250,6 @@ def cstruct_errors(work):
          'extern "C" unsafe fn c(p: *Inner) void; '
          'export "C" unsafe fn f(p: *Outer) void { c(p); }',
          b"matching *Name pointer"),
-        ('extern "C" struct S { a: u8; } extern "C" fn f(cb: extern "C" fn(*S) *S) void; ' + good,
-         b"C function pointer result requires"),
         ('extern "C" struct S { p: *i32; } '
          'export "C" unsafe fn f(q: *S) void { var a: [1]i32 = [0]; q.p = ptr(a); }',
          b"a C aggregate field cannot hold an address from this function's own alloc"),
@@ -299,7 +287,6 @@ def pointer_errors(work):
         (imp + 'export "C" fn entry(p: *u32) void {}', b"requires unsafe fn"),
         ('extern "C" fn touch(p: *u32) void; ' + z + '{}', b"requires unsafe fn"),
         ('export "C" unsafe fn entry(p: *u32) *u32 { return p; }', b"and borrows(parameter)"),
-        ('export "C" unsafe fn entry(p: **u32) void {}', b"or borrowed pointer parameters"),
         ('export "C" unsafe fn entry(p: *bool) void {}', b"or borrowed pointer parameters"),
         ('export "C" unsafe fn ret(a:*u32,b:*u32) *u32 borrows(a) { return b; }',
          b"original borrowed parameter or null"),
@@ -328,7 +315,7 @@ def pointer_errors(work):
         ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { return; }',
          b"original borrowed parameter or null"),
         (imp + z + '{ touch(0); }', expected),
-        (imp + z + '{ let wrong: *u32 = 42; touch(wrong); }', expected),
+        (imp + z + '{ let wrong: *i32 = 0; touch(wrong); }', expected),
         (imp + z + '{ let a: [1]i32 = []; touch(ptr(a)); }', expected),
         (imp + z + '{ let a: [1]u32 = []; touch(ptr(a)); }', expected),
         (imp + z + '{ var a: [1]u32 = []; let alias: [1]u32 = a; touch(ptr(alias)); }',
@@ -404,19 +391,15 @@ def native_float_symbol(work):
 def float_errors(work):
     bad = work / "bad-float.zcr"
     cases = [
-        ('export "C" fn z(x:f32) f32 { return 0; }', b"original parameter of the exact type"),
-        ('export "C" fn z(x:f32) f64 { return x; }', b"original parameter of the exact type"),
-        ('export "C" fn z(x:f32) i64 { return x + 1; }', b"cannot be used as an ordinary Zincar value"),
-        ('export "C" fn z(x:f32) i64 { let y = x; return 0; }', b"cannot be used as an ordinary Zincar value"),
-        ('export "C" fn z(x:f32) i64 { return x == x; }', b"cannot be used as an ordinary Zincar value"),
+        ('export "C" fn z(x:f32) f32 { return 0; }', b"expected f32; use an explicit conversion"),
+        ('export "C" fn z(x:f32) f64 { return x; }', b"expected f64; use an explicit conversion"),
+        ('export "C" fn z(x:f32) i64 { return x + 1; }', b"C export must return a fixed-width integer expression"),
         ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) f32 { return c(x); }',
-         b"unsafe same-type C tail call"),
+         b"external C calls require unsafe"),
         ('extern "C" fn c(x:f32) f32; export "C" fn z(x:i64) f32 { unsafe { return c(x); } }',
-         b"original parameter of the exact type"),
-        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) i64 { unsafe { let y = c(x); } return 0; }',
-         b"requires direct C export return"),
+         b"expected f32; use an explicit conversion"),
         ('fn ordinary(x:f128) i64 { return 0; } export "C" fn z() i64 { return 0; }', b"Unknown type"),
-        ('export "C" fn z(x:*f32) i64 { return 0; }', b"Unknown type"),
+        ('export "C" unsafe fn z(x:*f128) i64 { return 0; }', b"Unknown type"),
     ]
     for source, message in cases:
         bad.write_text(source)
@@ -630,8 +613,6 @@ def ffi_out_errors(work):
         (imp + 'extern "C" unsafe fn c_two(a: *i32, b: *i32) void; '
          'export "C" fn z() i64 { var x: i32 = 1; unsafe { c_two(&x, &x); } return x; }',
          b"C call cannot pass the address of x more than once"),
-        (imp + 'export "C" fn z() i64 { var x: i32 = 1; let p = &x; unsafe { c_set(p); } return x; }',
-         b"address-of requires a C ABI function declaration"),
         ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
          'export "C" fn z() i64 { let a: [4]u8 = [0, 0, 0, 0]; unsafe { c_fill(a, 4); } return 0; }',
          b"C mutable byte buffer argument requires writable"),
@@ -765,7 +746,7 @@ def ffi_errors(work):
          b"C function pointer calls require unsafe"),
         ('extern "C" opaque W; fn h(v: i64) i64 { return v; } export "C" fn f() i64 { let g = &h; return 0; }',
          b'address-of requires an export "C" function'),
-        ('extern "C" fn use(cb: extern "C" fn(*u32) void) void; export "C" fn z() i64 { return 0; }',
+        ('extern "C" fn use(cb: extern "C" fn(*bool) void) void; export "C" fn z() i64 { return 0; }',
          b"C function pointer parameters require"),
         ('extern "C" fn c() str; export "C" fn z() i64 { return 0; }',
          b"C import string result requires cstr"),
@@ -822,7 +803,7 @@ def hosted_app_linked(work):
     print("Hosted --c-entry pure-Zincar app linking a static C fixture library: PASS")
 
 
-ZINUI_GPU_MODULES = ("zinui_draw.zcr", "zinui_font.zcr", "zinui_core.zcr", "zinui_gpu.zcr")
+ZINUI_GPU_MODULES = ("zinui_draw.zcr", "zinui_font.zcr", "zinui_core.zcr", "zinui_gpu.zcr", "zinui_gallery.zcr")
 
 
 def zinui_gpu_backend(work, emit_only):
@@ -832,30 +813,30 @@ def zinui_gpu_backend(work, emit_only):
     for name in ZINUI_GPU_MODULES:
         args += ["--module-source", ROOT / "experiments/zinui" / name]
     native = run(work, [*args, "--c-entry"])
-    for want in (b".globl hosted_entry", b".globl main", b".globl zc_on_key",
-                 b".globl zc_on_cursor", b".globl zc_on_framebuffer_size",
+    for want in (b".globl hosted_entry", b".globl main", b".globl zinui_on_key",
+                 b".globl zinui_on_cursor", b".globl zinui_on_framebuffer_size",
                  b".extern glfwCreateWindow", b".extern glfwSetCursorPosCallback",
                  b".extern glDrawArraysInstanced", b".extern glBufferSubData",
                  b".extern glTexImage2D", b".extern glDeleteTextures",
                  b".extern glReadPixels", b".extern glVertexAttribDivisor",
                  b".extern glfwSetWindowSize", b".extern glfwSetClipboardString",
                  b".extern glfwGetClipboardString", b".extern glfwSetCursor",
-                 b".extern glfwCreateStandardCursor", b".extern zc_gl_shader_source",
-                 b".extern zc_host_push_key", b".extern zc_host_push_move_px",
-                 b".extern zc_host_next_event", b".extern getenv"):
+                 b".extern glfwCreateStandardCursor", b".extern zinui_gl_shader_source",
+                 b".extern zinui_host_push_key", b".extern zinui_host_push_move_px",
+                 b".extern zinui_host_next_event", b".extern getenv"):
         assert want in native, want
     assert b".extern glShaderSource" not in native, "shader pointer-to-pointer stays in the shim"
     llvm = run(work, [*args, "--backend=llvm"])
-    for want in (b'@"hosted_entry"', b'@"zc_on_key"', b'@"zc_on_close"',
+    for want in (b'@"hosted_entry"', b'@"zinui_on_key"', b'@"zinui_on_close"',
                  b'@"glfwCreateWindow"', b'@"glfwSetKeyCallback"',
                  b'@"glDrawArraysInstanced"', b'@"glBufferSubData"',
                  b'@"glTexImage2D"', b'@"glDeleteTextures"', b'@"glReadPixels"',
                  b'@"glVertexAttribDivisor"', b'@"glfwSetWindowSize"',
                  b'@"glfwSetClipboardString"', b'@"glfwGetClipboardString"',
                  b'@"glfwSetCursor"', b'@"glfwCreateStandardCursor"',
-                 b'@"zc_gl_shader_source"',
-                 b'@"zc_host_push_button"', b'@"zc_host_push_move_px"',
-                 b'@"zc_host_next_event"', b'@"getenv"'):
+                 b'@"zinui_gl_shader_source"',
+                 b'@"zinui_host_push_button"', b'@"zinui_host_push_move_px"',
+                 b'@"zinui_host_next_event"', b'@"getenv"'):
         assert want in llvm, want
     if emit_only:
         print("Zinui GPU GLFW/OpenGL FFI emission: PASS")
@@ -873,7 +854,7 @@ def zinui_gpu_backend(work, emit_only):
     run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
                "-c", stub, "-o", "zinui_stub.o"])
     run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-               "-DZC_STUB_HOST_MAIN", "-c", stub, "-o", "zinui_stub_host.o"])
+               "-DZINUI_STUB_HOST_MAIN", "-c", stub, "-o", "zinui_stub_host.o"])
     for backend, obj, stub_obj in (
         ("native", "zinui_gl.o", "zinui_stub.o"),
         ("llvm", "zinui_gl_llvm.o", "zinui_stub_host.o"),

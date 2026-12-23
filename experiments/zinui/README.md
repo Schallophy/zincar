@@ -20,20 +20,23 @@ GLFW/OpenGL 3.3 rendered-output and interaction validation plus a bounded 3-fram
 smoke; this optional local check has been verified under Xvfb + Mesa llvmpipe (software
 rendering) and prints `SKIP` where the libraries or display are unavailable, so it is never a
 CI requirement. **macOS now has its own native backend: Cocoa/AppKit + CAMetalLayer + Metal**
-(`zinui_metal_app.zcr` + `zinui_metal_host.m`, no GLFW and no OpenGL), built with
-`emit-c-abi --c-entry`, linked against Foundation/Cocoa/QuartzCore/Metal only, and executed on
-macOS arm64 with offscreen pixel readback assertions, real window/input/resize/close checks and
-measured memory. Both the Linux GLFW/OpenGL host and the macOS Metal host now wire the shared
-history arena, clipboard command layer, undo/redo, cursor policy and readonly suppression;
-the Linux demo also exposes multiline/scrollbar nodes. Image nodes (`OP_IMAGE`/`image_add`)
-render on both native hosts: each backend uploads the caller's RGBA8 texture arena into a
-GPU texture per image batch and samples it with nearest-neighbor integer texel fetches and
-multiplicative tint. Windows, WebGPU/wasm, hardware-GPU Linux RSS
-and the **50 MB GPU RSS target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS
-baseline and the macOS Metal measurements are recorded below, and neither is a claim that the
-50 MB target is met. On the macOS test machine the minimal AppKit + CAMetalLayer floor is
-already about 53.6 MB peak footprint / 75.6 MB max RSS, and the full app measures 59-63 MB
-footprint / 86-90 MB max RSS.
+(`zinui_metal_app.zcr`, no GLFW, no OpenGL and **no C or Objective-C host source**), built with
+`emit-c-abi --c-entry`, linked directly against Foundation/Cocoa/QuartzCore/Metal and executed
+on macOS arm64 with offscreen pixel readback assertions, window/input/resize/close checks and
+measured memory. The entire AppKit/Metal host is written in Zincar using the hosted C ABI
+(`c_fncast`, opaque handles, `extern "C"` struct pointers and Objective-C runtime C entry
+points). The Metal host wires the shared editing/polish APIs (history arena, undo/redo,
+clipboard, native IME event handling, `cursor_at`, text-input caret sync and a debug FPS overlay);
+the Linux GLFW/OpenGL host also wires the shared history arena, clipboard command layer,
+undo/redo, cursor policy, readonly suppression, shared-core IME composition and an optional
+accessibility-tree dump. Image nodes (`OP_IMAGE`/`image_add`) render on both native hosts:
+each backend uploads the caller's RGBA8 texture arena into a GPU texture per image batch and
+samples it with nearest-neighbor integer texel fetches and multiplicative tint. Windows, WebGPU/wasm, hardware-GPU Linux RSS and the **50 MB GPU RSS
+target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS baseline and the macOS
+Metal measurements are recorded below, and neither is a claim that the 50 MB target is met. On
+the macOS test machine the minimal AppKit + CAMetalLayer floor is already about 53.6 MB peak
+footprint / 75.6 MB max RSS, and the pure-Zincar-hosted app measures about 59.6-63.4 MB
+footprint / 86.6-91.6 MB max RSS across runs.
 
 ## Files
 
@@ -46,19 +49,21 @@ footprint / 86-90 MB max RSS.
 | `zinui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, image texture keys and batch splitting, damage flags and bounded capacities. |
 | `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, widgets, software renderer and GPU encoder. |
 | `demo.zcr` | Runnable frame-stepping example with deterministic log, checksum and optional binary PPM output. |
-| `zinui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, SDF/glyph/image shaders, pipeline, RGBA8 image texture uploads, draw loop, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
+| `zinui_gallery.zcr` | Shared control-gallery scene (input fields, buttons, toggles, slider ticks, disabled control, scrollable list and status) used by the Metal/GL demos and the headless showcase. |
+| `showcase.zcr` | Headless 640x360 gallery renderer using the software backend; prints a checksum and optionally writes a PPM screenshot. |
+| `RESEARCH-resize-layout.md` | Primary-source notes on window resize, fixed intrinsic sizes, flexible regions, minimum sizes/scroll overflow and DPI separation in AppKit/SwiftUI, Qt, GTK, Flutter and WinUI. |
+| `zinui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, SDF/glyph/image shaders, pipeline, RGBA8 image texture uploads, shared history/clipboard/cursor/IME/a11y integration, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
 | `zinui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
 | `zinui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection (SDF/glyph/image), host event kinds (including IME preedit/commit/cancel) and macOS key-code mapping. |
 | `zinui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`, `fs_image`) and entry-point names. |
-| `zinui_metal_app.zcr` | Pure-Zincar Metal entry (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad and image texture uploads, event translation, demo scene, inline self-test and frame loop. |
-| `zinui_metal_host.m` | Minimal Objective-C/AppKit/CAMetalLayer/Metal host boundary: window, event ring with bounded UTF-8 payloads, `NSTextInputClient` view implementation and caret state, Metal object creation, transient RGBA8 image uploads retained by the frame, per-frame encoder/present and one-pixel target readback. |
+| `zinui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad and RGBA8 image texture uploads, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, direct typed `objc_msgSend` struct/float calls, Metal objects, transient per-frame image textures retained until present, encoder/present, readback), shared gallery scene via `zinui_gallery`, inline self-test and frame loop. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
-| `tests/zinui.zcr` | headless UI suite registered in `tests/runner.zcr` as `zinui` (460 items). |
+| `tests/zinui.zcr` | headless UI suite registered in `tests/runner.zcr` as `zinui` (473 items, including coalesced/lifecycle resize and fixed-control layout checks). |
 | `tests/zinui_widgets.zcr` | widget/interaction companion suite registered as `zinui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/zinui_editing.zcr` | shared editing/polish companion suite registered as `zinui_editing` (164 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor, image nodes/software sampling/GPU image encoding and batch splitting and GPU compatibility; no golden files). |
 | `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (110 structural/behavioral items, no golden files). |
-| `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (81 items: MSL source invariants including the image shader, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
+| `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (80 items: MSL source invariants including the image shader, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/zinui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, RGBA8 image uploads/bindings, deletes, draws and callback bridge without a GPU. |
 
 All modules are local (`use zinui_core` etc.) and must be listed explicitly when
@@ -75,8 +80,20 @@ building:
 ```
 
 The demo prints one line per frame, ends with
-`render_status=0 commands=30 checksum=-6524643429769749984 sentinel=-555` and
+`render_status=0 commands=30 checksum=1244657001703896849 sentinel=-555` and
 returns 0; the checksum is FNV-1a over the final RGBA framebuffer.
+
+To render the shared 640x360 control gallery headlessly through the software backend:
+
+```sh
+./bin/zincar build experiments/zinui/showcase.zcr --safe \
+    --module-source experiments/zinui/zinui_draw.zcr \
+    --module-source experiments/zinui/zinui_font.zcr \
+    --module-source experiments/zinui/zinui_core.zcr \
+    --module-source experiments/zinui/zinui_sw.zcr \
+    --module-source experiments/zinui/zinui_gallery.zcr -o /tmp/zinui-showcase
+/tmp/zinui-showcase /tmp/zinui-showcase.ppm
+```
 
 Run the suite with `./bin/zincar test zinui` (or `./bin/zincar test docs`, etc.
 for other suites). The suite is compiled by the runner's raw `zincar1` for the
@@ -201,11 +218,12 @@ query `hot`, `active`, `focus` and `clicked`.
 ## Input queue, focus and deterministic frames
 
 Events are fixed 8-word records in a ring buffer inside the arena. Typed
-helpers push them (`pointer_move`, `pointer_down`, `pointer_up`,
-`pointer_wheel`, `key_event`, `text_event`, `resize_event`); `event_push` takes
-raw fields. A full ring returns `ERR_FULL`, increments `dropped_events` and
-leaves existing events intact. Pushing does not modify UI state; the next
-`frame(ui, text)` drains the queue in FIFO order.
+input helpers push them (`pointer_move`, `pointer_down`, `pointer_up`,
+`pointer_wheel`, `key_event`, `text_event`); `event_push` takes raw fields. A
+full ring returns `ERR_FULL`, increments `dropped_events` and leaves existing
+events intact. Pushing does not modify UI state; the next `frame(ui, text)`
+drains the queue in FIFO order. Window resize uses the coalesced target/lifecycle
+API below instead of consuming ring slots.
 
 Event semantics (primary button is `BUTTON_LEFT = 0`):
 
@@ -250,8 +268,15 @@ Event semantics (primary button is `BUTTON_LEFT = 0`):
   editable node's caret, replacing any selection while the 64-byte slot has
   room. A full slot rejects the edit without dirtying; readonly/disabled fields
   ignore events without dirtying.
-- `resize_event(width, height)`: updates the viewport, relayouts, clamps scroll
-  offsets and damages the full new viewport.
+- `resize_begin()`, `resize_event(width, height)`, `resize_end(width, height)`:
+  coalesced viewport lifecycle. `resize_event` overwrites one pending target
+  (latest wins, no event-ring slot), `resize_begin` marks an interactive resize
+  active, and `resize_end` submits the authoritative final size and clears the
+  active flag. `resize(width, height)` applies an immediate atomic viewport
+  change and discards any pending target. At the next frame the pending target
+  updates the viewport, relayouts, clamps scroll offsets and damages the full
+  new viewport; a stale legacy `EV_RESIZE` in the ring cannot override an
+  explicit pending target. See "Resize contract" below.
 
 Hit testing walks the tree front-to-back (last child subtree first, then the
 node itself), skips hidden and disabled subtrees, intersects clip rectangles
@@ -369,9 +394,8 @@ commands. There are no per-frame allocations, timers or OS calls.
 - Not implemented yet: wrapped editable lines (wrapping applies to labels/buttons),
   horizontal scrolling inside multiline fields, shaped glyphs/rich text, and
   per-byte Unicode text measurement beyond the ASCII bitmap font. IME/clipboard/
-  undo are provided as host-callable shared APIs (see below); the Linux GL host
-  wires clipboard/undo/cursor/readonly, and the macOS Metal host now wires
-  native `NSTextInputClient` IME composition into the shared `ime_*` APIs.
+  undo are provided as host-callable shared APIs (see below), not yet wired
+  into the macOS or Linux host event loops.
 
 ### Button, toggle and slider controls
 
@@ -520,27 +544,63 @@ pass byte buffers; the core never calls the OS.
   `frame_ext` handles undo/redo/select-all key events; copy/cut/paste must be
   intercepted by the host to supply/consume its clipboard buffer via the
   clipboard command layer. Existing `frame` remains source-compatible.
-- **macOS Metal host integration:** `zinui_metal_app.zcr` allocates a bounded
-  history arena, uses `frame_ext`, routes Cmd+A/C/X/V/Z/Shift+Z/Y through the
-  shared clipboard/history command layer and uses `cursor_at` for cursor
-  policy. `ZcMetalView` implements `NSTextInputClient`; `keyDown:` forwards
-  non-Command/Control events to `NSTextInputContext handleEvent:`, and the
-  host event ring carries bounded UTF-8 payloads for `EV_IME_PREEDIT` /
-  `EV_IME_COMMIT` / `EV_IME_CANCEL`, mapped to `zinui_core::ime_*`. Input
-  selection/caret/rect state is published after each frame for `selectedRange`,
-  `markedRange`, `firstRectForCharacterRange:actualRange:` and
-  `characterIndexForPoint:`. Self-test covers real posted key typing through
-  the input context, IME preedit/commit/cancel and first-rect; NSAccessibility
-  export is still future work.
-- **Linux GL host integration:** `zinui_gl_app.zcr` allocates a bounded history
+- **macOS Metal host (wired):** `zinui_metal_app.zcr` uses
+  `zinui_core::frame_ext` with a caller-owned history arena, `edit_command` and
+  `edit_copy`/`edit_cut`/`edit_paste` for clipboard shortcuts, and
+  `zinui_core::cursor_at` for cursor policy. The pure-Zincar host imports NSEvent
+  key/mouse/scroll events, implements native `NSTextInputClient` composition
+  through direct Objective-C IMPs, and consumes IME preedit/commit/cancel ring
+  events into `ime_update_preedit`/`ime_commit`/`ime_cancel`; each frame syncs
+  focused text/caret/caret rect into host state. Native NSAccessibility export
+  from `a11y_*` remains future work.
+- **Linux GL host (wired):** `zinui_gl_app.zcr` allocates a bounded history
   arena, uses `frame_ext`, maps A/C/V/X/Y/Z with Ctrl/Super mods, intercepts
   copy/cut/paste for the GLFW clipboard, and uses `cursor_at` with standard
   GLFW cursor objects. Validation exercises Ctrl+A/C/X/V, undo/redo, readonly
   suppression, shared-core IME preedit/update/cancel/commit and hand/I-beam/arrow
-  cursor state. `ZC_ZINUI_A11Y_DUMP=1` exports the shared `a11y_*` tree as
+  cursor state. `ZINUI_A11Y_DUMP=1` exports the shared `a11y_*` tree as
   machine-readable lines (not a native AT-SPI/D-Bus bridge yet). The demo scene
   includes a multiline text area and a scrollbar container. GLFW has no portable
   OS IME API, so the IME APIs are pure Zincar core calls without adding shim C.
+
+## Resize contract (all backends)
+
+The platform-neutral resize state machine lives in `zinui_core`; platform hosts
+only translate OS events and synchronize their presentation surface:
+
+- **Single source of truth:** `resize_begin(ui)`, `resize_event(ui, w, h)`,
+  `resize_end(ui, w, h)`, `resize(ui, w, h)`, `resize_active(ui)` and
+  `resize_pending(ui)` own the logical viewport. `resize_event` stores one
+  pending target, so a burst of window callbacks cannot fill the event ring or
+  replay an old size after a newer one. `frame_ext` applies the latest target
+  before layout/hit-testing and again after queued events; a stale queued
+  legacy `EV_RESIZE` is ignored when an explicit pending target exists.
+- **No global scaling:** resize changes container allocation only. Controls
+  keep their logical sizes; fixed nodes/headers stay at the same top-left
+  position while auto/flex containers absorb extra space. DPI/backing scale is
+  a separate logical-to-device-pixel mapping, never a window-resize behavior.
+  Headless `tests/zinui.zcr` locks these invariants (latest-wins coalescing,
+  begin/end lifecycle, stale-event immunity, fixed anchors vs auto growth).
+- **Backend responsibilities (platform-specific, not in core):**
+  - macOS AppKit/Metal: render during `setFrameSize:`/`windowDidResize:`;
+    enable `presentsWithTransaction` during live resize and restore async
+    presentation afterwards so the first frame still appears immediately;
+    keep old drawables anchored without global stretching; map pointer/IME
+    rects in logical points.
+  - Linux GLFW/OpenGL: coalesce framebuffer-size callbacks into
+    `resize_event`, update `glViewport`/scissor from the same logical size, and
+    redraw from the callback or next frame; never replay old callback sizes.
+  - Windows/Win32/D3D: handle `WM_ENTERSIZEMOVE`/`WM_SIZE`/`WM_EXITSIZEMOVE`
+    with the same `resize_begin`/`resize_event`/`resize_end` contract and
+    resize the swap chain to the final client size.
+  - Web/wasm: drive `resize_event` from `ResizeObserver`/canvas changes with
+    latest-wins coalescing, CSS/DOM layout fixed sizes, and DPR separate from
+    resize.
+- **Changing a backend:** if a host needs a new resize/presentation workaround,
+  first express the invariant in `zinui_core` + a headless test when it is
+  platform-neutral; keep only OS/GPU commit mechanics in the host, and update
+  this section and `AGENTS.md` with the contract. Run the headless GUI suites
+  and the real backend script.
 
 ## Draw-list format
 
@@ -578,7 +638,7 @@ the layer bounds clip enclosed draws and scale their alpha by `opacity / 255`.
 ## Software renderer (`zinui_sw`)
 
 `zinui_sw::render(cmds, text, fb, width, height)` executes a complete command
-list into a caller-owned RGBA8888 framebuffer (`width * height * 4` bytes);
+list into a caller-owned RGBA8888 framebuffer (`width * height * 4` bytes).
 `render_ex(cmds, text, tex, fb, width, height)` also supplies the RGBA8
 texture arena used by `OP_IMAGE` (`render` passes an empty arena).
 It is integer-only and single-threaded, so output is byte-identical across
@@ -622,7 +682,8 @@ the core library.
    hover/active/focus overlays, invalidation, clear color and command overflow;
 3. hit testing through clips, overflow, hidden subtrees and overlapping
    parents/children; Tab/Shift+Tab/Escape, pointer click/cancel, Enter/Space,
-   wheel snapshot, resize, state clearing on hide and event ring capacity;
+   wheel snapshot, coalesced/lifecycle resize and stale-event immunity, fixed
+   anchors vs auto growth, state clearing on hide and event ring capacity;
 4. UTF-8 text input, backspace over multi-byte scalars, Space behavior,
    replacement, 64-byte slot limits and text-arena exhaustion;
 5. rasterizer pixels for clear, half-open rects, offsets, clips, alpha blend,
@@ -724,18 +785,19 @@ no GPU or window):
    frames, off-viewport damage clamping to none, invalid state/output rejection;
 4. batch scissor intersection with damage (both sides, inside, disjoint,
    touching edges), empty/out-of-range batches and clear-only frames;
-5. desktop policy: modifier bits, Command shortcut mapping (Cmd+A/C/X/V/Z,
-   Shift+Cmd+Z, Cmd+Y and non-shortcuts Cmd+Escape/plain letters) and cursor
-   selection (editable I-beam over interactive hand over arrow).
+5. desktop policy: modifier bits, shared Command shortcut mapping (Cmd+A/C/X/V/Z,
+   Shift+Cmd+Z, Cmd+Y and non-shortcuts Cmd+Escape/plain letters), legacy
+   `edit_action` compatibility and cursor selection (editable I-beam over
+   interactive hand over arrow).
 
 Run the suites with:
 
 ```sh
-./bin/zincar test zinui --strict --trust          # 460 headless UI items
+./bin/zincar test zinui --strict --trust          # 473 headless UI items
 ./bin/zincar test zinui_widgets --strict --trust  # 195 widget/interaction items
 ./bin/zincar test zinui_editing --strict --trust  # 164 editing/polish/a11y/image items
-./bin/zincar test zinui_gpu --strict --trust          # 110 GPU encoder items
-./bin/zincar test zinui_metal --strict --trust        # 81 Metal planning/shader/policy items
+./bin/zincar test zinui_gpu --strict --trust      # 110 GPU encoder items
+./bin/zincar test zinui_metal --strict --trust    # 80 Metal planning/shader/policy items
 python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
                                                 # and host-stub-executes the GL app
 sh experiments/zinui/run_gl_linux.sh              # optional real GL check under
@@ -777,7 +839,7 @@ The Linux GL prototype fixes all storage at startup in `hosted_entry`:
 | Glyph texture | 6,144 bytes |
 | Image texture | one reusable RGBA8 texture object; storage is re-specified per image batch (16 bytes for the 2x2 demo texture) |
 | Demo image arena (`[16]u8`) | 16 bytes |
-| Validation readback strip (`[8 * 640 * 4]u8`, only with `ZC_ZINUI_VALIDATE=1`) | 20,480 bytes on stack |
+| Validation readback strip (`[8 * 640 * 4]u8`, only with `ZINUI_VALIDATE=1`) | 20,480 bytes on stack |
 
 That is about 146 KB of explicit CPU state plus ~104 KB of GPU resources before
 the platform/GL/driver baseline; no hidden per-frame allocations occur. The
@@ -794,17 +856,17 @@ with `/usr/bin/time -v` run inside `xvfb-run -a`:
 
 | Binary (`--safe`, native x86-64) | Mode | Maximum RSS (`time -v`) |
 | --- | --- | --- |
-| default | `ZC_ZINUI_VALIDATE=1` | 108,028 KB (~105.5 MiB) |
-| default | `ZC_ZINUI_SMOKE_FRAMES=3` | 107,656 KB (~105.1 MiB) |
-| `--opt` | `ZC_ZINUI_VALIDATE=1` | 107,680 KB (~105.2 MiB) |
-| `--opt` | `ZC_ZINUI_SMOKE_FRAMES=3` | 107,440 KB (~104.9 MiB) |
+| default | `ZINUI_VALIDATE=1` | 108,028 KB (~105.5 MiB) |
+| default | `ZINUI_SMOKE_FRAMES=3` | 107,656 KB (~105.1 MiB) |
+| `--opt` | `ZINUI_VALIDATE=1` | 107,680 KB (~105.2 MiB) |
+| `--opt` | `ZINUI_SMOKE_FRAMES=3` | 107,440 KB (~104.9 MiB) |
 
 Example command (binaries built with the documented `emit-c-abi` + `cc`
 recipe into a temp directory):
 
 ```sh
-xvfb-run -a /usr/bin/time -v env ZC_ZINUI_VALIDATE=1 ./zinui_gl_opt
-xvfb-run -a /usr/bin/time -v env ZC_ZINUI_SMOKE_FRAMES=3 ./zinui_gl_opt
+xvfb-run -a /usr/bin/time -v env ZINUI_VALIDATE=1 ./zinui_gl_opt
+xvfb-run -a /usr/bin/time -v env ZINUI_SMOKE_FRAMES=3 ./zinui_gl_opt
 ```
 
 The Xvfb server process is separate and is not included in these per-client
@@ -815,7 +877,7 @@ application is not claimed as achieved** by this software-rendering baseline:
 hardware-GPU Linux drivers and Windows/WGPU remain unverified or unimplemented.
 The macOS Metal backend has since been implemented and measured (see "Verified on real
 hardware" below): the full app measures 59-63 MB peak footprint and 86-90 MB max RSS, while
-a minimal Objective-C NSWindow + CAMetalLayer + 3 clear presents baseline measures
+a minimal AppKit NSWindow + CAMetalLayer + 3 clear presents baseline measures
 53.6 MB / 75.6 MB; the 50 MB target is not met on that machine.
 
 The plan to stay inside the budget once real backends run:
@@ -833,10 +895,11 @@ The plan to stay inside the budget once real backends run:
   semantics with per-instance alpha plus scissor; true group opacity would
   need a bounded offscreen target, enabled only when required.
 - Limit platform resources explicitly: Linux GLFW/OpenGL context baseline;
-  macOS `CAMetalLayer.maximumDrawableCount = 2`, shared `MTLBuffer`s, one fixed
-  SDF/glyph/image pipeline set, and an `@autoreleasepool` per frame. Image
-  uploads are transient per image batch and retained only until the frame
-  completes; there is no persistent image-texture cache yet.
+  macOS `CAMetalLayer.maximumDrawableCount = 2`, shared `MTLBuffer`s, fixed
+  SDF/glyph/image pipelines, no per-frame host allocations beyond the frame
+  encoder and drawable, and an autorelease pool per frame. Image uploads are
+  transient per image batch and retained only until the frame completes; there
+  is no persistent image-texture cache yet.
 - Account for the GPU/display driver baseline separately from UI/GPU buffers.
   Measure peak RSS on a fixed scene and input script with `/usr/bin/time -v`
   on Linux, `/usr/bin/time -l` plus `task_vm_info.phys_footprint` on macOS and
@@ -885,8 +948,8 @@ Errors: `ERR_INVALID = -1`, `ERR_FULL = -2`, `ERR_RANGE = -3`,
 | 6 | 24 | `color` packed `0xRRGGBBAA` |
 | 7 | 28 | `opacity` (accumulated layer alpha 0..255) |
 | 8 | 32 | `shape`: 0 rect, 1 rounded, 2 border, 3 glyph, 4 image |
-| 9 | 36 | `glyph` atlas cell 0..94 (non-glyph: 0) |
-| 10 | 40 | `scale` 1..16 for glyphs (non-glyph: 0) |
+| 9 | 36 | `glyph` atlas cell 0..94 (shapes: 0); image packed dims for shape 4 |
+| 10 | 40 | `scale` 1..16 for glyphs (shapes: 0) |
 | 11 | 44 | reserved 0 |
 
 For `SHAPE_IMAGE`, words 4/5 hold the texture arena byte offset and packed
@@ -1000,19 +1063,20 @@ a display; not a CI requirement):
     --module-source experiments/zinui/zinui_draw.zcr \
     --module-source experiments/zinui/zinui_font.zcr \
     --module-source experiments/zinui/zinui_core.zcr \
-    --module-source experiments/zinui/zinui_gpu.zcr > /tmp/zinui_gl.s
+    --module-source experiments/zinui/zinui_gpu.zcr \
+    --module-source experiments/zinui/zinui_gallery.zcr > /tmp/zinui_gl.s
 cc -std=c11 -c experiments/zinui/zinui_host_shim.c -o /tmp/zinui_shim.o
 cc -std=c11 -no-pie /tmp/zinui_gl.s /tmp/zinui_shim.o \
     -lglfw -lGL -lpthread -ldl -lm -o /tmp/zinui_gl
 /tmp/zinui_gl                              # interactive: close the window
-ZC_ZINUI_VALIDATE=1 timeout 20 /tmp/zinui_gl # rendered-output + interaction checks
-ZC_ZINUI_SMOKE_FRAMES=3 /tmp/zinui_gl        # bounded startup/present smoke
+ZINUI_VALIDATE=1 timeout 20 /tmp/zinui_gl # rendered-output + interaction checks
+ZINUI_SMOKE_FRAMES=3 /tmp/zinui_gl        # bounded startup/present smoke
 sh experiments/zinui/run_gl_linux.sh       # optional gated check; SKIP if no deps/display
 ```
 
 Without a display but with `xvfb-run`, wrap the two checks as
-`xvfb-run -a timeout 20 env ZC_ZINUI_VALIDATE=1 /tmp/zinui_gl` and
-`xvfb-run -a timeout 20 env ZC_ZINUI_SMOKE_FRAMES=3 /tmp/zinui_gl`.
+`xvfb-run -a timeout 20 env ZINUI_VALIDATE=1 /tmp/zinui_gl` and
+`xvfb-run -a timeout 20 env ZINUI_SMOKE_FRAMES=3 /tmp/zinui_gl`.
 `run_gl_linux.sh` does exactly this gating and runs both checks.
 
 For the LLVM backend, emit a library translation unit (no `--c-entry`), compile
@@ -1030,12 +1094,12 @@ cursor/button/key/char/scroll/resize/close callback events. This fake-host
 path needs no GLFW/OpenGL development packages and stays in CI.
 
 `sh experiments/zinui/run_gl_linux.sh` is the optional real Linux path. It builds
-with `--safe --opt`, runs `ZC_ZINUI_VALIDATE=1` and then the bounded 3-frame
+with `--safe --opt`, runs `ZINUI_VALIDATE=1` and then the bounded 3-frame
 smoke against real GLFW + OpenGL 3.3 core, under `xvfb-run -a` when no display
 is set, with a 20-second timeout per check. On the environment listed in the
 RSS baseline above both checks pass locally; when the compiler, link libraries
 or display are absent it prints `SKIP` and exits 0. Wired-in validation
-(`ZC_ZINUI_VALIDATE=1`) covers:
+(`ZINUI_VALIDATE=1`) covers:
 
 1. A deterministic 640x360 `zinui_core` scene with clear color, opaque rect,
    rounded rect, border rect, 128/255 layer opacity, a clipped overflowing
@@ -1069,8 +1133,8 @@ Real readback caught one pipeline bug the fake GL stub could not see: the
 instanced attributes were never given `glVertexAttribDivisor(..., 1)`, so the
 quad geometry was scrambled; the Shader/GL setup now sets divisor 1 for all
 three instance attributes and the host stub checks for it. `zinui_host_shim.c`
-also gained two validation-only integer push helpers (`zc_host_push_move_px`,
-`zc_host_push_scroll_px`) because hosted Zincar has no f64 literals/locals and
+also gained two validation-only integer push helpers (`zinui_host_push_move_px`,
+`zinui_host_push_scroll_px`) because hosted Zincar has no f64 literals/locals and
 therefore cannot synthesize the f64 cursor/scroll callback arguments; see the
 shim boundary below. **The validation still does not prove hardware-GPU
 behavior, macOS/Metal, Windows or the 50 MB target**; see the memory baseline
@@ -1080,16 +1144,16 @@ caveats above.
 
 Everything except these narrow gaps is pure Zincar:
 
-1. `zc_gl_shader_source(shader, src)` — GLSL source parameters are
+1. `zinui_gl_shader_source(shader, src)` — GLSL source parameters are
    `const GLchar *const *`, a pointer-to-pointer; the current C ABI cannot take
    the address of a local string pointer or form pointer arrays.
-2. `zc_gl_clear_color_rgba(rgba)` — `glClearColor` takes floats; hosted Zincar
+2. `zinui_gl_clear_color_rgba(rgba)` — `glClearColor` takes floats; hosted Zincar
    has f32/f64 transport only (no literals/arithmetic/conversions). The shim
    turns the packed RGBA8 integer into four floats.
-3. `zc_gl_vertex_attrib_ip_offset(index, size, type, stride, offset)` —
+3. `zinui_gl_vertex_attrib_ip_offset(index, size, type, stride, offset)` —
    `glVertexAttribIPointer` takes an integer byte offset as `const void *`;
    the ABI cannot cast an integer offset to a pointer.
-4. `zc_host_push_*` / `zc_host_next_event` — a 128-entry integer event ring.
+4. `zinui_host_push_*` / `zinui_host_next_event` — a 128-entry integer event ring.
    GLFW callbacks need shared callback state, but hosted Zincar callbacks have
    no closures, module globals are scalar-only, and opaque handles cannot be
    created from pointers to caller storage. Pure-Zincar `export "C"` callbacks
@@ -1097,7 +1161,7 @@ Everything except these narrow gaps is pure Zincar:
    unchanged to the shim, which rounds cursor coordinates to pixels and
    remembers the last cursor for button events). Event-to-`zinui_core`
    translation remains in Zincar.
-5. `zc_host_push_move_px(x, y)` / `zc_host_push_scroll_px(x, y)` —
+5. `zinui_host_push_move_px(x, y)` / `zinui_host_push_scroll_px(x, y)` —
    validation-only integer ring pushes for synthetic pointer/wheel checks.
    Hosted Zincar has no f64 literals/locals, so it cannot call the f64
    cursor/scroll callbacks or push f64 values itself; these helpers inject the
@@ -1119,12 +1183,15 @@ requires the GL library (`-lGL`).
 
 ## macOS backend: native AppKit + CAMetalLayer + Metal
 
-Status: **first native macOS backend implemented and executed on macOS arm64**. It uses native
-Cocoa/AppKit views and `CAMetalLayer`/Metal through a deliberately minimal Objective-C/C host shim
-(`zinui_metal_host.m`); there is no GLFW and no OpenGL on this path (the binary links only Foundation,
-Cocoa, QuartzCore and Metal; `run_metal_macos.sh` checks that with `otool -L`). `zinui_core`,
-`zinui_gpu`, the 48-byte instance stream, batch table, atlas and shader/batch/scissor logic remain
-pure Zincar and portable; the Linux prototype files are untouched.
+Status: **native macOS backend implemented and executed on macOS arm64 entirely in Zincar**.
+The AppKit/CAMetalLayer/Metal host lives in `zinui_metal_app.zcr`: it imports Objective-C runtime
+C entry points, calls `objc_msgSend` through `c_fncast` typed function pointers using direct
+by-value C aggregates (`NSRect`/`NSPoint`/`NSSize`, `MTLViewport`/`MTLScissorRect`/
+`MTLClearColor`/`MTLRegion`) and hosted `f32`/`f64` values, and builds all state in Zincar. There is no C host source, no Objective-C source (`.m`), no `-fobjc-arc`, no GLFW and no
+OpenGL on this path (the binary links only Foundation, Cocoa, QuartzCore and Metal;
+`run_metal_macos.sh` checks that with `otool -L`). `zinui_core`, `zinui_gpu`, the 48-byte instance
+stream, batch table, atlas, shader/batch/scissor logic and event/host loop are pure Zincar and
+portable; the Linux prototype files are untouched.
 
 ### Files
 
@@ -1133,7 +1200,7 @@ pure Zincar and portable; the Linux prototype files are untouched.
 | `zinui_metal_plan.zcr` | Checked-safe planning: full vs partial clear mode, damage clear quad, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
 | `zinui_metal_shaders.zcr` | MSL source: `vs_main` (six-vertex quad from `[[vertex_id]]`, 12-word instance load by `[[instance_id]]`, logical viewport uniform), `fs_sdf` (rounded-box SDF, smoothstep AA, border inset), `fs_glyph` (`texture2d<float, access::read>` R8 atlas), `fs_image` (`texture2d<float, access::read>` RGBA8 image + tint). |
 | `zinui_metal_app.zcr` | Pure-Zincar entry: FFI declarations, resource setup, `metal_render` (plan -> frame begin -> buffer upload -> clear quad -> per-batch scissor/pipeline/texture upload/draw -> present), event translation, scenes, inline self-test and `hosted_entry`. |
-| `zinui_metal_host.m` | Host shim: `NSApplication`/`NSWindow`/flipped layer-backed view with `CAMetalLayer` as backing layer, Retina `drawableSize`, event ring, Metal object creation, transient per-frame RGBA8 image uploads, frame encoder/present and one-pixel target readback. |
+| `zinui_metal_app.zcr` (host section) | Pure-Zincar runtime host: `NSApplication`/`NSWindow`, layer-backed `CAMetalLayer` view, Retina `drawableSize`, event pump/ring, direct typed `objc_msgSend` wrappers, Metal object creation, transient per-frame RGBA8 image uploads, frame encoder/present and one-pixel target readback. |
 | `run_metal_macos.sh` | Build (clang + frameworks), no-OpenGL/GLFW link check, inline self-test, 3- and 60-frame smoke with `/usr/bin/time -l` memory output. |
 
 ### Build and run
@@ -1153,13 +1220,15 @@ or manually:
     --module-source experiments/zinui/zinui_gpu.zcr \
     --module-source experiments/zinui/zinui_sw.zcr \
     --module-source experiments/zinui/zinui_metal_plan.zcr \
-    --module-source experiments/zinui/zinui_metal_shaders.zcr > /tmp/zinui_metal.s
-clang -fobjc-arc -O2 -Wall -Wextra -c experiments/zinui/zinui_metal_host.m -o /tmp/zinui_metal_host.o
-clang /tmp/zinui_metal.s /tmp/zinui_metal_host.o \
+    --module-source experiments/zinui/zinui_metal_shaders.zcr \
+    --module-source experiments/zinui/zinui_gallery.zcr > /tmp/zinui_metal.s
+clang /tmp/zinui_metal.s \
     -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal -o /tmp/zinui_metal
-ZC_ZINUI_SELFTEST=1 /tmp/zinui_metal         # inline assertions; exit 0 on pass
-ZC_ZINUI_SMOKE_FRAMES=3 /tmp/zinui_metal     # bounded window/present smoke
-ZC_ZINUI_SMOKE_FRAMES=60 /tmp/zinui_metal    # longer present loop (memory stability)
+ZINUI_SELFTEST=1 /tmp/zinui_metal         # inline assertions; exit 0 on pass
+ZINUI_SMOKE_FRAMES=3 /tmp/zinui_metal     # bounded window/present smoke
+ZINUI_SMOKE_FRAMES=60 /tmp/zinui_metal    # longer present loop (memory stability)
+ZINUI_DEBUG=1 /tmp/zinui_metal            # debug mode: F12 toggles FPS overlay
+ZINUI_DEBUG=1 ZINUI_FPS=1 /tmp/zinui_metal  # start with FPS overlay visible
 /tmp/zinui_metal                             # interactive window; close it to exit
 ```
 
@@ -1181,36 +1250,69 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/zinui_metal    # longer present loop (memory stabi
   survives), and maps logical pixels to NDC with `constant int2 &viewport`. Fragments use
   `discard_fragment()`; `fs_image` maps local destination pixels to integer source texels and
   multiplies by the per-instance tint.
-- `hosted_entry`: smoke and interactive mode, plus `ZC_ZINUI_SELFTEST=1`. The loop pumps AppKit
+- `hosted_entry`: smoke and interactive mode, plus `ZINUI_SELFTEST=1`. The loop pumps AppKit
   events, drains the ring into `zinui_core`, calls `zinui_core::frame`, encodes with
   `zinui_gpu::encode_tex` and the caller-owned image arena when dirty, and renders via
-  `metal_render`; idle frames block in `zc_metal_wait_events`. Window frames use full redraws
-  (`partial = 0`); partial damage is used on persistent offscreen targets.
+  `metal_render`; idle frames block in
+  `zinui_metal_wait_events`. Window frames use full redraws (`partial = 0`); partial damage is used on
+  persistent offscreen targets.
 
-**Minimal Objective-C host (`zinui_metal_host.m`):**
+**Pure-Zincar runtime host (`zinui_metal_app.zcr` host section):**
 
-- `NSApplication` (regular activation policy, tiny Quit menu, `finishLaunching`), `NSWindow`
-  (`releasedWhenClosed = NO`, resizable/titled/closable), flipped `NSView` whose `makeBackingLayer`
-  returns `CAMetalLayer` (`BGRA8Unorm`, `framebufferOnly`, `maximumDrawableCount = 2`), Retina
-  `contentsScale` / `drawableSize`, tracking area, close delegate.
-- AppKit responders (`mouseMoved/mouseDragged/mouseDown/mouseUp/rightMouse*/scrollWheel/keyDown/keyUp`)
-  push fixed-size integer events into a 256-entry ring (cursor coordinates rounded to logical
-  points, scroll deltas rounded, key code + modifier bits, UTF-16 code units for text, resize from
-  `setFrameSize:`, close from `windowWillClose:`). The app activates with
-  `activateIgnoringOtherApps:YES` so an unbundled command-line binary becomes key for input.
-- Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string with a local
-  `NSError *`, three pipelines from scalar options (`BGRA8Unorm`, source-alpha blending), R8 atlas
-  `replaceRegion`, transient per-image-batch `RGBA8Unorm` textures uploaded with `replaceRegion` and
-  retained on the frame until present, shared `MTLBuffer` create/write, offscreen `BGRA8Unorm` target, render pass
-  descriptor, `MTLViewport` (drawable pixels), `MTLScissorRect` (logical rectangles scaled by
-  drawable/logical ratio and clamped inside the shim), `MTLClearColor` from packed RGBA8,
+- No C or Objective-C host source and no host compiler step: the link line contains only the
+  emitted Zincar object and the four frameworks. Objective-C runtime calls (`sel_registerName`,
+  `objc_getClass`, `objc_msgSend` via typed `c_fncast`, `objc_retain`/`objc_release`,
+  autorelease pools) are declared directly in Zincar.
+- `NSApplication` (regular activation policy, Quit menu, `finishLaunching`), `NSWindow`
+  (`releasedWhenClosed = NO`, resizable/titled/closable), layer-backed `CAMetalLayer` view
+  (`BGRA8Unorm`, `framebufferOnly`, `maximumDrawableCount = 2`), Retina `contentsScale`/
+  `drawableSize` and direct typed `objc_msgSend` calls for by-value struct/float APIs (`NSRect`,
+  `NSPoint`, `NSSize`, `NSRange`, `MTLViewport`, `MTLScissorRect`, `MTLClearColor`, `MTLRegion`,
+  `NSEvent` creation) using Zincar's extern C aggregate and hosted float support. `NSError **`
+  out slots for `newLibraryWithSource:options:error:` and
+  `newRenderPipelineStateWithDescriptor:error:` use typed `**u64` pointer signatures with
+  writable `&error_slot` values. No `NSInvocation`/`RawSlot` forwarding and no manual
+  IEEE-754 bit construction remains.
+- Event-driven AppKit bridge: `objc_allocateClassPair`/`class_addMethod` create Zincar IMP
+  subclasses of `NSView` (mouse/key/scroll responders, `isFlipped`, `acceptsFirstResponder`,
+  `makeBackingLayer`) and `NSObject` (`NSWindowDelegate` `windowWillClose:`/`windowDidResize:`).
+  The view is registered as `NSTextInputClient`; every protocol method (`insertText:`,
+  `setMarkedText:selectedRange:replacementRange:`, `markedRange`, `selectedRange`,
+  `firstRectForCharacterRange:actualRange:`, `characterIndexForPoint:`, etc.) is a direct Zincar
+  IMP using the by-value C aggregate ABI for `NSRange`/`NSPoint`/`NSRect`. No
+  `forwardInvocation:` or protocol signature forwarding is used. The event pump only dequeues
+  `NSApplication` events and calls `sendEvent:`; responder/delegate callbacks push
+  key/mouse/scroll/resize/close/IME events into the shared 256-entry ring. Gallery controls
+  use fixed logical-point sizes (buttons 78x22, fields/toggles/sliders 164 px wide); the left
+  and middle cards stay 196 px wide while the right card and its scroll list use auto sizing
+  to absorb extra width and height, and the cards fill the remaining content height. Resizing
+  reflows containers without scaling widgets. The window has a 640x360 minimum content size,
+  the delegate renders a frame synchronously from `windowDidResize:` during AppKit's
+  live-resize tracking loop, and the view's `setFrameSize:` IMP renders synchronously before
+  AppKit commits the resize transaction so drawable size and layer bounds change together.
+  Live resize in the gallery does not enqueue stale `EV_RESIZE` records behind AppKit's
+  tracking loop. `windowWillStartLiveResize:` switches the layer to
+  `presentsWithTransaction = YES` only for live resize, so new drawables commit with AppKit's
+  resize transaction; `windowDidEndLiveResize:` restores asynchronous presentation for normal
+  frames (so the initial frame appears immediately). The layer keeps old drawables top-left
+  anchored over the scene background color between updates.
+- `c_ptrcast` carries the `HostState` pointer through one module-level scalar cell so exported
+  Zincar callbacks can recover the host state from their `self`/`_cmd` IMP context.
+- Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, three
+  pipelines from scalar options (`BGRA8Unorm`, source-alpha blending), R8 atlas `replaceRegion`,
+  transient per-image-batch `RGBA8Unorm` textures uploaded with `replaceRegion` and retained on
+  the frame until present, shared `MTLBuffer` create/write, offscreen `BGRA8Unorm` target, render pass descriptor,
+  `MTLViewport` (drawable pixels), `MTLScissorRect` (logical rectangles scaled by
+  drawable/logical ratio and clamped inside the host), `MTLClearColor` from packed RGBA8,
   `setVertexBytes` viewport uniform, instanced `drawPrimitives`, `presentDrawable`/
-  `commit`/`waitUntilCompleted`, and `zc_metal_target_read_pixel` (`getBytes` of one pixel
+  `commit`/`waitUntilCompleted`, and `zinui_metal_target_read_pixel` (`getBytes` of one pixel
   converted to 0xRRGGBBAA).
-- Test hooks (`zc_metal_test_*`) post real `NSEvent`s via `[NSApp postEvent:atStart:]`, resize the
-  real window with `setContentSize:`, close it with `[window close]`, or inject one ring event for
-  kinds AppKit cannot synthesize easily (scroll). Production delivery is still
-  `[NSApp nextEventMatchingMask:...]` + `[NSApp sendEvent:]` into the view responders.
+- Test hooks (`zinui_metal_test_*`) synthesize real `NSEvent` objects through direct typed
+  `objc_msgSend` calls and deliver them through the same dynamic responder methods and direct `NSTextInputClient` IMPs
+  (deterministic even when the unbundled process is not frontmost), resize/close/miniaturize
+  the real window, or inject one ring event for kinds AppKit cannot easily synthesize (scroll).
+  `phys_footprint` diagnostics are currently 0 in the pure-Zincar host; memory is measured with
+  `/usr/bin/time -l`.
 
 ### Verified on real hardware
 
@@ -1220,8 +1322,7 @@ quadrant/tint pixel assertions and needs a fresh run on real macOS hardware.
 
 Environment: macOS 27.2.1 (26B131), Apple A18 Pro (arm64, Metal 4, built-in Retina display,
 `backingScaleFactor` 2), Apple clang 21.0.0, `MTLCreateSystemDefaultDevice` name "Apple A18 Pro".
-Run on 2026-12-23 (with native `NSTextInputClient` IME composition enabled) using
-`experiments/zinui/run_metal_macos.sh`:
+Run on 2026-12-22/23 with `experiments/zinui/run_metal_macos.sh`:
 
 - **Offscreen pixel readback** (220x80 target, full frame, 0xRRGGBBAA values): clear color at (1,1);
   solid rect interior = exact RGBA; rounded-rect center = exact RGBA and corner pixel = clear;
@@ -1235,102 +1336,91 @@ Run on 2026-12-23 (with native `NSTextInputClient` IME composition enabled) usin
   and draws yellow (62,12,10,10). With `partial = 1`: (15,15) stays old red (outside damage),
   (70,25) is cleared from magenta to blue by the clear quad, (66,16) is the new yellow rect,
   (57,7) and far background stay blue — PASS.
-- **Real window** (320x200 logical -> 640x400 drawable at 2x): presented drawable frames; posted
+- **Real window** (320x200 logical -> 640x400 drawable at 2x): presented drawable frames; synthetic
   mouse move sets `hot == button` and changes the button pixels (hover overlay) and clears when
-  moved away; posted click sets `clicked`/`focus == button` and renders the 2px focus ring pixel
-  (`COLOR_FOCUS`); click into the editable field + posted key 'a' appends one text byte; injected
+  moved away; synthetic click sets `clicked`/`focus == button` and renders the 2px focus ring pixel
+  (`COLOR_FOCUS`); click into the editable field + synthetic key 'a' appends one text byte; injected
   wheel event accumulates `wheel_dy == -3` with the field as target; Tab moves focus, Escape clears
   it; `setContentSize:(400,240)` delivers resize, core and gpu viewports become 400x240, drawable
   becomes 800x480, and a 50% bar reflows 148 -> 188 px; `[window close]` delivers the close event
   and `should_close` becomes 1 — PASS.
-- **Bounded smoke**: `ZC_ZINUI_SMOKE_FRAMES=3` and `=60` exit 0 after creating the window, presenting
+- **Bounded smoke**: `ZINUI_SMOKE_FRAMES=3` and `=60` exit 0 after creating the window, presenting
   frames and destroying resources; interactive mode waits for events and exits on close.
-- **Desktop integration**: clipboard shortcuts Cmd+A/C/X/V over real posted
-  Command-key events (selection/copy/cut/paste cycles through NSPasteboard),
-  cursor policy (hand over button, I-beam over field, arrow away), and
-  programmatic miniaturize/deminiaturize with visibility flip, skipped frame
-  and recovered render — PASS.
-- **Native IME composition (`NSTextInputClient`)**: posted key events reach
-  `NSTextInputContext handleEvent:` and commit ordinary text through
-  `insertText:replacementRange:`; `setMarkedText:@"ni"` produces core preedit
-  `ime_active == 1`, `ime_preedit_len == 2` with field text unchanged;
-  `insertText:@"ni"` commits two bytes (`ab` -> `abni`, history recorded);
-  `doCommandBySelector:@selector(cancelOperation:)` discards active preedit
-  `zz` without changing field text; `firstRectForCharacterRange:` returns a
-  non-empty screen rect after focus/caret sync — PASS.
+- **Desktop integration**: Cmd+A/C/X/V through shared `zinui_core::edit_command` / clipboard APIs
+  (selection/copy/cut/paste cycles through NSPasteboard including UTF-8), Cmd+Z/Shift+Cmd+Z through
+  the caller-owned history arena and `frame_ext`, cursor policy via `zinui_core::cursor_at` (hand over
+  button, I-beam over field, arrow away), IME preedit/commit/cancel through the dynamic
+  direct `NSTextInputClient` IMPs into `zinui_core::ime_*`, and programmatic
+  miniaturize/deminiaturize with visibility flip, skipped frame and recovered render — PASS.
+- **Debug FPS overlay:** `ZINUI_DEBUG=1` enables debug mode; F12 toggles a
+  right-aligned FPS readout reserved in the gallery header (hidden by default,
+  so normal layout is unchanged). When visible, the loop paces frames with an
+  8 ms event wait and reports presented frames over a 0.5 s wall-clock
+  `systemUptime` window; `ZINUI_FPS=1` starts with it visible for captures.
+  Ordinary frames do no FPS work when debug mode is off.
 
 **Memory (measured, 50 MB target NOT claimed):** `/usr/bin/time -l` on the smoke binary unless
 noted:
 
 | Run | Maximum RSS | Peak memory footprint |
 | --- | --- | --- |
-| 3 frames (640x360 window, 2026-12-23 IME run) | 85.0 MB (89,178,112 B) | 57.5 MB (60,310,464 B) |
-| 60 frames (640x360 window, 2026-12-23 IME run) | 85.3 MB (89,489,408 B) | 57.4 MB (60,212,136 B) |
-| 3 frames (640x360 window, prior range) | 86.2-86.6 MB (86,212,608-86,589,440 B) | 59.3-59.6 MB (59,278,272-59,589,568 B) |
-| 60 frames (640x360 window) | 88.5-88.8 MB (88,555,520-88,768,512 B) | 59.6-63.4 MB (59,585,592-63,374,296 B) |
-| 300 frames (640x360 window) | 88.0 MB (87,998,464 B) | 59.6 MB (59,622,360 B) |
-| Inline self-test (`phys_footprint`: before setup 1,622,448 B, after setup 14,058,360 B, after frames 57,197,480 B) | 90.2 MB | - |
-| Optional baseline: minimal Objective-C NSWindow + CAMetalLayer + device + 3 clear presents (no Zincar, no shaders) | 75.6 MB (75,612,160 B) | 53.6 MB (53,560,208 B) |
+| 3 frames (640x360 window, pure-Zincar host) | 86.6-91.3 MB | 59.6-60.5 MB |
+| 60 frames (640x360 window, pure-Zincar host) | 89.0-91.5 MB | 59.7-63.4 MB |
+| Earlier C-hosted run (3/60 frames) | 84.8-85.1 MB | 57.8-58.2 MB |
+| Inline self-test (`phys_footprint` prints 0 in the pure-Zincar host) | - | - |
+| Optional baseline: minimal NSWindow + CAMetalLayer + device + 3 clear presents (no Zincar, no shaders) | 75.6 MB (75,612,160 B) | 53.6 MB (53,560,208 B) |
 
 Reading: the floor is the platform — a minimal AppKit window with a CAMetalLayer and three cleared
-drawables already costs ~53.6 MB peak footprint / ~75.6 MB max RSS here. The full app sits ~6 MB
-footprint above that floor (runtime-compiled MSL library, three pipelines, atlas texture, 98 KB
-instance buffer, Zincar code + shim) and is flat from 3 to 300 frames (59.3 -> 59.6 MB, within
-run-to-run noise; no per-frame growth observed). **The 50 MB footprint target is not met**; on this
-machine it is below the minimal AppKit + CAMetalLayer floor. Zincar-side buffers are small (window
-scene: 32 KB UI arena, 512 B text, 98 KB instance buffer, 6 KB atlas, 8 KB GPU arena; self-test adds
-one 70 KB software framebuffer and a 12.8 KB pixel-scene arena). The image path adds one 16-byte
-arena and transient 2x2 RGBA8 textures retained per frame until present; the memory figures above
-predate that addition and have not been re-measured.
+drawables already costs ~53.6 MB peak footprint / ~75.6 MB max RSS here. The pure-Zincar app sits
+~6 MB footprint above that floor (runtime-compiled MSL library, three pipelines, atlas texture,
+98 KB instance buffer, Zincar code and pure-Zincar host); 3- and 60-frame runs measured
+59.6-63.4 MB footprint (drawable/driver allocation variation; the 3-frame footprint stayed at
+59.6-59.8 MB across runs). **The 50 MB footprint target is not met**; on this machine it is below
+the minimal AppKit + CAMetalLayer floor. Zincar-side buffers are small
+(gallery scene: 96 KB UI arena, 4 KB text, 98 KB instance buffer, 6 KB atlas, 16 KB GPU arena;
+self-test adds one 70 KB software framebuffer and a 12.8 KB pixel-scene arena). The image path
+adds one 16-byte demo arena and transient 2x2 RGBA8 textures retained per frame until present;
+the memory figures above predate that addition and have not been re-measured.
 
 ### Desktop integration (second cut)
 
 Building on the window/event path above:
 
-- **Clipboard shortcuts.** AppKit delivers Command-modified keys with the base
-  character in `event.characters`; the host adds a Command bit (8) to the
-  modifier field and suppresses text events while Command or Control is held.
-  `zinui_metal_plan::edit_action(keycode, mods)` maps Cmd+A/C/X/V/Z/Shift+Z/Y
-  to the shared editing commands; the app consumes every Command key and
-  never forwards it to `zinui_core`. Copy/cut use `edit_copy`/`edit_cut` and
-  write NSPasteboard; paste reads `zc_metal_pasteboard_text()` into a bounded
-  buffer and calls `edit_paste`; undo/redo call `undo`/`redo` with the
-  app-owned history arena.
-- **Native IME (`NSTextInputClient`).** `ZcMetalView` conforms to
-  `NSTextInputClient`. `keyDown:` still pushes `EV_KEY` for navigation and
-  Command shortcuts, then non-Command/Control key events go through
-  `inputContext handleEvent:`. `insertText:replacementRange:`,
-  `setMarkedText:selectedRange:replacementRange:`, `unmarkText` and
-  `doCommandBySelector:` push `EV_IME_PREEDIT` / `EV_IME_COMMIT` /
-  `EV_IME_CANCEL` with bounded UTF-8 payloads; the Zincar event loop maps
-  them to `zinui_core::ime_update_preedit` / `ime_commit` / `ime_cancel`.
-  Selection, caret and caret-rect state are synced after each `frame_ext`
-  (`zc_metal_set_input_state`) so `selectedRange`, `markedRange`,
-  `firstRectForCharacterRange:actualRange:` and `characterIndexForPoint:`
-  report live field state. `doCommandBySelector:@selector(cancelOperation:)`
-  cancels composition and discards preedit.
-- **Cursor shapes.** After each `frame_ext`, the app asks
-  `zinui_core::cursor_at` for the hovered target; the shim applies `NSCursor`
-  arrow/I-beam/pointing-hand and records the requested kind for the
-  self-test.
-- **Minimize / occlusion recovery.** `zc_metal_window_visible` reports
-  `visible && !miniaturized && occlusion visible`; `zc_metal_wait_events_for`
-  waits up to a bounded time. When the layer returns no drawable,
-  `metal_render` returns `METAL_SKIP` (never a fatal error); the interactive
-  loop remembers the skipped frame, polls briefly and retries with an
-  invalidated UI until a drawable is available again. The self-test
-  miniaturizes and deminiaturizes the real window (`zc_metal_test_miniaturize`),
-  checking visibility and drawable recovery.
-- Verification additions in `ZC_ZINUI_SELFTEST=1`: posted Command-key
-  events exercise Cmd+A (selection 0..2), Cmd+C (pasteboard "ab", text kept),
-  Cmd+X (text cleared, pasteboard kept), Cmd+V (UTF-8 decoded back to "ab"),
-  Cmd+Z undo, Shift+Cmd+Z redo and readonly input suppression; real posted
-  keyDown events reach `NSTextInputContext` and insert text through
-  `insertText:`; `setMarkedText:`/`insertText:`/cancel map to core preedit,
-  commit and cancel; `firstRectForCharacterRange:` returns a non-empty rect;
-  cursor kind is checked for hover over the button (hand), the field (I-beam)
-  and the background (arrow); minimize/deminiaturize checks visibility, the
-  skipped frame and the successful render after restore.
+- **Shared editing and history.** `zinui_metal_plan::command_key` maps macOS
+  key codes to `zinui_core::KEY_*`; `zinui_core::edit_command` provides the shared
+  Command/Control shortcut policy (A/C/X/V/Z/Shift+Z/Y). The app allocates a
+  caller-owned history arena with `zinui_core::edit_init` and calls
+  `zinui_core::frame_ext(ui, text, hist)`. Cmd+A/Z/redo go through core key
+  events; the app consumes all Command keys and implements copy/cut/paste with
+  `zinui_core::edit_copy`/`edit_cut`/`edit_paste`. Clipboard bytes cross as
+  explicit UTF-8 buffers through `zinui_metal_pasteboard_set` and
+  `zinui_metal_pasteboard_copy` (writable byte view); cut records one undo snapshot
+  and paste is an atomic bounded edit.
+- **Cursor shapes.** After each frame the app calls `zinui_core::cursor_at(ui, x,
+  y)`, so disabled/readonly nodes and scrollbar hits share the same policy as
+  the Linux/headless core; the pure-Zincar host applies `NSCursor`
+  arrow/I-beam/hand and records the requested kind for the self-test.
+- **IME and text-input state.** The dynamic `NSView` subclass conforms to
+  `NSTextInputClient`; `insertText:`, `setMarkedText:selectedRange:...`,
+  `unmarkText`, range queries, `firstRectForCharacterRange:...` and
+  `doCommandBySelector:` are direct Zincar IMPs using by-value
+  `ZcRange`/`ZcPoint`/`ZcRect` C aggregates. They push preedit/commit/cancel
+  events with UTF-8 payload bytes. Zincar drains them into
+  `zinui_core::ime_update_preedit`/`ime_commit`/`ime_cancel` and stores focused
+  field text, caret UTF-16 offset and caret rectangle in host state each frame.
+  `keyDown:` calls `NSTextInputContext handleEvent:` for non-Command keys.
+- **Minimize / occlusion recovery.** `zinui_metal_window_visible` reports
+  visible, non-miniaturized and (when the app is active) occlusion-visible;
+  `zinui_metal_wait_events_for` waits up to a bounded time. When the layer
+  returns no drawable, `metal_render` returns `METAL_SKIP` (never a fatal
+  error); the interactive loop remembers the skipped frame, polls briefly and
+  retries with an invalidated UI until a drawable is available again.
+- Verification in `ZINUI_SELFTEST=1`: Cmd+A/C/X/V plus shared Cmd+Z and
+  Shift+Cmd+Z over synthetic Command-key events (selection/copy/cut/paste
+  cycles through NSPasteboard), IME preedit/commit/cancel through the dynamic
+  direct `NSTextInputClient` IMPs into `zinui_core::ime_*`, cursor kind over
+  button/field/background, and programmatic miniaturize/deminiaturize with
+  visibility flip, skipped frame and recovered render.
 
 ### Limits of this first cut
 
@@ -1341,92 +1431,62 @@ Building on the window/event path above:
 - No MSAA; SDF edges are analytic AA and may differ from the software rasterizer by about a pixel at
   rounded/border boundaries. Interiors, flat areas, opaque glyph pixels and clear regions are exact
   and asserted against `zinui_sw`/constants.
-- The 5x7 bitmap atlas is the only font path; no shaping/wrapping/dead keys,
-  no multi-touch, drag-and-drop or accessibility. Undo/redo, clipboard commands and
-  `NSTextInputClient` IME composition are wired; the macOS demo scene does not yet
-  include the multiline/scrollbar nodes shown on Linux. Text input carries UTF-8
-  bytes (ordinary keys through `insertText:`, composition through
-  `setMarkedText:`); pasted control characters are ignored by single-line fields.
-  Cursor policy is verified by the requested host cursor kind, not by a screen
-  capture of the system cursor; system IME candidate-window appearance is not
-  screen-captured.
+- The 5x7 bitmap atlas is the only font path; no shaping, rich text or proportional metrics. The
+  Metal host wires single-line editing/history and direct `NSTextInputClient` IMPs, but
+  an actual system input-method candidate session is not driven by the automated selftest; there
+  is no accessibility bridge, drag-and-drop/multi-touch, or multi-line widget scene; text and
+  candidate rendering use the 5x7 bitmap path. Cursor policy is verified by the requested host
+  cursor kind, not by a screen capture of the system cursor.
 - Retina is verified at scale 2; non-integer scales round logical scissor rectangles to drawable
   pixels. Live-resize flooding is not stress-tested.
 - Only macOS arm64 is built and linked (`emit-c-abi --c-entry` native support); macOS x86-64 has no
   hosted C ABI target and is not supported.
-- Verification uses synthetic NSEvents through the real AppKit dispatch queue plus real window
-  resize/close/miniaturize; no human interactive driving session or screen-capture baseline was
-  recorded. Clipboard read/write uses NSPasteboard; the shim copies the UTF-8 text into a
-  shim-owned buffer returned as `cstr` (the ABI has no mutable output buffer; see gap 15/16).
+- Verification synthesizes real NSEvent objects through direct typed `objc_msgSend` calls and delivers them through
+  the same dynamic responder/protocol methods plus real window resize/close/miniaturize;
+  production mode dequeues NSApplication events and calls `sendEvent:` (AppKit callbacks drive
+  the view/delegate). This keeps tests deterministic when an unbundled process is not the
+  frontmost app. No human interactive driving session or screen-capture baseline was recorded.
+  Clipboard reads use writable Zincar byte views; no host-owned string buffer is returned.
+  `phys_footprint` diagnostics print 0 in the pure-Zincar host; `/usr/bin/time -l` provides the
+  memory numbers.
 
 ### FFI and language gaps exposed by Metal/AppKit
 
-The current hosted C ABI intentionally exposes C scalars, opaque handles,
-borrowed const strings/buffers, single-element integer pointer borrows,
-callbacks and `--c-entry` (Linux/macOS native). The following gaps keep the
-Objective-C/Metal boundary in a shim:
+The hosted C ABI now covers C scalars, opaque handles, borrowed strings/byte
+buffers, `mut cbytes` output buffers, `out` handle slots, extern C struct/union
+pointer access with `sizeof`/`alignof`/`offsetof`, callbacks, typed
+function-pointer/pointer casts (`c_fncast`/`c_ptrcast` in `spec/c-abi.md`) and
+Mach-O arm64 GOT loads for taking addresses of imported C functions. The whole
+macOS AppKit/Metal host is now Zincar; remaining gaps are:
 
-1. **No Objective-C runtime/message dispatch**: `objc_msgSend` is variadic,
-   requires typed casts and often ABI-dependent struct returns; there is no
-   class/selector/IMP or block syntax. Objective-C objects must stay behind
-   opaque handles in the shim.
-2. **No C structs/unions/enums/arrays, `sizeof`, `_Alignof` or `offsetof`**:
-   AppKit/Metal APIs take structs by value or pointer (`NSRect`, `NSPoint`,
-   `NSRange`, `MTLClearColor`, `MTLScissorRect`, `MTLViewport`, `NSError **`),
-   and Metal/WebGPU descriptor APIs are struct-heavy. The shim converts
-   integers/scalars to these structs.
-3. **Out parameters are limited to single, synchronous borrowed `*iN`**:
-   no `NSError **` (pointer-to-pointer), no `double *`/float pointers, no
-   general mutable buffers or multi-element arrays; `cbytes` is const. The
-   shim owns `NSError *` locals and copies results into scalars.
-4. **No pointer-to-pointer or address-of local pointer**: blocks
-   `glShaderSource`-style `const char *const *`, arrays of pointers and
-   `NSError **`; `dlsym`/`GetProcAddress` results also lack a typed
-   function-pointer cast for dynamic loaders (relevant to Windows WGL/GLAD).
-5. **Hosted floats are transport-only**: no literals, locals, arithmetic,
-   comparisons, casts or float pointers; the shim converts RGBA8 clear colors
-   and cursor/scroll `double`s, while vertex/color math runs in shaders.
-6. **No variadic C declarations/calls**: prevents `objc_msgSend`, `printf`
-   style helpers and variadic descriptor APIs from being expressed directly.
-7. **Callbacks have no closures/capture and module globals are scalar-only**;
-   opaque userdata cannot be constructed from a pointer to caller-owned state.
-   Callbacks take no pointer/record/array parameters. The fixed integer event
-   ring remains the practical bridge until a typed context pointer/userdata
-   contract exists.
-8. **No aggregate globals or heap/local escape across hosted calls**:
-   `alloc` is function-frame scoped; caller state stays in the entry frame or
-   is owned by the shim.
-9. **C ABI declarations inside named modules are renamed**:
-   `extern "C"` imports in a module are lowered to `mod.<module>.<name>`
-   symbols, so the linker cannot resolve the exact C symbol (we observed
-   `.extern mod.glmod4.c_push`). Keep hosted FFI declarations in the entry
-   translation unit for now, or fix module lowering to preserve exact C names.
-10. **`--c-entry` is native Linux x86-64/macOS arm64 only**: LLVM and Windows
-    need a tiny C host forwarding to `hosted_entry`; Windows also needs a
-    dynamic loader or host shim for OpenGL beyond 1.1.
-11. **No wasm/WebGPU host imports or linear-memory bindings**: a WebGPU path
-    still needs wasm-target ABI work and a thin JS/WASI surface/input bridge.
-12. **No allocator/threading/ownership protocol**: the shim must copy borrowed
-    buffers synchronously and document which handles own GPU objects.
-
-13. **Record values passed by value are limited to 32 bytes** ("a record value requires 1..32 bytes
-    of scalar fields"). The four base handles (device, queue, SDF and glyph pipelines) fill the
-    context record exactly; the image pipeline, atlas texture, instance buffer, image arena and
-    capacity stay separate parameters instead of one super-record.
-14. **Opaque handles cannot be stored in integer arenas or slices** (`i64[]`), so handle groups
-    live in locals or in the small by-value records above; an array of GPU object handles is not
-    expressible.
-15. **No mutable output buffer crosses the C ABI**: `cbytes` is const and borrowed pointers are
-    single-element integers. Offscreen pixel readback is one `u32` per call
-    (`zc_metal_target_read_pixel`), enough for inline assertions but not for snapshots or texture
-    streaming.
-16. **A `cstr` returned from C cannot be passed to a Zincar `str` parameter** (only to C `str`
-    parameters or compared with 0); printing the Metal device name needed a tiny C-side wrapper.
-17. **No module-level string constants**: `pub const NAME = "text"` is rejected (integer constant
-    expressions only), so shader entry names are functions returning literals.
-18. **No hosted formatting or variadic declarations**: numeric diagnostics are formatted by hand and
-    written through libc `write(1, cbytes, n)`; `puts` (+ `fflush`) is the only convenient text
-    output.
+1. **No Objective-C language-level class/protocol syntax**: dynamic classes,
+   protocol registration and IMPs use the runtime C API (`objc_allocateClassPair`,
+   `class_addMethod`, `class_addProtocol`) plus `c_fncast`/`c_ptrcast` in Zincar.
+   Struct-valued protocol IMPs use the by-value extern C aggregate ABI; no
+   `forwardInvocation:` fallback is needed.
+2. **C ABI coverage includes aggregates and variadics**: whole-value aggregate
+   arrays, `extern "C"` enums/constants, packed/aligned records, direct
+   variadic C calls, typed function-pointer casts and hosted f32/f64 literals
+   and arithmetic are implemented; remaining limits are tracked in
+   `spec/c-abi.md`.
+3. **Hosted formatting is minimal**: `objc_msgSend` uses typed function
+   pointers (`c_fncast`); printf-style helpers are unavailable, so diagnostics
+   write through libc `write`/`puts`.
+4. **Float literal rules stay mode-specific**: standalone programs keep the
+   documented explicit-conversion restrictions, while hosted code may use
+   f32/f64 literals and arithmetic; shader math remains in MSL/GLSL.
+5. **Callbacks have no closures/capture and module globals are scalar-only**;
+   caller-owned state is passed explicitly through Zincar helper parameters and
+   `alloc`-backed extern C structs, not closures.
+6. **No aggregate globals/heap escape across hosted calls**: `alloc` is
+   function-frame scoped and Objective-C object lifetimes use explicit
+   retain/release with autorelease pools around host calls.
+7. **`--c-entry` is native Linux x86-64/macOS arm64 only**: macOS x86-64
+   hosted C ABI is explicitly rejected; LLVM and Windows need a small host
+   forwarding `hosted_entry`.
+8. **No wasm/WebGPU host imports or linear-memory bindings**; no allocator/
+   threading ownership protocol; no module-level string constants or hosted
+   f-string/number formatting.
 
 ## Portable shader/batch mapping across backends
 
@@ -1464,31 +1524,37 @@ No wasm/WebGPU code is implemented or tested here.
 
 These foundations deliberately still omit: Windows and WebGPU/wasm backends,
 hardware-GPU Linux RSS, a met 50 MB target, true offscreen group layers, text
-shaping/wrapping, cross-axis alignment, absolute positioning, rounded clip
-masks, scrollbars/momentum scrolling, IME/clipboard/undo/rich text, disabled
-widget states, multi-touch, rounded clip masks and native accessibility
-bridges. Shared image commands, core image nodes, nearest-neighbor software
-rendering, GPU image batch/instance encoding and actual GL/Metal texture
-upload + shader sampling are implemented (`OP_IMAGE`, `zinui_sw::render_ex`,
-`zinui_gpu::encode_tex`, `BATCH_IMAGE`/`SHAPE_IMAGE`, `PIPELINE_IMAGE`,
-`fs_image`, GL `GL_RGBA8` uploads). Images still upload per image batch each
-frame (no persistent texture cache, mipmaps or linear filtering), and each
-source dimension is limited to 15 bits by the packed `dims` word.
-Concrete next steps:
+shaping/rich text, absolute positioning, rounded clip masks, scrollbar
+theming/momentum scrolling, multi-touch and native macOS/Linux accessibility
+bridges. Shared editing/history/IME/scrollbar/disabled-readonly/accessibility-query
+APIs are implemented and tested in `zinui_editing`; the macOS Metal host wires
+editing history, clipboard, native IME, cursor policy, text-input state,
+coalesced resize, debug FPS overlay and a shared gallery. The Linux GL host
+wires the shared history, clipboard, cursor, IME and accessibility-query
+integration as well. Shared image commands, core image nodes, nearest-neighbor
+software rendering, GPU image batch/instance encoding and actual GL/Metal
+texture upload + shader sampling are implemented (`OP_IMAGE`,
+`zinui_sw::render_ex`, `zinui_gpu::encode_tex`, `BATCH_IMAGE`/`SHAPE_IMAGE`,
+`PIPELINE_IMAGE`, `fs_image`, GL `GL_RGBA8` uploads). Images still upload per
+image batch each frame (no persistent texture cache, mipmaps or linear
+filtering), and each source dimension is limited to 15 bits by the packed
+`dims` word. Concrete next steps:
 
-1. **Done in this cut:** `zinui_metal_host.m` + pure-Zincar macOS entry, MSL
-   shaders, inline offscreen pixel assertions, real input/resize/close checks
-   and measured memory on macOS arm64. Next for macOS: persistent drawable
-   damage (if the layer allows preservation), offline metallib, live-resize
-   pacing, IME/text-input breadth and cursor/menu polish.
-2. Run the Linux GL prototype and its `ZC_ZINUI_VALIDATE=1` checks on real
+1. **Done in this cut:** the entire macOS AppKit/Metal host lives in pure
+   Zincar (no C or Objective-C host source), with `c_fncast`, direct Objective-C
+   IMPs, native `NSTextInputClient` composition and Mach-O GOT function-address
+   support in the C ABI, MSL shaders, offscreen pixel assertions, synthetic
+   NSEvent input/resize/close/minimize checks, coalesced live resize, debug F12
+   FPS overlay, shared clipboard/history/IME/cursor integration and measured
+   memory on macOS arm64. Next for macOS: native NSAccessibility bridge,
+   persistent drawable damage and an offline metallib.
+2. Run the Linux GL prototype and its `ZINUI_VALIDATE=1` checks on real
    hardware GPU drivers (not only Xvfb/Mesa llvmpipe) and record the
    driver/hardware max RSS alongside the explicit buffer accounting; keep
    `run_gl_linux.sh` optional/manual only (never required CI). Windows and the
    50 MB target remain open until measured on their native backends.
-3. Extend FFI for structs/out parameters/pointer-to-pointer, typed function
-   pointer casts/dynamic loaders, callback userdata/state, hosted floats and
-   fix named-module C symbol mangling; then shrink shims and enable Windows.
+3. Keep the hosted C ABI and Linux GL shim minimal as remaining platform seams
+   are ported.
 4. Expand the widget subset with text measurement/dynamic atlas, persistent
    image texture caching/atlasing, rounded clipping masks and true offscreen
    layers when needed.
