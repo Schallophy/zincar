@@ -25,6 +25,10 @@ fn GNC(g) { return get64(g + 200); }
 fn GGV(g) { return get64(g + 240); }
 fn GNGV(g){ return get64(g + 248); }
 fn GFRM(g) { return get64(g + 256); }
+fn type_cache_invalidate(g) {
+    put64(g + TYPE_CACHE_EPOCH, get64(g + TYPE_CACHE_EPOCH) + 1);
+    return 0;
+}
 // Value record: +0 tag (0 immediate / 1 temporary / 2 parameter), +8 number.
 fn VT(v) { return get64(v + 0); }
 fn VN(v) { return get64(v + 8); }
@@ -922,9 +926,21 @@ fn expr_type(g, e) {
         if (fpk != 0) { return fpk; }
         let op = op_of(n_name(e), n_namelen(e));
         if (op >= 11 && op <= 16) { return 4; }
+        // Binary nodes have no parser payload at +56. The binding epoch
+        // changes for every concrete function, declaration and scope exit.
+        // Reuse ordinary integer inference within that epoch rather than
+        // walking every descendant again at every arithmetic operation.
+        // C ABI inference has additional handle and pointer semantics.
+        let mark = (get64(g + TYPE_CACHE_EPOCH) + 1) * 2;
+        let cached = get64(e + 56);
+        let ordinary = !c_abi(GH(g));
+        if (ordinary) {
+            if (cached == mark) { return 4; }
+            if (cached == mark + 1) { return 8; }
+        }
         let ta = expr_type(g, n_kid(e, 0));
         let tb = expr_type(g, n_kid(e, 1));
-        if (c_abi(GH(g)) && (c_handle(ta) || c_handle(tb))) {
+        if (!ordinary && (c_handle(ta) || c_handle(tb))) {
             if ((op == 1 || op == 2) && (ta == C_CSTR || ta == C_CBYTES || ta == C_BYTES_MUT ||
                                           tb == C_CSTR || tb == C_CBYTES || tb == C_BYTES_MUT)) {
                 if (ta == C_CSTR) { return ta; }
@@ -934,7 +950,11 @@ fn expr_type(g, e) {
             }
             return 4;
         }
-        if (ta == 8 || tb == 8) { return 8; }
+        if (ta == 8 || tb == 8) {
+            if (ordinary) { put64(e + 56, mark + 1); }
+            return 8;
+        }
+        if (ordinary) { put64(e + 56, mark); }
         return 4;
     }
     if (k == 17) {
@@ -1587,6 +1607,7 @@ fn scope_leave(g) {
     let d = get64(g + 56) - 1;
     put64(g + 48, get64(GSB(g) + d * 8));
     put64(g + 56, d);
+    type_cache_invalidate(g);
     return 0;
 }
 // The mut flag is 1 for var, 0 for let and -1 for parameters.
@@ -2081,6 +2102,7 @@ fn declare(g, p, n, tag, num, mut, tcode, tag2, num2) {
     put64(e + 48, tag2);
     put64(e + 56, num2);
     put64(g + 48, GNV(g) + 1);
+    type_cache_invalidate(g);
     // A new name starts caller-owned; the binders mark slices/arrays that come from alloc.
     frame_set(g, e, 0);
     return e;
@@ -2481,6 +2503,7 @@ while (pass < VARS_MAX) {
 let nv = GNV(g); let depth = get64(g + 56);
 let ch = frame_scan_walk(g, s);
 put64(g + 48, nv); put64(g + 56, depth);
+type_cache_invalidate(g);
 if (!ch) { return 0; }
 pass = pass + 1;
 }
@@ -6336,6 +6359,7 @@ fn gen_concrete_fn(g, sig) {
     let f = fn_new(GH(g), get64(sig + 32));
     put64(f + 40, fn_has_text_param(fnode));
     put64(g + 272, get64(g + 272) + 1);
+    type_cache_invalidate(g);
     put64(f + 16, fn_nslots(fnode));     // the IR parameter count: a slice parameter takes two slots
     put64(g + 8, f);
     put64(g + 136, n_kind(fnode) == AST_C_EXPORT);
@@ -6812,6 +6836,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 248, 0);
     put64(g + 256, alloc(VARS_MAX));
     put64(g + 272, 0);
+    put64(g + TYPE_CACHE_EPOCH, 0);
     put64(g + 280, 0);
     put64(g + 288, 0);
     put64(g + 296, 0);
