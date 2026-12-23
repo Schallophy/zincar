@@ -24,6 +24,28 @@ not a requirement to provide two versions of every API.
   does not change the caller-owned storage contract of the data abstractions
   in §9.
 
+## Naming
+
+Public standard-library names should be short, unambiguous, and readable at
+call sites:
+
+- Functions use lowercase `snake_case`, concrete English words, and symmetric
+  families. Common conventional abbreviations are allowed, including unit
+  suffixes `ns`, `us`, `ms`, `s`; `len`, `pos`, `iter`, `eq`, `fd`, `min`/`max`;
+  and established type tokens and acronyms (`i8`, `i16`, `i32`, `i64`, `u8`,
+  `u16`, `u32`, `u64`, `f32`, `f64`, `str`, `UTF8`, `JSON`, `RFC3339`, `TCP`,
+  `IO`).
+- Keep `_len` as the canonical length suffix (matching builtin `len`); use
+  `bytes` versus `text` consistently, and `_line` where a name denotes an
+  appended line feed.
+- Constants use `UPPER_SNAKE_CASE` with full words; reject cryptic one-letter
+  prefixes or suffixes such as `T_`, `E_`, `W_`, `VF_`, or `_z` (for example
+  JSON uses `TYPE_ERROR`, `ERROR_ARG`, and `WRITER_ERROR_INVALID`).
+- `std.io` and `std.time` keep their established concise names (`print`,
+  `println`, `eprint`, `eprintln`, `read`, `write_all`, `write_text`,
+  `write_line`; `monotonic_ns`, `duration_ns`, `duration_us`, `duration_ms`,
+  `now`).
+
 ---
 
 ## 1. The cost model: the standard library bears interest in a bootstrap language
@@ -972,11 +994,11 @@ pub fn write_value(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
 ### Parsing and lifetimes
 
 `parse(src)` validates one complete UTF-8 JSON document and returns a `Value`
-whose `kind` is `T_NULL`, `T_FALSE`, `T_TRUE`, `T_NUMBER`, `T_STRING`,
-`T_ARRAY` or `T_OBJECT`; scalars and containers carry `[start, end)` byte spans
+whose `kind` is `TYPE_NULL`, `TYPE_FALSE`, `TYPE_TRUE`, `TYPE_NUMBER`, `TYPE_STRING`,
+`TYPE_ARRAY` or `TYPE_OBJECT`; scalars and containers carry `[start, end)` byte spans
 into `src`. It does not build a tree, allocate memory or copy strings/numbers.
-On a syntax error it returns `T_ERROR` with the exact offending byte index in
-`start` and an `E_*` code in `flags`. `error_line` and `error_column` count
+On a syntax error it returns `TYPE_ERROR` with the exact offending byte index in
+`start` and an `ERROR_*` code in `flags`. `error_line` and `error_column` count
 1-based lines and byte columns. Input must remain alive and unchanged while any
 derived `Value`, raw slice or iterator is used.
 
@@ -984,7 +1006,7 @@ Strings store their quotes inside the span. If `string_escaped(v)` is zero,
 `string_raw` is a borrowed slice of `src` and can be used directly; if it is
 one, `string_raw` still contains the original escapes. `string_decode` writes
 the decoded UTF-8 bytes on demand and returns their length (or a negative
-`W_*` code); `len(string_raw(src, v))` is always a sufficient output capacity.
+`WRITER_ERROR_*` code); `len(string_raw(src, v))` is always a sufficient output capacity.
 `string_eq` compares a parsed string to an expected decoded byte slice without
 requiring a scratch buffer. Escape validation rejects control bytes, invalid
 escapes, lone surrogates, malformed surrogate pairs and invalid or overlong
@@ -998,7 +1020,7 @@ out-of-range integers. `MAX_DEPTH` limits container nesting to 256 levels.
 
 `iter_init` initializes a 64-byte `ITERATOR_BYTES` handle for an array or
 object value; `iter_next` returns each element (or each object value) and
-`T_END` when exhausted. For objects, `iter_key` returns the current member key
+`TYPE_END` when exhausted. For objects, `iter_key` returns the current member key
 as a string `Value` immediately after `iter_next`. Iteration rescans the
 immediate child span from the input; it keeps only offsets and never allocates
 or retains a tree. Treat the handle as unique; reinitialize it for another
@@ -1029,7 +1051,7 @@ flags: 0 }` and initialize it through `writer_init_buffer` or
 `writer_init_stream`.
 
 `writer_init_buffer` writes directly into the caller's output slice; if it
-fills, the writer records `W_ERANGE`, keeps the bytes accepted so far and
+fills, the writer records `WRITER_ERROR_RANGE`, keeps the bytes accepted so far and
 remains failed. `writer_init_stream` writes to a file descriptor through a
 caller-owned scratch buffer, flushing short writes and retrying `EINTR`; a
 zero-byte write is `-5`, and another write error is stored verbatim as the
@@ -1050,7 +1072,7 @@ quotes, backslashes and control bytes using canonical JSON escapes (`\"`,
 `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and lowercase `\u00xx` for other
 control bytes) while leaving non-ASCII UTF-8 bytes intact.
 `writer_string_verbatim` writes a UTF-8 string unchanged but rejects quotes,
-backslashes and control bytes with sticky `W_EINVAL`; it is intended for
+backslashes and control bytes with sticky `WRITER_ERROR_INVALID`; it is intended for
 already-safe preformatted tokens (for example ISO timestamps) and bypasses the
 selected string escape policy. `writer_number_raw` accepts only valid
 JSON number lexemes. Structure calls serialize arrays/objects: `writer_key`
@@ -1063,9 +1085,9 @@ arguments passed on that call: non-empty `out`, `0 <= used <= len(out)`,
 and `fd < 0` for buffer mode or `fd >= 0` for stream mode matching
 initialization. A violation (for example a trimmed output slice, a short
 bitmap, a corrupted persisted cursor/depth or a mode/fd mismatch) records
-sticky `W_EINVAL` and performs no write or bitmap access. Constructors reject
+sticky `WRITER_ERROR_INVALID` and performs no write or bitmap access. Constructors reject
 zero-length output/scratch, short bitmaps and negative stream `fd` with
-`W_EINVAL` without modifying the state or bitmaps. Swapping to a longer output
+`WRITER_ERROR_INVALID` without modifying the state or bitmaps. Swapping to a longer output
 or scratch slice continues at the persisted cursor without copying prior
 bytes; swapping to a shorter slice than `used` is rejected as above.
 
@@ -1082,7 +1104,7 @@ predicate (no `unsafe`, address cast or allocation). The rule applies to the
   (`key`/`string`/`number_raw` data or `write_value`'s `src`) may share an
   array with `out` or a bitmap only when the intervals are disjoint. Supported
   layouts produce byte-identical output to separate buffers.
-- **Rejected with sticky `W_EINVAL`**: any intersection between any two of
+- **Rejected with sticky `WRITER_ERROR_INVALID`**: any intersection between any two of
   `seen`, `kind`, `want`, and `out`/scratch (bitmap-bitmap, bitmap-out,
   bitmap-partial-out); any intersection between a read slice (`key`, `s`,
   `raw`, or `write_value` `src`) and `out`/scratch or any of the three bitmaps;
@@ -1091,9 +1113,9 @@ predicate (no `unsafe`, address cast or allocation). The rule applies to the
   pretty; stream scratch or buffer mode). This includes overlaps that would
   only hit a quote, comma, colon, indentation or pretty newline before the
   source byte is consumed.
-- **Error boundary**: constructor overlap failures return `W_EINVAL` without
+- **Error boundary**: constructor overlap failures return `WRITER_ERROR_INVALID` without
   modifying `WriterState`, clearing any bitmap or touching `out`/scratch.
-  Operation overlap failures record sticky `W_EINVAL` (`writer_error`) and
+  Operation overlap failures record sticky `WRITER_ERROR_INVALID` (`writer_error`) and
   return it before any output byte (including separators/indent/newline),
   bitmap byte or `fd` flush; `used` and `depth` remain unchanged, previously
   buffered bytes stay in `out`/scratch, and bytes/bitmaps already modified by
@@ -1113,8 +1135,8 @@ no longer implies support for overlapping input/output: overlap is rejected
 before parsing/copying writes any byte.
 
 Structure misuse (wrong container close, value without a key, second root
-value, unfinished document), invalid UTF-8 (`W_BAD_UTF8`), invalid raw numbers
-(`W_EINVAL`), output exhaustion (`W_ERANGE`) and stream write errors are
+value, unfinished document), invalid UTF-8 (`WRITER_ERROR_UTF8`), invalid raw numbers
+(`WRITER_ERROR_INVALID`), output exhaustion (`WRITER_ERROR_RANGE`) and stream write errors are
 sticky. Bytes written before a failure remain in `out` (buffer mode) or have
 already reached `fd` (stream mode); subsequent calls return the recorded error
 without writing. `writer_finish` is required before reusing the output; a
@@ -1122,8 +1144,8 @@ successful finish is idempotent. `write_value` streams a parsed `Value` from
 `src` through a writer using one iterator depth level per container on the call
 stack, without allocating; canonical re-encoding applies to parsed strings
 and whitespace is dropped. An invalid `Value` kind/range/leading byte returns
-non-sticky `W_EINVAL`; a malformed source span that fails while copying records
-sticky `W_EINVAL` after any bytes already written.
+non-sticky `WRITER_ERROR_INVALID`; a malformed source span that fails while copying records
+sticky `WRITER_ERROR_INVALID` after any bytes already written.
 
 
 The shared test `tests/fixtures/json.zcr` (built `--safe` by
@@ -1476,7 +1498,7 @@ fn main() i64 {
 - `format_bits(bits, out)` writes at most `MAX_BYTES` (24) bytes without a
   NUL and returns the count, or `ERANGE` (`-34`) without touching `out` if
   capacity is too small.
-- `format_bits_z(bits, out)` also writes a terminating NUL and requires one
+- `format_bits_nul(bits, out)` also writes a terminating NUL and requires one
   extra byte, with the same unchanged-on-error rule.
 - `write_bits(fd, bits)` formats into a fixed stack buffer and writes all
   bytes, returning `0` or the first negative errno; `EINTR` and short writes
@@ -1534,7 +1556,7 @@ fn main() i64 {
 - `format_bits(bits, out)` writes at most `MAX_BYTES` (15) bytes without a
   NUL and returns the count, or `ERANGE` (`-34`) without touching `out` if
   capacity is too small.
-- `format_bits_z(bits, out)` also writes a terminating NUL and requires one
+- `format_bits_nul(bits, out)` also writes a terminating NUL and requires one
   extra byte, with the same unchanged-on-error rule.
 - `write_bits(fd, bits)` formats into a fixed stack buffer and writes all
   bytes, returning `0` or the first negative errno; `EINTR` and short writes

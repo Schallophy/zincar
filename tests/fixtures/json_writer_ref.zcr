@@ -11,51 +11,51 @@ module jsonref;
 // escaped strings are decoded on demand.  Keep src unchanged for as long as
 // any Value, slice, or iterator derived from it is used.
 //
-// parse returns a Value; syntax errors are returned as kind T_ERROR with
+// parse returns a Value; syntax errors are returned as kind TYPE_ERROR with
 // error position in start and error code in flags.  error_message maps codes
 // to stable text.  Iterators and Writers are caller-owned u8[] handles of
 // ITERATOR_BYTES / WRITER_BYTES bytes; no hidden allocation is performed.
 
 pub const MAX_DEPTH = 256;
 
-pub const T_NULL = 0;
-pub const T_FALSE = 1;
-pub const T_TRUE = 2;
-pub const T_NUMBER = 3;
-pub const T_STRING = 4;
-pub const T_ARRAY = 5;
-pub const T_OBJECT = 6;
-pub const T_ERROR = 7;
-pub const T_END = 8;
+pub const TYPE_NULL = 0;
+pub const TYPE_FALSE = 1;
+pub const TYPE_TRUE = 2;
+pub const TYPE_NUMBER = 3;
+pub const TYPE_STRING = 4;
+pub const TYPE_ARRAY = 5;
+pub const TYPE_OBJECT = 6;
+pub const TYPE_ERROR = 7;
+pub const TYPE_END = 8;
 
-pub const VF_ESCAPED = 1;
+pub const VALUE_FLAG_ESCAPED = 1;
 
-pub const E_END = 1;
-pub const E_CHAR = 2;
-pub const E_LITERAL = 3;
-pub const E_KEY = 4;
-pub const E_COLON = 5;
-pub const E_COMMA_O = 6;
-pub const E_COMMA_A = 7;
-pub const E_CONTROL = 8;
-pub const E_ESCAPE = 9;
-pub const E_UNICODE = 10;
-pub const E_NUMBER = 11;
-pub const E_TRAILING = 13;
-pub const E_DEPTH = 14;
-pub const E_UTF8 = 16;
-pub const E_ARG = 17;
+pub const ERROR_END = 1;
+pub const ERROR_CHAR = 2;
+pub const ERROR_LITERAL = 3;
+pub const ERROR_KEY = 4;
+pub const ERROR_COLON = 5;
+pub const ERROR_COMMA_OBJECT = 6;
+pub const ERROR_COMMA_ARRAY = 7;
+pub const ERROR_CONTROL = 8;
+pub const ERROR_ESCAPE = 9;
+pub const ERROR_UNICODE = 10;
+pub const ERROR_NUMBER = 11;
+pub const ERROR_TRAILING = 13;
+pub const ERROR_DEPTH = 14;
+pub const ERROR_UTF8 = 16;
+pub const ERROR_ARG = 17;
 
-pub const W_ERANGE = 0 - 34;
-pub const W_EINVAL = 0 - 22;
-pub const W_BAD_UTF8 = 0 - 84;
+pub const WRITER_ERROR_RANGE = 0 - 34;
+pub const WRITER_ERROR_INVALID = 0 - 22;
+pub const WRITER_ERROR_UTF8 = 0 - 84;
 
 pub const ITERATOR_BYTES = 64;
 pub const WRITER_BYTES = 160;
 
 // Value spans [start, end) over the input.  Strings store their opening quote
 // at start and one-past closing quote at end; flags bit 0 means escapes exist.
-// On T_ERROR, start is the byte error position and flags is the error code.
+// On TYPE_ERROR, start is the byte error position and flags is the error code.
 pub struct Value {
     kind: i64,
     start: i64,
@@ -74,46 +74,46 @@ fn mkval(kind: i64, start: i64, end: i64, flags: i64) self::Value {
 }
 
 fn errval(code: i64, pos: i64) self::Value {
-    return self::mkval(self::T_ERROR, pos, 0, code);
+    return self::mkval(self::TYPE_ERROR, pos, 0, code);
 }
 
 pub fn error_message(code: i64) str {
-    if (code == self::E_END) { return "unexpected end of input"; }
-    if (code == self::E_CHAR) { return "unexpected character"; }
-    if (code == self::E_LITERAL) { return "invalid literal"; }
-    if (code == self::E_KEY) { return "expected string key"; }
-    if (code == self::E_COLON) { return "expected ':'"; }
-    if (code == self::E_COMMA_O) { return "expected ',' or '}'"; }
-    if (code == self::E_COMMA_A) { return "expected ',' or ']'"; }
-    if (code == self::E_CONTROL) { return "control character in string"; }
-    if (code == self::E_ESCAPE) { return "invalid escape"; }
-    if (code == self::E_UNICODE) { return "invalid \\u escape"; }
-    if (code == self::E_NUMBER) { return "invalid number"; }
-    if (code == self::E_TRAILING) { return "trailing data"; }
-    if (code == self::E_DEPTH) { return "nesting too deep"; }
-    if (code == self::E_UTF8) { return "invalid UTF-8"; }
-    if (code == self::E_ARG) { return "invalid argument"; }
+    if (code == self::ERROR_END) { return "unexpected end of input"; }
+    if (code == self::ERROR_CHAR) { return "unexpected character"; }
+    if (code == self::ERROR_LITERAL) { return "invalid literal"; }
+    if (code == self::ERROR_KEY) { return "expected string key"; }
+    if (code == self::ERROR_COLON) { return "expected ':'"; }
+    if (code == self::ERROR_COMMA_OBJECT) { return "expected ',' or '}'"; }
+    if (code == self::ERROR_COMMA_ARRAY) { return "expected ',' or ']'"; }
+    if (code == self::ERROR_CONTROL) { return "control character in string"; }
+    if (code == self::ERROR_ESCAPE) { return "invalid escape"; }
+    if (code == self::ERROR_UNICODE) { return "invalid \\u escape"; }
+    if (code == self::ERROR_NUMBER) { return "invalid number"; }
+    if (code == self::ERROR_TRAILING) { return "trailing data"; }
+    if (code == self::ERROR_DEPTH) { return "nesting too deep"; }
+    if (code == self::ERROR_UTF8) { return "invalid UTF-8"; }
+    if (code == self::ERROR_ARG) { return "invalid argument"; }
     return "unknown error";
 }
 
 pub fn is_error(v: self::Value) i64 {
-    if (v.kind == self::T_ERROR) { return 1; }
+    if (v.kind == self::TYPE_ERROR) { return 1; }
     return 0;
 }
 
 pub fn error_code(v: self::Value) i64 {
-    if (v.kind == self::T_ERROR) { return v.flags; }
+    if (v.kind == self::TYPE_ERROR) { return v.flags; }
     return 0;
 }
 
 pub fn error_pos(v: self::Value) i64 {
-    if (v.kind == self::T_ERROR) { return v.start; }
+    if (v.kind == self::TYPE_ERROR) { return v.start; }
     return 0;
 }
 
 pub fn string_escaped(v: self::Value) i64 {
-    if (v.kind != self::T_STRING) { return 0; }
-    if ((v.flags & self::VF_ESCAPED) != 0) { return 1; }
+    if (v.kind != self::TYPE_STRING) { return 0; }
+    if ((v.flags & self::VALUE_FLAG_ESCAPED) != 0) { return 1; }
     return 0;
 }
 
@@ -164,9 +164,9 @@ unsafe fn js_hex4(src: readonly u8[], at: i64) self::Value {
     var k = 0;
     while (k < 4) {
         let idx = at + k;
-        if (idx >= len(src)) { return self::errval(self::E_END, len(src)); }
+        if (idx >= len(src)) { return self::errval(self::ERROR_END, len(src)); }
         let h = self::js_hexval(src[idx]);
-        if (h < 0) { return self::errval(self::E_UNICODE, idx); }
+        if (h < 0) { return self::errval(self::ERROR_UNICODE, idx); }
         v = v * 16 + h;
         k = k + 1;
     }
@@ -226,20 +226,20 @@ fn js_utf8_next(src: readonly u8[], i: i64) i64 {
 unsafe fn js_scan_u(src: readonly u8[], u: i64) self::Value {
     let esc = u - 1;
     let hi_r = self::js_hex4(src, u + 1);
-    if (hi_r.kind == self::T_ERROR) { return hi_r; }
+    if (hi_r.kind == self::TYPE_ERROR) { return hi_r; }
     let hi = hi_r.start;
     let next = u + 5;
     if (hi >= 55296 && hi <= 56319) {
         if (next + 5 >= len(src) || src[next] != 92 || src[next + 1] != 117) {
-            return self::errval(self::E_UNICODE, esc);
+            return self::errval(self::ERROR_UNICODE, esc);
         }
         let lo_r = self::js_hex4(src, next + 2);
-        if (lo_r.kind == self::T_ERROR) { return lo_r; }
+        if (lo_r.kind == self::TYPE_ERROR) { return lo_r; }
         let lo = lo_r.start;
-        if (lo < 56320 || lo > 57343) { return self::errval(self::E_UNICODE, esc); }
+        if (lo < 56320 || lo > 57343) { return self::errval(self::ERROR_UNICODE, esc); }
         return self::mkval(0, next + 6, 0, 0);
     }
-    if (hi >= 56320 && hi <= 57343) { return self::errval(self::E_UNICODE, esc); }
+    if (hi >= 56320 && hi <= 57343) { return self::errval(self::ERROR_UNICODE, esc); }
     return self::mkval(0, next, 0, 0);
 }
 
@@ -250,71 +250,71 @@ unsafe fn js_scan_string(src: readonly u8[], pos: i64) self::Value {
     while (i < n) {
         let c = src[i];
         if (c == 34) {
-            return self::mkval(self::T_STRING, pos, i + 1, escaped);
+            return self::mkval(self::TYPE_STRING, pos, i + 1, escaped);
         }
-        if (c < 32) { return self::errval(self::E_CONTROL, i); }
+        if (c < 32) { return self::errval(self::ERROR_CONTROL, i); }
         if (c == 92) {
             escaped = 1;
             i = i + 1;
-            if (i >= n) { return self::errval(self::E_END, n); }
+            if (i >= n) { return self::errval(self::ERROR_END, n); }
             let e = src[i];
             if (e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116) {
                 i = i + 1;
             } else if (e == 117) {
                 let ures = self::js_scan_u(src, i);
-                if (ures.kind == self::T_ERROR) { return ures; }
+                if (ures.kind == self::TYPE_ERROR) { return ures; }
                 i = ures.start;
             } else {
-                return self::errval(self::E_ESCAPE, i);
+                return self::errval(self::ERROR_ESCAPE, i);
             }
         } else if (c < 128) {
             i = i + 1;
         } else {
             let r = self::js_utf8_next(src, i);
-            if (r < 0) { return self::errval(self::E_UTF8, 0 - r - 1); }
+            if (r < 0) { return self::errval(self::ERROR_UTF8, 0 - r - 1); }
             i = r;
         }
     }
-    return self::errval(self::E_END, n);
+    return self::errval(self::ERROR_END, n);
 }
 
 unsafe fn js_scan_number(src: readonly u8[], pos: i64) self::Value {
     let n = len(src);
     var i = pos;
     if (i < n && src[i] == 45) { i = i + 1; }
-    if (i >= n) { return self::errval(self::E_NUMBER, n); }
+    if (i >= n) { return self::errval(self::ERROR_NUMBER, n); }
     let c = src[i];
     if (c == 48) {
         i = i + 1;
-        if (i < n && src[i] >= 48 && src[i] <= 57) { return self::errval(self::E_NUMBER, i); }
+        if (i < n && src[i] >= 48 && src[i] <= 57) { return self::errval(self::ERROR_NUMBER, i); }
     } else if (c >= 49 && c <= 57) {
         i = i + 1;
         while (i < n && src[i] >= 48 && src[i] <= 57) { i = i + 1; }
     } else {
-        return self::errval(self::E_NUMBER, i);
+        return self::errval(self::ERROR_NUMBER, i);
     }
     if (i < n && src[i] == 46) {
         i = i + 1;
         let digits = i;
         while (i < n && src[i] >= 48 && src[i] <= 57) { i = i + 1; }
-        if (i == digits) { return self::errval(self::E_NUMBER, i); }
+        if (i == digits) { return self::errval(self::ERROR_NUMBER, i); }
     }
     if (i < n && (src[i] == 101 || src[i] == 69)) {
         i = i + 1;
         if (i < n && (src[i] == 43 || src[i] == 45)) { i = i + 1; }
         let digits = i;
         while (i < n && src[i] >= 48 && src[i] <= 57) { i = i + 1; }
-        if (i == digits) { return self::errval(self::E_NUMBER, i); }
+        if (i == digits) { return self::errval(self::ERROR_NUMBER, i); }
     }
-    return self::mkval(self::T_NUMBER, pos, i, 0);
+    return self::mkval(self::TYPE_NUMBER, pos, i, 0);
 }
 
 unsafe fn js_scan_literal(src: readonly u8[], pos: i64, word: str, wl: i64, kind: i64) self::Value {
     var k = 0;
     while (k < wl) {
         let idx = pos + k;
-        if (idx >= len(src)) { return self::errval(self::E_END, len(src)); }
-        if (src[idx] != get8(word + k)) { return self::errval(self::E_LITERAL, idx); }
+        if (idx >= len(src)) { return self::errval(self::ERROR_END, len(src)); }
+        if (src[idx] != get8(word + k)) { return self::errval(self::ERROR_LITERAL, idx); }
         k = k + 1;
     }
     return self::mkval(kind, pos, pos + wl, 0);
@@ -323,80 +323,80 @@ unsafe fn js_scan_literal(src: readonly u8[], pos: i64, word: str, wl: i64, kind
 unsafe fn js_scan_value(src: readonly u8[], pos: i64, depth: i64) self::Value {
     let i = self::js_skip_ws(src, pos);
     let n = len(src);
-    if (i >= n) { return self::errval(self::E_END, n); }
+    if (i >= n) { return self::errval(self::ERROR_END, n); }
     let c = src[i];
     if (c == 123 || c == 91) {
-        if (depth >= self::MAX_DEPTH) { return self::errval(self::E_DEPTH, i); }
+        if (depth >= self::MAX_DEPTH) { return self::errval(self::ERROR_DEPTH, i); }
         if (c == 123) { return self::js_scan_object(src, i, depth + 1); }
         return self::js_scan_array(src, i, depth + 1);
     }
     if (c == 34) { return self::js_scan_string(src, i); }
-    if (c == 116) { return self::js_scan_literal(src, i, "true", 4, self::T_TRUE); }
-    if (c == 102) { return self::js_scan_literal(src, i, "false", 5, self::T_FALSE); }
-    if (c == 110) { return self::js_scan_literal(src, i, "null", 4, self::T_NULL); }
+    if (c == 116) { return self::js_scan_literal(src, i, "true", 4, self::TYPE_TRUE); }
+    if (c == 102) { return self::js_scan_literal(src, i, "false", 5, self::TYPE_FALSE); }
+    if (c == 110) { return self::js_scan_literal(src, i, "null", 4, self::TYPE_NULL); }
     if (c == 45 || (c >= 48 && c <= 57)) { return self::js_scan_number(src, i); }
-    return self::errval(self::E_CHAR, i);
+    return self::errval(self::ERROR_CHAR, i);
 }
 
 unsafe fn js_scan_array(src: readonly u8[], pos: i64, depth: i64) self::Value {
     let n = len(src);
     var i = self::js_skip_ws(src, pos + 1);
-    if (i >= n) { return self::errval(self::E_END, n); }
-    if (src[i] == 93) { return self::mkval(self::T_ARRAY, pos, i + 1, 0); }
+    if (i >= n) { return self::errval(self::ERROR_END, n); }
+    if (src[i] == 93) { return self::mkval(self::TYPE_ARRAY, pos, i + 1, 0); }
     while (1) {
         let child = self::js_scan_value(src, i, depth);
-        if (child.kind == self::T_ERROR) { return child; }
+        if (child.kind == self::TYPE_ERROR) { return child; }
         i = self::js_skip_ws(src, child.end);
-        if (i >= n) { return self::errval(self::E_END, n); }
+        if (i >= n) { return self::errval(self::ERROR_END, n); }
         if (src[i] == 44) {
             i = self::js_skip_ws(src, i + 1);
-            if (i >= n) { return self::errval(self::E_END, n); }
+            if (i >= n) { return self::errval(self::ERROR_END, n); }
             continue;
         }
-        if (src[i] == 93) { return self::mkval(self::T_ARRAY, pos, i + 1, 0); }
-        return self::errval(self::E_COMMA_A, i);
+        if (src[i] == 93) { return self::mkval(self::TYPE_ARRAY, pos, i + 1, 0); }
+        return self::errval(self::ERROR_COMMA_ARRAY, i);
     }
-    return self::errval(self::E_COMMA_A, pos);
+    return self::errval(self::ERROR_COMMA_ARRAY, pos);
 }
 
 unsafe fn js_scan_object(src: readonly u8[], pos: i64, depth: i64) self::Value {
     let n = len(src);
     var i = self::js_skip_ws(src, pos + 1);
-    if (i >= n) { return self::errval(self::E_END, n); }
-    if (src[i] == 125) { return self::mkval(self::T_OBJECT, pos, i + 1, 0); }
+    if (i >= n) { return self::errval(self::ERROR_END, n); }
+    if (src[i] == 125) { return self::mkval(self::TYPE_OBJECT, pos, i + 1, 0); }
     while (1) {
-        if (src[i] != 34) { return self::errval(self::E_KEY, i); }
+        if (src[i] != 34) { return self::errval(self::ERROR_KEY, i); }
         let key = self::js_scan_string(src, i);
-        if (key.kind == self::T_ERROR) { return key; }
+        if (key.kind == self::TYPE_ERROR) { return key; }
         i = self::js_skip_ws(src, key.end);
-        if (i >= n) { return self::errval(self::E_END, n); }
-        if (src[i] != 58) { return self::errval(self::E_COLON, i); }
+        if (i >= n) { return self::errval(self::ERROR_END, n); }
+        if (src[i] != 58) { return self::errval(self::ERROR_COLON, i); }
         i = self::js_skip_ws(src, i + 1);
         let val = self::js_scan_value(src, i, depth);
-        if (val.kind == self::T_ERROR) { return val; }
+        if (val.kind == self::TYPE_ERROR) { return val; }
         i = self::js_skip_ws(src, val.end);
-        if (i >= n) { return self::errval(self::E_END, n); }
+        if (i >= n) { return self::errval(self::ERROR_END, n); }
         if (src[i] == 44) {
             i = self::js_skip_ws(src, i + 1);
-            if (i >= n) { return self::errval(self::E_END, n); }
+            if (i >= n) { return self::errval(self::ERROR_END, n); }
             continue;
         }
-        if (src[i] == 125) { return self::mkval(self::T_OBJECT, pos, i + 1, 0); }
-        return self::errval(self::E_COMMA_O, i);
+        if (src[i] == 125) { return self::mkval(self::TYPE_OBJECT, pos, i + 1, 0); }
+        return self::errval(self::ERROR_COMMA_OBJECT, i);
     }
-    return self::errval(self::E_COMMA_O, pos);
+    return self::errval(self::ERROR_COMMA_OBJECT, pos);
 }
 
 pub fn parse(src: readonly u8[]) self::Value {
     unsafe {
         let p = self::js_skip_ws(src, 0);
         let v = self::js_scan_value(src, p, 0);
-        if (v.kind == self::T_ERROR) { return v; }
+        if (v.kind == self::TYPE_ERROR) { return v; }
         let end = self::js_skip_ws(src, v.end);
-        if (end != len(src)) { return self::errval(self::E_TRAILING, end); }
+        if (end != len(src)) { return self::errval(self::ERROR_TRAILING, end); }
         return v;
     }
-    return self::errval(self::E_END, 0);
+    return self::errval(self::ERROR_END, 0);
 }
 
 // ---------------------------------------------------------------- traversal
@@ -405,18 +405,18 @@ pub fn parse(src: readonly u8[]) self::Value {
 //  0 kind, 8 pos, 16 end, 24 state (0 first, 1 after item, 2 done),
 //  32 key_kind, 40 key_start, 48 key_end, 56 key_flags.
 pub fn iter_init(src: readonly u8[], v: self::Value, it: u8[]) i64 {
-    if (len(it) < self::ITERATOR_BYTES) { return self::W_EINVAL; }
-    if (v.kind != self::T_ARRAY && v.kind != self::T_OBJECT) { return self::W_EINVAL; }
-    if (v.start < 0 || v.end <= v.start + 1 || v.end > len(src)) { return self::W_EINVAL; }
-    if (v.kind == self::T_ARRAY && src[v.start] != 91) { return self::W_EINVAL; }
-    if (v.kind == self::T_OBJECT && src[v.start] != 123) { return self::W_EINVAL; }
+    if (len(it) < self::ITERATOR_BYTES) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind != self::TYPE_ARRAY && v.kind != self::TYPE_OBJECT) { return self::WRITER_ERROR_INVALID; }
+    if (v.start < 0 || v.end <= v.start + 1 || v.end > len(src)) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind == self::TYPE_ARRAY && src[v.start] != 91) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind == self::TYPE_OBJECT && src[v.start] != 123) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(it);
         put64(hp + 0, v.kind);
         put64(hp + 8, v.start + 1);
         put64(hp + 16, v.end - 1);
         put64(hp + 24, 0);
-        put64(hp + 32, self::T_END);
+        put64(hp + 32, self::TYPE_END);
         put64(hp + 40, 0);
         put64(hp + 48, 0);
         put64(hp + 56, 0);
@@ -425,55 +425,55 @@ pub fn iter_init(src: readonly u8[], v: self::Value, it: u8[]) i64 {
 }
 
 pub fn iter_next(src: readonly u8[], it: u8[]) self::Value {
-    if (len(it) < self::ITERATOR_BYTES) { return self::errval(self::E_ARG, 0); }
+    if (len(it) < self::ITERATOR_BYTES) { return self::errval(self::ERROR_ARG, 0); }
     unsafe {
         let hp = ptr(it);
         let kind = get64(hp + 0);
-        if (kind != self::T_ARRAY && kind != self::T_OBJECT) { return self::errval(self::E_ARG, 0); }
+        if (kind != self::TYPE_ARRAY && kind != self::TYPE_OBJECT) { return self::errval(self::ERROR_ARG, 0); }
         let state = get64(hp + 24);
-        if (state == 2) { return self::mkval(self::T_END, 0, 0, 0); }
-        if (state != 0 && state != 1) { return self::errval(self::E_ARG, 0); }
+        if (state == 2) { return self::mkval(self::TYPE_END, 0, 0, 0); }
+        if (state != 0 && state != 1) { return self::errval(self::ERROR_ARG, 0); }
         let end = get64(hp + 16);
         var pos = self::js_skip_ws(src, get64(hp + 8));
-        if (pos >= len(src)) { return self::errval(self::E_END, len(src)); }
-        if (pos > end) { return self::errval(self::E_ARG, pos); }
+        if (pos >= len(src)) { return self::errval(self::ERROR_END, len(src)); }
+        if (pos > end) { return self::errval(self::ERROR_ARG, pos); }
         if (state == 1) {
             if (pos == end) {
                 put64(hp + 24, 2);
-                return self::mkval(self::T_END, 0, 0, 0);
+                return self::mkval(self::TYPE_END, 0, 0, 0);
             }
             let c = src[pos];
             if (c == 44) {
                 pos = self::js_skip_ws(src, pos + 1);
-                if (pos >= len(src)) { return self::errval(self::E_END, len(src)); }
-            } else if (kind == self::T_ARRAY) {
-                return self::errval(self::E_COMMA_A, pos);
+                if (pos >= len(src)) { return self::errval(self::ERROR_END, len(src)); }
+            } else if (kind == self::TYPE_ARRAY) {
+                return self::errval(self::ERROR_COMMA_ARRAY, pos);
             } else {
-                return self::errval(self::E_COMMA_O, pos);
+                return self::errval(self::ERROR_COMMA_OBJECT, pos);
             }
         } else {
             if (pos == end) {
                 put64(hp + 24, 2);
-                return self::mkval(self::T_END, 0, 0, 0);
+                return self::mkval(self::TYPE_END, 0, 0, 0);
             }
         }
-        if (kind == self::T_ARRAY) {
+        if (kind == self::TYPE_ARRAY) {
             let val = self::js_scan_value(src, pos, 0);
-            if (val.kind == self::T_ERROR) { return val; }
+            if (val.kind == self::TYPE_ERROR) { return val; }
             put64(hp + 8, val.end);
             put64(hp + 24, 1);
-            put64(hp + 32, self::T_END);
+            put64(hp + 32, self::TYPE_END);
             return val;
         }
-        if (src[pos] != 34) { return self::errval(self::E_KEY, pos); }
+        if (src[pos] != 34) { return self::errval(self::ERROR_KEY, pos); }
         let key = self::js_scan_string(src, pos);
-        if (key.kind == self::T_ERROR) { return key; }
+        if (key.kind == self::TYPE_ERROR) { return key; }
         pos = self::js_skip_ws(src, key.end);
-        if (pos >= len(src)) { return self::errval(self::E_END, len(src)); }
-        if (src[pos] != 58) { return self::errval(self::E_COLON, pos); }
+        if (pos >= len(src)) { return self::errval(self::ERROR_END, len(src)); }
+        if (src[pos] != 58) { return self::errval(self::ERROR_COLON, pos); }
         pos = self::js_skip_ws(src, pos + 1);
         let val = self::js_scan_value(src, pos, 0);
-        if (val.kind == self::T_ERROR) { return val; }
+        if (val.kind == self::TYPE_ERROR) { return val; }
         put64(hp + 8, val.end);
         put64(hp + 24, 1);
         put64(hp + 32, key.kind);
@@ -482,22 +482,22 @@ pub fn iter_next(src: readonly u8[], it: u8[]) self::Value {
         put64(hp + 56, key.flags);
         return val;
     }
-    return self::errval(self::E_END, 0);
+    return self::errval(self::ERROR_END, 0);
 }
 
 pub fn iter_key(it: u8[]) self::Value {
-    if (len(it) < self::ITERATOR_BYTES) { return self::errval(self::E_ARG, 0); }
+    if (len(it) < self::ITERATOR_BYTES) { return self::errval(self::ERROR_ARG, 0); }
     unsafe {
         let hp = ptr(it);
         return self::mkval(get64(hp + 32), get64(hp + 40), get64(hp + 48), get64(hp + 56));
     }
-    return self::errval(self::E_ARG, 0);
+    return self::errval(self::ERROR_ARG, 0);
 }
 
 // ---------------------------------------------------------------- accessors
 
 pub fn string_raw(src: readonly u8[], v: self::Value) readonly u8[] {
-    if (v.kind != self::T_STRING) { return src[0..0]; }
+    if (v.kind != self::TYPE_STRING) { return src[0..0]; }
     let a = v.start + 1;
     let b = v.end - 1;
     if (a < 0 || b < a || b > len(src)) { return src[0..0]; }
@@ -519,24 +519,24 @@ unsafe fn js_hex4_any(src: readonly u8[], a: i64, b: i64) i64 {
 
 unsafe fn js_put_utf8(out: u8[], w: i64, cp: i64) i64 {
     if (cp < 128) {
-        if (w >= len(out)) { return self::W_ERANGE; }
+        if (w >= len(out)) { return self::WRITER_ERROR_RANGE; }
         out[w] = cp.trunc_u8();
         return w + 1;
     }
     if (cp < 2048) {
-        if (w + 2 > len(out)) { return self::W_ERANGE; }
+        if (w + 2 > len(out)) { return self::WRITER_ERROR_RANGE; }
         out[w] = (192 + (cp >> 6)).trunc_u8();
         out[w + 1] = (128 + (cp & 63)).trunc_u8();
         return w + 2;
     }
     if (cp < 65536) {
-        if (w + 3 > len(out)) { return self::W_ERANGE; }
+        if (w + 3 > len(out)) { return self::WRITER_ERROR_RANGE; }
         out[w] = (224 + (cp >> 12)).trunc_u8();
         out[w + 1] = (128 + ((cp >> 6) & 63)).trunc_u8();
         out[w + 2] = (128 + (cp & 63)).trunc_u8();
         return w + 3;
     }
-    if (w + 4 > len(out)) { return self::W_ERANGE; }
+    if (w + 4 > len(out)) { return self::WRITER_ERROR_RANGE; }
     out[w] = (240 + (cp >> 18)).trunc_u8();
     out[w + 1] = (128 + ((cp >> 12) & 63)).trunc_u8();
     out[w + 2] = (128 + ((cp >> 6) & 63)).trunc_u8();
@@ -545,13 +545,13 @@ unsafe fn js_put_utf8(out: u8[], w: i64, cp: i64) i64 {
 }
 
 pub fn string_decode(src: readonly u8[], v: self::Value, out: u8[]) i64 {
-    if (v.kind != self::T_STRING) { return self::W_EINVAL; }
+    if (v.kind != self::TYPE_STRING) { return self::WRITER_ERROR_INVALID; }
     let a = v.start + 1;
     let b = v.end - 1;
-    if (a < 0 || b < a || b > len(src)) { return self::W_EINVAL; }
-    if ((v.flags & self::VF_ESCAPED) == 0) {
+    if (a < 0 || b < a || b > len(src)) { return self::WRITER_ERROR_INVALID; }
+    if ((v.flags & self::VALUE_FLAG_ESCAPED) == 0) {
         let n = b - a;
-        if (len(out) < n) { return self::W_ERANGE; }
+        if (len(out) < n) { return self::WRITER_ERROR_RANGE; }
         var i = 0;
         while (i < n) { out[i] = src[a + i]; i = i + 1; }
         return n;
@@ -562,24 +562,24 @@ pub fn string_decode(src: readonly u8[], v: self::Value, out: u8[]) i64 {
         while (r < b) {
             let c = src[r];
             if (c != 92) {
-                if (w >= len(out)) { return self::W_ERANGE; }
+                if (w >= len(out)) { return self::WRITER_ERROR_RANGE; }
                 out[w] = c;
                 w = w + 1;
                 r = r + 1;
                 continue;
             }
             r = r + 1;
-            if (r >= b) { return self::W_EINVAL; }
+            if (r >= b) { return self::WRITER_ERROR_INVALID; }
             let e = src[r];
             if (e == 34 || e == 47 || e == 92) {
-                if (w >= len(out)) { return self::W_ERANGE; }
+                if (w >= len(out)) { return self::WRITER_ERROR_RANGE; }
                 out[w] = e;
                 w = w + 1;
                 r = r + 1;
                 continue;
             }
             if (e == 98 || e == 102 || e == 110 || e == 114 || e == 116) {
-                if (w >= len(out)) { return self::W_ERANGE; }
+                if (w >= len(out)) { return self::WRITER_ERROR_RANGE; }
                 var bv = 0;
                 if (e == 98) { bv = 8; }
                 else if (e == 102) { bv = 12; }
@@ -591,34 +591,34 @@ pub fn string_decode(src: readonly u8[], v: self::Value, out: u8[]) i64 {
                 r = r + 1;
                 continue;
             }
-            if (e != 117) { return self::W_EINVAL; }
+            if (e != 117) { return self::WRITER_ERROR_INVALID; }
             let hi = self::js_hex4_any(src, r + 1, b);
-            if (hi < 0) { return self::W_EINVAL; }
+            if (hi < 0) { return self::WRITER_ERROR_INVALID; }
             r = r + 5;
             var cp = hi;
             if (hi >= 55296 && hi <= 56319) {
-                if (r + 1 >= b || src[r] != 92 || src[r + 1] != 117) { return self::W_EINVAL; }
+                if (r + 1 >= b || src[r] != 92 || src[r + 1] != 117) { return self::WRITER_ERROR_INVALID; }
                 let lo = self::js_hex4_any(src, r + 2, b);
-                if (lo < 56320 || lo > 57343) { return self::W_EINVAL; }
+                if (lo < 56320 || lo > 57343) { return self::WRITER_ERROR_INVALID; }
                 cp = 65536 + (hi - 55296) * 1024 + (lo - 56320);
                 r = r + 6;
             } else if (hi >= 56320 && hi <= 57343) {
-                return self::W_EINVAL;
+                return self::WRITER_ERROR_INVALID;
             }
             w = self::js_put_utf8(out, w, cp);
             if (w < 0) { return w; }
         }
         return w;
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 pub fn string_eq(src: readonly u8[], v: self::Value, expected: readonly u8[]) i64 {
-    if (v.kind != self::T_STRING) { return 0; }
+    if (v.kind != self::TYPE_STRING) { return 0; }
     let a = v.start + 1;
     let b = v.end - 1;
     if (a < 0 || b < a || b > len(src)) { return 0; }
-    if ((v.flags & self::VF_ESCAPED) == 0) {
+    if ((v.flags & self::VALUE_FLAG_ESCAPED) == 0) {
         let n = b - a;
         if (n != len(expected)) { return 0; }
         var i = 0;
@@ -700,7 +700,7 @@ pub fn string_eq(src: readonly u8[], v: self::Value, expected: readonly u8[]) i6
 }
 
 pub fn number_raw(src: readonly u8[], v: self::Value) readonly u8[] {
-    if (v.kind != self::T_NUMBER) { return src[0..0]; }
+    if (v.kind != self::TYPE_NUMBER) { return src[0..0]; }
     let a = v.start;
     let b = v.end;
     if (a < 0 || b < a || b > len(src)) { return src[0..0]; }
@@ -708,7 +708,7 @@ pub fn number_raw(src: readonly u8[], v: self::Value) readonly u8[] {
 }
 
 pub fn number_i64(src: readonly u8[], v: self::Value) self::IntValue {
-    if (v.kind != self::T_NUMBER) { return self::IntValue.Invalid(); }
+    if (v.kind != self::TYPE_NUMBER) { return self::IntValue.Invalid(); }
     var i = v.start;
     let end = v.end;
     if (i < 0 || end > len(src) || i >= end) { return self::IntValue.Invalid(); }
@@ -786,12 +786,12 @@ unsafe fn w_putc(hp: i64, c: i64) i64 {
     var used = get64(hp + self::WB_USED);
     let cap = get64(hp + self::WB_CAP);
     if (used >= cap) {
-        if (get64(hp + self::WB_FD) < 0) { return self::w_fail(hp, self::W_ERANGE); }
+        if (get64(hp + self::WB_FD) < 0) { return self::w_fail(hp, self::WRITER_ERROR_RANGE); }
         let f = self::w_flush(hp);
         if (f < 0) { return f; }
         used = get64(hp + self::WB_USED);
     }
-    if (used >= cap) { return self::w_fail(hp, self::W_ERANGE); }
+    if (used >= cap) { return self::w_fail(hp, self::WRITER_ERROR_RANGE); }
     put8(get64(hp + self::WB_BUF) + used, c);
     put64(hp + self::WB_USED, used + 1);
     return 0;
@@ -805,7 +805,7 @@ unsafe fn w_bytes(hp: i64, s: readonly u8[]) i64 {
         let used = get64(hp + self::WB_USED);
         let cap = get64(hp + self::WB_CAP);
         if (used >= cap) {
-            if (get64(hp + self::WB_FD) < 0) { return self::w_fail(hp, self::W_ERANGE); }
+            if (get64(hp + self::WB_FD) < 0) { return self::w_fail(hp, self::WRITER_ERROR_RANGE); }
             let f = self::w_flush(hp);
             if (f < 0) { return f; }
             continue;
@@ -888,13 +888,13 @@ unsafe fn w_before_value(hp: i64) i64 {
     if (err < 0) { return err; }
     let depth = get64(hp + self::WB_DEPTH);
     if (depth == 0) {
-        if ((get64(hp + self::WB_FLAGS) & self::WF_ROOT) != 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if ((get64(hp + self::WB_FLAGS) & self::WF_ROOT) != 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         put64(hp + self::WB_FLAGS, get64(hp + self::WB_FLAGS) | self::WF_ROOT);
         return 0;
     }
     let d = depth - 1;
     if (self::w_bit_get(hp, self::WB_KIND, d) != 0) {
-        if (self::w_bit_get(hp, self::WB_WANT, d) == 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if (self::w_bit_get(hp, self::WB_WANT, d) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         self::w_bit_clr(hp, self::WB_WANT, d);
         return 0;
     }
@@ -927,15 +927,15 @@ unsafe fn w_init(hp: i64, base: i64, cap: i64, fd: i64, pretty: i64) i64 {
 }
 
 pub fn writer_init_buffer(w: u8[], out: u8[], pretty: i64) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
-    if (len(out) == 0) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
+    if (len(out) == 0) { return self::WRITER_ERROR_INVALID; }
     unsafe { self::w_init(ptr(w), ptr(out), len(out), 0 - 1, pretty); }
     return 0;
 }
 
 pub fn writer_init_stream(w: u8[], fd: i64, scratch: u8[], pretty: i64) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
-    if (fd < 0 || len(scratch) == 0) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
+    if (fd < 0 || len(scratch) == 0) { return self::WRITER_ERROR_INVALID; }
     unsafe { self::w_init(ptr(w), ptr(scratch), len(scratch), fd, pretty); }
     return 0;
 }
@@ -947,33 +947,33 @@ pub fn writer_used(w: u8[]) i64 {
 }
 
 pub fn writer_error(w: u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe { return get64(ptr(w) + self::WB_ERR); }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 pub fn writer_finish(w: u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(w);
         let err = get64(hp + self::WB_ERR);
         if (err < 0) { return err; }
-        if (get64(hp + self::WB_DEPTH) != 0) { return self::w_fail(hp, self::W_EINVAL); }
-        if ((get64(hp + self::WB_FLAGS) & self::WF_ROOT) == 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if (get64(hp + self::WB_DEPTH) != 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
+        if ((get64(hp + self::WB_FLAGS) & self::WF_ROOT) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         if (get64(hp + self::WB_FD) >= 0) {
             let f = self::w_flush(hp);
             if (f < 0) { return f; }
         }
         return 0;
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 unsafe fn w_begin_array(hp: i64) i64 {
     let err = get64(hp + self::WB_ERR);
     if (err < 0) { return err; }
     let depth = get64(hp + self::WB_DEPTH);
-    if (depth >= self::MAX_DEPTH) { return self::w_fail(hp, self::W_EINVAL); }
+    if (depth >= self::MAX_DEPTH) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     let r = self::w_before_value(hp);
     if (r < 0) { return r; }
     let p = self::w_putc(hp, 91);
@@ -986,16 +986,16 @@ unsafe fn w_begin_array(hp: i64) i64 {
 }
 
 pub fn writer_begin_array(w: u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe { return self::w_begin_array(ptr(w)); }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 unsafe fn w_begin_object(hp: i64) i64 {
     let err = get64(hp + self::WB_ERR);
     if (err < 0) { return err; }
     let depth = get64(hp + self::WB_DEPTH);
-    if (depth >= self::MAX_DEPTH) { return self::w_fail(hp, self::W_EINVAL); }
+    if (depth >= self::MAX_DEPTH) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     let r = self::w_before_value(hp);
     if (r < 0) { return r; }
     let p = self::w_putc(hp, 123);
@@ -1008,19 +1008,19 @@ unsafe fn w_begin_object(hp: i64) i64 {
 }
 
 pub fn writer_begin_object(w: u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe { return self::w_begin_object(ptr(w)); }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 unsafe fn w_end_array(hp: i64) i64 {
     let err = get64(hp + self::WB_ERR);
     if (err < 0) { return err; }
     let depth = get64(hp + self::WB_DEPTH);
-    if (depth <= 0) { return self::w_fail(hp, self::W_EINVAL); }
+    if (depth <= 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     let d = depth - 1;
-    if (self::w_bit_get(hp, self::WB_KIND, d) != 0) { return self::w_fail(hp, self::W_EINVAL); }
-    if (self::w_bit_get(hp, self::WB_WANT, d) != 0) { return self::w_fail(hp, self::W_EINVAL); }
+    if (self::w_bit_get(hp, self::WB_KIND, d) != 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
+    if (self::w_bit_get(hp, self::WB_WANT, d) != 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     if (self::w_bit_get(hp, self::WB_SEEN, d) != 0 && self::w_pretty(hp) != 0) {
         let n = self::w_putc(hp, 10);
         if (n < 0) { return n; }
@@ -1034,19 +1034,19 @@ unsafe fn w_end_array(hp: i64) i64 {
 }
 
 pub fn writer_end_array(w: u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe { return self::w_end_array(ptr(w)); }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 unsafe fn w_end_object(hp: i64) i64 {
     let err = get64(hp + self::WB_ERR);
     if (err < 0) { return err; }
     let depth = get64(hp + self::WB_DEPTH);
-    if (depth <= 0) { return self::w_fail(hp, self::W_EINVAL); }
+    if (depth <= 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     let d = depth - 1;
-    if (self::w_bit_get(hp, self::WB_KIND, d) == 0) { return self::w_fail(hp, self::W_EINVAL); }
-    if (self::w_bit_get(hp, self::WB_WANT, d) != 0) { return self::w_fail(hp, self::W_EINVAL); }
+    if (self::w_bit_get(hp, self::WB_KIND, d) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
+    if (self::w_bit_get(hp, self::WB_WANT, d) != 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     if (self::w_bit_get(hp, self::WB_SEEN, d) != 0 && self::w_pretty(hp) != 0) {
         let n = self::w_putc(hp, 10);
         if (n < 0) { return n; }
@@ -1060,9 +1060,9 @@ unsafe fn w_end_object(hp: i64) i64 {
 }
 
 pub fn writer_end_object(w: u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe { return self::w_end_object(ptr(w)); }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 unsafe fn js_utf8_ok(s: readonly u8[]) i64 {
@@ -1142,16 +1142,16 @@ unsafe fn w_encode_string_valid(hp: i64, s: readonly u8[]) i64 {
 }
 
 pub fn writer_key(w: u8[], key: readonly u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(w);
         if (get64(hp + self::WB_ERR) < 0) { return get64(hp + self::WB_ERR); }
         let depth = get64(hp + self::WB_DEPTH);
-        if (depth <= 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if (depth <= 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         let d = depth - 1;
-        if (self::w_bit_get(hp, self::WB_KIND, d) == 0) { return self::w_fail(hp, self::W_EINVAL); }
-        if (self::w_bit_get(hp, self::WB_WANT, d) != 0) { return self::w_fail(hp, self::W_EINVAL); }
-        if (self::js_utf8_ok(key) == 0) { return self::w_fail(hp, self::W_BAD_UTF8); }
+        if (self::w_bit_get(hp, self::WB_KIND, d) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
+        if (self::w_bit_get(hp, self::WB_WANT, d) != 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
+        if (self::js_utf8_ok(key) == 0) { return self::w_fail(hp, self::WRITER_ERROR_UTF8); }
         let m = self::w_before_member(hp, d);
         if (m < 0) { return m; }
         let s = self::w_encode_string_valid(hp, key);
@@ -1162,35 +1162,35 @@ pub fn writer_key(w: u8[], key: readonly u8[]) i64 {
         if (self::w_pretty(hp) != 0) { return self::w_putc(hp, 32); }
         return 0;
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 pub fn writer_string(w: u8[], s: readonly u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(w);
         if (get64(hp + self::WB_ERR) < 0) { return get64(hp + self::WB_ERR); }
-        if (self::js_utf8_ok(s) == 0) { return self::w_fail(hp, self::W_BAD_UTF8); }
+        if (self::js_utf8_ok(s) == 0) { return self::w_fail(hp, self::WRITER_ERROR_UTF8); }
         let b = self::w_before_value(hp);
         if (b < 0) { return b; }
         return self::w_encode_string_valid(hp, s);
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 pub fn writer_null(w: u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(w);
         let b = self::w_before_value(hp);
         if (b < 0) { return b; }
         return self::w_bytes(hp, "null");
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 pub fn writer_bool(w: u8[], v: i64) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(w);
         let b = self::w_before_value(hp);
@@ -1198,11 +1198,11 @@ pub fn writer_bool(w: u8[], v: i64) i64 {
         if (v != 0) { return self::w_bytes(hp, "true"); }
         return self::w_bytes(hp, "false");
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 pub fn writer_i64(w: u8[], v: i64) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(w);
         let b = self::w_before_value(hp);
@@ -1223,7 +1223,7 @@ pub fn writer_i64(w: u8[], v: i64) i64 {
         if (neg != 0) { i = i - 1; tmp[i] = 45; }
         return self::w_bytes(hp, tmp[i..24]);
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 unsafe fn js_number_ok(raw: readonly u8[]) i64 {
@@ -1258,16 +1258,16 @@ unsafe fn js_number_ok(raw: readonly u8[]) i64 {
 }
 
 pub fn writer_number_raw(w: u8[], raw: readonly u8[]) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(w);
         if (get64(hp + self::WB_ERR) < 0) { return get64(hp + self::WB_ERR); }
-        if (self::js_number_ok(raw) == 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if (self::js_number_ok(raw) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         let b = self::w_before_value(hp);
         if (b < 0) { return b; }
         return self::w_bytes(hp, raw);
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }
 
 unsafe fn w_flush_pending(hp: i64, pend: readonly u8[], n: i64) i64 {
@@ -1278,10 +1278,10 @@ unsafe fn w_flush_pending(hp: i64, pend: readonly u8[], n: i64) i64 {
 unsafe fn w_parsed_string(hp: i64, src: readonly u8[], v: self::Value) i64 {
     let a = v.start + 1;
     let b = v.end - 1;
-    if (a < 0 || b < a || b > len(src)) { return self::w_fail(hp, self::W_EINVAL); }
+    if (a < 0 || b < a || b > len(src)) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     let q = self::w_putc(hp, 34);
     if (q < 0) { return q; }
-    if ((v.flags & self::VF_ESCAPED) == 0) {
+    if ((v.flags & self::VALUE_FLAG_ESCAPED) == 0) {
         let r = self::w_bytes(hp, src[a..b]);
         if (r < 0) { return r; }
         return self::w_putc(hp, 34);
@@ -1301,7 +1301,7 @@ unsafe fn w_parsed_string(hp: i64, src: readonly u8[], v: self::Value) i64 {
         }
         if (r >= b) { break; }
         r = r + 1;
-        if (r >= b) { return self::w_fail(hp, self::W_EINVAL); }
+        if (r >= b) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         let e = src[r];
         if (e == 47) {
             if (pn >= 64) {
@@ -1338,17 +1338,17 @@ unsafe fn w_parsed_string(hp: i64, src: readonly u8[], v: self::Value) i64 {
             continue;
         }
         let hi = self::js_hex4_any(src, r + 1, b);
-        if (hi < 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if (hi < 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         r = r + 5;
         var cp = hi;
         if (hi >= 55296 && hi <= 56319) {
-            if (r + 1 >= b || src[r] != 92 || src[r + 1] != 117) { return self::w_fail(hp, self::W_EINVAL); }
+            if (r + 1 >= b || src[r] != 92 || src[r + 1] != 117) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
             let lo = self::js_hex4_any(src, r + 2, b);
-            if (lo < 56320 || lo > 57343) { return self::w_fail(hp, self::W_EINVAL); }
+            if (lo < 56320 || lo > 57343) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
             cp = 65536 + (hi - 55296) * 1024 + (lo - 56320);
             r = r + 6;
         } else if (hi >= 56320 && hi <= 57343) {
-            return self::w_fail(hp, self::W_EINVAL);
+            return self::w_fail(hp, self::WRITER_ERROR_INVALID);
         }
         var tmp: [4]u8 = [];
         var n = 0;
@@ -1390,15 +1390,15 @@ unsafe fn w_parsed_string(hp: i64, src: readonly u8[], v: self::Value) i64 {
 unsafe fn w_before_key_parsed(hp: i64, src: readonly u8[], key: self::Value) i64 {
     let err = get64(hp + self::WB_ERR);
     if (err < 0) { return err; }
-    if (key.kind != self::T_STRING) { return self::w_fail(hp, self::W_EINVAL); }
+    if (key.kind != self::TYPE_STRING) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     if (key.start < 0 || key.end <= key.start + 1 || key.end > len(src)) {
-        return self::w_fail(hp, self::W_EINVAL);
+        return self::w_fail(hp, self::WRITER_ERROR_INVALID);
     }
     let depth = get64(hp + self::WB_DEPTH);
-    if (depth <= 0) { return self::w_fail(hp, self::W_EINVAL); }
+    if (depth <= 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     let d = depth - 1;
-    if (self::w_bit_get(hp, self::WB_KIND, d) == 0) { return self::w_fail(hp, self::W_EINVAL); }
-    if (self::w_bit_get(hp, self::WB_WANT, d) != 0) { return self::w_fail(hp, self::W_EINVAL); }
+    if (self::w_bit_get(hp, self::WB_KIND, d) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
+    if (self::w_bit_get(hp, self::WB_WANT, d) != 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     let m = self::w_before_member(hp, d);
     if (m < 0) { return m; }
     let s = self::w_parsed_string(hp, src, key);
@@ -1424,11 +1424,11 @@ unsafe fn w_lit_match(src: readonly u8[], pos: i64, limit: i64, lit: str, n: i64
 // directly from the validated input without re-scanning nested children.
 // Returns the position just after the value, or a negative writer error.
 unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
-    if (pos < 0 || pos >= limit || limit > len(src)) { return self::w_fail(hp, self::W_EINVAL); }
+    if (pos < 0 || pos >= limit || limit > len(src)) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
     let c = src[pos];
     if (c == 34) {
         let sv = self::js_scan_string(src, pos);
-        if (sv.kind == self::T_ERROR || sv.end > limit) { return self::w_fail(hp, self::W_EINVAL); }
+        if (sv.kind == self::TYPE_ERROR || sv.end > limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         let b = self::w_before_value(hp);
         if (b < 0) { return b; }
         let r = self::w_parsed_string(hp, src, sv);
@@ -1437,7 +1437,7 @@ unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
     }
     if (c == 45 || (c >= 48 && c <= 57)) {
         let nv = self::js_scan_number(src, pos);
-        if (nv.kind == self::T_ERROR || nv.end > limit) { return self::w_fail(hp, self::W_EINVAL); }
+        if (nv.kind == self::TYPE_ERROR || nv.end > limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         let b = self::w_before_value(hp);
         if (b < 0) { return b; }
         let r = self::w_bytes(hp, src[pos..nv.end]);
@@ -1445,7 +1445,7 @@ unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
         return nv.end;
     }
     if (c == 116) {
-        if (self::w_lit_match(src, pos, limit, "true", 4) == 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if (self::w_lit_match(src, pos, limit, "true", 4) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         let b = self::w_before_value(hp);
         if (b < 0) { return b; }
         let r = self::w_bytes(hp, "true");
@@ -1453,7 +1453,7 @@ unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
         return pos + 4;
     }
     if (c == 102) {
-        if (self::w_lit_match(src, pos, limit, "false", 5) == 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if (self::w_lit_match(src, pos, limit, "false", 5) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         let b = self::w_before_value(hp);
         if (b < 0) { return b; }
         let r = self::w_bytes(hp, "false");
@@ -1461,7 +1461,7 @@ unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
         return pos + 5;
     }
     if (c == 110) {
-        if (self::w_lit_match(src, pos, limit, "null", 4) == 0) { return self::w_fail(hp, self::W_EINVAL); }
+        if (self::w_lit_match(src, pos, limit, "null", 4) == 0) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         let b = self::w_before_value(hp);
         if (b < 0) { return b; }
         let r = self::w_bytes(hp, "null");
@@ -1472,7 +1472,7 @@ unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
         let b = self::w_begin_array(hp);
         if (b < 0) { return b; }
         var i = self::js_skip_ws(src, pos + 1);
-        if (i >= limit) { return self::w_fail(hp, self::W_EINVAL); }
+        if (i >= limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         if (src[i] == 93) {
             let e = self::w_end_array(hp);
             if (e < 0) { return e; }
@@ -1482,10 +1482,10 @@ unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
             i = self::w_copy_raw(hp, src, i, limit);
             if (i < 0) { return i; }
             i = self::js_skip_ws(src, i);
-            if (i >= limit) { return self::w_fail(hp, self::W_EINVAL); }
+            if (i >= limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
             if (src[i] == 44) {
                 i = self::js_skip_ws(src, i + 1);
-                if (i >= limit) { return self::w_fail(hp, self::W_EINVAL); }
+                if (i >= limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
                 continue;
             }
             if (src[i] == 93) {
@@ -1493,35 +1493,35 @@ unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
                 if (e < 0) { return e; }
                 return i + 1;
             }
-            return self::w_fail(hp, self::W_EINVAL);
+            return self::w_fail(hp, self::WRITER_ERROR_INVALID);
         }
     }
     if (c == 123) {
         let b = self::w_begin_object(hp);
         if (b < 0) { return b; }
         var i = self::js_skip_ws(src, pos + 1);
-        if (i >= limit) { return self::w_fail(hp, self::W_EINVAL); }
+        if (i >= limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         if (src[i] == 125) {
             let e = self::w_end_object(hp);
             if (e < 0) { return e; }
             return i + 1;
         }
         while (1) {
-            if (i >= limit || src[i] != 34) { return self::w_fail(hp, self::W_EINVAL); }
+            if (i >= limit || src[i] != 34) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
             let key = self::js_scan_string(src, i);
-            if (key.kind == self::T_ERROR || key.end > limit) { return self::w_fail(hp, self::W_EINVAL); }
+            if (key.kind == self::TYPE_ERROR || key.end > limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
             let kr = self::w_before_key_parsed(hp, src, key);
             if (kr < 0) { return kr; }
             i = self::js_skip_ws(src, key.end);
-            if (i >= limit || src[i] != 58) { return self::w_fail(hp, self::W_EINVAL); }
+            if (i >= limit || src[i] != 58) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
             i = self::js_skip_ws(src, i + 1);
             i = self::w_copy_raw(hp, src, i, limit);
             if (i < 0) { return i; }
             i = self::js_skip_ws(src, i);
-            if (i >= limit) { return self::w_fail(hp, self::W_EINVAL); }
+            if (i >= limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
             if (src[i] == 44) {
                 i = self::js_skip_ws(src, i + 1);
-                if (i >= limit) { return self::w_fail(hp, self::W_EINVAL); }
+                if (i >= limit) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
                 continue;
             }
             if (src[i] == 125) {
@@ -1529,30 +1529,30 @@ unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
                 if (e < 0) { return e; }
                 return i + 1;
             }
-            return self::w_fail(hp, self::W_EINVAL);
+            return self::w_fail(hp, self::WRITER_ERROR_INVALID);
         }
     }
-    return self::w_fail(hp, self::W_EINVAL);
+    return self::w_fail(hp, self::WRITER_ERROR_INVALID);
 }
 
 pub fn write_value(w: u8[], src: readonly u8[], v: self::Value) i64 {
-    if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
-    if (v.kind < self::T_NULL || v.kind > self::T_OBJECT) { return self::W_EINVAL; }
-    if (v.start < 0 || v.end <= v.start || v.end > len(src)) { return self::W_EINVAL; }
+    if (len(w) < self::WRITER_BYTES) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind < self::TYPE_NULL || v.kind > self::TYPE_OBJECT) { return self::WRITER_ERROR_INVALID; }
+    if (v.start < 0 || v.end <= v.start || v.end > len(src)) { return self::WRITER_ERROR_INVALID; }
     let c = src[v.start];
-    if (v.kind == self::T_STRING && c != 34) { return self::W_EINVAL; }
-    if (v.kind == self::T_NUMBER && !(c == 45 || (c >= 48 && c <= 57))) { return self::W_EINVAL; }
-    if (v.kind == self::T_ARRAY && c != 91) { return self::W_EINVAL; }
-    if (v.kind == self::T_OBJECT && c != 123) { return self::W_EINVAL; }
-    if (v.kind == self::T_NULL && c != 110) { return self::W_EINVAL; }
-    if (v.kind == self::T_TRUE && c != 116) { return self::W_EINVAL; }
-    if (v.kind == self::T_FALSE && c != 102) { return self::W_EINVAL; }
+    if (v.kind == self::TYPE_STRING && c != 34) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind == self::TYPE_NUMBER && !(c == 45 || (c >= 48 && c <= 57))) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind == self::TYPE_ARRAY && c != 91) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind == self::TYPE_OBJECT && c != 123) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind == self::TYPE_NULL && c != 110) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind == self::TYPE_TRUE && c != 116) { return self::WRITER_ERROR_INVALID; }
+    if (v.kind == self::TYPE_FALSE && c != 102) { return self::WRITER_ERROR_INVALID; }
     unsafe {
         let hp = ptr(w);
         let r = self::w_copy_raw(hp, src, v.start, v.end);
         if (r < 0) { return r; }
-        if (r != v.end) { return self::w_fail(hp, self::W_EINVAL); }
+        if (r != v.end) { return self::w_fail(hp, self::WRITER_ERROR_INVALID); }
         return 0;
     }
-    return self::W_EINVAL;
+    return self::WRITER_ERROR_INVALID;
 }

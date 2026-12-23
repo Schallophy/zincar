@@ -15,12 +15,12 @@ safe, caller-owned Writer while keeping parser and read APIs unchanged.
   non-empty `out`, `0 <= used <= len(out)`, `0 <= depth <= MAX_DEPTH`,
   `len(seen|kind|want) >= WRITER_BITMAP_BYTES`, and buffer/stream mode vs `fd`.
   Invalid persisted state, trimmed buffers, short bitmaps and mode/fd mismatch
-  set sticky `W_EINVAL` before any write or bitmap access. Constructors reject
+  set sticky `WRITER_ERROR_INVALID` before any write or bitmap access. Constructors reject
   zero-length buffers/scratch, short bitmaps and negative stream fds without
   modifying state/bitmaps. Swapping to a longer buffer continues at the
   persisted cursor; swapping to a shorter buffer than `used` is rejected.
 - Buffer and fd streaming paths preserve #83 behavior, including partial bytes
-  before `W_ERANGE`, short-write retries, `EINTR` retries, sticky negative
+  before `WRITER_ERROR_RANGE`, short-write retries, `EINTR` retries, sticky negative
   errors (a zero-byte write becomes `-5`) and idempotent `writer_finish`.
 - `write_value` was migrated in full (not only the construction API). It
   streams parsed spans without allocation, drops whitespace, canonicalizes
@@ -36,8 +36,8 @@ safe, caller-owned Writer while keeping parser and read APIs unchanged.
   three bitmaps must also be pairwise disjoint and disjoint from `out`/scratch.
   Disjoint ranges—including disjoint slices from one backing array—are
   supported and byte-identical to separate buffers. Rejections are sticky
-  `W_EINVAL` before any quote/comma/indent/newline output, bitmap mutation or
-  stream flush; constructors return `W_EINVAL` without touching
+  `WRITER_ERROR_INVALID` before any quote/comma/indent/newline output, bitmap mutation or
+  stream flush; constructors return `WRITER_ERROR_INVALID` without touching
   state/bitmaps/output. Full details are in `spec/stdlib.md`.
 - `writer_string_verbatim` rejects quotes, backslashes, control bytes and
   invalid UTF-8 before writing (including separators), and still emits valid
@@ -53,7 +53,7 @@ The old 160-byte `u8[]` handle API is replaced by `WriterState` plus
 explicit bitmap/output/`fd` arguments, `writer_init_*` takes `flags`
 (`WRITER_FLAG_PRETTY`, `WRITER_FLAG_DOTNET`) instead of `pretty`, and all
 intersecting input/output/bitmap slice ranges are rejected at runtime with
-sticky `W_EINVAL`. Empty or disjoint ranges (including disjoint slices from
+sticky `WRITER_ERROR_INVALID`. Empty or disjoint ranges (including disjoint slices from
 one backing array) are supported. Parser and read functions are unchanged;
 `slice_overlaps` is added as a safe byte-view predicate. `spec/stdlib.md`
 documents the API, overlap policy, error code and write boundary;
