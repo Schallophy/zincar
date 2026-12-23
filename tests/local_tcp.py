@@ -23,8 +23,16 @@ def fresh():
         return Interp(parse(f.read()))
 if mode == "real":
     r = fresh()
-    status = r.call("exercise", list(map(int, args)))
-    sys.exit(status)
+    # Optimized IR can inline exercise into main. Use the same live probe
+    # entry as the injected checks and preserve the loop, expected result and
+    # single interpreter instance for all repeated connections.
+    port, ns, expected, repetitions = map(int, args)
+    for i in range(repetitions):
+        actual = r.call("probe_status", [port, ns])
+        if actual != expected:
+            print(f"loopback probe {i}: expected {expected}, got {actual}", file=sys.stderr)
+            sys.exit(13)
+    sys.exit(42)
 def check(port, ns, opens, ticks, steps, closes, expected, wanted):
     r = fresh()
     events = []
@@ -77,12 +85,16 @@ def check_runner(run, listener, port, supported):
     run(0, 0, -22, 1)
     run(port, -1, -22, 1)
     run(port, 10000000, 0, 64)
-    listener.listen()
+    # Request enough pending connections for the full burst even if a busy
+    # host delays the accept thread. The one-second client deadline stays fixed.
+    listener.listen(256)
     event = Event()
+    ready = Event()
     listener.settimeout(.1)
     errors = []
 
     def drain():
+        ready.set()
         while not event.is_set():
             try:
                 conn, _ = listener.accept()
@@ -100,6 +112,7 @@ def check_runner(run, listener, port, supported):
     thread = Thread(target=drain)
     thread.start()
     try:
+        assert ready.wait(timeout=3), "loopback accept thread did not start"
         run(port, 1000000000, 1, 128)
         # Native local connections can complete within the zero-poll budget on
         # real platforms; require readiness only with the positive budget.

@@ -1,4 +1,5 @@
 """Test zero-copy scoped source views and closed escape boundaries."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import platform
 import shutil
@@ -60,13 +61,20 @@ def reject(work):
         ('unsafe fn f(src: scoped []u8) i64 { return 0; }', 'ordinary safe non-entry'),
         ('fn main(src: scoped []u8) i64 { return 0; }', 'ordinary safe non-entry'),
     ]
-    for i, (source, msg) in enumerate(cases):
+    def check_case(case):
+        i, (source, msg) = case
         path = work / f"reject-{i}.zcr"
         path.write_text(source + '\nfn entry() i64 {return 0;}\n' +
                         ('' if 'fn main' in source else 'fn main() i64 {return 0;}\n'), encoding='utf-8')
         for flags in ([], ['--safe', '--opt']):
             p = run([CLI, 'check', path, *flags], status=1)
             assert msg.encode() in p.stderr, (source, p.stderr)
+    # Run the first rejection before parallel requests, including on a cold
+    # standalone invocation. Sources and both flag modes remain independent.
+    numbered = list(enumerate(cases))
+    check_case(numbered[0])
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check_case, numbered[1:]))
     for i, code in enumerate(('extern "C" fn f(src: scoped []u8) i64;',
                               'export "C" fn f(src: scoped []u8) i64 { return 0; }')):
         path = work / f'ffi-{i}.zcr'
