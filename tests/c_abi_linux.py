@@ -496,7 +496,7 @@ def hosted_emit(work):
         implicit = run(work, args)
         explicit = run(work, [*args, "--target=linux-x86_64"])
         assert implicit == explicit and all(s in implicit for s in expected), backend
-        run(work, [*args, "--target=macos-x86_64"], reject=True, message=b"emit-c-abi needs")
+        run(work, [*args, "--target=linux-aarch64"], reject=True, message=b"emit-c-abi needs")
     manifest.unlink()
     asm = run(work, [DRIVER, "emit-c-abi", SRC / "interop.zcr"])
     assert b'.note.GNU-stack' in asm

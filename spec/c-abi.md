@@ -48,9 +48,10 @@ and without Zincar optimization. The scalar matrix links with both C compilers
 and checks signed and unsigned limits, void calls, and deliberately unspecified
 high bits on register inputs, stack inputs, and returns. On macOS,
 `python3 -B tests/c_abi_macos.py` compiles and links native Mach-O objects
-with Clang and executes the C host. Its `--emit-only` mode verifies arm64
-Mach-O object emission on Linux with a cross-capable Clang; it does not
-execute macOS code.
+with Clang and executes the C host on the running macOS architecture.
+Its `--emit-only --arch arm64` or `--emit-only --arch x86_64` modes verify
+Mach-O object emission with a cross-capable Clang; they do not execute
+macOS code.
 
 ## Windows x86-64
 
@@ -87,11 +88,13 @@ syscalls unless this explicit driver mode is selected. See
 ## Contract
 
 * The default output target is Linux x86-64. Explicit targets are
-  `--target=linux-x86_64`, `--target=windows-x86_64` and `--target=macos-aarch64`; the manifest target
+  `--target=linux-x86_64`, `--target=windows-x86_64`, `--target=macos-aarch64`
+  and `--target=macos-x86_64`; the manifest target
   does not override this verb. A supported host can cross-emit assembly
   or LLVM IR without the target linker. The underlying compiler takes
   `--c-abi` plus `--emit=elf-asm` for Linux native, `--emit=asm` for
-  macOS arm64 native, `--emit=coff-asm` for Windows native, or `--emit=llvm` for all three. Assemble macOS native
+  macOS arm64 native, `--emit=macho-intel-asm` for Intel macOS native,
+  `--emit=coff-asm` for Windows native, or `--emit=llvm` for these host targets. Assemble macOS native
   output with Clang, then link it with the C host normally (no custom
   startup). Ordinary mode and AST/IR text tools do not support these
   declarations. Named module imports resolve before parsing in a C ABI entry
@@ -426,7 +429,7 @@ Rust/Zincar niche optimizations and no trailing header words.
 |---|---|---|
 | `linux-x86_64` | SysV x86-64 | this experiment, native and LLVM |
 | `macos-aarch64` | AAPCS64 Darwin | this experiment, native and LLVM |
-| `macos-x86_64` | SysV x86-64 (Mach-O) | same layout rules; hosted `emit-c-abi` CLI remains unsupported |
+| `macos-x86_64` | SysV x86-64 (Mach-O) | native and LLVM hosted source emission |
 | `windows-x86_64` | Win64 MSVC | this experiment, native and LLVM |
 
 The following expressions are compile-time `i64` constants and may be used in
@@ -603,7 +606,7 @@ generic word blob:
   zero-length arrays, `__declspec` markers, C enum declarations, hosted float
   values (globals, arrays, slices and ordinary record fields),
   multi-level/address-of pointers and variadic exports, function-pointer types
-  and aggregate arguments/results are present on all three hosted targets and
+  and aggregate arguments/results are present on the hosted targets and
   both backends. Unsupported constructs are rejected with diagnostics rather
   than approximated.
 
@@ -730,7 +733,7 @@ export "C" unsafe fn open_value(fail: i32) i64 {
   `[0]`, comparing the pointer to a non-zero value, reading it as a plain
   handle, binding it to a local or returning it is rejected. The C caller owns
   the slot; Zincar must not retain `p` or assume the written handle's ownership.
-* `out` slots have the same pointer representation on all three hosted targets
+* `out` slots have the same pointer representation on the hosted targets
   and both backends; no hidden width conversion is performed. General
   `int **`/`T **` scalar and pointer slots use ordinary multi-level pointer
   types and `&local` address-of instead of `out`; `out T` itself remains the
@@ -794,8 +797,9 @@ context in safe mode. Plain integer-width changes belong to the ordinary
 `.trunc_*`/`.checked_*` conversions; `c_ptrcast` is only for explicit C
 pointer/handle reinterpretation.
 
-On macOS arm64, taking `&name` of an imported C function loads its address
-through the Mach-O GOT (`@GOTPAGE`/`@GOTPAGEOFF`), so dylib functions such as
+On macOS, taking `&name` of an imported C function loads its address
+through the Mach-O GOT (`@GOTPAGE`/`@GOTPAGEOFF` on arm64 and `@GOTPCREL`
+on x86-64), so dylib functions such as
 `objc_msgSend` or libc symbols can be invoked through a typed function pointer.
 
 A local variable or parameter of function-pointer type is called directly as
@@ -804,7 +808,7 @@ checks arity and argument types, and supports integer, handle, string/buffer
 arguments and C float forwarding rules. Each call lowers to a backend thunk
 that converts the internal word convention to the target C ABI, including
 `f32`/`f64` registers and stack slots, so the same source works with the
-native and LLVM backends on Linux x86-64, macOS arm64 and Windows x64.
+native and LLVM backends on Linux x86-64, both macOS architectures and Windows x64.
 Function pointers have no captures/closures, no generic functions, and no
 nullable-call check: call only after checking `f != 0`. A `void`
 function-pointer call is a statement; float and aggregate results are ordinary
@@ -813,7 +817,7 @@ default promotions as variadic imports/exports (see below).
 
 ## Hosted floating values and C transport
 
-On all three hosted targets, both backends support `f32` / `f64` both in
+On the hosted targets, both backends support `f32` / `f64` both in
 explicit C signatures and as ordinary hosted values, corresponding to C
 `float` / `double`. Decimal literals are accepted in hosted modules:
 `1.5` is an `f64`-typed literal in an inferred context, while `f32`/`f64`
@@ -886,7 +890,7 @@ by-value C aggregates. Aggregate variadic arguments use the target C ABI
 (SysV register/stack classification or by-value memory; AAPCS64 stack slots
 with by-value small aggregates and pointers to large copies; Win64 scalar
 widths or pointers), and aggregate results return through the target register
-or hidden result pointer. All three hosted targets and both backends support
+or hidden result pointer. The hosted targets and both backends support
 this subset, including variadic exports and variadic function-pointer types.
 
 Each variadic call site raises a per-call ABI thunk for its actual promoted
@@ -1017,7 +1021,7 @@ of C interoperability on untested targets:
 | Target | Current word arguments | Hosted C support |
 |---|---|---|
 | Linux x86-64 | rdi, rsi, rdx, rcx, r8, r9 or xmm0–xmm7; overflow on stack; rax or xmm0 result | This experiment, native and LLVM |
-| macOS x86-64 | Same initial six integer registers | No |
+| macOS x86-64 | SysV registers and stack slots, as on Linux x86-64 | This experiment, native and LLVM |
 | macOS arm64 | x0–x7 and v0–v7; naturally aligned packed overflow slots | This experiment, native and LLVM |
 | Windows x86-64 | rcx/rdx/r8/r9 or xmm0–xmm3 by position; home area then stack; rax or xmm0 result | This experiment, native and LLVM |
 
