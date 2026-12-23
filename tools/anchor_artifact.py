@@ -314,7 +314,9 @@ def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=No
         probe = test / "probe"
         compile_file(compiler3, source, probe)
         run([probe], status=want)
-    print(f"Fast current reconstruction and convergence: {perf_counter() - start:.3f} s", flush=True)
+    phase = ("Fast identical-source probes and backend build" if identical_sources
+             else "Fast current reconstruction and convergence")
+    print(f"{phase}: {perf_counter() - start:.3f} s", flush=True)
 
     if native_manifest is not None:
         start = perf_counter()

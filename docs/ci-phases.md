@@ -81,7 +81,17 @@ base commit and resolves exact-base predecessor coordinates:
   from the verified native base pair, checks current compiler/assembler
   fixed points, and runs the capacity/stack/frame/guard policy gates without
   replaying the cold source root. The resulting tools are the
-  compiler-under-test for all subsequent tests.
+  compiler-under-test for all subsequent tests. On POSIX, if the complete
+  staged native source manifest and trusted bootstrap recipe files are
+  byte-identical, the independently reproduced base compiler and assembler
+  can be reused. The backend, optimized tools, fresh base compiler byte
+  comparison, application probes and live gates still run. Changed native
+  inputs retain full current-generation convergence. The four native policy
+  gates run concurrently in isolated fixture directories, with a validated
+  checkout receipt and unchanged compiler and assembler bytes checked before
+  and after; any gate failure fails the proof. The protected POSIX producer
+  uses the same independent gate execution. Windows retains its native
+  reconstruction and gate path.
 
 On POSIX hosts the fast step prepares the independent strict and installed
 checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
