@@ -554,6 +554,19 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "source is newer but zincar1 was not rebuilt");
     }
+    // A no-op compiler text edit is eligible for the verified checkout
+    // predecessor route. Do not let a hidden cold fallback silently turn
+    // every daily build regression back into a second source-root replay.
+    // The independent cold-only lane still verifies a genuinely empty root.
+    if (historical == 0) {
+        if (tst_code(r) == 0 &&
+            tst_find(ebuf, get64(stats), "verified predecessor rebuilt current three-generation fixed points") >= 0 &&
+            tst_find(ebuf, get64(stats), "Zincar native bootstrap") < 0) {
+            tst_ok(st, "Ordinary compiler edit used verified refresh without cold replay");
+        } else {
+            bz_baddiag(st, "Ordinary compiler edit did not use verified refresh", ebuf, get64(stats));
+        }
+    }
     let m1c = tst_read(h1, obuf, CAP - 1);
     let m4 = tst_read(h4, obuf2, CAP - 1);
     if (m4 == m1c && m4 == h1n && tst_eq(obuf, m1c, obuf2, m4) != 0) {
