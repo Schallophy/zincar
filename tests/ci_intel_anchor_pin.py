@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import warnings
@@ -361,6 +362,46 @@ class DiscoveryTests(unittest.TestCase):
         tampered = Fixtures.archive[:-1] + bytes([Fixtures.archive[-1] ^ 1])
         with self.assertRaisesRegex(ValueError, "archive does not match"):
             self.discover(raw=tampered)
+
+    def test_independent_ready_archives_download_concurrently_and_fail_closed(self):
+        target2 = "macos-aarch64"
+        recipe2 = {**Fixtures.recipe, "target": target2}
+        manifest2 = FROZEN["json_bytes"]({**recipe2, "tools": {
+            name: sha(payload) for name, payload in Fixtures.entries.items()
+            if name != "manifest.json"}})
+        archive2 = make_archive({**Fixtures.entries, "manifest.json": manifest2})
+        artifact2 = artifact_doc(archive2, target=target2, run=self.run_meta, id=9002)
+        listing = {"artifacts": [self.artifact, artifact2]}
+
+        def request_json(endpoint):
+            if "/runs?" in endpoint:
+                return self.run_listing
+            if endpoint.endswith("/artifacts?per_page=100"):
+                return listing
+            raise AssertionError(endpoint)
+
+        def execute(second):
+            barrier = threading.Barrier(2, timeout=5)
+
+            def fetch(endpoint):
+                barrier.wait()
+                if endpoint.endswith("/9001/zip"):
+                    return Fixtures.archive
+                if isinstance(second, BaseException):
+                    raise second
+                return second
+
+            return TRIAL["discover"](BASE, (TARGET, target2), request_json=request_json,
+                                     request_bytes=fetch)
+
+        pins, _ = execute(archive2)
+        self.assertEqual(set(pins), {TARGET, target2})
+        self.assertEqual(pins[target2]["manifest"], sha(manifest2))
+        pins, notes = execute(TRIAL["Unavailable"]("target unavailable"))
+        self.assertEqual(set(pins), {TARGET})
+        self.assertIn("target unavailable", notes[target2])
+        with self.assertRaisesRegex(ValueError, "archive does not match"):
+            execute(archive2[:-1] + bytes([archive2[-1] ^ 1]))
 
 
 class FetchTests(unittest.TestCase):

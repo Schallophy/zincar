@@ -16,6 +16,7 @@ exact-attempt producer job has completed successfully, including verification,
 publication and pin recording. Other targets continue to fall back to cold.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -410,6 +411,7 @@ def discover(base, targets=TARGETS, request_json=None, request_bytes=None):
         listing = request_json(f"repos/Schallophy/zincar/actions/runs/{run['id']}/artifacts?per_page=100")
     except Unavailable as exc:
         return {}, {target: str(exc) for target in targets}
+    ready = []
     for target in targets:
         try:
             if pending:
@@ -422,20 +424,39 @@ def discover(base, targets=TARGETS, request_json=None, request_bytes=None):
             notes[target] = (f"no unexpired zincar-frozen-{target}-{run['run_attempt']} artifact "
                              f"in trusted run {run['id']}")
             continue
+        ready.append((target, artifact))
+
+    # The metadata listing is shared, but each archive has independent
+    # immutable pins. Initialize the read-only verifier modules before
+    # starting workers, then wait for every verified result. Contradictory
+    # metadata or digest errors still abort the whole discovery.
+    if not ready:
+        return pins, notes
+    bundle()
+    frozen()
+
+    def fetch(item):
+        target, artifact = item
         digest = archive_digest(artifact)
         try:
             raw = request_bytes(f"repos/Schallophy/zincar/actions/artifacts/{artifact['id']}/zip")
         except Unavailable as exc:
-            notes[target] = str(exc)
-            continue
+            return target, None, str(exc)
         if len(raw) != artifact["size_in_bytes"]:
             raise ValueError("downloaded predecessor size does not match GitHub metadata")
         entries, manifest_raw = decode_archive(raw, digest, None, target)
         manifest = hashlib.sha256(manifest_raw).hexdigest()
-        pins[target] = pin_document(target, run, artifact, base, digest, manifest)
-        notes[target] = f"verified artifact {artifact['id']} from trusted run {run['id']}"
+        pin = pin_document(target, run, artifact, base, digest, manifest)
+        note = f"verified artifact {artifact['id']} from trusted run {run['id']}"
         if pending:
-            notes[target] += " (independently successful target producer)"
+            note += " (independently successful target producer)"
+        return target, pin, note
+
+    with ThreadPoolExecutor(max_workers=min(4, len(ready))) as pool:
+        for target, pin, note in pool.map(fetch, ready):
+            notes[target] = note
+            if pin is not None:
+                pins[target] = pin
     return pins, notes
 
 
