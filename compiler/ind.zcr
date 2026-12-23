@@ -29,6 +29,8 @@ include "licm.zcr";
 const IND_BAD=9223372036854775807;
 const IND_NOCONST=9223372036854775806;
 const IND_MAX_NODES=64;
+const IND_DEF_MAP=32+IND_MAX_NODES*8;
+const IND_DEF_EPOCH=IND_DEF_MAP+8;
 // ctx: +0 count, +8 ind, +16 step, +32 nodes[64].
 // Must be allocated in ind_module's own frame: alloc is a stack allocation, so returning it dangles.
 fn ind_count(c){return get64(c);}
@@ -53,8 +55,35 @@ fn ind_push(c,x){
   put64(c,n+1);
   return 0;
 }
+// Index the exact loop body once, before looking up operands. A successful
+// transform restarts the loop walk, so no query observes a mutated body.
+fn ind_index(c,l,b){
+  let map=get64(c+IND_DEF_MAP);
+  let ep=get64(c+IND_DEF_EPOCH)+1;
+  put64(c+IND_DEF_EPOCH,ep);
+  var x=i_next(l);
+  while(x!=0){
+    if(i_isdef(x)!=0){
+      let t=i_dst(x);
+      if(t>=0&&t<TMP_MAX){
+        let p=map+t*16;
+        if(get64(p+8)==ep){put64(p,0-2);}
+        else{put64(p,x);put64(p+8,ep);}
+      }
+    }
+    if(x==b){break;}
+    x=i_next(x);
+  }
+  return 0;
+}
 // The unique def of temp t in the loop body; 0 = outside the loop/no def, -2 = multiple defs.
-fn ind_def(f,l,b,t){
+fn ind_def(c,l,b,t){
+  if(t>=0&&t<TMP_MAX){
+    let p=get64(c+IND_DEF_MAP)+t*16;
+    if(get64(p+8)!=get64(c+IND_DEF_EPOCH)){return 0;}
+    return get64(p);
+  }
+  // Preserve the scan for IR using a temp outside the native table.
   var seen=0;
   var d=0;
   var x=i_next(l);
@@ -70,43 +99,43 @@ fn ind_def(f,l,b,t){
   return d;
 }
 // The constant value in a slot; returns IND_NOCONST if it is not a constant.
-fn ind_const_slot(f,l,b,x,s){
+fn ind_const_slot(c,l,b,x,s){
   if(vtag(x+32,s)==0){return vnum(x+32,s);}
   if(vtag(x+32,s)!=1){return IND_NOCONST;}
-  let d=ind_def(f,l,b,vnum(x+32,s));
+  let d=ind_def(c,l,b,vnum(x+32,s));
   if(d==0||d==0-2){return IND_NOCONST;}
   if(ik(d)==1){return i_imm(d);}
   if(ik(d)==2&&vtag(d+32,0)==0){return vnum(d+32,0);}
   return IND_NOCONST;
 }
 // Partial derivative w.r.t. the induction variable: returns coef (0 = loop-invariant), IND_BAD = nonlinear/unknown.
-fn ind_slot_coef(f,l,b,ind,x,s,depth){
+fn ind_slot_coef(c,l,b,ind,x,s,depth){
   if(depth>24){return IND_BAD;}
   if(vtag(x+32,s)!=1){return 0;}
   let t=vnum(x+32,s);
   if(t==ind){return 1;}
-  let d=ind_def(f,l,b,t);
+  let d=ind_def(c,l,b,t);
   if(d==0){return 0;}
   if(d==0-2){return IND_BAD;}
   let k=ik(d);
   if(k==1||k==12){return 0;}
-  if(k==2){return ind_slot_coef(f,l,b,ind,d,0,depth+1);}
+  if(k==2){return ind_slot_coef(c,l,b,ind,d,0,depth+1);}
   if(k!=3){return IND_BAD;}
   let op=i_f1(d);
-  let c0=ind_slot_coef(f,l,b,ind,d,0,depth+1);
-  let c1=ind_slot_coef(f,l,b,ind,d,1,depth+1);
+  let c0=ind_slot_coef(c,l,b,ind,d,0,depth+1);
+  let c1=ind_slot_coef(c,l,b,ind,d,1,depth+1);
   if(c0==IND_BAD||c1==IND_BAD){return IND_BAD;}
   if(op==1){return c0+c1;}
   if(op==2){return c0-c1;}
   if(op==3){
     if(c0==0&&c1==0){return 0;}
     if(c0==0){
-      let v=ind_const_slot(f,l,b,d,0);
+      let v=ind_const_slot(c,l,b,d,0);
       if(v==IND_NOCONST){return IND_BAD;}
       return c1*v;
     }
     if(c1==0){
-      let v=ind_const_slot(f,l,b,d,1);
+      let v=ind_const_slot(c,l,b,d,1);
       if(v==IND_NOCONST){return IND_BAD;}
       return c0*v;
     }
@@ -114,7 +143,7 @@ fn ind_slot_coef(f,l,b,ind,x,s,depth){
   }
   if(op==9){
     if(c0==0){return 0;}
-    let v=ind_const_slot(f,l,b,d,1);
+    let v=ind_const_slot(c,l,b,d,1);
     if(v==IND_NOCONST){return IND_BAD;}
     return c0<<(v&63);
   }
@@ -128,7 +157,7 @@ fn ind_slot_coef(f,l,b,ind,x,s,depth){
 }
 fn ind_collect_t(c,f,l,b,t,ind){
   if(t==ind){return 0;}
-  let d=ind_def(f,l,b,t);
+  let d=ind_def(c,l,b,t);
   if(d==0||d==0-2){return 0;}
   if(ind_in_list(c,d)!=0){return 0;}
   var s=0;
@@ -329,6 +358,7 @@ fn ind_try(h,c,f,l,b,stack_x64){
   }
   if(ent>1){return 0;}
   if(ent==1&&entx!=prev){return 0;}
+  ind_index(c,l,b);
   let ind=ind_ind(c);
   var x=i_next(l);
   while(x!=0){
@@ -336,7 +366,7 @@ fn ind_try(h,c,f,l,b,stack_x64){
     if((k==4||k==5)&&vtag(x+32,0)==1){
       let base_t=vnum(x+32,0);
       if(base_t!=ind){
-        let coef=ind_slot_coef(f,l,b,ind,x,0,0);
+        let coef=ind_slot_coef(c,l,b,ind,x,0,0);
         if(coef!=IND_BAD&&coef!=0){
           ind_set_count(c,0);
           ind_collect_t(c,f,l,b,base_t,ind);
@@ -392,7 +422,10 @@ fn ind_func(h,c,f,labels,stack_x64){
   return 0;
 }
 fn ind_module(h,stack_x64){
-  let c=alloc(32+IND_MAX_NODES*8);
+  let c=alloc(IND_DEF_EPOCH+8);
+  put64(c+IND_DEF_MAP,alloc(TMP_MAX*16));
+  zcr_memset(get64(c+IND_DEF_MAP),0,TMP_MAX*16);
+  put64(c+IND_DEF_EPOCH,0);
   let labels=alloc(LICM_LABEL_BYTES);
   licm_labels_init(labels);
   var f=fns(h);
