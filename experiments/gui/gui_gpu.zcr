@@ -22,15 +22,18 @@
 //     4 radius     5 thickness  6 color      7 opacity
 //     8 shape      9 glyph     10 scale     11 flags
 //
-// shape is SHAPE_RECT (0), SHAPE_ROUNDED (1), SHAPE_BORDER (2) or
-// SHAPE_GLYPH (3). color is packed 0xRRGGBBAA; opacity is the accumulated
-// layer alpha in 0..255; glyph is a 0..94 atlas cell index and scale is
-// 1..16. Radius is clamped to min(w,h)/2 before upload so the SDF shader
-// receives canonical parameters.
+// shape is SHAPE_RECT (0), SHAPE_ROUNDED (1), SHAPE_BORDER (2),
+// SHAPE_GLYPH (3) or SHAPE_IMAGE (4). color is packed 0xRRGGBBAA; opacity is
+// the accumulated layer alpha in 0..255; glyph is a 0..94 atlas cell index
+// and scale is 1..16. Radius is clamped to min(w,h)/2 before upload so the SDF
+// shader receives canonical parameters. For SHAPE_IMAGE, word 4 holds the
+// byte offset in the caller's RGBA8 texture arena and word 5 holds packed
+// 16-bit source dimensions (width << 16 | height); the backend uploads the
+// texture arena and samples it with nearest-neighbor filtering.
 //
 // Batch layout (16 i64 words):
 //
-//     0 kind (BATCH_SDF / BATCH_GLYPH)
+//     0 kind (BATCH_SDF / BATCH_GLYPH / BATCH_IMAGE)
 //     1..4 clip x0, y0, x1, y1 (half-open viewport pixels)
 //     5 layer id (-1 outside layers)    6 layer depth
 //     7 opacity (0..255)                8 first instance
@@ -74,11 +77,13 @@ pub const MAX_INSTANCES = 1000000;
 
 pub const BATCH_SDF = 0;
 pub const BATCH_GLYPH = 1;
+pub const BATCH_IMAGE = 2;
 
 pub const SHAPE_RECT = 0;
 pub const SHAPE_ROUNDED = 1;
 pub const SHAPE_BORDER = 2;
 pub const SHAPE_GLYPH = 3;
+pub const SHAPE_IMAGE = 4;
 
 pub const LAYER_NONE = -1;
 
@@ -611,11 +616,44 @@ fn intersect_clip(state: []mut i64, rx: i64, ry: i64, rw: i64, rh: i64) {
     state[self::H_CUR_Y1] = ny1;
 }
 
+fn emit_image(state: []mut i64, inst: []mut u8, tex: []u8, x: i64, y: i64,
+              w: i64, h: i64, tex_off: i64, dims: i64, tint: i64) i64 {
+    if (state[self::H_ERROR] != 0) { return 0; }
+    if (w <= 0 || h <= 0) { return 0; }
+    let tw = gui_draw::image_src_w(dims);
+    let th = gui_draw::image_src_h(dims);
+    if (tw <= 0 || th <= 0 || tex_off < 0) { return self::fail(state, self::ERR_RANGE); }
+    let bytes = tw * th * 4;
+    if (tex_off > len(tex) || bytes > len(tex) - tex_off) {
+        return self::fail(state, self::ERR_RANGE);
+    }
+    let cx0 = state[self::H_CUR_X0];
+    let cy0 = state[self::H_CUR_Y0];
+    let cx1 = state[self::H_CUR_X1];
+    let cy1 = state[self::H_CUR_Y1];
+    if (cx1 <= cx0 || cy1 <= cy0) { return 0; }
+    let x1 = self::sat_add(x, w);
+    let y1 = self::sat_add(y, h);
+    if (x >= cx1 || x1 <= cx0 || y >= cy1 || y1 <= cy0) { return 0; }
+    let alpha = state[self::H_ALPHA];
+    if (((tint & 255) * alpha) / 255 <= 0) { return 0; }
+    return self::emit_instance(state, inst, self::BATCH_IMAGE, x, y, w, h,
+                               tex_off, dims, tint, alpha, self::SHAPE_IMAGE, 0, 0);
+}
+
 // Encode one draw-list frame. damage_* is the conservative damaged rectangle
 // from gui_core::last_damage() (or the full viewport). Returns OK (0) or a
 // negative error; errors stop the scan and are stored in state.
 pub fn encode(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
               damage_x: i64, damage_y: i64, damage_w: i64, damage_h: i64) i64 {
+    let empty: []u8 = 0;
+    return self::encode_tex(state, inst, cmds, text, empty,
+                            damage_x, damage_y, damage_w, damage_h);
+}
+
+pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
+                  tex: []u8, damage_x: i64, damage_y: i64, damage_w: i64,
+                  damage_h: i64) i64 {
     if (self::hdr_ok(state) == 0) { return self::ERR_INVALID; }
     if (len(inst) < state[self::H_INST_CAP] * self::INST_BYTES) {
         state[self::H_ERROR] = self::ERR_INVALID;
@@ -765,6 +803,13 @@ pub fn encode(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
                 break;
             }
             let rc = self::emit_text(state, inst, text, x, y, color, off, tlen, scale);
+            if (rc < 0) { break; }
+        } else if (op == gui_draw::OP_IMAGE) {
+            let x = self::sat_add(cmds[b + 1], state[self::H_OFF_X]);
+            let y = self::sat_add(cmds[b + 2], state[self::H_OFF_Y]);
+            let rc = self::emit_image(state, inst, tex, x, y, cmds[b + 3],
+                                      cmds[b + 4], cmds[b + 5], cmds[b + 6],
+                                      cmds[b + 7]);
             if (rc < 0) { break; }
         } else {
             self::fail(state, self::ERR_INVALID);

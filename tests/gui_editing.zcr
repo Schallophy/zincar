@@ -1309,6 +1309,104 @@ fn e_test_polish_a11y(st) {
     return 0;
 }
 
+fn e_test_images(st) i64 {
+    // 2x2 RGBA8 texture: red, green / blue, white.
+    var tex: [16]u8 = [
+        255, 0, 0, 255,    0, 255, 0, 255,
+        0, 0, 255, 255,    255, 255, 255, 255
+    ];
+    let tex_ro: []u8 = tex;
+    let white = 0xFFFFFFFF;
+    let dims = gui_draw::pack_image_dims(2, 2);
+    e_chk(st, dims == 0x00020002 &&
+              gui_draw::image_src_w(dims) == 2 &&
+              gui_draw::image_src_h(dims) == 2 &&
+              gui_draw::pack_image_dims(0, 2) == 0 &&
+              gui_draw::pack_image_dims(gui_draw::IMAGE_DIM_MAX + 1, 1) == 0,
+          "image dimension packing validates bounds and decodes source size");
+
+    // Software nearest-neighbor scaling and tint.
+    var cmds: [16]i64 = [];
+    cmds[0] = gui_draw::OP_IMAGE;
+    cmds[1] = 0;
+    cmds[2] = 0;
+    cmds[3] = 4;
+    cmds[4] = 4;
+    cmds[5] = 0;
+    cmds[6] = dims;
+    cmds[7] = white;
+    var fb: [64]u8 = [];
+    var empty_text: [1]u8 = [];
+    let et: []u8 = empty_text[0..0];
+    e_chk(st, gui_sw::render_ex(cmds[0..8], et, tex_ro, view_mut(fb), 4, 4) == 0 &&
+              gui_sw::pixel(fb, 4, 4, 0, 0) == 0xFF0000FF &&
+              gui_sw::pixel(fb, 4, 4, 2, 0) == 0x00FF00FF &&
+              gui_sw::pixel(fb, 4, 4, 0, 2) == 0x0000FFFF &&
+              gui_sw::pixel(fb, 4, 4, 2, 2) == 0xFFFFFFFF,
+          "software renderer scales RGBA8 images with nearest-neighbor sampling");
+    cmds[7] = 0xFFFFFF80;
+    var fb2: [64]u8 = [];
+    e_chk(st, gui_sw::render_ex(cmds[0..8], et, tex_ro, view_mut(fb2), 4, 4) == 0 &&
+              gui_sw::pixel(fb2, 4, 4, 0, 0) == 0x80000080,
+          "software image tint modulates alpha before blending");
+    cmds[5] = 17;
+    e_chk(st, gui_sw::render_ex(cmds[0..8], et, tex_ro, view_mut(fb), 4, 4) == gui_sw::ERR_RANGE,
+          "software renderer rejects an image offset outside the texture arena");
+
+    // Core image node: draw command, software pixels and a11y role.
+    var ui_mem: [1200]i64 = [];
+    var text: [64]u8 = [];
+    let ui = gui_core::init(view_mut(ui_mem), view_mut(text), 8, 8, 8, 64, 8);
+    gui_core::node_set_pad_gap(ui, 0, 0, 0);
+    let img = gui_core::image_add(ui, 0, 4, 4, 0, 2, 2, white);
+    e_chk(st, img >= 0 && gui_core::node_image_offset(ui, img) == 0 &&
+              gui_core::node_image_dims(ui, img) == dims &&
+              gui_core::node_image_tint(ui, img) == white &&
+              gui_core::a11y_role(ui, img) == gui_core::ROLE_IMAGE &&
+              gui_core::frame(ui, view_mut(text)) == 1 &&
+              gui_core::node_image_offset(ui, 0) == -1 &&
+              gui_core::node_image_dims(ui, 0) == 0,
+          "core image nodes expose query APIs, image role and draw readiness");
+    let dc = gui_core::draw_cmds(ui);
+    var fbc: [256]u8 = [];
+    e_chk(st, gui_sw::render_ex(dc, view_mut(text), tex_ro, view_mut(fbc), 8, 8) == 0 &&
+              gui_sw::pixel(fbc, 8, 8, 0, 0) == 0xFF0000FF &&
+              gui_sw::pixel(fbc, 8, 8, 2, 0) == 0x00FF00FF &&
+              gui_sw::pixel(fbc, 8, 8, 0, 3) == 0x0000FFFF,
+          "core-generated image draw lists render in software");
+
+    // GPU encoder carries image geometry and texture metadata in a batch.
+    var gm: [400]i64 = [];
+    var gi: [64 * 48]u8 = [];
+    let gs = gui_gpu::init(view_mut(gm), view_mut(gi), 8, 8, 8);
+    let dmg = gui_core::last_damage(ui);
+    e_chk(st, gui_gpu::encode_tex(gs, view_mut(gi), dc, view_mut(text), tex_ro,
+                                  dmg.x, dmg.y, dmg.w, dmg.h) == 0 &&
+              gui_gpu::batch_count(gs) == 1 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_KIND) == gui_gpu::BATCH_IMAGE &&
+              gui_gpu::instance_count(gs) == 1,
+          "GPU encoder emits an image batch and instance");
+    let gro: []u8 = gi;
+    e_chk(st, gui_gpu::instance_i32(gro, 0, gui_gpu::I_SHAPE) == gui_gpu::SHAPE_IMAGE &&
+              gui_gpu::instance_i32(gro, 0, gui_gpu::I_X) == 0 &&
+              gui_gpu::instance_i32(gro, 0, gui_gpu::I_Y) == 0 &&
+              gui_gpu::instance_i32(gro, 0, gui_gpu::I_W) == 4 &&
+              gui_gpu::instance_i32(gro, 0, gui_gpu::I_H) == 4 &&
+              gui_gpu::instance_i32(gro, 0, gui_gpu::I_RADIUS) == 0 &&
+              gui_gpu::instance_i32(gro, 0, gui_gpu::I_THICKNESS) == dims &&
+              (gui_gpu::instance_i32(gro, 0, gui_gpu::I_COLOR) & 4294967295) == 0xFFFFFFFF &&
+              gui_gpu::instance_i32(gro, 0, gui_gpu::I_OPACITY) == 255,
+          "GPU image instance carries rectangle, texture offset, packed dims and tint");
+    var gm2: [400]i64 = [];
+    var gi2: [64 * 48]u8 = [];
+    let gs2 = gui_gpu::init(view_mut(gm2), view_mut(gi2), 8, 8, 8);
+    e_chk(st, gui_gpu::encode(gs2, view_mut(gi2), dc, view_mut(text),
+                              dmg.x, dmg.y, dmg.w, dmg.h) == gui_gpu::ERR_RANGE &&
+              gui_gpu::last_error(gs2) == gui_gpu::ERR_RANGE,
+          "GPU image encoding without a texture arena reports ERR_RANGE");
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let st = alloc(16);
     tst_reset(st);
@@ -1318,5 +1416,6 @@ fn main(hp, sp) i64 {
     e_test_disabled_readonly(st);
     e_test_scrollbar(st);
     e_test_polish_a11y(st);
+    e_test_images(st);
     return tst_summary(st, "gui_editing");
 }

@@ -57,6 +57,7 @@ pub const FLAG_SCROLLBAR = 16384;
 pub const FLAG_TICKS = 32768;
 pub const FLAG_CHECKMARK = 65536;
 pub const FLAG_READONLY = 131072;
+pub const FLAG_IMAGE = 262144;
 
 pub const EV_NONE = 0;
 pub const EV_POINTER_MOVE = 1;
@@ -131,6 +132,7 @@ pub const ROLE_SLIDER = 6;
 pub const ROLE_TEXT_FIELD = 7;
 pub const ROLE_TEXT_AREA = 8;
 pub const ROLE_SCROLL = 9;
+pub const ROLE_IMAGE = 10;
 
 pub const EDIT_NONE = 0;
 pub const EDIT_SELECT_ALL = 1;
@@ -697,6 +699,69 @@ fn ime_cancel_if_node(ui: []mut i64, id: i64) {
     ui[self::H_IME_LEN] = 0;
     ui[self::H_IME_CARET] = 0;
     ui[self::H_IME_NODE] = -1;
+}
+
+// Attach a caller-owned RGBA8 texture region to a leaf node. tex_off is a
+// byte offset in the caller's texture arena; tex_w/tex_h are source pixels and
+// tint is a multiplicative 0xRRGGBBAA color (use 0xFFFFFFFF for no tint).
+pub fn node_set_image(ui: []mut i64, id: i64, tex_off: i64, tex_w: i64,
+                      tex_h: i64, tint: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    if (tex_off < 0) { return self::ERR_ARG; }
+    let dims = gui_draw::pack_image_dims(tex_w, tex_h);
+    if (dims == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS] | self::FLAG_IMAGE;
+    ui[base + self::N_FLAGS] = flags;
+    ui[base + self::N_SCROLL] = tex_off;
+    ui[base + self::N_CARET] = dims;
+    ui[base + self::N_ANCHOR] = tint;
+    self::mark_node_dirty(ui, id);
+    return 0;
+}
+
+pub fn node_clear_image(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS] & (0 - 1 - self::FLAG_IMAGE);
+    ui[base + self::N_FLAGS] = flags;
+    self::mark_node_dirty(ui, id);
+    return 0;
+}
+
+pub fn node_image_offset(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return -1; }
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_IMAGE) == 0) { return -1; }
+    return ui[base + self::N_SCROLL];
+}
+
+pub fn node_image_dims(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_IMAGE) == 0) { return 0; }
+    return ui[base + self::N_CARET];
+}
+
+pub fn node_image_tint(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_IMAGE) == 0) { return 0; }
+    return ui[base + self::N_ANCHOR];
+}
+
+pub fn image_add(ui: []mut i64, parent: i64, w: i64, h: i64, tex_off: i64,
+                 tex_w: i64, tex_h: i64, tint: i64) i64 {
+    let id = self::node_add(ui, parent, self::KIND_BOX,
+                            self::SIZE_FIXED, w, self::SIZE_FIXED, h);
+    if (id < 0) { return id; }
+    if (self::node_set_pad_gap(ui, id, 0, 0) != 0) { return self::ERR_INVALID; }
+    if (self::node_set_image(ui, id, tex_off, tex_w, tex_h, tint) != 0) {
+        return self::ERR_ARG;
+    }
+    return id;
 }
 
 pub fn node_set_text(ui: []mut i64, text: []mut u8, id: i64, src: scoped []u8) i64 {
@@ -3258,6 +3323,11 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
         let ch0 = ui[base + self::N_CH];
         let fg = ui[base + self::N_FG];
         let tlen = ui[base + self::N_TEXT_LEN];
+        if ((flags & self::FLAG_IMAGE) != 0 && cw0 > 0 && ch0 > 0) {
+            self::emit(ui, gui_draw::OP_IMAGE, tx0, ty0, cw0, ch0,
+                       ui[base + self::N_SCROLL], ui[base + self::N_CARET],
+                       ui[base + self::N_ANCHOR]);
+        }
         let editable = (flags & self::FLAG_EDITABLE) != 0;
         let toggle = (flags & self::FLAG_TOGGLE) != 0;
         let slider = (flags & self::FLAG_SLIDER) != 0;
@@ -3988,6 +4058,7 @@ pub fn a11y_role(ui: []mut i64, id: i64) i64 {
         (kind == self::KIND_ROW || kind == self::KIND_COLUMN)) {
         return self::ROLE_SCROLL;
     }
+    if ((flags & self::FLAG_IMAGE) != 0) { return self::ROLE_IMAGE; }
     if (kind == self::KIND_LABEL) { return self::ROLE_LABEL; }
     if (kind == self::KIND_ROW || kind == self::KIND_COLUMN) {
         return self::ROLE_GROUP;

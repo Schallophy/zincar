@@ -19,6 +19,12 @@
 //     OP_LAYER_PUSH    layer_id, x, y, w, h, opacity
 //     OP_LAYER_POP     layer_id
 //     OP_TEXT          x, y, color, text_offset, text_len, scale
+//     OP_IMAGE         x, y, w, h, tex_off, dims, color
+//
+// OP_IMAGE samples a caller-owned RGBA8 texture arena at tex_off (a byte
+// offset) with source dimensions packed as (width << 16) | height in dims;
+// color is a multiplicative tint (0xRRGGBBAA). Coordinates are scaled to
+// the destination rectangle with nearest-neighbor sampling.
 //
 // Colors are packed RGBA in the low 32 bits: 0xRRGGBBAA. The framebuffer byte
 // order is the same: R, G, B, A. OFFSET_PUSH adds an integer translation to
@@ -40,6 +46,24 @@ pub const OP_OFFSET_POP = 8;
 pub const OP_LAYER_PUSH = 9;
 pub const OP_LAYER_POP = 10;
 pub const OP_TEXT = 11;
+pub const OP_IMAGE = 12;
+
+pub const IMAGE_DIM_MAX = 32767;
+
+pub fn pack_image_dims(w: i64, h: i64) i64 {
+    if (w < 1 || h < 1 || w > self::IMAGE_DIM_MAX || h > self::IMAGE_DIM_MAX) {
+        return 0;
+    }
+    return (w << 16) | h;
+}
+
+pub fn image_src_w(dims: i64) i64 {
+    return (dims >> 16) & 65535;
+}
+
+pub fn image_src_h(dims: i64) i64 {
+    return dims & 65535;
+}
 
 fn clamp_chan(v: i64) i64 {
     if (v < 0) { return 0; }

@@ -208,6 +208,60 @@ fn draw_text(fb: []mut u8, width: i64, text: []u8, x: i64, y: i64,
     }
 }
 
+// Nearest-neighbor scaled RGBA8 image with multiplicative tint. The texture
+// arena is caller-owned; tex_off is a byte offset and dims packs 16-bit
+// source width/height.
+fn draw_image(fb: []mut u8, width: i64, tex: []u8, x: i64, y: i64,
+              dst_w: i64, dst_h: i64, tex_off: i64, dims: i64, tint: i64,
+              cx0: i64, cy0: i64, cx1: i64, cy1: i64, alpha_mul: i64) i64 {
+    let tw = gui_draw::image_src_w(dims);
+    let th = gui_draw::image_src_h(dims);
+    if (tw <= 0 || th <= 0 || tex_off < 0) { return self::ERR_RANGE; }
+    let bytes = tw * th * 4;
+    if (tex_off > len(tex) || bytes > len(tex) - tex_off) {
+        return self::ERR_RANGE;
+    }
+    if (dst_w <= 0 || dst_h <= 0) { return self::OK; }
+    var x0 = x;
+    if (x0 < cx0) { x0 = cx0; }
+    var y0 = y;
+    if (y0 < cy0) { y0 = cy0; }
+    var x1 = x + dst_w;
+    if (x1 > cx1) { x1 = cx1; }
+    var y1 = y + dst_h;
+    if (y1 > cy1) { y1 = cy1; }
+    let tr = (tint >> 24) & 255;
+    let tg = (tint >> 16) & 255;
+    let tb = (tint >> 8) & 255;
+    let ta = tint & 255;
+    var py = y0;
+    while (py < y1) {
+        var sy = ((py - y) * th) / dst_h;
+        if (sy < 0) { sy = 0; }
+        if (sy >= th) { sy = th - 1; }
+        var px = x0;
+        while (px < x1) {
+            var sx = ((px - x) * tw) / dst_w;
+            if (sx < 0) { sx = 0; }
+            if (sx >= tw) { sx = tw - 1; }
+            let idx = tex_off + (sy * tw + sx) * 4;
+            let sr: i64 = tex[idx];
+            let sg: i64 = tex[idx + 1];
+            let sb: i64 = tex[idx + 2];
+            let sa: i64 = tex[idx + 3];
+            let cr = (sr * tr) / 255;
+            let cg = (sg * tg) / 255;
+            let cb = (sb * tb) / 255;
+            let ca = (sa * ta) / 255;
+            let color = (cr << 24) | (cg << 16) | (cb << 8) | ca;
+            self::blend_pixel(fb, width, px, py, color, alpha_mul);
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+    return self::OK;
+}
+
 // Read one pixel as packed 0xRRGGBBAA, or 0 when the coordinate is outside
 // the framebuffer.
 pub fn pixel(fb: []u8, width: i64, height: i64, x: i64, y: i64) i64 {
@@ -227,6 +281,12 @@ pub fn pixel(fb: []u8, width: i64, height: i64, x: i64, y: i64) i64 {
 // rewrites every framebuffer pixel. All other commands respect the active
 // clip rectangle, translation and layer opacity.
 pub fn render(cmds: []i64, text: []u8, fb: []mut u8, width: i64, height: i64) i64 {
+    let empty: []u8 = 0;
+    return self::render_ex(cmds, text, empty, fb, width, height);
+}
+
+pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
+                 width: i64, height: i64) i64 {
     if (width < 0 || height < 0 || width > 1000000 || height > 1000000) {
         return self::ERR_RANGE;
     }
@@ -371,6 +431,13 @@ pub fn render(cmds: []i64, text: []u8, fb: []mut u8, width: i64, height: i64) i6
             }
             self::draw_text(fb, width, text, tx, ty, color, off, tlen, scale,
                             cx0, cy0, cx1, cy1, alpha_mul);
+        } else if (op == gui_draw::OP_IMAGE) {
+            let ix = cmds[b + 1] + ox;
+            let iy = cmds[b + 2] + oy;
+            let rc = self::draw_image(fb, width, tex, ix, iy, cmds[b + 3],
+                cmds[b + 4], cmds[b + 5], cmds[b + 6], cmds[b + 7],
+                cx0, cy0, cx1, cy1, alpha_mul);
+            if (rc != self::OK) { return rc; }
         } else {
             return self::ERR_INVALID;
         }

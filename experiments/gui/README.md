@@ -53,7 +53,7 @@ footprint / 86-90 MB max RSS.
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
-| `tests/gui_editing.zcr` | shared editing/polish companion suite registered as `gui_editing` (154 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor and GPU compatibility; no golden files). |
+| `tests/gui_editing.zcr` | shared editing/polish companion suite registered as `gui_editing` (163 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor, image nodes/software sampling/GPU image encoding and GPU compatibility; no golden files). |
 | `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
 | `tests/metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `metal` (79 items: MSL source invariants, key/event mapping, Command shortcut/cursor policy, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
@@ -556,10 +556,17 @@ and a future GPU backend share one relative-coordinate stream.
 | `OP_OFFSET_PUSH` / `OP_OFFSET_POP` | `dx, dy` / none |
 | `OP_LAYER_PUSH` / `OP_LAYER_POP` | `layer_id, x, y, w, h, opacity` / `layer_id` |
 | `OP_TEXT` | `x, y, color, text_offset, text_len, scale` |
+| `OP_IMAGE` | `x, y, w, h, tex_off, dims, tint` (`dims = (src_w << 16) | src_h`) |
 
 `OP_TEXT` offsets index the caller's text arena; the 5x7 font supplies glyphs
 for printable ASCII, with `?` for other bytes, a 6-pixel advance and scalable
-pixel blocks. `draw_cmds(ui)` returns the current command words as a read-only
+pixel blocks. `OP_IMAGE` samples a caller-owned RGBA8 texture arena at
+`tex_off` (byte offset) using 16-bit source dimensions packed in `dims`;
+the destination is scaled with nearest-neighbor sampling and `tint` is a
+multiplicative `0xRRGGBBAA` color. `image_add(...)` creates a leaf image node
+with `FLAG_IMAGE`, and `node_set_image(...)` / `node_image_offset/dims/tint`
+manage it; image nodes return `ROLE_IMAGE` from the accessibility query.
+`draw_cmds(ui)` returns the current command words as a read-only
 `[]i64`; `draw_count(ui)` is the command count. A container with `FLAG_CLIP`
 wraps its children in `OP_CLIP_PUSH(content rect)`/`OP_CLIP_POP`. A node with
 `FLAG_LAYER` wraps its own drawing and children in `OP_LAYER_PUSH`/`OP_LAYER_POP`;
@@ -568,7 +575,9 @@ the layer bounds clip enclosed draws and scale their alpha by `opacity / 255`.
 ## Software renderer (`gui_sw`)
 
 `gui_sw::render(cmds, text, fb, width, height)` executes a complete command
-list into a caller-owned RGBA8888 framebuffer (`width * height * 4` bytes).
+list into a caller-owned RGBA8888 framebuffer (`width * height * 4` bytes);
+`render_ex(cmds, text, tex, fb, width, height)` also supplies the RGBA8
+texture arena used by `OP_IMAGE` (`render` passes an empty arena).
 It is integer-only and single-threaded, so output is byte-identical across
 targets:
 
@@ -583,6 +592,9 @@ targets:
   (`thickness` inset, radius reduced by `thickness`).
 - Text draws each set glyph bit as a `scale x scale` block and advances
   `6 * scale` pixels per byte; clips and layer alpha apply.
+- Images sample the RGBA8 texture arena with nearest-neighbor scaling,
+  multiply by `tint` and the active layer alpha, and clip to the active clip
+  rectangle; out-of-range texture offsets/dimensions return `ERR_RANGE`.
 - Stacks: 32 nested clip/offset scopes, 16 nested layers, text scale 1..16.
   Unknown opcodes, malformed stream lengths, stack underflow/unbalanced
   stacks and out-of-range text/opacity/scale values return a negative status
@@ -650,7 +662,7 @@ fixture (exit status 42) wired into `tests/core_acceptance.py`; it exercises
 the original core/software/GPU scene plus the scroll/text-input/toggle/slider
 widget slice, including GPU encoding of the widget draw list.
 
-`tests/gui_editing.zcr` is the companion shared editing/polish suite (154
+`tests/gui_editing.zcr` is the companion shared editing/polish suite (163
 items, deterministic, no golden snapshots):
 
 1. undo/redo history arena sizing/validation, per-operation undo/redo stack,
@@ -716,7 +728,7 @@ Run the suites with:
 ```sh
 ./bin/zincar test gui --strict --trust          # 460 headless UI items
 ./bin/zincar test gui_widgets --strict --trust  # 195 widget/interaction items
-./bin/zincar test gui_editing --strict --trust  # 154 editing/polish/a11y items
+./bin/zincar test gui_editing --strict --trust  # 163 editing/polish/a11y/image items
 ./bin/zincar test gpu --strict --trust          # 110 GPU encoder items
 ./bin/zincar test metal --strict --trust        # 79 Metal planning/shader/policy items
 python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
@@ -862,10 +874,16 @@ Errors: `ERR_INVALID = -1`, `ERR_FULL = -2`, `ERR_RANGE = -3`,
 | 5 | 20 | `thickness` (border thickness, 0 otherwise) |
 | 6 | 24 | `color` packed `0xRRGGBBAA` |
 | 7 | 28 | `opacity` (accumulated layer alpha 0..255) |
-| 8 | 32 | `shape`: 0 rect, 1 rounded, 2 border, 3 glyph |
-| 9 | 36 | `glyph` atlas cell 0..94 (shapes: 0) |
-| 10 | 40 | `scale` 1..16 for glyphs (shapes: 0) |
+| 8 | 32 | `shape`: 0 rect, 1 rounded, 2 border, 3 glyph, 4 image |
+| 9 | 36 | `glyph` atlas cell 0..94 (non-glyph: 0) |
+| 10 | 40 | `scale` 1..16 for glyphs (non-glyph: 0) |
 | 11 | 44 | reserved 0 |
+
+For `SHAPE_IMAGE`, words 4/5 hold the texture arena byte offset and packed
+16-bit source dimensions `(width << 16) | height`; `encode_tex(...)` validates
+the RGBA8 texture arena and emits `BATCH_IMAGE` instances. `encode(...)` keeps
+its original signature and passes an empty arena, so image draw lists require
+the texture-aware entry point.
 
 The data stays integral so the encoder never needs hosted float arithmetic:
 backends convert coordinates/colors to floats in the vertex/fragment shader or
@@ -875,7 +893,7 @@ maps these exact i32 fields to Metal/Vulkan/D3D12/WebGPU integer attributes.
 
 | Word | Field |
 | --- | --- |
-| 0 | `kind`: 0 SDF (rect/rounded/border), 1 glyph |
+| 0 | `kind`: 0 SDF (rect/rounded/border), 1 glyph, 2 image |
 | 1–4 | scissor clip `x0, y0, x1, y1` (half-open viewport pixels) |
 | 5 | innermost layer id (`-1` outside layers) |
 | 6 | layer depth |
@@ -1409,7 +1427,12 @@ These foundations deliberately still omit: Windows and WebGPU/wasm backends,
 hardware-GPU Linux RSS, a met 50 MB target, true offscreen group layers, text
 shaping/wrapping, cross-axis alignment, absolute positioning, rounded clip
 masks, scrollbars/momentum scrolling, IME/clipboard/undo/rich text, disabled
-widget states, multi-touch, image/texture draw commands and accessibility.
+widget states, multi-touch, rounded clip masks and native accessibility
+bridges. Shared image commands, core image nodes, nearest-neighbor software
+rendering and GPU image batch/instance encoding are implemented
+(`OP_IMAGE`, `gui_sw::render_ex`, `gui_gpu::encode_tex`, `BATCH_IMAGE`/
+`SHAPE_IMAGE`); actual GL/Metal image texture upload and shader sampling are
+the remaining backend step.
 Concrete next steps:
 
 1. **Done in this cut:** `gui_metal_host.m` + pure-Zincar macOS entry, MSL
@@ -1425,9 +1448,9 @@ Concrete next steps:
 3. Extend FFI for structs/out parameters/pointer-to-pointer, typed function
    pointer casts/dynamic loaders, callback userdata/state, hosted floats and
    fix named-module C symbol mangling; then shrink shims and enable Windows.
-4. Expand the widget subset with IME/clipboard/undo, scrollbars, disabled
-   states, text measurement/dynamic atlas, images/textures, rounded clipping
-   masks and true offscreen layers when needed.
+4. Expand the widget subset with text measurement/dynamic atlas, GL/Metal
+   image texture sampling, rounded clipping masks and true offscreen layers
+   when needed.
 5. Validate WebGPU/wasm once a wasm C ABI/host-import target is available,
    keeping `gui_sw` as the pixel oracle and `tests/gpu.zcr` as the structural
    contract.
