@@ -38,7 +38,8 @@ cd "$root"
     --module-source experiments/gui/gui_gpu.zcr \
     --module-source experiments/gui/gui_sw.zcr \
     --module-source experiments/gui/gui_metal_plan.zcr \
-    --module-source experiments/gui/gui_metal_shaders.zcr > "$tmp/gui_metal.s"
+    --module-source experiments/gui/gui_metal_shaders.zcr \
+    --module-source experiments/gui/gui_gallery.zcr > "$tmp/gui_metal.s"
 
 "$cc" "$tmp/gui_metal.s" \
     -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal \

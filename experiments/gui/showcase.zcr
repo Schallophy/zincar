@@ -1,24 +1,28 @@
-// showcase.zcr — a small pure-Zincar Zinui control showcase rendered by the
-// software backend. Build and run:
+// showcase.zcr — headless control gallery rendered by the Zinui software
+// backend. The scene itself is shared with the Metal and GL demos through
+// gui_gallery.zcr. Build and run:
 //
 //   ./bin/zincar build experiments/gui/showcase.zcr --safe \
 //       --module-source experiments/gui/gui_draw.zcr \
 //       --module-source experiments/gui/gui_font.zcr \
 //       --module-source experiments/gui/gui_core.zcr \
-//       --module-source experiments/gui/gui_sw.zcr -o /tmp/zinui-showcase
+//       --module-source experiments/gui/gui_sw.zcr \
+//       --module-source experiments/gui/gui_gallery.zcr \
+//       -o /tmp/zinui-showcase
 //   /tmp/zinui-showcase /tmp/zinui-showcase.ppm
 use std.args;
 use std.io;
 use gui_draw;
 use gui_core;
 use gui_sw;
+use gui_gallery;
 include "../../lib/file.zcr";
 
-const WIDTH = 540;
+const WIDTH = 640;
 const HEIGHT = 360;
 
 fn write_ppm(path: str, fb: []u8) i64 {
-    let hdr: []u8 = "P6\n540 360\n255\n";
+    let hdr: []u8 = "P6\n640 360\n255\n";
     let hdr_len = len(hdr);
     let pixels = WIDTH * HEIGHT;
     var ppm: [15 + WIDTH * HEIGHT * 3]u8 = [];
@@ -38,135 +42,13 @@ fn write_ppm(path: str, fb: []u8) i64 {
     return fl_put(path, 420, out[0..hdr_len + pixels * 3]);
 }
 
-fn add_card(ui: []mut i64, parent: i64, w: i64, h: i64,
-            panel: i64, border: i64) i64 {
-    let card = gui_core::node_add(ui, parent, gui_core::KIND_COLUMN,
-        gui_core::SIZE_PERCENT, w, gui_core::SIZE_FIXED, h);
-    gui_core::node_set_style(ui, card, panel, gui_core::COLOR_FG, border, 1, 6);
-    gui_core::node_set_pad_gap(ui, card, 10, 8);
-    gui_core::node_set_flags(ui, card, gui_core::FLAG_CLIP);
-    return card;
-}
-
-fn add_label(ui: []mut i64, text: []mut u8, parent: i64, h: i64, fg: i64) i64 {
-    let n = gui_core::node_add(ui, parent, gui_core::KIND_LABEL,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, h);
-    gui_core::node_set_style(ui, n, 0, fg, 0, 0, 0);
-    return n;
-}
-
 fn main() i64 {
-    var mem: [7000]i64 = [];
-    var text: [2048]u8 = [];
+    var mem: [12000]i64 = [];
+    var text: [8192]u8 = [];
     let ta = view_mut(text);
-    let ui = gui_core::init(view_mut(mem), ta, WIDTH, HEIGHT, 96, 384, 32);
+    let ui = gui_core::init(view_mut(mem), ta, WIDTH, HEIGHT, 96, 512, 32);
     if (len(ui) == 0) { return 1; }
-
-    let bg = gui_draw::rgba(15, 20, 28, 255);
-    let panel = gui_draw::rgba(23, 32, 43, 255);
-    let panel2 = gui_draw::rgba(20, 28, 38, 255);
-    let border = gui_draw::rgba(47, 61, 78, 255);
-    let fg = gui_draw::rgba(232, 236, 241, 255);
-    let muted = gui_draw::rgba(137, 153, 174, 255);
-    let accent = gui_draw::rgba(76, 141, 255, 255);
-    let field_bg = gui_draw::rgba(14, 21, 30, 255);
-    let row_bg = gui_draw::rgba(30, 42, 56, 255);
-    let row_alt = gui_draw::rgba(25, 36, 49, 255);
-    let danger = gui_draw::rgba(121, 82, 92, 255);
-
-    gui_core::set_clear(ui, bg);
-    gui_core::node_set_pad_gap(ui, 0, 18, 10);
-
-    // Accent bar + heading.
-    let bar = gui_core::node_add(ui, 0, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 44, gui_core::SIZE_FIXED, 4);
-    gui_core::node_set_style(ui, bar, accent, 0, 0, 0, 2);
-
-    let title = add_label(ui, ta, 0, 12, fg);
-    gui_core::node_set_text(ui, ta, title, "Zinui Control Gallery");
-
-    let sub = add_label(ui, ta, 0, 10, muted);
-    gui_core::node_set_text(ui, ta, sub, "Pure Zincar UI core / 5x7 bitmap font");
-
-    let content = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 246);
-    gui_core::node_set_pad_gap(ui, content, 0, 10);
-
-    // Left card: fields and controls.
-    let left = add_card(ui, content, 49, 246, panel, border);
-    let ltitle = add_label(ui, ta, left, 10, fg);
-    gui_core::node_set_text(ui, ta, ltitle, "Text & controls");
-
-    let field = gui_core::text_input_add(ui, left, 210, 22);
-    gui_core::node_set_style(ui, field, field_bg, fg, border, 1, 3);
-    gui_core::node_set_text(ui, ta, field, "Hello, Zinui");
-
-    let row = gui_core::node_add(ui, left, gui_core::KIND_ROW,
-        gui_core::SIZE_FIXED, 210, gui_core::SIZE_FIXED, 22);
-    gui_core::node_set_pad_gap(ui, row, 0, 8);
-
-    let save = gui_core::button_add(ui, row, 94, 22);
-    gui_core::node_set_style(ui, save, accent, fg, accent, 0, 4);
-    gui_core::node_set_flags(ui, save,
-        gui_core::node_flags(ui, save) | gui_core::FLAG_ALIGN_CENTER);
-    gui_core::node_set_text(ui, ta, save, "Save");
-
-    let dark = gui_core::toggle_add(ui, row, 108, 22);
-    gui_core::node_set_flags(ui, dark,
-        gui_core::node_flags(ui, dark) | gui_core::FLAG_CHECKMARK);
-    gui_core::node_set_value(ui, dark, 1);
-    gui_core::node_set_text(ui, ta, dark, "Dark mode");
-
-    let slider = gui_core::slider_add(ui, left, 210, 18, 100);
-    gui_core::slider_set_ticks(ui, slider, 5);
-    gui_core::node_set_value(ui, slider, 68);
-
-    let notes = gui_core::text_area_add(ui, left, 210, 64);
-    gui_core::node_set_style(ui, notes, field_bg, fg, border, 1, 3);
-    gui_core::node_set_text(ui, ta, notes, "Notes:\nsecond line");
-
-    let state = add_label(ui, ta, left, 10, muted);
-    gui_core::node_set_text(ui, ta, state, "Ready / 68% / three controls");
-
-    // Right card: scrollable list + disabled control.
-    let right = add_card(ui, content, 49, 246, panel2, border);
-    let rtitle = add_label(ui, ta, right, 10, fg);
-    gui_core::node_set_text(ui, ta, rtitle, "Scroll & state");
-
-    let list = gui_core::scroll_add_bar(ui, right, 1, 210, 156);
-    gui_core::node_set_style(ui, list, field_bg, fg, border, 1, 3);
-    gui_core::node_set_pad_gap(ui, list, 5, 4);
-
-    var i = 0;
-    while (i < 8) {
-        let item = gui_core::node_add(ui, list, gui_core::KIND_BOX,
-            gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 17);
-        var rb = row_alt;
-        if (i % 2 == 0) { rb = row_bg; }
-        gui_core::node_set_style(ui, item, rb, fg, 0, 0, 3);
-        gui_core::node_set_pad_gap(ui, item, 4, 0);
-        if (i == 0) { gui_core::node_set_text(ui, ta, item, "01  Design tokens"); }
-        else if (i == 1) { gui_core::node_set_text(ui, ta, item, "02  Text input"); }
-        else if (i == 2) { gui_core::node_set_text(ui, ta, item, "03  Toggle + slider"); }
-        else if (i == 3) { gui_core::node_set_text(ui, ta, item, "04  Clipboard + undo"); }
-        else if (i == 4) { gui_core::node_set_text(ui, ta, item, "05  IME preedit"); }
-        else if (i == 5) { gui_core::node_set_text(ui, ta, item, "06  Scrollbar drag"); }
-        else if (i == 6) { gui_core::node_set_text(ui, ta, item, "07  Disabled state"); }
-        else { gui_core::node_set_text(ui, ta, item, "08  More rows below"); }
-        i = i + 1;
-    }
-
-    let disabled = gui_core::button_add(ui, right, 210, 22);
-    gui_core::node_set_style(ui, disabled, danger, muted, border, 1, 4);
-    gui_core::node_set_flags(ui, disabled,
-        gui_core::node_flags(ui, disabled) | gui_core::FLAG_ALIGN_CENTER);
-    gui_core::node_set_text(ui, ta, disabled, "Disabled");
-    gui_core::node_set_disabled(ui, disabled, 1);
-
-    let footer = add_label(ui, ta, 0, 10, muted);
-    gui_core::node_set_text(ui, ta, footer,
-        "No shadows / gradients / icons / font shaping in this first cut.");
-
+    if (gui_gallery::build(ui, ta) != 0) { return 2; }
     if (gui_core::frame(ui, ta) < 0) { return 2; }
     var fb: [WIDTH * HEIGHT * 4]u8 = [];
     if (gui_sw::render(gui_core::draw_cmds(ui), ta, view_mut(fb), WIDTH, HEIGHT) != 0) {

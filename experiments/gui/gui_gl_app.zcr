@@ -10,7 +10,8 @@
 //       --module-source experiments/gui/gui_draw.zcr \
 //       --module-source experiments/gui/gui_font.zcr \
 //       --module-source experiments/gui/gui_core.zcr \
-//       --module-source experiments/gui/gui_gpu.zcr > /tmp/gui_gl.s
+//       --module-source experiments/gui/gui_gpu.zcr \
+//       --module-source experiments/gui/gui_gallery.zcr > /tmp/gui_gl.s
 //   cc -std=c11 -c experiments/gui/gui_host_shim.c -o /tmp/gui_path_shim.o
 //   cc -std=c11 -no-pie /tmp/gui_gl.s /tmp/gui_path_shim.o \
 //       -lglfw -lGL -lpthread -ldl -lm -o /tmp/gui_gl
@@ -25,6 +26,7 @@ use gui_draw
 use gui_font
 use gui_core
 use gui_gpu
+use gui_gallery
 
 // ---------------------------------------------------------------------------
 // FFI declarations (current hosted C ABI: opaque handles, scalar/float
@@ -718,85 +720,6 @@ fn drain_events(ui: []mut i64, gs: []mut i64, mouse: []mut i64,
     return 0;
 }
 
-// ---------------------------------------------------------------------------
-// Demo scene.
-
-fn build_scene(ui: []mut i64, text: []mut u8) {
-    let clear = gui_draw::rgba(16, 20, 26, 255);
-    let ink = gui_draw::rgba(232, 236, 240, 255);
-    let accent = gui_draw::rgba(64, 120, 190, 255);
-    let field_bg = gui_draw::rgba(34, 40, 50, 255);
-    let panel_bg = gui_draw::rgba(28, 34, 44, 255);
-    gui_core::set_clear(ui, clear);
-    gui_core::node_set_pad_gap(ui, 0, 12, 8);
-
-    let header = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
-                                    gui_core::SIZE_AUTO, 0,
-                                    gui_core::SIZE_FIXED, 12);
-    gui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, header, "Zincar GPU");
-
-    let row = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
-                                 gui_core::SIZE_AUTO, 0,
-                                 gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_pad_gap(ui, row, 0, 8);
-
-    let button = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-                                    gui_core::SIZE_FIXED, 110,
-                                    gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_style(ui, button, accent, ink, ink, 1, 4);
-    gui_core::node_set_flags(ui, button,
-        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE);
-    gui_core::node_set_text(ui, text, button, "Press");
-
-    let field = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-                                   gui_core::SIZE_FIXED, 180,
-                                   gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 3);
-    gui_core::node_set_pad_gap(ui, field, 6, 0);
-    gui_core::node_set_flags(ui, field,
-        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE |
-        gui_core::FLAG_EDITABLE);
-    gui_core::node_set_text(ui, text, field, "Type here");
-
-    let panel = gui_core::node_add(ui, 0, gui_core::KIND_COLUMN,
-                                   gui_core::SIZE_FIXED, 320,
-                                   gui_core::SIZE_FIXED, 120);
-    gui_core::node_set_pad_gap(ui, panel, 8, 4);
-    gui_core::node_set_style(ui, panel, panel_bg, ink, ink, 1, 6);
-    gui_core::node_set_flags(ui, panel, gui_core::FLAG_CLIP | gui_core::FLAG_LAYER);
-    gui_core::node_set_opacity(ui, panel, 220);
-
-    let title = gui_core::node_add(ui, panel, gui_core::KIND_LABEL,
-                                   gui_core::SIZE_AUTO, 0,
-                                   gui_core::SIZE_FIXED, 10);
-    gui_core::node_set_style(ui, title, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, title, "Layer alpha + scissor");
-
-    let inner = gui_core::node_add(ui, panel, gui_core::KIND_ROW,
-                                   gui_core::SIZE_AUTO, 0,
-                                   gui_core::SIZE_FIXED, 24);
-    gui_core::node_set_pad_gap(ui, inner, 0, 6);
-    let chip_a = gui_core::node_add(ui, inner, gui_core::KIND_BOX,
-                                    gui_core::SIZE_FIXED, 40,
-                                    gui_core::SIZE_FIXED, 20);
-    gui_core::node_set_style(ui, chip_a, gui_draw::rgba(64, 160, 110, 255),
-                             ink, ink, 1, 5);
-    let chip_b = gui_core::node_add(ui, inner, gui_core::KIND_BOX,
-                                    gui_core::SIZE_FIXED, 40,
-                                    gui_core::SIZE_FIXED, 20);
-    gui_core::node_set_style(ui, chip_b, gui_draw::rgba(190, 90, 70, 255),
-                             ink, ink, 1, 5);
-    gui_core::node_set_text(ui, text, chip_b, "SDF");
-
-    let footer = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
-                                    gui_core::SIZE_AUTO, 0,
-                                    gui_core::SIZE_FIXED, 10);
-    gui_core::node_set_style(ui, footer, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, footer, "gui_core -> gui_gpu -> OpenGL 3.3");
-    return 0;
-}
-
 fn smoke_limit() i64 {
     var p: cstr = 0;
     unsafe { p = getenv("ZC_GUI_SMOKE_FRAMES"); }
@@ -1379,7 +1302,7 @@ fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
 
 export "C" fn hosted_entry() i32 {
     let smoke_frames = smoke_limit();
-    let window = window_create(640, 360, "Zincar GUI GPU");
+    let window = window_create(640, 360, "Zinui Gallery");
     if (window == 0) { return 10; }
 
     var size: [2]i64 = [640, 360];
@@ -1394,17 +1317,17 @@ export "C" fn hosted_entry() i32 {
         return 12;
     }
 
-    var ui_mem: [4096]i64 = [];
-    var text: [512]u8 = [];
-    var gpu_mem: [1024]i64 = [];
+    var ui_mem: [12000]i64 = [];
+    var text: [4096]u8 = [];
+    var gpu_mem: [2048]i64 = [];
     var inst: [2048 * gui_gpu::INST_BYTES]u8 = [];
     var atlas: [gui_gpu::ATLAS_BYTES]u8 = [];
     var gctx: [32]i64 = [];
     if (len(gctx) < CTX_WORDS) { window_destroy(window); return 13; }
 
-    let ui = gui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 16, 256, 32);
+    let ui = gui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 96, 512, 32);
     if (len(ui) == 0) { window_destroy(window); return 14; }
-    let gs = gui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 32);
+    let gs = gui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 96);
     if (len(gs) == 0) { window_destroy(window); return 15; }
     if (gui_gpu::build_atlas(view_mut(atlas)) != 0) {
         window_destroy(window);
@@ -1422,7 +1345,11 @@ export "C" fn hosted_entry() i32 {
         window_destroy(window);
         return vr;
     }
-    build_scene(ui, view_mut(text));
+    if (gui_gallery::build(ui, view_mut(text)) != 0) {
+        gl_destroy(view_mut(gctx));
+        window_destroy(window);
+        return 19;
+    }
 
     var mouse: [2]i64 = [vw / 2, vh / 2];
     var flags: [4]i64 = [];

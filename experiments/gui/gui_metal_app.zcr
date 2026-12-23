@@ -1,4 +1,4 @@
-// gui_metal_app — pure-Zincar Metal backend entry for the macOS host shim.
+// gui_metal_app — pure-Zincar Metal backend entry for the Zinui gallery demo.
 //
 // This is the native macOS backend of the pure-Zincar GUI core (working name
 // Zinui): AppKit + CAMetalLayer + Metal, no GLFW and no OpenGL. All UI state,
@@ -19,7 +19,8 @@
 //       --module-source experiments/gui/gui_gpu.zcr \
 //       --module-source experiments/gui/gui_sw.zcr \
 //       --module-source experiments/gui/gui_metal_plan.zcr \
-//       --module-source experiments/gui/gui_metal_shaders.zcr > gui_metal.s
+//       --module-source experiments/gui/gui_metal_shaders.zcr \
+//       --module-source experiments/gui/gui_gallery.zcr > gui_metal.s
 //   clang gui_metal.s -framework Foundation -framework Cocoa \
 //       -framework QuartzCore -framework Metal -o gui_metal
 //
@@ -33,6 +34,7 @@ use gui_gpu
 use gui_sw
 use gui_metal_plan
 use gui_metal_shaders
+use gui_gallery
 
 // ---------------------------------------------------------------------------
 // Host boundary: pure-Zincar AppKit/CAMetalLayer/Metal runtime calls.
@@ -754,63 +756,6 @@ fn build_pixel_scene(ui: []mut i64, text: []mut u8, ids: []mut i64) i64 {
     return 0;
 }
 
-// Window demo scene (richer layout, same as the Linux GL prototype).
-fn build_scene(ui: []mut i64, text: []mut u8) {
-    let clear = gui_draw::rgba(16, 20, 26, 255);
-    let ink = gui_draw::rgba(232, 236, 240, 255);
-    let accent = gui_draw::rgba(64, 120, 190, 255);
-    let field_bg = gui_draw::rgba(34, 40, 50, 255);
-    let panel_bg = gui_draw::rgba(28, 34, 44, 255);
-    gui_core::set_clear(ui, clear);
-    gui_core::node_set_pad_gap(ui, 0, 12, 8);
-    let header = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 12);
-    gui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, header, "Zinui Metal");
-    let row = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_pad_gap(ui, row, 0, 8);
-    let button = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 110, gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_style(ui, button, accent, ink, ink, 1, 4);
-    gui_core::node_set_flags(ui, button,
-        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE);
-    gui_core::node_set_text(ui, text, button, "Press");
-    let field = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 180, gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 3);
-    gui_core::node_set_pad_gap(ui, field, 6, 0);
-    gui_core::node_set_flags(ui, field,
-        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE |
-        gui_core::FLAG_EDITABLE);
-    gui_core::node_set_text(ui, text, field, "Type here");
-    let panel = gui_core::node_add(ui, 0, gui_core::KIND_COLUMN,
-        gui_core::SIZE_FIXED, 320, gui_core::SIZE_FIXED, 120);
-    gui_core::node_set_pad_gap(ui, panel, 8, 4);
-    gui_core::node_set_style(ui, panel, panel_bg, ink, ink, 1, 6);
-    gui_core::node_set_flags(ui, panel, gui_core::FLAG_CLIP | gui_core::FLAG_LAYER);
-    gui_core::node_set_opacity(ui, panel, 220);
-    let title = gui_core::node_add(ui, panel, gui_core::KIND_LABEL,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 10);
-    gui_core::node_set_style(ui, title, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, title, "Layer alpha + scissor");
-    let inner = gui_core::node_add(ui, panel, gui_core::KIND_ROW,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 24);
-    gui_core::node_set_pad_gap(ui, inner, 0, 6);
-    let chip_a = gui_core::node_add(ui, inner, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 40, gui_core::SIZE_FIXED, 20);
-    gui_core::node_set_style(ui, chip_a, gui_draw::rgba(64, 160, 110, 255), ink, ink, 1, 5);
-    let chip_b = gui_core::node_add(ui, inner, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 40, gui_core::SIZE_FIXED, 20);
-    gui_core::node_set_style(ui, chip_b, gui_draw::rgba(190, 90, 70, 255), ink, ink, 1, 5);
-    gui_core::node_set_text(ui, text, chip_b, "SDF");
-    let footer = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 10);
-    gui_core::node_set_style(ui, footer, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, footer, "gui_core -> gui_gpu -> Metal");
-    return;
-}
-
 // Minimal draw command builder for direct gui_gpu tests.
 fn put_cmd(cmds: []mut i64, idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
            p4: i64, p5: i64, p6: i64, p7: i64) i64 {
@@ -1525,7 +1470,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     unsafe { queue = zc_metal_queue_create(device); }
     if (queue == 0) { report_error(app); return 12; }
     var window: *HostState = 0;
-    unsafe { window = zc_metal_window_create(app, device, 640, 360, "Zinui Metal"); }
+    unsafe { window = zc_metal_window_create(app, device, 640, 360, "Zinui Gallery"); }
     if (window == 0) { report_error(app); return 13; }
     var vw: i64 = win_width(window);
     var vh: i64 = win_height(window);
@@ -1547,18 +1492,21 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     let capacity = 2048 * gui_gpu::INST_BYTES;
     let fc = MetalFrameCtx { device: device, queue: queue, pipe_sdf: pipe_sdf, pipe_glyph: pipe_glyph };
 
-    var ui_mem: [4096]i64 = [];
-    var text: [512]u8 = [];
-    let ui = gui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 24, 256, 32);
+    var ui_mem: [12000]i64 = [];
+    var text: [4096]u8 = [];
+    let ui = gui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 96, 512, 32);
     if (len(ui) == 0) { say("zinui: core init"); return 17; }
     var hist_mem: [824]i64 = [];
     let hist = gui_core::edit_init(view_mut(hist_mem), 24, 64);
     if (len(hist) == 0) { say("zinui: edit history init"); return 17; }
     var inst: [2048 * gui_gpu::INST_BYTES]u8 = [];
-    var gpu_mem: [1024]i64 = [];
-    let gs = gui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 32);
+    var gpu_mem: [2048]i64 = [];
+    let gs = gui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 96);
     if (len(gs) == 0) { say("zinui: gpu init"); return 18; }
-    build_scene(ui, view_mut(text));
+    if (gui_gallery::build(ui, view_mut(text)) != 0) {
+        say("zinui: gallery build");
+        return 19;
+    }
     var mouse: [2]i64 = [vw / 2, vh / 2];
     var flags: [4]i64 = [];
     var iterations = 0;

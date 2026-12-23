@@ -877,7 +877,7 @@ def hosted_app_linked(work):
     print("Hosted --c-entry pure-Zincar app linking a static C fixture library: PASS")
 
 
-GUI_GPU_MODULES = ("gui_draw.zcr", "gui_font.zcr", "gui_core.zcr", "gui_gpu.zcr")
+GUI_GPU_MODULES = ("gui_draw.zcr", "gui_font.zcr", "gui_core.zcr", "gui_gpu.zcr", "gui_gallery.zcr")
 
 
 def gui_gpu_backend(work, emit_only):

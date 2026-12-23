@@ -32,7 +32,8 @@ cd "$root"
     --module-source experiments/gui/gui_draw.zcr \
     --module-source experiments/gui/gui_font.zcr \
     --module-source experiments/gui/gui_core.zcr \
-    --module-source experiments/gui/gui_gpu.zcr > "$tmp/gui_gl.s"
+    --module-source experiments/gui/gui_gpu.zcr \
+    --module-source experiments/gui/gui_gallery.zcr > "$tmp/gui_gl.s"
 "$cc" -std=c11 -c experiments/gui/gui_host_shim.c -o "$tmp/gui_shim.o"
 "$cc" -std=c11 -no-pie "$tmp/gui_gl.s" "$tmp/gui_shim.o" \
     -lglfw -lGL -lpthread -ldl -lm -o "$tmp/gui_gl"

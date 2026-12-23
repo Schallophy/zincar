@@ -45,12 +45,14 @@ about 59.6-63.4 MB footprint / 86.6-91.6 MB max RSS across runs.
 | `gui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, damage flags and bounded capacities. |
 | `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, widgets, software renderer and GPU encoder. |
 | `demo.zcr` | Runnable frame-stepping example with deterministic log, checksum and optional binary PPM output. |
+| `gui_gallery.zcr` | Shared control-gallery scene (input fields, buttons, toggles, slider ticks, disabled control, scrollable list and status) used by the Metal/GL demos and the headless showcase. |
+| `showcase.zcr` | Headless 640x360 gallery renderer using the software backend; prints a checksum and optionally writes a PPM screenshot. |
 | `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
 | `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
 | `gui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
 | `gui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`) and entry-point names. |
-| `gui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, NSInvocation struct helpers, Metal objects, encoder/present, readback), demo scene, inline self-test and frame loop. |
+| `gui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, NSInvocation struct helpers, Metal objects, encoder/present, readback), shared gallery scene via `gui_gallery`, inline self-test and frame loop. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
@@ -75,6 +77,18 @@ building:
 The demo prints one line per frame, ends with
 `render_status=0 commands=30 checksum=1244657001703896849 sentinel=-555` and
 returns 0; the checksum is FNV-1a over the final RGBA framebuffer.
+
+To render the shared 640x360 control gallery headlessly through the software backend:
+
+```sh
+./bin/zincar build experiments/gui/showcase.zcr --safe \
+    --module-source experiments/gui/gui_draw.zcr \
+    --module-source experiments/gui/gui_font.zcr \
+    --module-source experiments/gui/gui_core.zcr \
+    --module-source experiments/gui/gui_sw.zcr \
+    --module-source experiments/gui/gui_gallery.zcr -o /tmp/zinui-showcase
+/tmp/zinui-showcase /tmp/zinui-showcase.ppm
+```
 
 Run the suite with `./bin/zincar test gui` (or `./bin/zincar test docs`, etc.
 for other suites). The suite is compiled by the runner's raw `zincar1` for the
@@ -948,7 +962,8 @@ a display; not a CI requirement):
     --module-source experiments/gui/gui_draw.zcr \
     --module-source experiments/gui/gui_font.zcr \
     --module-source experiments/gui/gui_core.zcr \
-    --module-source experiments/gui/gui_gpu.zcr > /tmp/gui_gl.s
+    --module-source experiments/gui/gui_gpu.zcr \
+    --module-source experiments/gui/gui_gallery.zcr > /tmp/gui_gl.s
 cc -std=c11 -c experiments/gui/gui_host_shim.c -o /tmp/gui_shim.o
 cc -std=c11 -no-pie /tmp/gui_gl.s /tmp/gui_shim.o \
     -lglfw -lGL -lpthread -ldl -lm -o /tmp/gui_gl
@@ -1098,7 +1113,8 @@ or manually:
     --module-source experiments/gui/gui_gpu.zcr \
     --module-source experiments/gui/gui_sw.zcr \
     --module-source experiments/gui/gui_metal_plan.zcr \
-    --module-source experiments/gui/gui_metal_shaders.zcr > /tmp/gui_metal.s
+    --module-source experiments/gui/gui_metal_shaders.zcr \
+    --module-source experiments/gui/gui_gallery.zcr > /tmp/gui_metal.s
 clang /tmp/gui_metal.s \
     -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal -o /tmp/gui_metal
 ZC_ZINUI_SELFTEST=1 /tmp/gui_metal         # inline assertions; exit 0 on pass
@@ -1221,7 +1237,7 @@ instance buffer, Zincar code and pure-Zincar host); 3- and 60-frame runs measure
 footprint (drawable/driver allocation variation; the 3-frame footprint stayed at 59.6-59.8 MB
 across runs). **The 50 MB footprint target is not met**; on this machine it is below the minimal
 AppKit + CAMetalLayer floor. Zincar-side buffers are small
-(window scene: 32 KB UI arena, 512 B text, 98 KB instance buffer, 6 KB atlas, 8 KB GPU arena;
+(gallery scene: 96 KB UI arena, 4 KB text, 98 KB instance buffer, 6 KB atlas, 16 KB GPU arena;
 self-test adds one 70 KB software framebuffer and a 12.8 KB pixel-scene arena).
 
 ### Desktop integration (second cut)

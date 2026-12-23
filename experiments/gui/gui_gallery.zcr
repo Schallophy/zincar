@@ -1,0 +1,191 @@
+// gui_gallery — shared Zinui component gallery scene.
+//
+// Builds a responsive 640x360-style control gallery using only gui_core APIs;
+// hosts can render it with the software, Metal or GL backend. Text stays within
+// the 64-byte slot and the 5x7 bitmap font's simple byte measurement.
+module gui_gallery;
+
+use gui_draw
+use gui_core
+
+fn label(ui: []mut i64, text: []mut u8, parent: i64, value: scoped []u8,
+         height: i64, fg: i64) i64 {
+    let n = gui_core::node_add(ui, parent, gui_core::KIND_LABEL,
+        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, height);
+    gui_core::node_set_style(ui, n, 0, fg, 0, 0, 0);
+    gui_core::node_set_text(ui, text, n, value);
+    return n;
+}
+
+fn card(ui: []mut i64, text: []mut u8, parent: i64, value: scoped []u8,
+        panel: i64, border: i64, fg: i64) i64 {
+    let c = gui_core::node_add(ui, parent, gui_core::KIND_COLUMN,
+        gui_core::SIZE_PERCENT, 32, gui_core::SIZE_AUTO, 0);
+    gui_core::node_set_style(ui, c, panel, fg, border, 1, 6);
+    gui_core::node_set_pad_gap(ui, c, 10, 8);
+    gui_core::node_set_flags(ui, c, gui_core::FLAG_CLIP);
+    self::label(ui, text, c, value, 10, fg);
+    return c;
+}
+
+pub fn build(ui: []mut i64, text: []mut u8) i64 {
+    if (gui_core::node_count(ui) == 0) { return -1; }
+    let bg = gui_draw::rgba(15, 20, 28, 255);
+    let panel = gui_draw::rgba(23, 32, 43, 255);
+    let panel2 = gui_draw::rgba(20, 28, 38, 255);
+    let border = gui_draw::rgba(47, 61, 78, 255);
+    let fg = gui_draw::rgba(232, 236, 241, 255);
+    let muted = gui_draw::rgba(137, 153, 174, 255);
+    let accent = gui_draw::rgba(76, 141, 255, 255);
+    let field_bg = gui_draw::rgba(14, 21, 30, 255);
+    let row_bg = gui_draw::rgba(30, 42, 56, 255);
+    let row_alt = gui_draw::rgba(25, 36, 49, 255);
+    let danger = gui_draw::rgba(121, 82, 92, 255);
+    let success = gui_draw::rgba(54, 132, 104, 255);
+
+    gui_core::set_clear(ui, bg);
+    gui_core::node_set_pad_gap(ui, 0, 16, 8);
+
+    let bar = gui_core::node_add(ui, 0, gui_core::KIND_BOX,
+        gui_core::SIZE_FIXED, 44, gui_core::SIZE_FIXED, 4);
+    gui_core::node_set_style(ui, bar, accent, 0, 0, 0, 2);
+
+    let title = self::label(ui, text, 0, "Zinui Control Gallery", 12, fg);
+    let sub = self::label(ui, text, 0, "Pure Zincar core / 5x7 bitmap font", 10, muted);
+
+    let content = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
+        gui_core::SIZE_AUTO, 0, gui_core::SIZE_AUTO, 0);
+    gui_core::node_set_pad_gap(ui, content, 0, 10);
+
+    // Column 1: text inputs and display states.
+    let left = self::card(ui, text, content, "Inputs & text", panel, border, fg);
+    let field = gui_core::text_input_add(ui, left, 160, 22);
+    gui_core::node_set_size(ui, field, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_style(ui, field, field_bg, fg, border, 1, 3);
+    gui_core::node_set_text(ui, text, field, "Hello, Zinui");
+
+    self::label(ui, text, left, "Read-only field", 9, muted);
+    let ro = gui_core::text_input_add(ui, left, 160, 22);
+    gui_core::node_set_size(ui, ro, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_style(ui, ro, field_bg, fg, border, 1, 3);
+    gui_core::node_set_text(ui, text, ro, "Read only");
+    gui_core::node_set_readonly(ui, ro, 1);
+
+    self::label(ui, text, left, "Multi-line notes", 9, muted);
+    let notes = gui_core::text_area_add(ui, left, 160, 60);
+    gui_core::node_set_size(ui, notes, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 60);
+    gui_core::node_set_style(ui, notes, field_bg, fg, border, 1, 3);
+    gui_core::node_set_text(ui, text, notes, "Line one\nSecond line");
+
+    let wrap = gui_core::node_add(ui, left, gui_core::KIND_LABEL,
+        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 30);
+    gui_core::node_set_style(ui, wrap, 0, muted, 0, 0, 0);
+    gui_core::node_set_flags(ui, wrap, gui_core::FLAG_WRAP);
+    gui_core::node_set_text(ui, text, wrap,
+        "Wrapped copy stays inside the card.");
+
+    // Column 2: buttons, toggles and sliders.
+    let mid = self::card(ui, text, content, "Controls", panel2, border, fg);
+    let actions = gui_core::node_add(ui, mid, gui_core::KIND_ROW,
+        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_pad_gap(ui, actions, 0, 6);
+
+    let save = gui_core::button_add(ui, actions, 80, 22);
+    gui_core::node_set_size(ui, save, gui_core::SIZE_PERCENT, 48,
+        gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_style(ui, save, accent, fg, accent, 0, 4);
+    gui_core::node_set_flags(ui, save,
+        gui_core::node_flags(ui, save) | gui_core::FLAG_ALIGN_CENTER);
+    gui_core::node_set_text(ui, text, save, "Save");
+
+    let cancel = gui_core::button_add(ui, actions, 80, 22);
+    gui_core::node_set_size(ui, cancel, gui_core::SIZE_PERCENT, 48,
+        gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_flags(ui, cancel,
+        gui_core::node_flags(ui, cancel) | gui_core::FLAG_ALIGN_CENTER);
+    gui_core::node_set_text(ui, text, cancel, "Cancel");
+
+    let dark = gui_core::toggle_add(ui, mid, 160, 22);
+    gui_core::node_set_size(ui, dark, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_flags(ui, dark,
+        gui_core::node_flags(ui, dark) | gui_core::FLAG_CHECKMARK);
+    gui_core::node_set_value(ui, dark, 1);
+    gui_core::node_set_text(ui, text, dark, "Dark mode");
+
+    let off = gui_core::toggle_add(ui, mid, 160, 22);
+    gui_core::node_set_size(ui, off, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_flags(ui, off,
+        gui_core::node_flags(ui, off) | gui_core::FLAG_CHECKMARK);
+    gui_core::node_set_value(ui, off, 0);
+    gui_core::node_set_text(ui, text, off, "Notify");
+
+    self::label(ui, text, mid, "Volume 64%", 9, muted);
+    let volume = gui_core::slider_add(ui, mid, 160, 18, 100);
+    gui_core::node_set_size(ui, volume, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 18);
+    gui_core::slider_set_ticks(ui, volume, 5);
+    gui_core::node_set_value(ui, volume, 64);
+
+    self::label(ui, text, mid, "Progress 42%", 9, muted);
+    let progress = gui_core::slider_add(ui, mid, 160, 18, 100);
+    gui_core::node_set_size(ui, progress, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 18);
+    gui_core::slider_set_ticks(ui, progress, 4);
+    gui_core::node_set_value(ui, progress, 42);
+
+    let disabled = gui_core::button_add(ui, mid, 160, 22);
+    gui_core::node_set_size(ui, disabled, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_style(ui, disabled, danger, muted, border, 1, 4);
+    gui_core::node_set_flags(ui, disabled,
+        gui_core::node_flags(ui, disabled) | gui_core::FLAG_ALIGN_CENTER);
+    gui_core::node_set_text(ui, text, disabled, "Disabled");
+    gui_core::node_set_disabled(ui, disabled, 1);
+
+    // Column 3: scrollable list and status.
+    let right = self::card(ui, text, content, "Scroll & state", panel, border, fg);
+    let list = gui_core::scroll_add_bar(ui, right, 1, 160, 150);
+    gui_core::node_set_size(ui, list, gui_core::SIZE_PERCENT, 100,
+        gui_core::SIZE_FIXED, 150);
+    gui_core::node_set_style(ui, list, field_bg, fg, border, 1, 3);
+    gui_core::node_set_pad_gap(ui, list, 5, 4);
+
+    var i = 0;
+    while (i < 10) {
+        let item = gui_core::node_add(ui, list, gui_core::KIND_BOX,
+            gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 17);
+        var rb = row_alt;
+        if (i % 2 == 0) { rb = row_bg; }
+        gui_core::node_set_style(ui, item, rb, fg, 0, 0, 3);
+        gui_core::node_set_pad_gap(ui, item, 4, 0);
+        if (i == 0) { gui_core::node_set_text(ui, text, item, "01  Design tokens"); }
+        else if (i == 1) { gui_core::node_set_text(ui, text, item, "02  Text input"); }
+        else if (i == 2) { gui_core::node_set_text(ui, text, item, "03  Toggle + slider"); }
+        else if (i == 3) { gui_core::node_set_text(ui, text, item, "04  Clipboard + undo"); }
+        else if (i == 4) { gui_core::node_set_text(ui, text, item, "05  IME preedit"); }
+        else if (i == 5) { gui_core::node_set_text(ui, text, item, "06  Scrollbar drag"); }
+        else if (i == 6) { gui_core::node_set_text(ui, text, item, "07  Disabled state"); }
+        else if (i == 7) { gui_core::node_set_text(ui, text, item, "08  Wrapped labels"); }
+        else if (i == 8) { gui_core::node_set_text(ui, text, item, "09  Slider ticks"); }
+        else { gui_core::node_set_text(ui, text, item, "10  More rows below"); }
+        i = i + 1;
+    }
+
+    let status = gui_core::node_add(ui, right, gui_core::KIND_BOX,
+        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 18);
+    gui_core::node_set_style(ui, status, success, fg, 0, 0, 4);
+    gui_core::node_set_pad_gap(ui, status, 4, 0);
+    gui_core::node_set_text(ui, text, status, "Connected");
+
+    let note = self::label(ui, text, right, "Wheel or drag to scroll", 9, muted);
+
+    let footer = self::label(ui, text, 0,
+        "Edit fields, drag sliders or wheel the list", 10, muted);
+
+    return 0;
+}
