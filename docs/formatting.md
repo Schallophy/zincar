@@ -15,17 +15,17 @@ normalized incrementally rather than in one unrelated bulk diff.
 
 ## Build and run
 
-The standalone native `zincar` on Linux x86-64 and macOS arm64 includes
-the formatter in the executable:
+The standalone native `zincar` on Linux x86-64, macOS arm64 and Windows
+x86-64 includes the formatter in the executable:
 
 ```sh
 zincar fmt --check lib/utf8.zcr
 zincar fmt --write path/to/file.zcr
 ```
 
-The checkout launcher (`./bin/zincar`) and the Windows standalone executable
-do not expose this subcommand. From a checkout, use the shell wrapper below
-or build the standalone formatter directly:
+The checkout launcher (`./bin/zincar`) does not expose this subcommand.
+From a checkout, use the shell wrapper below or build the standalone
+formatter directly:
 
 ```sh
 ./bin/zincar build tools/fmt.zcr -o .build/zincar-fmt
@@ -41,9 +41,10 @@ directory:
 ./tools/fmt.sh --check lib tools
 ```
 
-The tool is written in Zincar. Both entry points use `tools/fmt_cli.zcr`
-for command-line and file handling and `tools/fmt_core.zcr` for scanning
-and layout.
+The tool is written in Zincar. Entry glue (`tools/fmt_cli.zcr` on POSIX,
+`tools/fmt_cli_core.zcr` with platform wrappers on Windows) uses
+`tools/fmt_core.zcr` for scanning and layout. Windows directory and exclusive
+file operations use pure-Zincar Win32 FFI in `tools/fmt_io_windows.zcr`.
 
 ## Command line
 

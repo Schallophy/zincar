@@ -44,6 +44,7 @@
 /* The linked Zincar C-ABI COFF object. */
 extern int64_t zc_compiler_main(int64_t h, int64_t sp, int64_t unused);
 extern int64_t zc_assembler_main(int64_t h, int64_t sp, int64_t unused);
+extern int64_t zc_fmt_main(int64_t h, int64_t sp, int64_t unused);
 
 /* ---------------------------------------------------------------- diagnostics */
 
@@ -82,6 +83,7 @@ static int nd_usage(int success) {
     fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--opt] [--safe|--raw]\n");
     fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--opt]\n");
     fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
+    fprintf(out, "       zincar fmt [--check|--write|--diff] [--backup] [--eol=auto|lf|crlf] [PATH...]\n");
     fprintf(out, "       --module-source PATH        register an explicit local module source\n");
     fprintf(out, "       --stack=NMiB|compiler|auto   native stack reserve\n");
     fprintf(out, "       --stack-guard                bound user program stack use\n");
@@ -582,6 +584,23 @@ static int nd_run_tool(nd_tool_fn fn, int argc, char **argv,
     g_capture.data = NULL;
     g_capture.len = 0;
     g_capture.cap = 0;
+    return rc;
+}
+
+static int nd_run_fmt(int argc, char **argv) {
+    uint64_t *sp = (uint64_t *)calloc((size_t)argc + 4U, sizeof(uint64_t));
+    if (sp == NULL) { return nd_fail("out of memory"); }
+    sp[0] = (uint64_t)argc;
+    for (int i = 0; i < argc; ++i) {
+        sp[1 + i] = (uint64_t)(uintptr_t)argv[i];
+    }
+    sp[argc + 1] = 0;
+    sp[argc + 2] = 0;
+    void *h = calloc(1, 65536U);
+    if (h == NULL) { free(sp); return nd_fail("out of memory"); }
+    int rc = nd_call_tool(zc_fmt_main, (int64_t)(uintptr_t)h, (int64_t)(uintptr_t)sp);
+    free(h);
+    free(sp);
     return rc;
 }
 
@@ -1380,7 +1399,12 @@ int wmain(int argc, wchar_t **wargv) {
     argv[argc] = NULL;
 
     int rc = 0;
-    if (argc >= 2 && strcmp(argv[1], "run") == 0) {
+    if (argc >= 2 && strcmp(argv[1], "fmt") == 0) {
+        char *saved = argv[1];
+        argv[1] = argv[0];
+        rc = nd_run_fmt(argc - 1, argv + 1);
+        argv[1] = saved;
+    } else if (argc >= 2 && strcmp(argv[1], "run") == 0) {
         rc = nd_run_command(argc, argv, wargv);
     } else if (argc >= 2 && (strcmp(argv[1], "build") == 0 || strcmp(argv[1], "check") == 0)) {
         rc = nd_build_command(argc, argv);

@@ -1,0 +1,135 @@
+// Pure-Zincar Win32 primitives for the formatter's Windows host build.
+// The driver's existing C runtime supplies ordinary open/read/write/stat/rename
+// calls; operations absent there are implemented here with Win32 FFI.
+extern "C" unsafe fn MultiByteToWideChar(cp: u32, flags: u32, src: cstr,
+    srclen: i32, dst: *u16, dstlen: i32) i32;
+extern "C" unsafe fn WideCharToMultiByte(cp: u32, flags: u32, src: i64,
+    srclen: i32, dst: *u8, dstlen: i32, def: cstr, used: i64) i32;
+extern "C" unsafe fn CreateFileW(name: *u16, access: u32, share: u32,
+    sa: i64, disposition: u32, flags: u32, tmpl: i64) i64;
+extern "C" unsafe fn FindFirstFileW(name: *u16, data: i64) i64;
+extern "C" unsafe fn FindNextFileW(handle: i64, data: i64) i32;
+extern "C" unsafe fn FindClose(handle: i64) i32;
+extern "C" fn GetLastError() u32;
+
+unsafe fn fio_win_errno(code) i64 {
+    if (code == 2 || code == 3) { return -2; }
+    if (code == 5) { return -13; }
+    if (code == 80 || code == 183) { return -17; }
+    if (code == 112) { return -28; }
+    return -5;
+}
+
+unsafe fn fio_create_exclusive(path: str, mode: i64) i64 {
+    var wide: [4096]u16 = [];
+    let n = MultiByteToWideChar(65001u32, 0u32, path, -1, ptr(wide), 4096);
+    if (n <= 0) { return -22; }
+    let h = CreateFileW(ptr(wide), 1073741824u32, 7u32, 0, 1u32, 128u32, 0);
+    if (h == -1) { return fio_win_errno(GetLastError()); }
+    return h;
+}
+
+unsafe fn fio_chmod(path: str, mode: i64) i64 {
+    if (path == 0) { return -22; }
+    return 0;
+}
+
+unsafe fn fio_access(path: str) i64 {
+    let sb = sys_mem_alloc(32);
+    if (sb <= 0) { return -12; }
+    let r = sys_stat(path, sb);
+    sys_mem_free(sb, 32);
+    if (r == 0) { return 0; }
+    return r;
+}
+
+unsafe fn fio_open_dir(path: str) i64 {
+    var wide: [4096]u16 = [];
+    let raw = MultiByteToWideChar(65001u32, 0u32, path, -1, ptr(wide), 4096);
+    if (raw <= 0 || raw > 4093) { return -22; }
+    var n: i64 = raw;
+    n = n - 1; // drop the NUL terminator before appending "\\*"
+    if (n < 0 || n > 4093) { return -36; }
+    put8(ptr(wide) + n * 2, 92);
+    put8(ptr(wide) + n * 2 + 1, 0);
+    put8(ptr(wide) + (n + 1) * 2, 42);
+    put8(ptr(wide) + (n + 1) * 2 + 1, 0);
+    put8(ptr(wide) + (n + 2) * 2, 0);
+    put8(ptr(wide) + (n + 2) * 2 + 1, 0);
+    let state = sys_mem_alloc(1024);
+    if (state <= 0) { return -12; }
+    let h = FindFirstFileW(ptr(wide), state + 8);
+    if (h == -1) {
+        let code = GetLastError();
+        sys_mem_free(state, 1024);
+        return fio_win_errno(code);
+    }
+    put64(state, h);
+    return state;
+}
+
+unsafe fn fio_getdents(fd, buf, cap) i64 {
+    if (fd <= 0) { return -9; }
+    var again = 1;
+    while (again != 0) {
+        again = 0;
+        let h = get64(fd);
+        if (h == 0 || h == -1) { return 0; }
+        var out: [512]u8 = [];
+        let n = WideCharToMultiByte(65001u32, 0u32, fd + 52, -1,
+                                    ptr(out), 512, 0, 0);
+        if (n <= 1) {
+            if (FindNextFileW(h, fd + 8) == 0) {
+                FindClose(h);
+                put64(fd, 0);
+                return 0;
+            }
+            again = 1;
+        } else {
+            let len = n - 1;
+            var dot = 0;
+            if (get8(ptr(out)) == 46) {
+                if (len == 1) {
+                    dot = 1;
+                } else if (len == 2 && get8(ptr(out) + 1) == 46) {
+                    dot = 1;
+                }
+            }
+            if (dot != 0) {
+                if (FindNextFileW(h, fd + 8) == 0) {
+                    FindClose(h);
+                    put64(fd, 0);
+                    return 0;
+                }
+                again = 1;
+            } else {
+                if (len > 255 || cap < len + 3) { return -34; }
+                let attr = get8(fd + 8) | (get8(fd + 9) << 8) |
+                           (get8(fd + 10) << 16) | (get8(fd + 11) << 24);
+                put8(buf, len);
+                if ((attr & 16) != 0) { put8(buf + 1, 4); }
+                else { put8(buf + 1, 8); }
+                var i = 0;
+                while (i < len) {
+                    put8(buf + 2 + i, get8(ptr(out) + i));
+                    i = i + 1;
+                }
+                put8(buf + 2 + len, 0);
+                if (FindNextFileW(h, fd + 8) == 0) {
+                    FindClose(h);
+                    put64(fd, 0);
+                }
+                return len + 3;
+            }
+        }
+    }
+    return 0;
+}
+
+unsafe fn fio_close(fd) i64 {
+    if (fd <= 0) { return -9; }
+    let h = get64(fd);
+    if (h != 0 && h != -1) { FindClose(h); }
+    sys_mem_free(fd, 1024);
+    return 0;
+}

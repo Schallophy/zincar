@@ -13,6 +13,8 @@ if test ! -x "$exe"; then
     need=1
 elif test "$root/tools/fmt.zcr" -nt "$exe" ||
      test "$root/tools/fmt_cli.zcr" -nt "$exe" ||
+     test "$root/tools/fmt_cli_core.zcr" -nt "$exe" ||
+     test "$root/tools/fmt_io_posix.zcr" -nt "$exe" ||
      test "$root/tools/fmt_core.zcr" -nt "$exe"; then
     need=1
 fi
