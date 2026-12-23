@@ -121,7 +121,7 @@ fn bench_parsewrite(input: readonly u8[], out: u8[], iters: i64) i64 {
     var i = 0;
     while (i < iters) {
         let root = jsonref::parse(input);
-        if (root.kind == jsonref::T_ERROR) { return 0 - 4; }
+        if (root.kind == jsonref::TYPE_ERROR) { return 0 - 4; }
         if (jsonref::writer_init_buffer(w, out, 0) != 0) { return 0 - 1; }
         if (jsonref::write_value(w, input, root) != 0) { return 0 - 2; }
         if (jsonref::writer_finish(w) != 0) { return 0 - 3; }
@@ -198,7 +198,7 @@ fn bench_parsewrite(input: readonly u8[], out: u8[], iters: i64) i64 {
     var i = 0;
     while (i < iters) {
         let root = json::parse(input);
-        if (root.kind == json::T_ERROR) { return 0 - 4; }
+        if (root.kind == json::TYPE_ERROR) { return 0 - 4; }
         if (json::writer_init_buffer(mut ws, seen, kind, want, out, 0) != 0) { return 0 - 1; }
         if (json::write_value(mut ws, seen, kind, want, out, -1, input, root) != 0) { return 0 - 2; }
         if (json::writer_finish(mut ws, out, -1) != 0) { return 0 - 3; }
@@ -277,7 +277,7 @@ fn main(h, sp) i64 {
         return 0;
     }
     let root = MOD::parse(input);
-    if (root.kind == MOD::T_ERROR) { return 5; }
+    if (root.kind == MOD::TYPE_ERROR) { return 5; }
     if (mode == 3) {
         let used = bench_write(root, input, out, 1);
         if (used <= 0) { return 6; }
