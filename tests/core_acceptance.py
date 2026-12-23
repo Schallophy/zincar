@@ -276,17 +276,40 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
     # Wrapper-specific acceptance and production checks are unchanged.
     native_driver = None
     validate_native = None
-    if native_fixture_driver and source_installed and target in ("linux-x86_64", "macos-aarch64"):
+    mkexe = None
+    mkexe_pair = None
+    mkexe_bytes = None
+    if source_installed and (native_fixture_driver or target == "macos-x86_64") and not windows:
         launcher = runpy.run_path(str(root / "bin/zincar"))
-        validate_native = launcher["validate_native_driver"]
-        path, state, detail = validate_native(root, root / ".build", target)
-        if state == "ok":
-            native_driver = Path(path)
-            print("CORE native fixture entry: validated installed single binary", flush=True)
-        elif state == "absent":
-            print("CORE native fixture entry: single binary absent; testing source wrapper", flush=True)
-        else:
-            raise AssertionError(f"installed native driver {state}: {detail}")
+        if target in ("linux-x86_64", "macos-aarch64"):
+            validate_native = launcher["validate_native_driver"]
+            path, state, detail = validate_native(root, root / ".build", target)
+            if state == "ok":
+                native_driver = Path(path)
+                print("CORE native fixture entry: validated installed single binary", flush=True)
+            elif state != "absent":
+                raise AssertionError(f"installed native driver {state}: {detail}")
+        # Intel macOS uses the same installed compiler/assembler and mkexe as
+        # the public wrapper. Validate once per isolated shard, not on every
+        # ordinary language fixture. The public CLI and LLVM cases still use
+        # the original wrapper, and representative native outputs are compared.
+        dispatch_disabled = (os.environ if env is None else env).get("ZINCAR_NO_NATIVE_DISPATCH") == "1"
+        if (native_driver is None or dispatch_disabled) and not (root / "bootstrap.lock").exists():
+            pair = (Path(compiler).resolve(),
+                    Path(compiler).resolve().with_name(Path(compiler).name.replace("zincar1", "zincar-as", 1)))
+            if any(not p.is_file() or p.is_symlink() for p in pair):
+                raise AssertionError("installed fixture pair is not regular")
+            pair_bytes = tuple(p.read_bytes() for p in pair)
+            tools = launcher["Tools"](target, "native-auto")
+            if tuple(Path(p).resolve() for p in (tools.c1, tools.asm)) != pair:
+                raise AssertionError("fixture driver would use a different installed pair")
+            tools.ensure_tools()
+            mkexe = Path(tools.ensure_mkexe())
+            if tuple(p.read_bytes() for p in pair) != pair_bytes or not mkexe.is_file() or mkexe.is_symlink():
+                raise AssertionError("fixture driver preparation changed the installed pair")
+            mkexe_pair = (pair, pair_bytes)
+            mkexe_bytes = mkexe.read_bytes()
+            print("CORE native fixture entry: validated installed pair and native build driver", flush=True)
 
     def passed(name):
         print(f"CORE PASS {name} ({time.monotonic() - started:.2f}s elapsed)", flush=True)
@@ -325,11 +348,16 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                                  for part in ("--module-source", module))
             argv = [*cli, "build", source, "--safe", *flags, *module_flags, "-o", output]
             # Same argument subset as the source wrapper's native dispatch.
-            # Keep LLVM, other modes and callback users on the wrapper.
-            if native_driver is not None and use_native_fixture and all(flag == "--opt" for flag in flags):
-                argv = [native_driver, "build", "-o", output, "--safe", *flags,
-                        "--target=" + target, "--stdlib-root=" + str(root / "lib"),
-                        *("--module-source=" + item for item in listed), source]
+            # Keep LLVM, extra flags and CLI-specific callback users on the wrapper.
+            if use_native_fixture and all(flag == "--opt" for flag in flags):
+                if mkexe is not None:
+                    argv = [mkexe, *mkexe_pair[0], target, source, output,
+                            "--stdlib-root=" + str(root / "lib"), "--safe", *flags,
+                            *("--module-source=" + item for item in listed)]
+                elif native_driver is not None:
+                    argv = [native_driver, "build", "-o", output, "--safe", *flags,
+                            "--target=" + target, "--stdlib-root=" + str(root / "lib"),
+                            *("--module-source=" + item for item in listed), source]
             p = subprocess.run(argv, cwd=root, env=env, capture_output=True, timeout=90)
             if p.returncode:
                 raise AssertionError(
@@ -356,7 +384,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             missing = work / "missing file"
             full.write_bytes(b")")  # defer fixture expects this byte plus one
             empty.write_bytes(b"")
-            if native_driver is not None:
+            if native_driver is not None or mkexe is not None:
                 # Verify real wrapper dispatch and direct execution for both modes
                 # and explicit modules before running the same fixture corpus.
                 for name, source, flags in (
@@ -635,16 +663,16 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 relative=(lambda p: checkout_output(root, p)) if windows else (lambda p: p),
             )
             passed("local-module-use")
-            exercise("encoding.py")(compiler, root, target, work, build=build, env=env)
+            exercise("encoding.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("std-encoding (native and interpreted, default and opt)")
             exercise("condition_parens.py")(
                 compiler, root, target, work, build=build, env=env,
                 relative_output=(lambda p: checkout_output(root, p)) if windows else (lambda p: p),
             )
             passed("optional-condition-parens (native and IR-equivalent, default and opt)")
-            exercise("checked_arithmetic.py")(compiler, root, target, work, build=build, env=env)
+            exercise("checked_arithmetic.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("checked-arithmetic (native and interpreted, default and opt)")
-            exercise("optimizer_values.py")(compiler, root, target, work, build=build, env=env)
+            exercise("optimizer_values.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("optimizer-values (native and interpreted, default and opt)")
         if section is None or section == "cli-and-ownership":
             exercise("public_checked.py")(root, cli, work, env=env)
@@ -652,28 +680,28 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             if not windows:
                 exercise("llvm_run_cache.py")(root, cli, work, env=env)
                 passed("llvm-run-cache")
-            exercise("time_timestamp.py")(compiler, root, target, work, UTC_TIMESTAMP, build=build, env=env)
+            exercise("time_timestamp.py")(compiler, root, target, work, UTC_TIMESTAMP, build=fixture_build, env=env)
             passed("std-time-timestamp (native and interpreted, default and opt)")
-            exercise("time_wall.py")(compiler, root, target, work, build=build, env=env,
+            exercise("time_wall.py")(compiler, root, target, work, build=fixture_build, env=env,
                                      relative_output=(lambda p: checkout_output(root, p)) if windows else (lambda p: p))
             passed("std-wall-time")
-            exercise("argv_view.py")(compiler, root, target, work, build=build,
+            exercise("argv_view.py")(compiler, root, target, work, build=fixture_build,
                                      cli=cli if source_installed else None, env=env)
             passed("scoped-argv-bytes")
-            exercise("str_view.py")(compiler, root, target, work, build=build,
+            exercise("str_view.py")(compiler, root, target, work, build=fixture_build,
                                     cli=cli if source_installed else None, env=env)
             passed("scoped-str-bytes")
-            exercise("utf8.py")(compiler, root, target, work, build=build, env=env)
+            exercise("utf8.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("checked-utf8")
-            exercise("owned_transfer.py")(compiler, root, target, work, build=build, env=env)
+            exercise("owned_transfer.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("owned-byte-transfer")
-            exercise("owned_return.py")(compiler, root, target, work, build=build, env=env)
+            exercise("owned_return.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("owned-byte-return")
-            exercise("text_value.py")(compiler, root, target, work, build=build, env=env)
+            exercise("text_value.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("owned-text")
-            exercise("text_prepared_local.py")(compiler, root, target, work, build=build, env=env)
+            exercise("text_prepared_local.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("owned-text-prepared-local")
-            exercise("byte_values.py")(compiler, root, target, work, build=build, env=env)
+            exercise("byte_values.py")(compiler, root, target, work, build=fixture_build, env=env)
             if source_installed:
                 for fixture in ("byte-values.zcr", "byte-snapshot-range.zcr"):
                     run = subprocess.run([*cli, "run", FIXTURES / fixture], cwd=root,
@@ -712,13 +740,13 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
             passed("vendor-fastlz")
 
-            exercise("text_stream.py")(compiler, root, target, work, build=build, env=env)
+            exercise("text_stream.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("owned-text-stream")
-            exercise("text_result.py")(compiler, root, target, work, build=build, env=env)
+            exercise("text_result.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("owned-text-result")
-            exercise("result_discard.py")(compiler, root, target, work, build=build, env=env)
+            exercise("result_discard.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("explicit-result-discard")
-            exercise("text_match.py")(compiler, root, target, work, build=build, env=env)
+            exercise("text_match.py")(compiler, root, target, work, build=fixture_build, env=env)
             passed("owned-text-match")
             exercise("path_bytes.py")(compiler, root, target, PATH_BYTES, work, build=build,
                                       cli=cli if source_installed else None, env=env)
@@ -727,7 +755,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             passed("raw-handle-authority")
             check_file = runpy.run_path(str(ROOT / "tests/owned_file.py"))
             check_file["exercise"](compiler, root, target, env=env)
-            check_file["check_try_native"](work, build, env=env)
+            check_file["check_try_native"](work, fixture_build, env=env)
             passed("owned-file-lifecycle")
             if windows:
                 print("CORE SKIP std-process: native Windows subprocesses are unsupported", flush=True)
@@ -735,11 +763,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 exercise("process.py")(compiler, root, target, work, build=build, env=env)
                 passed("std-process (native and interpreted, default and opt)")
             exercise("owned_file_write.py")(compiler, root, target, work, OWNED_FILE_WRITE,
-                                            build=build, env=env)
+                                            build=fixture_build, env=env)
             passed("owned-file-write")
-            file_borrow["exercise"](compiler, root, target, work, FILE_BORROW, build=build, env=env)
+            file_borrow["exercise"](compiler, root, target, work, FILE_BORROW, build=fixture_build, env=env)
             passed("file-borrow")
-            exercise("directory_open.py")(compiler, root, target, DIRECTORY_OPEN, work, build=build, env=env)
+            exercise("directory_open.py")(compiler, root, target, DIRECTORY_OPEN, work, build=fixture_build, env=env)
             passed("explicit-directory-open")
             filter_checks["exercise"](compiler, root, target, LINE_FILTER, env=env)
             passed("ir-growing-line-filter")
@@ -750,7 +778,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             append_exe = fixture_build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
             exercise("append.py")(append_exe, work, env=env)
             passed("std-append")
-            exercise("atomic_replace.py")(compiler, root, target, work, build, env=env)
+            exercise("atomic_replace.py")(compiler, root, target, work, fixture_build, env=env)
             passed("atomic-file-replace")
             exercise("append_ir.py")(sys.executable, ROOT, work, env=env)
             passed("ir-std-append")
@@ -760,6 +788,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
         subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/cli_usage.py"],
                        check=True, timeout=60)
         passed("public-cli")
+    if mkexe is not None:
+        pair, pair_bytes = mkexe_pair
+        if mkexe.read_bytes() != mkexe_bytes or tuple(p.read_bytes() for p in pair) != pair_bytes:
+            raise AssertionError("installed fixture driver or pair changed during acceptance")
+        print("CORE native fixture entry: fixture driver and pair unchanged", flush=True)
     if native_driver is not None:
         path, state, detail = validate_native(root, root / ".build", target)
         if state != "ok" or Path(path) != native_driver:
