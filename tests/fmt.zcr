@@ -941,6 +941,29 @@ fn main(hp, sp) i64 {
         tst_code(r) == 0 && wn == zcr_strlen(wantw) &&
         tst_eq(get64(ctx + 32), wn, wantw, zcr_strlen(wantw)) == 1);
     fm_ok(st, "--write preserves permissions", fm_mode(wpath) == 416);
+    let bpath = malloc_path(scratch, "backup.zcr");
+    let bbackup = malloc_path(scratch, "backup.zcr.bak");
+    tst_write_str(bpath, "fn b(){return 2;}\n", env);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, "--backup");
+    put64(av + 24, bpath);
+    put64(av + 32, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let bnow = tst_read(bpath, get64(ctx + 32), BUF - 1);
+    let bsave = tst_read(bbackup, get64(ctx + 40), BUF - 1);
+    fm_ok(st, "--write --backup saves the original as .bak",
+        tst_code(r) == 0 &&
+        bnow == zcr_strlen("fn b() {\n    return 2;\n}\n") &&
+        tst_eq(get64(ctx + 32), bnow, "fn b() {\n    return 2;\n}\n", bnow) == 1 &&
+        bsave == zcr_strlen("fn b(){return 2;}\n") &&
+        tst_eq(get64(ctx + 40), bsave, "fn b(){return 2;}\n", bsave) == 1);
+    put64(av + 0, fm);
+    put64(av + 8, "--backup");
+    put64(av + 16, bpath);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "--backup without --write exits 2", tst_code(r) == 2);
     put64(av + 0, fm);
     put64(av + 8, "--check");
     put64(av + 16, wpath);

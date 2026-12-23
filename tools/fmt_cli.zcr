@@ -5,7 +5,8 @@
 // With no paths, stdin is formatted to stdout. With one path and no mode,
 // the formatted source is written to stdout. --check reports files that
 // differ, --diff previews line changes, and --write replaces changed files
-// atomically while preserving permission bits. --eol overrides line endings.
+// atomically while preserving permission bits; --backup saves PATH.bak.
+// --eol overrides line endings.
 // Directories recurse over .zcr files.
 //
 // Frozen bootstrap inputs (seed/, seed0/, cc/, asm0/, bootstrap/** and
@@ -758,6 +759,7 @@ unsafe fn print_usage(fd) i64 {
     print_line(fd, "  --check      report differing files; exit 1 if any need formatting");
     print_line(fd, "  --diff       print a line preview of changes; exit 1 if any");
     print_line(fd, "  --write      format files in place atomically, preserving permissions");
+    print_line(fd, "  --backup     with --write, save each changed original as PATH.bak first");
     print_line(fd, "  --eol=MODE   line ending used outside comments: auto (default), lf, crlf");
     print_line(fd, "  directories  recurse over .zcr files (explicit files are always read)");
     print_line(fd, "");
@@ -1065,7 +1067,34 @@ unsafe fn run_check(targets, diff, eol) i64 {
     return 0;
 }
 
-unsafe fn run_write(targets, statbuf, eol) i64 {
+unsafe fn write_backup(path, mode) i64 {
+    let plen = fmt_path_len(path);
+    let bpath = sys_mem_alloc(plen + 5);
+    if (bpath <= 0) { return -12; }
+    append_bytes(bpath, 0, path, plen);
+    append_bytes(bpath, plen, ".bak", 4);
+    put8(bpath + plen + 4, 0);
+    let orig = sys_mem_alloc(24);
+    if (orig <= 0) {
+        sys_mem_free(bpath, plen + 5);
+        return -12;
+    }
+    hb_init(orig);
+    let rr = read_path(path, orig);
+    if (rr < 0) {
+        hb_free(orig);
+        sys_mem_free(orig, 24);
+        sys_mem_free(bpath, plen + 5);
+        return rr;
+    }
+    let wr = write_atomic(bpath, mode, get64(orig + 0), get64(orig + 8));
+    hb_free(orig);
+    sys_mem_free(orig, 24);
+    sys_mem_free(bpath, plen + 5);
+    return wr;
+}
+
+unsafe fn run_write(targets, statbuf, eol, backup) i64 {
     let count = get64(targets + 8);
     let base = get64(targets + 0);
     let outs = sys_mem_alloc(count * 24);
@@ -1146,6 +1175,22 @@ unsafe fn run_write(targets, statbuf, eol) i64 {
         if (get64(meta + i * 32 + 8) != 0) {
             let path = get64(base + i * 8);
             let out = outs + i * 24;
+            if (backup != 0) {
+                let br = write_backup(path, get64(meta + i * 32));
+                if (br < 0) {
+                    report_write(path, br);
+                    var k = 0;
+                    while (k < count) {
+                        hb_free(outs + k * 24);
+                        k = k + 1;
+                    }
+                    sys_mem_free(outs, count * 24);
+                    sys_mem_free(meta, count * 32);
+                    sys_mem_free(src, 24);
+                    sys_mem_free(err, 64);
+                    return 2;
+                }
+            }
             let wr = write_atomic(path, get64(meta + i * 32), get64(out), get64(out + 8));
             if (wr < 0) {
                 report_write(path, wr);
@@ -1187,6 +1232,7 @@ unsafe fn fmt_main(sp) i64 {
     var check = 0;
     var write = 0;
     var diff = 0;
+    var backup = 0;
     var eol = 0;
     var help = 0;
     var literal = 0;
@@ -1203,6 +1249,8 @@ unsafe fn fmt_main(sp) i64 {
             write = 1;
         } else if (literal == 0 && streq(a, "--diff") != 0) {
             diff = 1;
+        } else if (literal == 0 && streq(a, "--backup") != 0) {
+            backup = 1;
         } else if (literal == 0 && streq(a, "--eol") != 0) {
             if (i + 1 >= argc) {
                 zcr_eprintln("fmt: --eol requires auto, lf or crlf");
@@ -1252,6 +1300,11 @@ unsafe fn fmt_main(sp) i64 {
     if (diff != 0) { modes = modes + 1; }
     if (modes > 1) {
         zcr_eprintln("fmt: --check, --write and --diff are mutually exclusive");
+        pl_free(inargs);
+        return 2;
+    }
+    if (backup != 0 && write == 0) {
+        zcr_eprintln("fmt: --backup requires --write");
         pl_free(inargs);
         return 2;
     }
@@ -1368,7 +1421,7 @@ unsafe fn fmt_main(sp) i64 {
     } else if (check != 0 || diff != 0) {
         rc = run_check(targets, diff, eol);
     } else {
-        rc = run_write(targets, statbuf, eol);
+        rc = run_write(targets, statbuf, eol, backup);
     }
     pl_free(targets);
     pl_free(inargs);
