@@ -800,8 +800,16 @@ class Tools:
         if os.path.exists(product) and os.path.getmtime(product) >= max(required, newest(deps, ".zcr")):
             return product
         rc, cas = self.capture_stage([self.c1, source, "--target=" + self.target, "--opt"], cwd=ROOT)
-        if rc != 0 or self.assemble_bytes(self.asm, cas, product) != 0:
+        if rc != 0:
             sys.exit(1)
+        # Parallel callers may already be executing the cached driver. Publish
+        # a complete executable only; never unlink or truncate the live image.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix=".mkexe-", dir=CACHE) as work:
+            staged = os.path.join(work, "driver")
+            if self.assemble_bytes(self.asm, cas, staged) != 0:
+                sys.exit(1)
+            os.replace(staged, product)
         return product
 
     def native_build(self, src, out, target, flags):

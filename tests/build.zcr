@@ -435,6 +435,55 @@ fn main(hp, sp) i64 {
         return 1;
     }
 
+    if (prepared != 0 && invalidate_only == 0) {
+        let driver = alloc(256);
+        tst_cat(driver, ".build/mkexe.", target);
+        if (sys_access(driver, 0) == 0) {
+            let pids = alloc(32);
+            let outputs = alloc(32);
+            var good = 1;
+            if (sys_unlink(driver) != 0) { good = 0; }
+            var i = 0;
+            while (i < 4) {
+                let output = alloc(1024);
+                let n = tst_append(output, 0, scratch);
+                let m = tst_append(output, n, "/concurrent-driver-");
+                let end = tst_append_dec(output, m, i);
+                put8(output + end, 0);
+                put64(outputs + i * 8, output);
+                let p = zcr_fork();
+                if (p == 0) {
+                    put64(av + 24, output);
+                    sys_execve(build, av, env);
+                    sys_exit(127);
+                }
+                put64(pids + i * 8, p);
+                i = i + 1;
+            }
+            i = 0;
+            while (i < 4) {
+                let p = get64(pids + i * 8);
+                if (p <= 0) { good = 0; }
+                else if (tst_wait(p) != 0) { good = 0; }
+                i = i + 1;
+            }
+            i = 0;
+            let reference = tst_read(h1, obuf, CAP - 1);
+            while (i < 4) {
+                let size = tst_read(get64(outputs + i * 8), obuf2, CAP - 1);
+                if (reference != h1n || size != reference || tst_eq(obuf, reference, obuf2, size) == 0) { good = 0; }
+                i = i + 1;
+            }
+            if (good != 0 && bz_find_empty(".build", ".mkexe-*", env, obuf, CAP - 1) != 0) {
+                tst_ok(st, "concurrent first native driver builds publish identical complete executables");
+            } else {
+                tst_bad(st, "concurrent first native driver builds failed or left staging files");
+            }
+        } else {
+            tst_bad(st, "prepared native build did not create the driver cache");
+        }
+    }
+
     var before = 0;
     var after = 0;
     if (cli_only == 0) {
