@@ -6,7 +6,7 @@ work=$(mktemp -d)
 cleanup() {
     rc=$?
     if [ "$rc" != 0 ]; then
-        for log in "$work/warm.log" "$work/recovered.log"; do
+        for log in "$work/warm.log" "$work/refreshed.log" "$work/recovered.log"; do
             if [ -f "$log" ]; then cat "$log" >&2; fi
         done
     fi
@@ -88,6 +88,49 @@ if grep -F 'Zincar native bootstrap' "$work/warm.log"; then
     echo 'Warm build without PATH unexpectedly performed a cold bootstrap.' >&2
     exit 1
 fi
+# Ordinary compiler edits require new current tools, but the intact
+# previous receipt may seed a fully checked development-only fixed point.
+printf '\n' >> compiler/lex.zcr
+if sh tools/checkout-bootstrap-cache.sh check; then
+    echo 'Changed compiler source was accepted by the old receipt.' >&2
+    exit 1
+fi
+"$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/refreshed" > "$work/refreshed.log" 2>&1
+grep -F 'Native checkout: verified predecessor rebuilt current three-generation fixed points.' "$work/refreshed.log"
+if grep -F 'Zincar native bootstrap' "$work/refreshed.log"; then
+    echo 'Ordinary source edit unexpectedly replayed the cold root.' >&2
+    exit 1
+fi
+sh tools/checkout-bootstrap-cache.sh check
+cmp "$work/warm" "$work/refreshed"
+rc=0; "$work/refreshed" || rc=$?
+test "$rc" = 55
+grep -F 'native-predecessor:' ".build/zincar1$suffix.origin"
+# Changes to the source-root recipe can never use the cached precursor.
+cp -p tools/bootstrap.sh "$work/bootstrap-original"
+printf '\n' >> tools/bootstrap.sh
+if sh tools/checkout-bootstrap-cache.sh refresh "$work/blocked-root"; then
+    echo 'Refresh accepted a changed bootstrap root.' >&2
+    exit 1
+fi
+test ! -e "$work/blocked-root"
+cp -p "$work/bootstrap-original" tools/bootstrap.sh
+sh tools/checkout-bootstrap-cache.sh check
+# A stale-source receipt alone cannot authenticate modified previous bytes.
+cp -p ".build/test/zincar1" "$work/previous-original"
+printf 'invalidated' >> ".build/test/zincar1"
+cp -p compiler/lex.zcr "$work/lex-current"
+printf '\n' >> compiler/lex.zcr
+if sh tools/checkout-bootstrap-cache.sh refresh "$work/blocked-tool"; then
+    echo 'Refresh accepted an altered predecessor binary.' >&2
+    exit 1
+fi
+test ! -e "$work/blocked-tool"
+cp -p "$work/previous-original" ".build/test/zincar1"
+# Restore the exact previous source bytes without an extra cold replay.
+cp -p "$work/lex-current" compiler/lex.zcr
+sh tools/checkout-bootstrap-cache.sh check
+echo 'PASS: ordinary source refresh, exact receipt, and root/tool rejection'
 # Source contents and exact membership are both cache inputs.
 cp -p examples/fib.zcr "$work/source-copy"
 printf '\n' >> examples/fib.zcr
