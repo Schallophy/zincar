@@ -7,14 +7,25 @@ and order. It does not intentionally rewrite expressions or add or remove
 semicolons. As new syntax is introduced, parser and behavioral regression
 tests are needed to catch whitespace-sensitive changes.
 
-The formatter does **not** claim that every source file in this repository is
-formatted yet. In particular, earlier compiler-source compactions squeezed
-whitespace out of files such as `compiler/owned_file.zcr` and
-`compiler/propagate.zcr`. Reformatting those compiler sources is a separate
-follow-up change after active compiler work merges; this change only adds the
-tool, tests and documentation.
+The previously whitespace-compressed compiler sources (`parser`,
+`backend_arm64`, `owned_bytes`, `generics`, `owned_file` and `propagate`)
+have been reformatted with this tool. The formatter does **not** claim that
+every source file in this repository is formatted yet; other files are
+normalized incrementally rather than in one unrelated bulk diff.
 
 ## Build and run
+
+The standalone native `zincar` on Linux x86-64, macOS arm64 and Windows
+x86-64 includes the formatter in the executable:
+
+```sh
+zincar fmt --check lib/utf8.zcr
+zincar fmt --write path/to/file.zcr
+```
+
+The checkout launcher (`./bin/zincar`) does not expose this subcommand.
+From a checkout, use the shell wrapper below or build the standalone
+formatter directly:
 
 ```sh
 ./bin/zincar build tools/fmt.zcr -o .build/zincar-fmt
@@ -30,14 +41,15 @@ directory:
 ./tools/fmt.sh --check lib tools
 ```
 
-The tool is written in Zincar; `tools/fmt.zcr` contains the command line and
-file handling while `tools/fmt_core.zcr` contains the scanner and layout
-printer.
+The tool is written in Zincar. Entry glue (`tools/fmt_cli.zcr` on POSIX,
+`tools/fmt_cli_core.zcr` with platform wrappers on Windows) uses
+`tools/fmt_core.zcr` for scanning and layout. Windows directory and exclusive
+file operations use pure-Zincar Win32 FFI in `tools/fmt_io_windows.zcr`.
 
 ## Command line
 
 ```
-zincar-fmt [--check|--write] [PATH...]
+zincar-fmt [--check|--write|--diff] [--eol=auto|lf|crlf] [PATH...]
 ```
 
 | Invocation | Behavior |
@@ -45,18 +57,21 @@ zincar-fmt [--check|--write] [PATH...]
 | no paths | read standard input, write formatted source to standard output |
 | `PATH` | format one explicit file to standard output (or `-` for standard input) |
 | `--check` | do not write; print one path per file that would change (sorted, one per line); exit 1 if any differ |
+| `--diff` | do not write; print a `---`/`+++`/`@@` preview with `-`/`+` lines and up to three context lines; exit 1 if any differ |
 | `--write` | format files in place; unchanged files are not rewritten; requires paths |
-| directory path | with `--check` or `--write`, recurse over regular `.zcr` files in deterministic sorted order; hidden entries (names starting `.`) and symlinks are skipped |
+| `--backup` | with `--write`, atomically save each changed original as `PATH.bak` before replacing it |
+| `--eol=MODE` | force output line endings outside comments to `lf` or `crlf`; `auto` (default) detects per file. `--eol MODE` is also accepted |
+| directory path | with `--check`, `--write` or `--diff`, recurse over regular `.zcr` files in deterministic sorted order; hidden entries (names starting `.`) and symlinks are skipped |
 | explicit non-`.zcr` file | formatted as an explicit file argument; directory walks only select `.zcr` |
 
-`--check` and `--write` are mutually exclusive. `--write` cannot be used with
-standard input (`-` or no paths). Multiple inputs without `--check` or
-`--write` are rejected. `--help` prints usage and exits 0.
+`--check`, `--write` and `--diff` are mutually exclusive. `--write` cannot be
+used with standard input (`-` or no paths). Multiple inputs without one of
+those modes are rejected. `--help` prints usage and exits 0.
 
 Exit status:
 
-- `0`: success, or `--check` found no differences
-- `1`: `--check` found at least one file that needs formatting
+- `0`: success, or `--check`/`--diff` found no differences
+- `1`: `--check` or `--diff` found at least one file that needs formatting
 - `2`: usage error, refused frozen path, I/O error, or malformed input
 
 ## Frozen paths
@@ -67,7 +82,7 @@ The formatter never formats the frozen bootstrap inputs: `seed/`, `seed0/`,
 - An explicit path inside a frozen tree (or `bootstrap.lock`) is refused with
   exit 2.
 - A recursive walk skips frozen subtrees, including when a checkout root is
-  recognised by its `bootstrap.lock`.
+  recognised by its native `tools/bootstrap.sh` entry (or historical lock).
 - Relative paths outside a recognised checkout are also checked by their
   first lexical component.
 - Existing parent directories are resolved to their physical location before
@@ -128,11 +143,14 @@ automatically and expressions are not reordered.
   error leaves all targets untouched. Each changed file is written to a
   sibling temporary, closed, `chmod`'d to the original permission bits
   (`0777` plus special bits from `stat`), and published by atomic rename.
-  Unchanged files are not rewritten.
-- **Line endings.** The formatter detects CRLF versus LF from existing
-  whitespace line endings (CRLF when CRLF gaps outnumber LF gaps; otherwise LF,
-  which is also the default for single-line files) and emits that ending
-  outside comments. Multiline block comment bytes are preserved as written.
+  Unchanged files are not rewritten. With `--backup`, each changed file's
+  original bytes are first published to `PATH.bak` with the same mode; a
+  backup failure stops that file before the formatted replacement is written.
+- **Line endings.** By default the formatter detects CRLF versus LF from
+  existing whitespace line endings (CRLF when CRLF gaps outnumber LF gaps;
+  otherwise LF, which is also the default for single-line files). `--eol=lf`
+  or `--eol=crlf` overrides that choice and emits the selected ending outside
+  comments. Multiline block comment bytes are preserved as written.
 - **Idempotence.** Formatting already-formatted output produces byte-identical
   output. The test suite checks this for all inline fixtures, the compressed
   compiler-source corpus and copied active files.

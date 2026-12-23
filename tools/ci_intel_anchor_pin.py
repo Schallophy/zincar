@@ -11,8 +11,12 @@ staged HEAD source recipe, and only then hands the artifact to the fast path.
 A missing, expired, not-yet-produced or offline artifact is reported as an
 explicit cold-path fallback. Provenance contradictions, digest mismatches and
 unsafe archives fail closed instead of quietly falling back.
+An unfinished matrix run may provide an artifact only for a target whose own
+exact-attempt producer job has completed successfully, including verification,
+publication and pin recording. Other targets continue to fall back to cold.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -129,7 +133,7 @@ def positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def validate_run(run, base, pin=None):
+def validate_run(run, base, pin=None, *, allow_incomplete=False):
     if not isinstance(run, dict):
         raise ValueError("invalid trusted workflow run metadata")
     repository = run.get("repository")
@@ -144,8 +148,6 @@ def validate_run(run, base, pin=None):
         raise ValueError("trusted predecessor run is not on main")
     if run.get("event") != "push":
         raise ValueError("trusted predecessor run is not a main push")
-    if run.get("status") != "completed" or run.get("conclusion") != "success":
-        raise ValueError("trusted predecessor run did not complete successfully")
     if run.get("path") != WORKFLOW_PATH:
         raise ValueError("trusted predecessor run used the wrong workflow")
     if not all(positive_int(run.get(key)) for key in ("id", "workflow_id", "run_attempt")):
@@ -157,7 +159,60 @@ def validate_run(run, base, pin=None):
             raise ValueError("trusted predecessor run or attempt mismatch")
         if pin["revision"] != base:
             raise ValueError("trusted predecessor pin revision is not the PR base")
+    complete = run.get("status") == "completed" and run.get("conclusion") == "success"
+    incomplete = (allow_incomplete and run.get("status") in ("queued", "in_progress")
+                  and run.get("conclusion") is None)
+    if not (complete or incomplete):
+        # A previously discovered target can become ineligible when another
+        # lane fails or the exact attempt is cancelled. Only a structurally
+        # valid pinned run may fall back; identity contradictions still fail.
+        if (allow_incomplete and pin is not None and run.get("status") == "completed"
+                and run.get("conclusion") in ("failure", "cancelled", "timed_out",
+                                              "action_required", "startup_failure", "stale")):
+            raise Unavailable("trusted producer matrix completed unsuccessfully")
+        raise ValueError("trusted predecessor run did not complete successfully")
     return run
+
+
+def verify_completed_target(jobs_doc, run, base, target):
+    """Only the independently successful producer for this exact attempt counts."""
+    if not isinstance(jobs_doc, dict) or not isinstance(jobs_doc.get("jobs"), list):
+        raise Unavailable("trusted producer job listing is unavailable")
+    count = jobs_doc.get("total_count")
+    if (not isinstance(count, int) or isinstance(count, bool)
+            or count != len(jobs_doc["jobs"]) or count > 100):
+        raise Unavailable("trusted producer job listing is incomplete")
+    matches = [job for job in jobs_doc["jobs"] if isinstance(job, dict)
+               and job.get("name") == f"Freeze {target}"]
+    if not matches:
+        raise Unavailable("trusted producer target job is not available yet")
+    if len(matches) != 1:
+        raise ValueError("ambiguous trusted producer target job")
+    job = matches[0]
+    if (not all(positive_int(job.get(key)) for key in ("id", "run_id", "run_attempt"))
+            or job.get("run_id") != run["id"] or job.get("run_attempt") != run["run_attempt"]
+            or job.get("head_sha") != base
+            or job.get("workflow_name") != "Trusted frozen anchors"):
+        raise ValueError("trusted producer target job identity mismatch")
+    if job.get("status") != "completed" or job.get("conclusion") != "success":
+        raise Unavailable("trusted producer target job has not passed")
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        raise ValueError("trusted producer target has no step evidence")
+    for name in ("Check out exact trusted main revision",
+                 "Build predecessor and prove fast/cold parity",
+                 "Publish verified predecessor", "Record exact pin coordinates"):
+        matching = [step for step in steps if isinstance(step, dict)
+                    and step.get("name") == name]
+        if (len(matching) != 1 or matching[0].get("status") != "completed"
+                or matching[0].get("conclusion") != "success"):
+            raise ValueError(f"trusted producer target lacks successful step: {name}")
+    return job
+
+
+def target_jobs_endpoint(run):
+    return (f"repos/Schallophy/zincar/actions/runs/{run['id']}"
+            f"/attempts/{run['run_attempt']}/jobs?per_page=100")
 
 
 def validate_artifact(artifact, run, base, target, pin=None):
@@ -200,13 +255,13 @@ def archive_digest(artifact):
     return artifact["digest"].split(":", 1)[1]
 
 
-def select_run(runs_doc, base):
+def select_run(runs_doc, base, *, allow_incomplete=False):
     if not isinstance(runs_doc, dict) or not isinstance(runs_doc.get("workflow_runs"), list):
         raise Unavailable("GitHub workflow run listing is malformed")
     valid = []
     for run in runs_doc["workflow_runs"]:
         try:
-            validate_run(run, base)
+            validate_run(run, base, allow_incomplete=allow_incomplete)
         except ValueError:
             continue
         valid.append(run)
@@ -252,7 +307,14 @@ def decode_archive(raw, archive_pin, manifest_pin, target):
     with tempfile.TemporaryDirectory(prefix="zincar-predecessor-") as directory:
         path = Path(directory) / "anchor.zip"
         path.write_bytes(raw)
-        entries = bundle()["read_archive"](path, archive_pin, frozen()["tool_names"](target))
+        # The authoritative archive digest has already been checked. Accept
+        # exactly one of the two known inventories, never arbitrary ZIP entries.
+        try:
+            entries = bundle()["read_archive"](path, archive_pin, frozen()["tool_names"](target))
+        except ValueError as exc:
+            if str(exc) != "unexpected anchor archive inventory":
+                raise
+            entries = bundle()["read_archive"](path, archive_pin, frozen()["native_names"](target))
     manifest_raw = entries.get("manifest.json")
     if not isinstance(manifest_raw, bytes):
         raise ValueError("predecessor archive has no manifest")
@@ -278,12 +340,30 @@ def verify_checkout(root, expected):
         raise ValueError(f"source checkout already has build products: {root}")
 
 
-def check_recipe(entries, manifest_raw, target, source_root):
+def check_recipe(entries, manifest_raw, target, source_root, base=None):
     """Match the manifest recipe against trusted staging of the exact HEAD source."""
     proof = frozen()
     manifest = read_summary(manifest_raw)
     if not isinstance(manifest, dict):
         raise ValueError("predecessor manifest is not an object")
+    if manifest.get("format") == proof["NATIVE_ARTIFACT_FORMAT"]:
+        if manifest.get("target") != target or manifest.get("revision") != base:
+            raise ValueError("native predecessor target or exact base revision mismatch")
+        if os.path.lexists(source_root / "bootstrap.lock") or os.path.lexists(ROOT / "bootstrap.lock"):
+            raise Unavailable("native predecessor requires the native source-root route")
+        # We validate the trusted base recipe, not a self-asserted PR manifest.
+        # A change to bootstrap/provenance/policy sources is always a cold proof.
+        changes = subprocess.check_output(
+            ["git", "-C", source_root, "diff", "--name-only", "-z", base, "HEAD"])
+        if any(ROUTE["cold_path"](path) for path in changes.split(bytes([0])) if path):
+            raise Unavailable("native predecessor is not eligible for bootstrap-critical changes")
+        source_manifest = entries.get("source.manifest")
+        recipe = proof["native_identity"](ROOT, target, base, source_manifest)
+        with tempfile.TemporaryDirectory(prefix="zincar-native-predecessor-") as directory:
+            folder = Path(directory).resolve() / "verified"
+            bundle()["stage"](entries, folder)
+            proof["metadata"](folder, target, recipe, manifest_raw_pin(manifest_raw))
+        return recipe
     if manifest.get("format") == "zincar-frozen-anchor-v2":
         raise Unavailable("trusted predecessor uses obsolete v2 format")
     if manifest.get("format") != proof["ARTIFACT_FORMAT"]:
@@ -313,20 +393,29 @@ def discover(base, targets=TARGETS, request_json=None, request_bytes=None):
     request_bytes = request_bytes or gh_bytes
     pins, notes = {}, {}
     endpoint = ("repos/Schallophy/zincar/actions/workflows/trusted-anchor.yml/runs"
-                f"?head_sha={base}&event=push&branch=main&status=success&per_page=20")
+                f"?head_sha={base}&event=push&branch=main&per_page=20")
     try:
-        run = select_run(request_json(endpoint), base)
+        runs_doc = request_json(endpoint)
+        # Prefer a fully successful run when one exists. Only an unfinished
+        # run needs the independent, target-specific job verification below.
+        run = select_run(runs_doc, base) or select_run(
+            runs_doc, base, allow_incomplete=True)
     except Unavailable as exc:
         return {}, {target: str(exc) for target in targets}
     if run is None:
         return {}, {target: "no successful trusted-anchor main push run for exact base revision"
                     for target in targets}
+    pending = run["status"] != "completed"
     try:
+        jobs = request_json(target_jobs_endpoint(run)) if pending else None
         listing = request_json(f"repos/Schallophy/zincar/actions/runs/{run['id']}/artifacts?per_page=100")
     except Unavailable as exc:
         return {}, {target: str(exc) for target in targets}
+    ready = []
     for target in targets:
         try:
+            if pending:
+                verify_completed_target(jobs, run, base, target)
             artifact = select_artifact(listing, run, base, target)
         except Unavailable as exc:
             notes[target] = str(exc)
@@ -335,18 +424,39 @@ def discover(base, targets=TARGETS, request_json=None, request_bytes=None):
             notes[target] = (f"no unexpired zincar-frozen-{target}-{run['run_attempt']} artifact "
                              f"in trusted run {run['id']}")
             continue
+        ready.append((target, artifact))
+
+    # The metadata listing is shared, but each archive has independent
+    # immutable pins. Initialize the read-only verifier modules before
+    # starting workers, then wait for every verified result. Contradictory
+    # metadata or digest errors still abort the whole discovery.
+    if not ready:
+        return pins, notes
+    bundle()
+    frozen()
+
+    def fetch(item):
+        target, artifact = item
         digest = archive_digest(artifact)
         try:
             raw = request_bytes(f"repos/Schallophy/zincar/actions/artifacts/{artifact['id']}/zip")
         except Unavailable as exc:
-            notes[target] = str(exc)
-            continue
+            return target, None, str(exc)
         if len(raw) != artifact["size_in_bytes"]:
             raise ValueError("downloaded predecessor size does not match GitHub metadata")
         entries, manifest_raw = decode_archive(raw, digest, None, target)
         manifest = hashlib.sha256(manifest_raw).hexdigest()
-        pins[target] = pin_document(target, run, artifact, base, digest, manifest)
-        notes[target] = f"verified artifact {artifact['id']} from trusted run {run['id']}"
+        pin = pin_document(target, run, artifact, base, digest, manifest)
+        note = f"verified artifact {artifact['id']} from trusted run {run['id']}"
+        if pending:
+            note += " (independently successful target producer)"
+        return target, pin, note
+
+    with ThreadPoolExecutor(max_workers=min(4, len(ready))) as pool:
+        for target, pin, note in pool.map(fetch, ready):
+            notes[target] = note
+            if pin is not None:
+                pins[target] = pin
     return pins, notes
 
 
@@ -426,7 +536,9 @@ def prepare(pin_text, base, target, source_root, archive_out,
             ["git", "rev-parse", "HEAD"], cwd=source_root, text=True).strip()
     verify_checkout(source_root, expected)
     run = validate_run(request_json(f"repos/Schallophy/zincar/actions/runs/{pin['run']}"),
-                       base, pin)
+                       base, pin, allow_incomplete=True)
+    if run["status"] != "completed":
+        verify_completed_target(request_json(target_jobs_endpoint(run)), run, base, target)
     listing = request_json(f"repos/Schallophy/zincar/actions/runs/{run['id']}/artifacts?per_page=100")
     if not isinstance(listing, dict) or not isinstance(listing.get("artifacts"), list):
         raise ValueError("trusted run artifact listing is malformed")
@@ -444,7 +556,7 @@ def prepare(pin_text, base, target, source_root, archive_out,
     if len(raw) != artifact["size_in_bytes"]:
         raise ValueError("downloaded predecessor size does not match GitHub metadata")
     entries, manifest_raw = decode_archive(raw, pin["archive"], pin["manifest"], target)
-    check_recipe(entries, manifest_raw, target, source_root)
+    check_recipe(entries, manifest_raw, target, source_root, base)
     if os.path.lexists(archive_out):
         raise ValueError("predecessor archive destination must be new")
     if not archive_out.parent.is_dir() or archive_out.parent.resolve(strict=True) != archive_out.parent:
@@ -478,7 +590,7 @@ def fetch_main(args):
     write_pair_outputs({
         "ready": "true",
         "reason": "verified exact-base trusted predecessor and matching source recipe",
-        "archive_path": Path(args.archive_out).as_posix(),
+        "archive_path": Path(args.archive_out).resolve().as_posix(),
         "archive_sha256": pin["archive"],
         "manifest_sha256": pin["manifest"],
         "revision": pin["revision"],

@@ -99,8 +99,8 @@ def verify(target, compiler, assembler):
     if stats[5] is not None or stats[4] <= 0:
         raise ValueError(f"invalid live dynamic AST report: {stats[4:6]}")
     print(f"Compiler capacity: live AST nodes {stats[4]} (dynamic)", flush=True)
-    # Historical bounded token/AST transitions are verified by
-    # tests/bootstrap_token_anchor.py against their frozen predecessors.
+    # The live stress fixtures below retain the former token, AST and
+    # function boundaries independently of historical compiler snapshots.
     ir_argv = [compiler, "compiler/main.zcr", flag, "--ir-arena-usage", *modules]
     ir = parse_report(invoke(ir_argv).stdout, "ir")
     used, budget = ir["lowering_arena_bytes"]
@@ -249,6 +249,23 @@ def verify(target, compiler, assembler):
             run = invoke([exe.resolve()], cwd=work, check=False)
             if (run.returncode, run.stdout, run.stderr) != (42, b"", b""):
                 raise ValueError(f"{source}: capacity executable did not return 42: {run!r}")
+
+        # Preserve the isolated former AST ceiling witness from the historical
+        # transition: ordinary short expressions/functions, below old token and
+        # source limits, but more than 98,304 AST nodes. Optimization occurs
+        # after lowering and discards the unused functions.
+        term = b"+".join([b"0"] * 128) + b";\n"
+        ast_functions = b"".join(f"fn ast_probe{i}() i64 {{\n".encode("ascii")
+                                 + term * 4 + b"return 0;\n}\n" for i in range(98))
+        ast_source = work / "ast-capacity-fixture.zcr"
+        ast_source.write_bytes(ast_functions + b"fn main() i64 { return 42; }\n")
+        ast_stats = parse_usage(invoke([compiler, ast_source.name, flag, "--capacity-usage"],
+                                       cwd=work).stdout)
+        if not (ast_stats[4] > 98_304 and ast_stats[5] is None
+                and 0 < ast_stats[2] < 163_840 and 0 < ast_stats[0] < SINGLE_SOURCE_MAX):
+            raise ValueError(f"fixture did not isolate the former AST boundary: {ast_stats}")
+        run_fixture(ast_source.name, "--stack=compiler", "--opt")
+        print(f"AST growth: {ast_stats[4]} nodes; current tools built and ran the boundary fixture", flush=True)
 
         # Over 1024 declared and reachable functions, retained under DCE with
         # inlining disabled. Explicit stack sizing runs native stack analysis.

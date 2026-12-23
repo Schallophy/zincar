@@ -28,19 +28,19 @@ fn main(h, sp) {
     }
     let file = zcr_argv(sp, 1);
 
-    // The limit comes from SRC_MAX in limits.zcr, on the same line as cc/front/loader.py: one buffer byte is
-    // reserved for zcr_readfile's "probe" (read once more after a full read; only a successful extra read means it did not fit).
-    let src = alloc(SRC_BUF);
-    let n = zcr_readfile(file, src, SRC_MAX);
+    // Match the live compiler source text budget used by the dynamic loader;
+    // one buffer byte is reserved for zcr_readfile's probe.
+    let src = alloc(LD_TEXT_MAX + 1);
+    let n = zcr_readfile(file, src, LD_TEXT_MAX);
     if (n < 0) {
         zcr_eprint(file);
         zcr_eprintln(":1: error: cannot read file");
         return 1;
     }
-    if (n > SRC_MAX) {
+    if (n > LD_TEXT_MAX) {
         zcr_eprint(file);
         zcr_eprint(":1: error: file too large (limit ");
-        zcr_eputn(SRC_MAX / 1024);
+        zcr_eputn(LD_TEXT_MAX / 1024);
         zcr_eprintln(" KiB)");
         return 1;
     }

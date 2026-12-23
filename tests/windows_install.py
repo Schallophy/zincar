@@ -27,7 +27,26 @@ def key(pair):
     return hashlib.sha256(b"".join(hashlib.sha256(data).digest() for data in pair)).hexdigest()
 
 
+def stage_install_checkout(root):
+    if (ROOT / "bootstrap.lock").exists():
+        BOOT["stage_sources"](root, windows=True)
+        return
+    # The shared native installer test stages exactly the current source
+    # directories; the historical seed and snapshot tree are not inputs.
+    root.rmdir()  # the worker supplies a new, empty directory
+    stage = runpy.run_path(str(ROOT / "tests/jit.py"))["stage_checkout"]
+    stage(root)
+    for name in ("LICENSE", "README.md", "tests/windows-native.cmd",
+                 "tests/windows_probe.zcr", "tests/windows_dir.zcr",
+                 "tests/fixtures/large-pe.s"):
+        out = root / name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, out)
+
+
 class ToolHandoff(unittest.TestCase):
+    @unittest.skipUnless((ROOT / "bootstrap.lock").exists(),
+                         "historical wrapped handoff is not part of the native root")
     def test_wrapped_then_native(self):
         # Exercise the staged handoff even on POSIX. Only record commands;
         # the Windows checkout test below still runs the actual toolchain.
@@ -147,7 +166,7 @@ class Publication(unittest.TestCase):
         parallel = os.environ.get("ZINCAR_WINDOWS_INSTALL_SERIAL") != "1"
         workers = runpy.run_path(str(ROOT / "tests/windows_install_workers.py"))
         with workers["scratch"]() as root, workers["scratch"]() as native:
-            BOOT["stage_sources"](root, windows=True)
+            stage_install_checkout(root)
             cache = root / ".build/windows-x86_64"
             current = cache / "current"
             install = [sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"]
@@ -159,10 +178,23 @@ class Publication(unittest.TestCase):
             installed = tuple((cache / tag / name).read_bytes() for name in INSTALLED_TOOLS)
             self.assertEqual(key(installed), tag)
             self.assertFalse(any((root / "bin" / name).exists() for name in INSTALLED_TOOLS))
+            if not (root / "bootstrap.lock").exists():
+                # The independent source root has already converged. Exercise all
+                # existing live policy gates with that exact verified installation,
+                # not a historical predecessor or a separately rebuilt pair.
+                generation = cache / tag
+                for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
+                    subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools" / gate),
+                                    "windows-x86_64", str(generation / TOOLS[0]),
+                                    str(generation / TOOLS[1])], cwd=root, check=True)
+                self.assertEqual(tuple((generation / name).read_bytes() for name in INSTALLED_TOOLS),
+                                 installed)
+                print("NATIVE TRUST PASS: Windows current installation and four live policy gates",
+                      flush=True)
 
             # Native selector/JIT probes mutate the installed generation; they
             # cannot share it with core, cache, and the later recovery checks.
-            BOOT["stage_sources"](native, windows=True)
+            stage_install_checkout(native)
             native_cache = native / ".build/windows-x86_64"
             self.assertFalse((native_cache / "current").exists())
             copied = BOOT["publish_windows"](native_cache, *installed)
@@ -386,7 +418,7 @@ class Publication(unittest.TestCase):
                 (root / source).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / source, root / source)
             generation = cache / current.read_text().strip()
-            core["run_core"](root, cmd[:-1], env=env, compiler=generation / "zincar1.exe")
+            core["run_core"](root, cmd[:-1], env=env, compiler=generation / "zincar1.exe", workers=2)
 
             return
 
@@ -595,16 +627,34 @@ class Publication(unittest.TestCase):
         tag = current.read_text().strip()
         prior = (root / hello[-1]).read_bytes()
         expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
-        # Reproducibility gate: a benign seed edit fails before any build.
-        seed = root / "seed/main.zcr"
-        original = seed.read_bytes()
-        seed.write_bytes(original + b"\n")
-        rejected = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn(b"bootstrap seed pin mismatch: seed/main.zcr", rejected.stdout)
-        self.assertNotIn(b"Building seed from Python seed", rejected.stdout)
-        self.assertEqual(current.read_text().strip(), tag)
-        seed.write_bytes(original)
+        historical = (root / "bootstrap.lock").exists()
+        if historical:
+            seed = root / "seed/main.zcr"
+            original = seed.read_bytes()
+            edited = original + b"\n"
+            diagnostic = b"bootstrap seed pin mismatch: seed/main.zcr"
+        else:
+            # The native root pins the literal initial image before executing it.
+            # A damaged initial byte must be rejected, never published.
+            seed = root / "bootstrap/native/root/windows-x86_64/hex0.hex"
+            original = seed.read_bytes()
+            edited = original.replace(b"4d 5a ", b"4c 5a ", 1)
+            self.assertNotEqual(original, edited)
+            diagnostic = b"Unexpected Windows hex0 root"
+        try:
+            seed.write_bytes(edited)
+            rejected = subprocess.run(install, cwd=root, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(diagnostic, rejected.stdout)
+            self.assertNotIn(b"Installed verified Windows tools", rejected.stdout)
+            if historical:
+                self.assertNotIn(b"Building seed from Python seed", rejected.stdout)
+            self.assertEqual(current.read_text().strip(), tag)
+            self.assertEqual(build(), expected)
+            self.assertEqual((root / hello[-1]).read_bytes(), prior)
+        finally:
+            seed.write_bytes(original)
 
         if source_rebuild:
             # Retry with a broken current compiler. A cached driver must neither
@@ -612,7 +662,9 @@ class Publication(unittest.TestCase):
             (root / "compiler/main.zcr").write_bytes(b"fn broken(\n")
             failed = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertNotEqual(failed.returncode, 0)
-            self.assertIn(b"Building seed from Python seed", failed.stdout)
+            expected_phase = (b"Building seed from Python seed" if historical else
+                              b"Rebuilding and checking the native compiler and assembler")
+            self.assertIn(expected_phase, failed.stdout)
             self.assertEqual(current.read_text().strip(), tag)
             self.assertEqual(build(), expected)
             self.assertEqual((root / hello[-1]).read_bytes(), prior)
@@ -647,7 +699,7 @@ def fast_installed(prepared_pairs):
     with workers["scratch"]() as core, workers["scratch"]() as native, \
             workers["scratch"]() as build:
         for path in (core, native, build):
-            BOOT["stage_sources"](path, windows=True)
+            stage_install_checkout(path)
         started = perf_counter()
         jit_runner = BOOT["build_windows_jit"](build)
         print(f"WINDOWS FAST INSTALL built fresh JIT runner ({perf_counter()-started:.3f}s)",

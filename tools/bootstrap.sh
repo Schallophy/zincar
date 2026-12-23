@@ -6,14 +6,14 @@ export LC_ALL=C
 # verification or publication destinations.
 unset ZINCAR_NATIVE_EXPORT ZINCAR_NATIVE_INPUT_MANIFEST ZINCAR_BOOTSTRAP_A64_OUTPUT ZINCAR_BOOTSTRAP_INTEL_OUTPUT ZINCAR_BOOTSTRAP_WIN_OUTPUT
 usage() {
-    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST] [--verbose]' >&2
+    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]' >&2
     exit 2
 }
 mode=${1:---cold}
 verbose=0
 case "$mode" in
-    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST] [--verbose]'; exit 0 ;;
-    --cold|--audit) if [ "$#" -gt 0 ]; then shift; fi ;;
+    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]'; exit 0 ;;
+    --cold|--audit|--manifest-only) if [ "$#" -gt 0 ]; then shift; fi ;;
     --verify-sources)
         [ "$#" -eq 2 ] || usage
         manifest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
@@ -61,8 +61,29 @@ inventory() (
         printf '%s\n' "$file" >> "$work/inputs"
     done
     sort "$work/inputs" > "$work/sorted"
+    uniq -d "$work/sorted" > "$work/duplicates"
+    [ ! -s "$work/duplicates" ] || { echo 'Duplicate source inventory entries.' >&2; exit 1; }
 )
 inventory
+# Both staging and hashing consume the same ordered list. Each file remains
+# independently checked, including a NUL-free valid UTF-8 boundary.
+while IFS= read -r file; do
+    printf '%s\000' "$file"
+done < "$work/sorted" > "$work/hash-inputs"
+# Feed the exact sorted inventory to the host hasher in batches; xargs
+# preserves argument boundaries and order, and propagates a failed batch.
+# This does not change any source digest or the manifest format.
+hash_inventory() (
+    cd "$1"
+    case "$target" in
+        linux-*) xargs -0 sha256sum < "$work/hash-inputs" ;;
+        *) xargs -0 shasum -a 256 < "$work/hash-inputs" ;;
+    esac
+)
+if [ "$mode" = --manifest-only ]; then
+    hash_inventory "$root"
+    exit
+fi
 if [ "$mode" = --verify-sources ]; then
     [ -f "$manifest" ] && [ ! -L "$manifest" ] || exit 1
     # Compare the inventory as well as every digest. Additions and removals
@@ -83,16 +104,24 @@ printf 'Zincar native bootstrap (%s)\n' "$target"
 printf '%s\n' '  Checking and staging text sources...'
 (
     cd "$root"
-    while IFS= read -r file; do
-        [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
-        mkdir -p "$staged/$(dirname -- "$file")"
-        cp "$file" "$staged/$file"
-        if ! iconv -f UTF-8 -t UTF-8 "$staged/$file" >/dev/null 2>&1 ||
-           ! tr -d '\000' < "$staged/$file" | cmp -s - "$staged/$file"; then
-            echo "Expected UTF-8 text: $file" >&2
-            exit 1
-        fi
-    done < "$work/sorted"
+    # Bounded worker batches copy distinct regular source files in parallel.
+    # The same per-file validity checks run before any staged module is read.
+    # A failed worker propagates through xargs and stops before publication.
+    xargs -0 -P 4 -n 32 sh -eu -c '
+        staged=$1
+        shift
+        for file do
+            [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
+            parent="$staged/${file%/*}"
+            [ -d "$parent" ] || mkdir -p "$parent"
+            cp "$file" "$staged/$file"
+            if ! iconv -f UTF-8 -t UTF-8 "$staged/$file" >/dev/null 2>&1 ||
+               ! tr -d "\000" < "$staged/$file" | cmp -s - "$staged/$file"; then
+                echo "Expected UTF-8 text: $file" >&2
+                exit 1
+            fi
+        done
+    ' sh "$staged" < "$work/hash-inputs"
     # The native source bridge resolves manifest entries from its source
     # root. Ensure declared inputs are themselves in this isolated tree.
     while IFS= read -r file; do
@@ -110,15 +139,7 @@ printf '%s\n' '  Checking and staging text sources...'
     done < "$work/sorted"
 )
 printf '  Staged %s text inputs; no cached tools.\n' "$(wc -l < "$work/sorted" | tr -d ' ')"
-(
-    cd "$staged"
-    while IFS= read -r file; do
-        case "$target" in
-            linux-*) sha256sum "$file" ;;
-            *) shasum -a 256 "$file" ;;
-        esac
-    done < "$work/sorted"
-) > "$work/SOURCE_SHA256SUMS"
+hash_inventory "$staged" > "$work/SOURCE_SHA256SUMS"
 if [ "$verbose" = 1 ]; then
     printf '%s\n' '  Staged source manifest fingerprint:'
     case "$target" in

@@ -52,10 +52,13 @@ def native_source_version(root):
     import hashlib
     root = os.fspath(root)
     rels = [
-        "bin/zincar", "zincarc", "bootstrap.lock",
+        "bin/zincar",
         "tools/bootstrap.py", "tools/tool_policy.py",
         "tools/native_driver_host.c", "tools/native_driver_cabi.zcr",
         "tools/native_driver_core.zcr",
+        "tools/fmt_cli.zcr", "tools/fmt_cli_core.zcr",
+        "tools/fmt_io_posix.zcr", "tools/fmt_io_windows.zcr",
+        "tools/fmt_core.zcr",
     ]
     for folder in ("compiler", "rt", "lib"):
         base = os.path.join(root, folder)
@@ -705,21 +708,30 @@ class Tools:
         if self.target not in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
             sys.stderr.write("zincar: native checkout bootstrap is not supported on this host\n")
             sys.exit(2)
-        cache_helper = ["sh", os.path.join(ROOT, "tools/checkout-bootstrap-cache.sh")]
+        # The checkout integrity helper uses host system tools, not the caller's
+        # executable search path. Keep the user's environment for program execution.
+        host_env = dict(os.environ, PATH=os.defpath)
+        cache_helper = ["/bin/sh", os.path.join(ROOT, "tools/checkout-bootstrap-cache.sh")]
         if self.bootstrap == "native-auto" and subprocess.run(
-                cache_helper + ["check"], cwd=ROOT, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL).returncode == 0:
+                cache_helper + ["check"], cwd=ROOT, env=host_env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             self._native_ready = True
             return
         os.makedirs(os.path.join(CACHE, "test"), exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="zincar-native-dev-") as tmp:
             pair = Path(tmp) / "verified"
-            result = subprocess.run(["sh", os.path.join(ROOT, "tools/bootstrap.sh"),
-                                     "--toolchain", str(pair)], cwd=ROOT, stdout=sys.stderr)
-            if result.returncode != 0:
-                sys.exit(1)
+            refreshed = (self.bootstrap == "native-auto" and subprocess.run(
+                cache_helper + ["refresh", str(pair)], cwd=ROOT, env=host_env,
+                stdout=sys.stderr).returncode == 0)
+            if not refreshed:
+                result = subprocess.run(["/bin/sh", os.path.join(ROOT, "tools/bootstrap.sh"),
+                                         "--toolchain", str(pair)], cwd=ROOT, env=host_env,
+                                        stdout=sys.stderr)
+                if result.returncode != 0:
+                    sys.exit(1)
             c1, asm = str(pair / "zincar1"), str(pair / "zincar-as")
-            label = "native-source:" + _native_sha256(pair / "SOURCE_SHA256SUMS")
+            label = ("native-predecessor:" if refreshed else "native-source:") + _native_sha256(
+                pair / "SOURCE_SHA256SUMS")
             if self.build_test_tools(c1, asm, label) != 0:
                 sys.exit(1)
             for name in ("zincar1", "zincar-as"):
@@ -737,7 +749,8 @@ class Tools:
             if self.compile_then_assemble(argv, self.asm, self.c1, cwd=ROOT) != 0:
                 sys.exit(1)
             self.set_live_main_origin(self.c1, "opt:" + label, module_args)
-            if subprocess.run(cache_helper + ["record", str(pair / "SOURCE_SHA256SUMS")], cwd=ROOT).returncode != 0:
+            if subprocess.run(cache_helper + ["record", str(pair / "SOURCE_SHA256SUMS")], cwd=ROOT,
+                              env=host_env).returncode != 0:
                 sys.stderr.write("zincar: could not record native checkout tools\n")
                 sys.exit(1)
         self._native_ready = True
@@ -1098,8 +1111,10 @@ def run_test(args, bootstrap="auto"):
                          % (os.uname().sysname, os.uname().machine))
         sys.exit(2)
     jobs_arg, update, strict, mode, names, trust, keep = parse_test_args(list(args))
-    if bootstrap in ("native", "native-auto") and (trust or "build" in names or "seed" in names or (not names and (mode not in ("fast", "list") or (mode == "fast" and strict)))):
-        sys.stderr.write("zincar: native checkout tests require explicit live suite names or --fast; legacy build/seed/trust tests still use the historical route\n")
+    prepared_build_only = (os.environ.get("ZINCAR_CI_PREPARED_BUILD_ONLY") == "1"
+                           and not trust and not os.path.lexists(os.path.join(ROOT, "bootstrap.lock")))
+    if bootstrap == "native" and os.path.lexists(os.path.join(ROOT, "bootstrap.lock")) and (trust or "build" in names or "seed" in names or (not names and (mode not in ("fast", "list") or (mode == "fast" and strict)))):
+        sys.stderr.write("zincar: native checkout tests require explicit live suite names or --fast; legacy build/seed/trust tests use the historical route while the lock remains\n")
         sys.exit(2)
     sweep_stale_test_scratch()
     if os.environ.get("ZINCAR_KEEP_SCRATCH") == "1":
@@ -1141,12 +1156,14 @@ def run_test(args, bootstrap="auto"):
         argv.append("--list")
     if trust:
         argv.append("--trust")
+    if prepared_build_only:
+        argv.append("--prepared-build-only")
     if keep:
         argv.append("--keep-scratch")
     argv.extend(names)
 
     rc = subprocess.run(argv, cwd=ROOT).returncode
-    if rc == 0 and mode == "full" and not names:
+    if rc == 0 and mode == "full" and not names and not prepared_build_only:
         stamp = stamp_hash()
         record = os.path.join(ROOT, ".cache/zincar-tests", "pass-%s-%s" % (tag, stamp))
         os.makedirs(os.path.dirname(record), exist_ok=True)

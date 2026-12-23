@@ -1,0 +1,1826 @@
+// zinui_gl_app — optional Linux GLFW + OpenGL 3.3 core prototype and entry.
+//
+// This is a Linux validation path for the pure-Zincar renderer boundary. It
+// is NOT the final macOS backend: macOS targets AppKit/CAMetalLayer/Metal
+// through a separate minimal Objective-C shim (see experiments/zinui/README.md).
+//
+// Build (Linux x86-64; see experiments/zinui/README.md):
+//
+//   ./bin/zincar emit-c-abi --c-entry --safe --opt experiments/zinui/zinui_gl_app.zcr \
+//       --module-source experiments/zinui/zinui_draw.zcr \
+//       --module-source experiments/zinui/zinui_font.zcr \
+//       --module-source experiments/zinui/zinui_core.zcr \
+//       --module-source experiments/zinui/zinui_gpu.zcr \
+//       --module-source experiments/zinui/zinui_gallery.zcr > /tmp/zinui_gl.s
+//   cc -std=c11 -c experiments/zinui/zinui_host_shim.c -o /tmp/zinui_path_shim.o
+//   cc -std=c11 -no-pie /tmp/zinui_gl.s /tmp/zinui_path_shim.o \
+//       -lglfw -lGL -lpthread -ldl -lm -o /tmp/zinui_gl
+//   ZINUI_SMOKE_FRAMES=3 /tmp/zinui_gl   # bounded startup/present smoke
+//
+// All window setup, input translation, scene construction, batching, shader
+// sources, pipeline setup, instance upload, scissor/draw calls and hosted
+// entry live in this pure-Zincar translation unit plus the pure zinui_gpu
+// encoder. zinui_host_shim.c contains only the minimal operations listed at the
+// top of that file.
+use zinui_draw
+use zinui_font
+use zinui_core
+use zinui_gpu
+use zinui_gallery
+
+// ---------------------------------------------------------------------------
+// FFI declarations (current hosted C ABI: opaque handles, scalar/float
+// transport, str/cbytes, borrowed single-element out pointers, callbacks).
+
+extern "C" opaque Monitor;
+extern "C" opaque Window;
+
+extern "C" fn glfwInit() i32;
+extern "C" fn glfwTerminate() void;
+extern "C" fn glfwWindowHint(hint: i32, value: i32) void;
+extern "C" fn glfwCreateWindow(width: i32, height: i32, title: str,
+                               monitor: Monitor, share: Window) Window;
+extern "C" fn glfwDestroyWindow(window: Window) void;
+extern "C" fn glfwMakeContextCurrent(window: Window) void;
+extern "C" fn glfwSwapInterval(interval: i32) void;
+extern "C" fn glfwWindowShouldClose(window: Window) i32;
+extern "C" fn glfwPollEvents() void;
+extern "C" fn glfwWaitEvents() void;
+extern "C" fn glfwSwapBuffers(window: Window) void;
+extern "C" fn glfwSetWindowSize(window: Window, width: i32, height: i32) void;
+extern "C" unsafe fn glfwGetFramebufferSize(window: Window, width: *i32,
+                                             height: *i32) void;
+extern "C" fn glfwSetKeyCallback(window: Window,
+    cb: extern "C" fn(Window, i32, i32, i32, i32) void) void;
+extern "C" fn glfwSetCharCallback(window: Window,
+    cb: extern "C" fn(Window, u32) void) void;
+extern "C" fn glfwSetCursorPosCallback(window: Window,
+    cb: extern "C" fn(Window, f64, f64) void) void;
+extern "C" fn glfwSetMouseButtonCallback(window: Window,
+    cb: extern "C" fn(Window, i32, i32, i32) void) void;
+extern "C" fn glfwSetScrollCallback(window: Window,
+    cb: extern "C" fn(Window, f64, f64) void) void;
+extern "C" fn glfwSetFramebufferSizeCallback(window: Window,
+    cb: extern "C" fn(Window, i32, i32) void) void;
+extern "C" fn glfwSetWindowCloseCallback(window: Window,
+    cb: extern "C" fn(Window) void) void;
+extern "C" opaque Cursor;
+extern "C" fn glfwCreateStandardCursor(shape: i32) Cursor;
+extern "C" fn glfwDestroyCursor(cursor: Cursor) void;
+extern "C" fn glfwSetCursor(window: Window, cursor: Cursor) void;
+extern "C" fn glfwSetClipboardString(window: Window, text: cbytes) void;
+extern "C" fn glfwGetClipboardString(window: Window) cstr;
+
+extern "C" fn glGetError() u32;
+extern "C" fn glViewport(x: i32, y: i32, width: i32, height: i32) void;
+extern "C" fn glEnable(cap: u32) void;
+extern "C" fn glDisable(cap: u32) void;
+extern "C" fn glBlendFunc(src: u32, dst: u32) void;
+extern "C" fn glScissor(x: i32, y: i32, width: i32, height: i32) void;
+extern "C" fn glClear(mask: u32) void;
+extern "C" fn glPixelStorei(pname: u32, param: i32) void;
+extern "C" fn glActiveTexture(texture: u32) void;
+extern "C" unsafe fn glGenTextures(count: i32, textures: *u32) void;
+extern "C" fn glBindTexture(target: u32, texture: u32) void;
+extern "C" fn glTexParameteri(target: u32, pname: u32, param: i32) void;
+extern "C" fn glTexImage2D(target: u32, level: i32, internal: i32,
+                           width: i32, height: i32, border: i32,
+                           format: u32, kind: u32, pixels: cbytes) void;
+extern "C" fn glCreateShader(kind: u32) u32;
+extern "C" fn glCompileShader(shader: u32) void;
+extern "C" unsafe fn glGetShaderiv(shader: u32, pname: u32, params: *i32) void;
+extern "C" fn glDeleteShader(shader: u32) void;
+extern "C" fn glCreateProgram() u32;
+extern "C" fn glAttachShader(program: u32, shader: u32) void;
+extern "C" fn glLinkProgram(program: u32) void;
+extern "C" unsafe fn glGetProgramiv(program: u32, pname: u32, params: *i32) void;
+extern "C" fn glUseProgram(program: u32) void;
+extern "C" fn glDeleteProgram(program: u32) void;
+extern "C" fn glGetUniformLocation(program: u32, name: str) i32;
+extern "C" fn glUniform1i(location: i32, value: i32) void;
+extern "C" fn glUniform2i(location: i32, x: i32, y: i32) void;
+extern "C" unsafe fn glGenVertexArrays(count: i32, arrays: *u32) void;
+extern "C" fn glBindVertexArray(array: u32) void;
+extern "C" fn glEnableVertexAttribArray(index: u32) void;
+extern "C" fn glVertexAttribDivisor(index: u32, divisor: u32) void;
+extern "C" unsafe fn glDeleteVertexArrays(count: i32, arrays: *u32) void;
+extern "C" unsafe fn glGenBuffers(count: i32, buffers: *u32) void;
+extern "C" fn glBindBuffer(target: u32, buffer: u32) void;
+extern "C" fn glBufferData(target: u32, size: i64, data: cbytes, usage: u32) void;
+extern "C" fn glBufferSubData(target: u32, offset: i64, size: i64,
+                              data: cbytes) void;
+extern "C" unsafe fn glDeleteBuffers(count: i32, buffers: *u32) void;
+extern "C" fn glDrawArraysInstanced(mode: u32, first: i32, count: i32,
+                                    instances: i32) void;
+extern "C" unsafe fn glReadPixels(x: i32, y: i32, width: i32, height: i32,
+                                  format: u32, kind: u32, pixels: *u8) void;
+
+// Minimal C shim boundaries (see zinui_host_shim.c).
+extern "C" fn zinui_gl_shader_source(shader: u32, src: str) void;
+extern "C" fn zinui_gl_clear_color_rgba(color: u32) void;
+extern "C" fn zinui_gl_vertex_attrib_ip_offset(index: u32, size: i32, kind: u32,
+                                             stride: i32, offset: i64) void;
+extern "C" fn zinui_host_push_cursor(x: f64, y: f64) void;
+extern "C" fn zinui_host_push_move_px(x: i32, y: i32) void;
+extern "C" fn zinui_host_push_button(button: i32, action: i32) void;
+extern "C" fn zinui_host_push_key(key: i32, action: i32, mods: i32) void;
+extern "C" fn zinui_host_push_char(codepoint: u32) void;
+extern "C" fn zinui_host_push_scroll(x: f64, y: f64) void;
+extern "C" fn zinui_host_push_scroll_px(x: i32, y: i32) void;
+extern "C" fn zinui_host_push_resize(width: i32, height: i32) void;
+extern "C" fn zinui_host_push_close() void;
+extern "C" unsafe fn zinui_host_next_event(kind: *i32, a: *i32, b: *i32,
+                                        c: *i32, d: *i32) i32;
+
+extern "C" fn getenv(name: str) cstr;
+extern "C" fn write(fd: i32, buf: cbytes, n: i64) i64;
+
+// ---------------------------------------------------------------------------
+// Constants (GLFW 3.x, OpenGL 3.3 core).
+
+const GLFW_CONTEXT_VERSION_MAJOR = 0x00022002;
+const GLFW_CONTEXT_VERSION_MINOR = 0x00022003;
+const GLFW_OPENGL_PROFILE = 0x00022008;
+const GLFW_OPENGL_CORE_PROFILE = 0x00032001;
+const GLFW_OPENGL_FORWARD_COMPAT = 0x00022006;
+
+const GLFW_KEY_ESCAPE = 256;
+const GLFW_KEY_ENTER = 257;
+const GLFW_KEY_TAB = 258;
+const GLFW_KEY_BACKSPACE = 259;
+const GLFW_KEY_DELETE = 261;
+const GLFW_KEY_RIGHT = 262;
+const GLFW_KEY_LEFT = 263;
+const GLFW_KEY_DOWN = 264;
+const GLFW_KEY_UP = 265;
+const GLFW_KEY_HOME = 268;
+const GLFW_KEY_END = 269;
+const GLFW_KEY_SPACE = 32;
+const GLFW_KEY_A = 65;
+const GLFW_KEY_C = 67;
+const GLFW_KEY_V = 86;
+const GLFW_KEY_X = 88;
+const GLFW_KEY_Y = 89;
+const GLFW_KEY_Z = 90;
+const GLFW_MOD_SHIFT = 1;
+const GLFW_MOD_CONTROL = 2;
+const GLFW_MOD_SUPER = 8;
+const GLFW_ARROW_CURSOR = 0x00036001;
+const GLFW_IBEAM_CURSOR = 0x00036002;
+const GLFW_POINTING_HAND_CURSOR = 0x00036004;
+const GLFW_PRESS = 1;
+const GLFW_RELEASE = 0;
+
+const GL_COLOR_BUFFER_BIT = 0x00004000;
+const GL_TRIANGLES = 0x0004;
+const GL_BLEND = 0x0BE2;
+const GL_SCISSOR_TEST = 0x0C11;
+const GL_SRC_ALPHA = 0x0302;
+const GL_ONE_MINUS_SRC_ALPHA = 0x0303;
+const GL_ARRAY_BUFFER = 0x8892;
+const GL_DYNAMIC_DRAW = 0x88E8;
+const GL_INT = 0x1404;
+const GL_VERTEX_SHADER = 0x8B31;
+const GL_FRAGMENT_SHADER = 0x8B30;
+const GL_COMPILE_STATUS = 0x8B81;
+const GL_LINK_STATUS = 0x8B82;
+const GL_TEXTURE_2D = 0x0DE1;
+const GL_TEXTURE0 = 0x84C0;
+const GL_TEXTURE_MIN_FILTER = 0x2801;
+const GL_TEXTURE_MAG_FILTER = 0x2800;
+const GL_TEXTURE_WRAP_S = 0x2802;
+const GL_TEXTURE_WRAP_T = 0x2803;
+const GL_NEAREST = 0x2600;
+const GL_CLAMP_TO_EDGE = 0x812F;
+const GL_UNPACK_ALIGNMENT = 0x0CF5;
+const GL_RED = 0x1903;
+const GL_R8 = 0x8229;
+const GL_RGBA = 0x1908;
+const GL_UNSIGNED_BYTE = 0x1401;
+const GL_PACK_ALIGNMENT = 0x0D05;
+
+// Shim event kinds (mirrors enum in zinui_host_shim.c).
+const EV_MOVE = 1;
+const EV_BUTTON = 2;
+const EV_KEY = 3;
+const EV_CHAR = 4;
+const EV_SCROLL = 5;
+const EV_RESIZE = 6;
+const EV_CLOSE = 7;
+
+// Backend status codes.
+const GL_OK = 0;
+const GL_ERR_STATE = -10;
+const GL_ERR_ARG = -11;
+const GL_ERR_SHADER = -12;
+const GL_ERR_LINK = -13;
+const GL_ERR_GL = -14;
+const GL_ERR_FULL = -15;
+
+// Backend context word offsets (caller-owned []mut i64 of CTX_WORDS).
+const CTX_WORDS = 32;
+const C_MAGIC = 0;
+const C_VERSION = 1;
+const C_PROG_SDF = 2;
+const C_PROG_GLYPH = 3;
+const C_VAO = 4;
+const C_VBO = 5;
+const C_ATLAS = 6;
+const C_U_VIEW_SDF = 7;
+const C_U_VIEW_GLYPH = 8;
+const C_U_ATLAS_SDF = 9;
+const C_U_ATLAS_GLYPH = 10;
+const C_CAP_BYTES = 11;
+const C_ERROR = 12;
+const C_FRAMES = 13;
+const CTX_MAGIC = 0x5A474C33;
+
+// ---------------------------------------------------------------------------
+// Pure-Zincar shader sources. All geometry and color data is integer; the
+// shaders convert pixels/bytes to floats on the GPU, so the hosted Zincar
+// module never needs float literals or arithmetic.
+
+fn shader_vertex() str {
+    let s: str = "#version 330 core\nlayout(location = 0) in ivec4 a_rect;\nlayout(location = 1) in ivec4 a_params;\nlayout(location = 2) in ivec4 a_shape;\nuniform ivec2 u_viewport;\nout vec2 v_local;\nflat out ivec4 v_rect;\nflat out ivec4 v_params;\nflat out ivec4 v_shape;\nvoid main() {\n    vec2 corners[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));\n    vec2 c = corners[gl_VertexID];\n    vec2 size = vec2(float(a_rect.z), float(a_rect.w));\n    vec2 pos = vec2(float(a_rect.x), float(a_rect.y)) + c * size;\n    vec2 ndc = vec2((pos.x / float(u_viewport.x)) * 2.0 - 1.0, 1.0 - (pos.y / float(u_viewport.y)) * 2.0);\n    gl_Position = vec4(ndc, 0.0, 1.0);\n    v_local = c * size;\n    v_rect = a_rect;\n    v_params = a_params;\n    v_shape = a_shape;\n}\n";
+    return s;
+}
+
+fn shader_sdf_fragment() str {
+    let s: str = "#version 330 core\nin vec2 v_local;\nflat in ivec4 v_rect;\nflat in ivec4 v_params;\nflat in ivec4 v_shape;\nout vec4 frag_color;\nfloat sd_round_box(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;\n}\nvoid main() {\n    int kind = v_shape.x;\n    uint c = uint(v_params.z);\n    float alpha = (float(c & 255u) / 255.0) * (float(v_params.w) / 255.0);\n    vec2 half_size = vec2(float(v_rect.z), float(v_rect.w)) * 0.5;\n    vec2 p = v_local - half_size;\n    float radius = float(v_params.x);\n    float d = sd_round_box(p, half_size, radius);\n    float cov = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (kind == 2) {\n        float t = float(v_params.y);\n        vec2 inner_half = half_size - vec2(t);\n        if (inner_half.x > 0.0 && inner_half.y > 0.0) {\n            float ir = max(radius - t, 0.0);\n            ir = min(ir, min(inner_half.x, inner_half.y));\n            float di = sd_round_box(p, inner_half, ir);\n            float inner = 1.0 - smoothstep(-0.5, 0.5, di);\n            cov = cov * (1.0 - inner);\n        }\n    }\n    if (cov <= 0.0) { discard; }\n    alpha = alpha * cov;\n    if (alpha <= 0.0) { discard; }\n    vec3 rgb = vec3(float((c >> 24) & 255u), float((c >> 16) & 255u), float((c >> 8) & 255u)) / 255.0;\n    frag_color = vec4(rgb, alpha);\n}\n";
+    return s;
+}
+
+fn shader_glyph_fragment() str {
+    let s: str = "#version 330 core\nin vec2 v_local;\nflat in ivec4 v_params;\nflat in ivec4 v_shape;\nuniform sampler2D u_atlas;\nout vec4 frag_color;\nvoid main() {\n    int glyph = v_shape.y;\n    int scale = v_shape.z;\n    ivec2 gp = ivec2(floor(v_local / float(scale)));\n    if (gp.x < 0 || gp.x >= 5 || gp.y < 0 || gp.y >= 7) { discard; }\n    ivec2 cell = ivec2((glyph % 16) * 8, (glyph / 16) * 8);\n    float cov = texelFetch(u_atlas, cell + gp, 0).r;\n    if (cov <= 0.0) { discard; }\n    uint c = uint(v_params.z);\n    float alpha = (float(c & 255u) / 255.0) * (float(v_params.w) / 255.0) * cov;\n    vec3 rgb = vec3(float((c >> 24) & 255u), float((c >> 16) & 255u), float((c >> 8) & 255u)) / 255.0;\n    frag_color = vec4(rgb, alpha);\n}\n";
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Callback bridge: pure-Zincar C exports forward GLFW events to the shim's
+// fixed event ring; the main loop translates them into zinui_core input events.
+
+export "C" fn zinui_on_key(window: Window, key: i32, scancode: i32,
+                        action: i32, mods: i32) void {
+    if (window == 0) { return; }
+    unsafe { zinui_host_push_key(key, action, mods); }
+}
+
+export "C" fn zinui_on_char(window: Window, codepoint: u32) void {
+    if (window == 0) { return; }
+    unsafe { zinui_host_push_char(codepoint); }
+}
+
+export "C" fn zinui_on_cursor(window: Window, x: f64, y: f64) void {
+    if (window == 0) { return; }
+    unsafe { zinui_host_push_cursor(x, y); }
+}
+
+export "C" fn zinui_on_mouse_button(window: Window, button: i32,
+                                  action: i32, mods: i32) void {
+    if (window == 0) { return; }
+    unsafe { zinui_host_push_button(button, action); }
+}
+
+export "C" fn zinui_on_scroll(window: Window, x: f64, y: f64) void {
+    if (window == 0) { return; }
+    unsafe { zinui_host_push_scroll(x, y); }
+}
+
+export "C" fn zinui_on_framebuffer_size(window: Window, width: i32,
+                                     height: i32) void {
+    if (window == 0) { return; }
+    unsafe { zinui_host_push_resize(width, height); }
+}
+
+export "C" fn zinui_on_close(window: Window) void {
+    if (window == 0) { return; }
+    unsafe { zinui_host_push_close(); }
+}
+
+// ---------------------------------------------------------------------------
+// Window and GLFW lifecycle.
+
+fn install_callbacks(window: Window) {
+    unsafe {
+        glfwSetKeyCallback(window, &zinui_on_key);
+        glfwSetCharCallback(window, &zinui_on_char);
+        glfwSetCursorPosCallback(window, &zinui_on_cursor);
+        glfwSetMouseButtonCallback(window, &zinui_on_mouse_button);
+        glfwSetScrollCallback(window, &zinui_on_scroll);
+        glfwSetFramebufferSizeCallback(window, &zinui_on_framebuffer_size);
+        glfwSetWindowCloseCallback(window, &zinui_on_close);
+    }
+}
+
+fn window_create(width: i32, height: i32, title: str) Window {
+    var window: Window = 0;
+    unsafe {
+        if (glfwInit() == 0) { return 0; }
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR.trunc_i32(), 3);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR.trunc_i32(), 3);
+        glfwWindowHint(GLFW_OPENGL_PROFILE.trunc_i32(), GLFW_OPENGL_CORE_PROFILE.trunc_i32());
+        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT.trunc_i32(), 1);
+        window = glfwCreateWindow(width, height, title, 0, 0);
+        if (window == 0) {
+            glfwTerminate();
+            return 0;
+        }
+        glfwMakeContextCurrent(window);
+        glfwSwapInterval(1);
+        install_callbacks(window);
+    }
+    return window;
+}
+
+fn window_framebuffer_size(window: Window, out: []mut i64) i64 {
+    if (window == 0 || len(out) < 2) { return -1; }
+    var vw: [1]i32 = [];
+    var vh: [1]i32 = [];
+    unsafe { glfwGetFramebufferSize(window, ptr(vw), ptr(vh)); }
+    out[0] = vw[0];
+    out[1] = vh[0];
+    return 0;
+}
+
+fn window_should_close(window: Window) i64 {
+    if (window == 0) { return 1; }
+    var closed = 0;
+    unsafe { closed = glfwWindowShouldClose(window); }
+    return closed;
+}
+
+fn window_poll(window: Window) {
+    if (window == 0) { return; }
+    unsafe { glfwPollEvents(); }
+}
+
+fn window_wait(window: Window) {
+    if (window == 0) { return; }
+    unsafe { glfwWaitEvents(); }
+}
+
+fn window_swap(window: Window) {
+    if (window == 0) { return; }
+    unsafe { glfwSwapBuffers(window); }
+}
+
+fn window_destroy(window: Window) {
+    if (window == 0) { return; }
+    unsafe {
+        glfwDestroyWindow(window);
+        glfwTerminate();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GL pipeline, upload and draw.
+
+fn ctx_ok(ctx: []mut i64) i64 {
+    if (len(ctx) < CTX_WORDS) { return 0; }
+    if (ctx[C_MAGIC] != CTX_MAGIC) { return 0; }
+    if (ctx[C_VERSION] != 1) { return 0; }
+    return 1;
+}
+
+fn compile_shader(kind: i64, src: str) u32 {
+    var shader: u32 = 0;
+    unsafe {
+        shader = glCreateShader(kind.trunc_u32());
+        if (shader == 0) { return 0; }
+        zinui_gl_shader_source(shader, src);
+        glCompileShader(shader);
+        var ok: [1]i32 = [];
+        glGetShaderiv(shader, GL_COMPILE_STATUS.trunc_u32(), ptr(ok));
+        if (ok[0] == 0) {
+            glDeleteShader(shader);
+            return 0;
+        }
+    }
+    return shader;
+}
+
+fn link_program(vertex: u32, fragment: u32) u32 {
+    var program: u32 = 0;
+    unsafe {
+        program = glCreateProgram();
+        if (program == 0) { return 0; }
+        glAttachShader(program, vertex);
+        glAttachShader(program, fragment);
+        glLinkProgram(program);
+        var ok: [1]i32 = [];
+        glGetProgramiv(program, GL_LINK_STATUS.trunc_u32(), ptr(ok));
+        if (ok[0] == 0) {
+            glDeleteProgram(program);
+            return 0;
+        }
+    }
+    return program;
+}
+
+fn gl_init(ctx: []mut i64, atlas: []mut u8, max_instance_bytes: i64) i64 {
+    if (len(ctx) < CTX_WORDS) { return GL_ERR_ARG; }
+    if (len(atlas) < zinui_gpu::ATLAS_BYTES) { return GL_ERR_ARG; }
+    if (max_instance_bytes < zinui_gpu::INST_BYTES || max_instance_bytes > 67108864) {
+        return GL_ERR_ARG;
+    }
+    var i = 0;
+    while (i < CTX_WORDS) {
+        ctx[i] = 0;
+        i = i + 1;
+    }
+    var vs: u32 = 0;
+    var fs_sdf: u32 = 0;
+    var fs_glyph: u32 = 0;
+    var prog_sdf: u32 = 0;
+    var prog_glyph: u32 = 0;
+    unsafe {
+        vs = compile_shader(GL_VERTEX_SHADER, shader_vertex());
+        if (vs == 0) { return GL_ERR_SHADER; }
+        fs_sdf = compile_shader(GL_FRAGMENT_SHADER, shader_sdf_fragment());
+        if (fs_sdf == 0) { glDeleteShader(vs); return GL_ERR_SHADER; }
+        fs_glyph = compile_shader(GL_FRAGMENT_SHADER, shader_glyph_fragment());
+        if (fs_glyph == 0) {
+            glDeleteShader(vs);
+            glDeleteShader(fs_sdf);
+            return GL_ERR_SHADER;
+        }
+        prog_sdf = link_program(vs, fs_sdf);
+        prog_glyph = link_program(vs, fs_glyph);
+        glDeleteShader(vs);
+        glDeleteShader(fs_sdf);
+        glDeleteShader(fs_glyph);
+        if (prog_sdf == 0 || prog_glyph == 0) {
+            if (prog_sdf != 0) { glDeleteProgram(prog_sdf); }
+            if (prog_glyph != 0) { glDeleteProgram(prog_glyph); }
+            return GL_ERR_LINK;
+        }
+        var tex_ids: [1]u32 = [];
+        glGenTextures(1, ptr(tex_ids));
+        if (tex_ids[0] == 0) {
+            glDeleteProgram(prog_sdf);
+            glDeleteProgram(prog_glyph);
+            return GL_ERR_GL;
+        }
+        let atlas_tex = tex_ids[0];
+        glActiveTexture(GL_TEXTURE0.trunc_u32());
+        glBindTexture(GL_TEXTURE_2D.trunc_u32(), atlas_tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT.trunc_u32(), 1);
+        glTexImage2D(GL_TEXTURE_2D.trunc_u32(), 0, GL_R8.trunc_i32(),
+                     zinui_gpu::ATLAS_W.trunc_i32(), zinui_gpu::ATLAS_H.trunc_i32(),
+                     0, GL_RED.trunc_u32(), GL_UNSIGNED_BYTE.trunc_u32(),
+                     atlas[0..zinui_gpu::ATLAS_BYTES]);
+        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_MIN_FILTER.trunc_u32(), GL_NEAREST.trunc_i32());
+        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_MAG_FILTER.trunc_u32(), GL_NEAREST.trunc_i32());
+        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_S.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
+        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_T.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
+
+        let u_view_sdf: i32 = glGetUniformLocation(prog_sdf, "u_viewport");
+        let u_atlas_sdf: i32 = glGetUniformLocation(prog_sdf, "u_atlas");
+        let u_view_glyph: i32 = glGetUniformLocation(prog_glyph, "u_viewport");
+        let u_atlas_glyph: i32 = glGetUniformLocation(prog_glyph, "u_atlas");
+        glUseProgram(prog_sdf);
+        if (u_atlas_sdf >= 0) { glUniform1i(u_atlas_sdf, 0); }
+        glUseProgram(prog_glyph);
+        if (u_atlas_glyph >= 0) { glUniform1i(u_atlas_glyph, 0); }
+
+        var vao_ids: [1]u32 = [];
+        glGenVertexArrays(1, ptr(vao_ids));
+        if (vao_ids[0] == 0) {
+            glDeleteProgram(prog_sdf);
+            glDeleteProgram(prog_glyph);
+            return GL_ERR_GL;
+        }
+        glBindVertexArray(vao_ids[0]);
+        var vbo_ids: [1]u32 = [];
+        glGenBuffers(1, ptr(vbo_ids));
+        if (vbo_ids[0] == 0) {
+            var del_vao: [1]u32 = [vao_ids[0]];
+            glDeleteVertexArrays(1, ptr(del_vao));
+            glDeleteProgram(prog_sdf);
+            glDeleteProgram(prog_glyph);
+            return GL_ERR_GL;
+        }
+        glBindBuffer(GL_ARRAY_BUFFER.trunc_u32(), vbo_ids[0]);
+        glBufferData(GL_ARRAY_BUFFER.trunc_u32(), max_instance_bytes, 0, GL_DYNAMIC_DRAW.trunc_u32());
+        zinui_gl_vertex_attrib_ip_offset(0, 4, GL_INT.trunc_u32(),
+                                      zinui_gpu::INST_BYTES.trunc_i32(), 0);
+        zinui_gl_vertex_attrib_ip_offset(1, 4, GL_INT.trunc_u32(),
+                                      zinui_gpu::INST_BYTES.trunc_i32(), 16);
+        zinui_gl_vertex_attrib_ip_offset(2, 4, GL_INT.trunc_u32(),
+                                      zinui_gpu::INST_BYTES.trunc_i32(), 32);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glEnableVertexAttribArray(2);
+        glVertexAttribDivisor(0, 1);
+        glVertexAttribDivisor(1, 1);
+        glVertexAttribDivisor(2, 1);
+
+        ctx[C_MAGIC] = CTX_MAGIC;
+        ctx[C_VERSION] = 1;
+        ctx[C_PROG_SDF] = prog_sdf;
+        ctx[C_PROG_GLYPH] = prog_glyph;
+        ctx[C_VAO] = vao_ids[0];
+        ctx[C_VBO] = vbo_ids[0];
+        ctx[C_ATLAS] = atlas_tex;
+        ctx[C_U_VIEW_SDF] = u_view_sdf;
+        ctx[C_U_VIEW_GLYPH] = u_view_glyph;
+        ctx[C_U_ATLAS_SDF] = u_atlas_sdf;
+        ctx[C_U_ATLAS_GLYPH] = u_atlas_glyph;
+        ctx[C_CAP_BYTES] = max_instance_bytes;
+        ctx[C_ERROR] = 0;
+        ctx[C_FRAMES] = 0;
+    }
+    return GL_OK;
+}
+
+fn gl_destroy(ctx: []mut i64) {
+    if (ctx_ok(ctx) == 0) { return; }
+    unsafe {
+        let prog_sdf = ctx[C_PROG_SDF];
+        let prog_glyph = ctx[C_PROG_GLYPH];
+        if (prog_sdf != 0) { glDeleteProgram(prog_sdf.trunc_u32()); }
+        if (prog_glyph != 0) { glDeleteProgram(prog_glyph.trunc_u32()); }
+        let vao = ctx[C_VAO];
+        if (vao != 0) {
+            var ids: [1]u32 = [vao.trunc_u32()];
+            glDeleteVertexArrays(1, ptr(ids));
+        }
+        let vbo = ctx[C_VBO];
+        if (vbo != 0) {
+            var ids: [1]u32 = [vbo.trunc_u32()];
+            glDeleteBuffers(1, ptr(ids));
+        }
+    }
+    ctx[C_MAGIC] = 0;
+}
+
+fn gl_render(ctx: []mut i64, state: []mut i64, inst: []mut u8, partial: i64) i64 {
+    if (ctx_ok(ctx) == 0) { return GL_ERR_STATE; }
+    if (zinui_gpu::valid(state) == 0 || zinui_gpu::last_error(state) != 0) {
+        return GL_ERR_STATE;
+    }
+    let vw = zinui_gpu::viewport_w(state);
+    let vh = zinui_gpu::viewport_h(state);
+    if (vw < 0 || vh < 0 || vw > zinui_gpu::MAX_VIEWPORT || vh > zinui_gpu::MAX_VIEWPORT) {
+        return GL_ERR_STATE;
+    }
+    if (vw == 0 || vh == 0) { return GL_OK; }
+    let inst_count = zinui_gpu::instance_count(state);
+    let used = inst_count * zinui_gpu::INST_BYTES;
+    if (len(inst) < used) { return GL_ERR_STATE; }
+    if (used > ctx[C_CAP_BYTES]) { return GL_ERR_FULL; }
+    let use_partial = partial != 0 && zinui_gpu::damage_flags(state) == zinui_gpu::DAMAGE_PARTIAL;
+    let damage = zinui_gpu::damage(state);
+    let vw32 = vw.trunc_i32();
+    let vh32 = vh.trunc_i32();
+    var rc = GL_OK;
+    unsafe {
+        glViewport(0, 0, vw32, vh32);
+        glEnable(GL_BLEND.trunc_u32());
+        glBlendFunc(GL_SRC_ALPHA.trunc_u32(), GL_ONE_MINUS_SRC_ALPHA.trunc_u32());
+        glActiveTexture(GL_TEXTURE0.trunc_u32());
+        glBindTexture(GL_TEXTURE_2D.trunc_u32(), ctx[C_ATLAS].trunc_u32());
+        glBindVertexArray(ctx[C_VAO].trunc_u32());
+        glBindBuffer(GL_ARRAY_BUFFER.trunc_u32(), ctx[C_VBO].trunc_u32());
+        if (zinui_gpu::has_clear(state) != 0) {
+            if (use_partial) {
+                glEnable(GL_SCISSOR_TEST.trunc_u32());
+                glScissor(damage.x.trunc_i32(),
+                          (vh - damage.y - damage.h).trunc_i32(),
+                          damage.w.trunc_i32(), damage.h.trunc_i32());
+            } else {
+                glDisable(GL_SCISSOR_TEST.trunc_u32());
+            }
+            let rgba = (zinui_gpu::clear_color(state) & 4294967295).trunc_u32();
+            zinui_gl_clear_color_rgba(rgba);
+            glClear(GL_COLOR_BUFFER_BIT.trunc_u32());
+        }
+        let batch_total = zinui_gpu::batch_count(state);
+        var current_program: i64 = 0;
+        var bi = 0;
+        while (bi < batch_total) {
+            let kind = zinui_gpu::batch_word(state, bi, zinui_gpu::B_KIND);
+            let count = zinui_gpu::batch_word(state, bi, zinui_gpu::B_INST_COUNT);
+            let first = zinui_gpu::batch_word(state, bi, zinui_gpu::B_FIRST_INST);
+            if (count > 0) {
+                var x0 = zinui_gpu::batch_word(state, bi, zinui_gpu::B_CLIP_X0);
+                var y0 = zinui_gpu::batch_word(state, bi, zinui_gpu::B_CLIP_Y0);
+                var x1 = zinui_gpu::batch_word(state, bi, zinui_gpu::B_CLIP_X1);
+                var y1 = zinui_gpu::batch_word(state, bi, zinui_gpu::B_CLIP_Y1);
+                if (use_partial) {
+                    if (x0 < damage.x) { x0 = damage.x; }
+                    if (y0 < damage.y) { y0 = damage.y; }
+                    if (x1 > damage.x + damage.w) { x1 = damage.x + damage.w; }
+                    if (y1 > damage.y + damage.h) { y1 = damage.y + damage.h; }
+                }
+                if (x1 > x0 && y1 > y0) {
+                    glEnable(GL_SCISSOR_TEST.trunc_u32());
+                    glScissor(x0.trunc_i32(), (vh - y1).trunc_i32(),
+                              (x1 - x0).trunc_i32(), (y1 - y0).trunc_i32());
+                    var prog = ctx[C_PROG_SDF];
+                    var loc = ctx[C_U_VIEW_SDF];
+                    if (kind == zinui_gpu::BATCH_GLYPH) {
+                        prog = ctx[C_PROG_GLYPH];
+                        loc = ctx[C_U_VIEW_GLYPH];
+                    }
+                    if (prog != current_program) {
+                        glUseProgram(prog.trunc_u32());
+                        current_program = prog;
+                    }
+                    if (loc >= 0) {
+                        glUniform2i(loc.trunc_i32(), vw32, vh32);
+                    }
+                    let offset = first * zinui_gpu::INST_BYTES;
+                    let nbytes = count * zinui_gpu::INST_BYTES;
+                    glBufferSubData(GL_ARRAY_BUFFER.trunc_u32(), 0, nbytes,
+                                    inst[offset..offset + nbytes]);
+                    glDrawArraysInstanced(GL_TRIANGLES.trunc_u32(), 0, 6, count.trunc_i32());
+                }
+            }
+            bi = bi + 1;
+        }
+        let err = glGetError();
+        if (err != 0) {
+            ctx[C_ERROR] = GL_ERR_GL;
+            rc = GL_ERR_GL;
+        } else {
+            ctx[C_FRAMES] = ctx[C_FRAMES] + 1;
+        }
+    }
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Input event translation.
+
+fn map_key(key: i32) i64 {
+    if (key == GLFW_KEY_ESCAPE) { return zinui_core::KEY_ESCAPE; }
+    if (key == GLFW_KEY_ENTER) { return zinui_core::KEY_ENTER; }
+    if (key == GLFW_KEY_TAB) { return zinui_core::KEY_TAB; }
+    if (key == GLFW_KEY_BACKSPACE) { return zinui_core::KEY_BACKSPACE; }
+    if (key == GLFW_KEY_SPACE) { return zinui_core::KEY_SPACE; }
+    if (key == GLFW_KEY_DELETE) { return zinui_core::KEY_DELETE; }
+    if (key == GLFW_KEY_LEFT) { return zinui_core::KEY_LEFT; }
+    if (key == GLFW_KEY_RIGHT) { return zinui_core::KEY_RIGHT; }
+    if (key == GLFW_KEY_UP) { return zinui_core::KEY_UP; }
+    if (key == GLFW_KEY_DOWN) { return zinui_core::KEY_DOWN; }
+    if (key == GLFW_KEY_HOME) { return zinui_core::KEY_HOME; }
+    if (key == GLFW_KEY_END) { return zinui_core::KEY_END; }
+    if (key == GLFW_KEY_A) { return zinui_core::KEY_A; }
+    if (key == GLFW_KEY_C) { return zinui_core::KEY_C; }
+    if (key == GLFW_KEY_V) { return zinui_core::KEY_V; }
+    if (key == GLFW_KEY_X) { return zinui_core::KEY_X; }
+    if (key == GLFW_KEY_Y) { return zinui_core::KEY_Y; }
+    if (key == GLFW_KEY_Z) { return zinui_core::KEY_Z; }
+    return -1;
+}
+
+fn clipboard_is(window: Window, want: str) i64 {
+    var p: cstr = 0;
+    unsafe { p = glfwGetClipboardString(window); }
+    if (p == 0) { return 0; }
+    var i = 0;
+    while (i <= len(want)) {
+        var b = 0;
+        unsafe { b = p[i]; }
+        var w = 0;
+        if (i < len(want)) { unsafe { w = want[i]; } }
+        if (b != w) { return 0; }
+        if (b == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn press_key(window: Window, key: i32, mods: i32) {
+    zinui_on_key(window, key, 0, GLFW_PRESS.trunc_i32(), mods);
+    zinui_on_key(window, key, 0, GLFW_RELEASE.trunc_i32(), mods);
+}
+
+fn clipboard_command(window: Window, ui: []mut i64, text: []mut u8,
+                     hist: []mut i64, cmd: i64) i64 {
+    let fid = zinui_core::focus(ui);
+    if (fid < 0) { return 0; }
+    var clip: [65]u8 = [];
+    if (cmd == zinui_core::EDIT_PASTE) {
+        var p: cstr = 0;
+        unsafe { p = glfwGetClipboardString(window); }
+        if (p == 0) { return 0; }
+        var n = 0;
+        while (n < 64) {
+            var b = 0;
+            unsafe { b = p[n]; }
+            if (b == 0) { break; }
+            clip[n] = b.trunc_u8();
+            n = n + 1;
+        }
+        if (n > 0) {
+            let ro: []u8 = clip;
+            zinui_core::edit_paste(ui, text, hist, fid, ro[0..n]);
+        }
+        return 0;
+    }
+    var n = 0;
+    if (cmd == zinui_core::EDIT_CUT) {
+        n = zinui_core::edit_cut(ui, text, hist, fid, view_mut(clip));
+    } else {
+        n = zinui_core::edit_copy(ui, text, fid, view_mut(clip));
+    }
+    if (n > 0) {
+        clip[n] = 0;
+        let payload: []u8 = clip;
+        unsafe { glfwSetClipboardString(window, payload[0..n + 1]); }
+    }
+    return 0;
+}
+
+fn update_cursor(window: Window, ui: []mut i64, mouse: []mut i64,
+                 state: []mut i64, arrow: Cursor, ibeam: Cursor,
+                 hand: Cursor) i64 {
+    var kind = zinui_core::cursor_at(ui, mouse[0], mouse[1]);
+    if (kind < 0 || kind > 2) { kind = 0; }
+    if (state[0] != kind) {
+        var chosen: Cursor = arrow;
+        if (kind == zinui_core::CURSOR_IBEAM) { chosen = ibeam; }
+        if (kind == zinui_core::CURSOR_HAND) { chosen = hand; }
+        unsafe { glfwSetCursor(window, chosen); }
+        state[0] = kind;
+    }
+    return 0;
+}
+
+fn drain_events(window: Window, ui: []mut i64, text: []mut u8,
+                hist: []mut i64, gs: []mut i64, mouse: []mut i64,
+                flags: []mut i64) i64 {
+    flags[0] = 0;
+    flags[1] = 0;
+    flags[2] = 0;
+    flags[3] = 0;
+    var k: [1]i32 = [];
+    var a: [1]i32 = [];
+    var b: [1]i32 = [];
+    var c: [1]i32 = [];
+    var d: [1]i32 = [];
+    var more = 1;
+    while (more != 0) {
+        var has = 0;
+        unsafe {
+            has = zinui_host_next_event(ptr(k), ptr(a), ptr(b), ptr(c), ptr(d));
+        }
+        if (has == 0) {
+            more = 0;
+        } else {
+            let kind: i64 = k[0];
+            let av: i64 = a[0];
+            let bv: i64 = b[0];
+            let cv: i64 = c[0];
+            let dv: i64 = d[0];
+            if (kind == EV_MOVE) {
+                mouse[0] = av;
+                mouse[1] = bv;
+                zinui_core::pointer_move(ui, av, bv);
+            } else if (kind == EV_BUTTON) {
+                mouse[0] = cv;
+                mouse[1] = dv;
+                if (bv == GLFW_PRESS) {
+                    zinui_core::pointer_down(ui, cv, dv, av);
+                } else if (bv == GLFW_RELEASE) {
+                    zinui_core::pointer_up(ui, cv, dv, av);
+                }
+            } else if (kind == EV_KEY) {
+                let mapped = map_key(av.trunc_i32());
+                if (mapped >= 0) {
+                    let mods = cv & 15;
+                    let cmd = zinui_core::edit_command(mapped, mods);
+                    if (cmd == zinui_core::EDIT_COPY ||
+                        cmd == zinui_core::EDIT_CUT ||
+                        cmd == zinui_core::EDIT_PASTE) {
+                        if (bv == GLFW_PRESS) {
+                            clipboard_command(window, ui, text, hist, cmd);
+                        }
+                    } else if (bv == GLFW_PRESS) {
+                        zinui_core::key_event(ui, mapped, mods, 1);
+                    } else if (bv == GLFW_RELEASE) {
+                        zinui_core::key_event(ui, mapped, mods, 0);
+                    }
+                }
+            } else if (kind == EV_CHAR) {
+                zinui_core::text_event(ui, av);
+            } else if (kind == EV_SCROLL) {
+                if (av != 0 || bv != 0) {
+                    zinui_core::pointer_wheel(ui, mouse[0], mouse[1], av, bv);
+                }
+            } else if (kind == EV_RESIZE) {
+                if (av > 0 && bv > 0 && av <= zinui_gpu::MAX_VIEWPORT &&
+                    bv <= zinui_gpu::MAX_VIEWPORT) {
+                    zinui_core::resize_event(ui, av, bv);
+                    zinui_gpu::resize(gs, av, bv);
+                    flags[1] = av;
+                    flags[2] = bv;
+                    flags[3] = 1;
+                }
+            } else if (kind == EV_CLOSE) {
+                flags[0] = 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Demo scene.
+
+fn build_scene(ui: []mut i64, text: []mut u8) {
+    let clear = zinui_draw::rgba(16, 20, 26, 255);
+    let ink = zinui_draw::rgba(232, 236, 240, 255);
+    let accent = zinui_draw::rgba(64, 120, 190, 255);
+    let field_bg = zinui_draw::rgba(34, 40, 50, 255);
+    let panel_bg = zinui_draw::rgba(28, 34, 44, 255);
+    zinui_core::set_clear(ui, clear);
+    zinui_core::node_set_pad_gap(ui, 0, 12, 8);
+
+    let header = zinui_core::node_add(ui, 0, zinui_core::KIND_LABEL,
+                                    zinui_core::SIZE_AUTO, 0,
+                                    zinui_core::SIZE_FIXED, 12);
+    zinui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, header, "Zincar GPU");
+
+    let row = zinui_core::node_add(ui, 0, zinui_core::KIND_ROW,
+                                 zinui_core::SIZE_AUTO, 0,
+                                 zinui_core::SIZE_FIXED, 32);
+    zinui_core::node_set_pad_gap(ui, row, 0, 8);
+
+    let button = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+                                    zinui_core::SIZE_FIXED, 110,
+                                    zinui_core::SIZE_FIXED, 32);
+    zinui_core::node_set_style(ui, button, accent, ink, ink, 1, 4);
+    zinui_core::node_set_flags(ui, button,
+        zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE);
+    zinui_core::node_set_text(ui, text, button, "Press");
+
+    let field = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+                                   zinui_core::SIZE_FIXED, 180,
+                                   zinui_core::SIZE_FIXED, 32);
+    zinui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 3);
+    zinui_core::node_set_pad_gap(ui, field, 6, 0);
+    zinui_core::node_set_flags(ui, field,
+        zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE |
+        zinui_core::FLAG_EDITABLE);
+    zinui_core::node_set_text(ui, text, field, "Type here");
+
+    let panel = zinui_core::node_add(ui, 0, zinui_core::KIND_COLUMN,
+                                   zinui_core::SIZE_FIXED, 320,
+                                   zinui_core::SIZE_FIXED, 120);
+    zinui_core::node_set_pad_gap(ui, panel, 8, 4);
+    zinui_core::node_set_style(ui, panel, panel_bg, ink, ink, 1, 6);
+    zinui_core::node_set_flags(ui, panel, zinui_core::FLAG_CLIP | zinui_core::FLAG_LAYER);
+    zinui_core::node_set_opacity(ui, panel, 220);
+
+    let title = zinui_core::node_add(ui, panel, zinui_core::KIND_LABEL,
+                                   zinui_core::SIZE_AUTO, 0,
+                                   zinui_core::SIZE_FIXED, 10);
+    zinui_core::node_set_style(ui, title, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, title, "Layer alpha + scissor");
+
+    let inner = zinui_core::node_add(ui, panel, zinui_core::KIND_ROW,
+                                   zinui_core::SIZE_AUTO, 0,
+                                   zinui_core::SIZE_FIXED, 24);
+    zinui_core::node_set_pad_gap(ui, inner, 0, 6);
+    let chip_a = zinui_core::node_add(ui, inner, zinui_core::KIND_BOX,
+                                    zinui_core::SIZE_FIXED, 40,
+                                    zinui_core::SIZE_FIXED, 20);
+    zinui_core::node_set_style(ui, chip_a, zinui_draw::rgba(64, 160, 110, 255),
+                             ink, ink, 1, 5);
+    let chip_b = zinui_core::node_add(ui, inner, zinui_core::KIND_BOX,
+                                    zinui_core::SIZE_FIXED, 40,
+                                    zinui_core::SIZE_FIXED, 20);
+    zinui_core::node_set_style(ui, chip_b, zinui_draw::rgba(190, 90, 70, 255),
+                             ink, ink, 1, 5);
+    zinui_core::node_set_text(ui, text, chip_b, "SDF");
+
+    let footer = zinui_core::node_add(ui, 0, zinui_core::KIND_LABEL,
+                                    zinui_core::SIZE_AUTO, 0,
+                                    zinui_core::SIZE_FIXED, 10);
+    zinui_core::node_set_style(ui, footer, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, footer, "zinui_core -> zinui_gpu -> OpenGL 3.3");
+
+    let area = zinui_core::text_area_add(ui, 0, 300, 56);
+    zinui_core::node_set_text(ui, text, area, "multi-line\ninput area\nthird line");
+    let scroller = zinui_core::scroll_add_bar(ui, 0, 1, 300, 48);
+    zinui_core::node_set_pad_gap(ui, scroller, 2, 2);
+    let s1 = zinui_core::node_add(ui, scroller, zinui_core::KIND_LABEL,
+                                zinui_core::SIZE_FIXED, 240,
+                                zinui_core::SIZE_FIXED, 28);
+    zinui_core::node_set_style(ui, s1, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, s1, "Scroll row one");
+    let s2 = zinui_core::node_add(ui, scroller, zinui_core::KIND_LABEL,
+                                zinui_core::SIZE_FIXED, 240,
+                                zinui_core::SIZE_FIXED, 28);
+    zinui_core::node_set_style(ui, s2, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, s2, "Scroll row two");
+    return 0;
+}
+
+fn smoke_limit() i64 {
+    var p: cstr = 0;
+    unsafe { p = getenv("ZINUI_SMOKE_FRAMES"); }
+    if (p == 0) { return 0; }
+    var n = 0;
+    var i = 0;
+    var done = 0;
+    unsafe {
+        while (i < 8 && done == 0) {
+            let b: i64 = p[i];
+            if (b == 0) {
+                done = 1;
+            } else if (b >= 48 && b <= 57) {
+                n = n * 10 + (b - 48);
+                i = i + 1;
+            } else {
+                return 0;
+            }
+        }
+    }
+    if (n < 1 || n > 100000) { return 0; }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Optional headless accessibility-tree dump (ZINUI_A11Y_DUMP=1).
+// This exposes the shared a11y_* tree as machine-readable lines for host and
+// test integration; it is not a native AT-SPI/D-Bus bridge yet.
+
+fn a11y_enabled() i64 {
+    var p: cstr = 0;
+    unsafe { p = getenv("ZINUI_A11Y_DUMP"); }
+    if (p == 0) { return 0; }
+    var b = 0;
+    unsafe { b = p[0]; }
+    return b != 0 && b != 48;
+}
+
+fn put_text(buf: []mut u8, pos, s: str) i64 {
+    var i = 0;
+    var q = pos;
+    while (i < len(s) && q + 1 < len(buf)) {
+        var c = 0;
+        unsafe { c = s[i]; }
+        buf[q] = c.trunc_u8();
+        q = q + 1;
+        i = i + 1;
+    }
+    return q;
+}
+
+fn put_bytes_esc(buf: []mut u8, pos, p: []u8) i64 {
+    var i = 0;
+    var q = pos;
+    while (i < len(p) && q + 2 < len(buf)) {
+        let b = p[i];
+        if (b == 10) {
+            buf[q] = 92;
+            buf[q + 1] = 110;
+            q = q + 2;
+        } else if (b == 34 || b == 92) {
+            buf[q] = 92;
+            buf[q + 1] = b;
+            q = q + 2;
+        } else if (b >= 32) {
+            buf[q] = b;
+            q = q + 1;
+        }
+        i = i + 1;
+    }
+    return q;
+}
+
+fn put_num(buf: []mut u8, pos, v) i64 {
+    var x = v;
+    var q = pos;
+    if (x < 0) {
+        if (q + 1 < len(buf)) { buf[q] = 45; q = q + 1; }
+        x = 0 - x;
+    }
+    var tmp: [24]u8 = [];
+    var k = 0;
+    if (x == 0) {
+        tmp[0] = 48;
+        k = 1;
+    }
+    while (x > 0 && k < 24) {
+        tmp[k] = (48 + x % 10).trunc_u8();
+        x = x / 10;
+        k = k + 1;
+    }
+    while (k > 0 && q + 1 < len(buf)) {
+        k = k - 1;
+        buf[q] = tmp[k];
+        q = q + 1;
+    }
+    return q;
+}
+
+fn role_text(role) str {
+    if (role == zinui_core::ROLE_GROUP) { return "group"; }
+    if (role == zinui_core::ROLE_LABEL) { return "label"; }
+    if (role == zinui_core::ROLE_BUTTON) { return "button"; }
+    if (role == zinui_core::ROLE_CHECKBOX) { return "checkbox"; }
+    if (role == zinui_core::ROLE_SLIDER) { return "slider"; }
+    if (role == zinui_core::ROLE_TEXT_FIELD) { return "text_field"; }
+    if (role == zinui_core::ROLE_TEXT_AREA) { return "text_area"; }
+    if (role == zinui_core::ROLE_SCROLL) { return "scroll"; }
+    if (role == zinui_core::ROLE_GENERIC) { return "generic"; }
+    return "none";
+}
+
+fn dump_a11y(ui: []mut i64, text: []mut u8) i64 {
+    var line: [512]u8 = [];
+    let lb = view_mut(line);
+    var id = 0;
+    while (id >= 0) {
+        var q = 0;
+        q = put_text(lb, q, "a11y id=");
+        q = put_num(lb, q, id);
+        q = put_text(lb, q, " role=");
+        q = put_text(lb, q, role_text(zinui_core::a11y_role(ui, id)));
+        q = put_text(lb, q, " name=\"");
+        q = put_bytes_esc(lb, q, zinui_core::a11y_name(ui, text, id));
+        q = put_text(lb, q, "\" value=\"");
+        q = put_bytes_esc(lb, q, zinui_core::a11y_value_text(ui, text, id));
+        q = put_text(lb, q, "\" number=");
+        q = put_num(lb, q, zinui_core::a11y_value(ui, id));
+        q = put_text(lb, q, " disabled=");
+        q = put_num(lb, q, zinui_core::a11y_disabled(ui, id));
+        q = put_text(lb, q, " focusable=");
+        q = put_num(lb, q, zinui_core::a11y_focusable(ui, id));
+        q = put_text(lb, q, " focused=");
+        q = put_num(lb, q, zinui_core::a11y_focused(ui, id));
+        q = put_text(lb, q, " children=");
+        q = put_num(lb, q, zinui_core::a11y_child_count(ui, id));
+        if (q + 1 < len(lb)) { lb[q] = 10; q = q + 1; }
+        unsafe { write(1, lb[0..q], q); }
+        id = zinui_core::a11y_next(ui, id);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic rendered-output validation (ZINUI_VALIDATE=1).
+//
+// The optional Linux smoke renders a fixed scene, reads pixels back with
+// glReadPixels through the current C ABI (*u8 pointer to a fixed array) and
+// checks pixel/region properties inline instead of comparing golden images.
+// It also drives the real GLFW callback bridge with synthetic events, resizes
+// the real window and verifies close/redraw behavior. All assertions and
+// renderer/batching logic stay in pure Zincar; no extra shim helper is needed
+// for readback.
+
+const V_HEADER = 1;
+const V_RECT = 2;
+const V_SHAPES = 3;
+const V_ROUND = 4;
+const V_BORDER = 5;
+const V_LAYER = 6;
+const V_CLIP = 7;
+const V_CLIP_CHILD = 8;
+const V_CONTROLS = 9;
+const V_BUTTON = 10;
+const V_FIELD = 11;
+
+fn val_clear() i64 { return zinui_draw::rgba(16, 20, 26, 255); }
+fn val_ink() i64 { return zinui_draw::rgba(232, 236, 240, 255); }
+fn val_rect() i64 { return zinui_draw::rgba(200, 50, 40, 255); }
+fn val_green() i64 { return zinui_draw::rgba(30, 180, 90, 255); }
+fn val_border_fill() i64 { return zinui_draw::rgba(40, 60, 80, 255); }
+fn val_border() i64 { return zinui_draw::rgba(240, 200, 40, 255); }
+fn val_layer() i64 { return zinui_draw::rgba(100, 120, 200, 255); }
+fn val_clip() i64 { return zinui_draw::rgba(180, 80, 200, 255); }
+fn val_accent() i64 { return zinui_draw::rgba(64, 120, 190, 255); }
+fn val_field_bg() i64 { return zinui_draw::rgba(34, 40, 50, 255); }
+
+fn validate_mode() i64 {
+    var p: cstr = 0;
+    unsafe { p = getenv("ZINUI_VALIDATE"); }
+    if (p == 0) { return 0; }
+    unsafe {
+        let b: i64 = p[0];
+        if (b == 0 || b == 48) { return 0; }
+    }
+    return 1;
+}
+
+fn blend_over(src: i64, dst: i64, alpha: i64) i64 {
+    var a = alpha;
+    if (a < 0) { a = 0; }
+    if (a > 255) { a = 255; }
+    let inv = 255 - a;
+    let r = (zinui_draw::red(src) * a + zinui_draw::red(dst) * inv + 127) / 255;
+    let g = (zinui_draw::green(src) * a + zinui_draw::green(dst) * inv + 127) / 255;
+    let b = (zinui_draw::blue(src) * a + zinui_draw::blue(dst) * inv + 127) / 255;
+    // Fragments leave the shader with alpha == the blend factor, and the
+    // fixed-function SRC_ALPHA/ONE_MINUS_SRC_ALPHA blend applies to alpha too.
+    let out_a = (a * a + 255 * inv + 127) / 255;
+    return zinui_draw::rgba(r, g, b, out_a);
+}
+
+fn near_color(actual: i64, expected: i64, tol: i64) bool {
+    if (actual < 0) { return false; }
+    var dr = zinui_draw::red(actual) - zinui_draw::red(expected);
+    if (dr < 0) { dr = 0 - dr; }
+    var dg = zinui_draw::green(actual) - zinui_draw::green(expected);
+    if (dg < 0) { dg = 0 - dg; }
+    var db = zinui_draw::blue(actual) - zinui_draw::blue(expected);
+    if (db < 0) { db = 0 - db; }
+    var da = zinui_draw::alpha(actual) - zinui_draw::alpha(expected);
+    if (da < 0) { da = 0 - da; }
+    return dr <= tol && dg <= tol && db <= tol && da <= tol;
+}
+
+// Read one top-left logical pixel and return packed 0xRRGGBBAA, or -1.
+fn read_pixel(x: i64, y: i64, vw: i64, vh: i64) i64 {
+    if (x < 0 || y < 0 || x >= vw || y >= vh) { return -1; }
+    var px: [4]u8 = [];
+    unsafe {
+        glPixelStorei(GL_PACK_ALIGNMENT.trunc_u32(), 1);
+        glReadPixels(x.trunc_i32(), (vh - 1 - y).trunc_i32(), 1, 1,
+                     GL_RGBA.trunc_u32(), GL_UNSIGNED_BYTE.trunc_u32(),
+                     ptr(px));
+        if (glGetError() != 0) { return -1; }
+    }
+    let r: i64 = px[0];
+    let g: i64 = px[1];
+    let b: i64 = px[2];
+    let a: i64 = px[3];
+    return (r << 24) | (g << 16) | (b << 8) | a;
+}
+
+fn expect_at(vw: i64, vh: i64, x: i64, y: i64, expected: i64, tol: i64) bool {
+    let p = read_pixel(x, y, vw, vh);
+    return near_color(p, expected, tol);
+}
+
+// FNV-1a over the whole framebuffer read back in bounded strips. Used only to
+// compare repeated renders for determinism, never as a committed golden hash.
+fn framebuffer_hash(vw: i64, vh: i64) i64 {
+    if (vw <= 0 || vh <= 0 || vw > 640) { return -1; }
+    var buf: [8 * 640 * 4]u8 = [];
+    var h: u64 = 0xcbf29ce484222325u64;
+    var y = 0;
+    while (y < vh) {
+        var rows = 8;
+        if (y + rows > vh) { rows = vh - y; }
+        unsafe {
+            glPixelStorei(GL_PACK_ALIGNMENT.trunc_u32(), 1);
+            glReadPixels(0, y.trunc_i32(), vw.trunc_i32(), rows.trunc_i32(),
+                         GL_RGBA.trunc_u32(), GL_UNSIGNED_BYTE.trunc_u32(),
+                         ptr(buf));
+            if (glGetError() != 0) { return -1; }
+        }
+        let n = vw * rows * 4;
+        var i = 0;
+        while (i < n) {
+            let b: u64 = buf[i].trunc_u64();
+            h = (h ^ b) * 1099511628211u64;
+            i = i + 1;
+        }
+        y = y + rows;
+    }
+    return h.trunc_i64();
+}
+
+fn node_rect_is(ui: []mut i64, id: i64, x: i64, y: i64, w: i64, h: i64) bool {
+    let r = zinui_core::node_rect(ui, id);
+    return r.x == x && r.y == y && r.w == w && r.h == h;
+}
+
+// Compare the 5x7 glyph cell against zinui_font's bitmap: set bits must show the
+// ink color and clear bits must keep the background color.
+fn glyph_matches(vw: i64, vh: i64, x: i64, y: i64, code: i64,
+                 fg: i64, bg: i64) bool {
+    var col = 0;
+    while (col < zinui_font::GLYPH_WIDTH) {
+        let bits = zinui_font::glyph_col(code, col);
+        var row = 0;
+        while (row < zinui_font::GLYPH_HEIGHT) {
+            let p = read_pixel(x + col, y + row, vw, vh);
+            if (((bits >> row) & 1) != 0) {
+                if (!near_color(p, fg, 2)) { return false; }
+            } else {
+                if (!near_color(p, bg, 2)) { return false; }
+            }
+            row = row + 1;
+        }
+        col = col + 1;
+    }
+    return true;
+}
+
+fn host_ring_empty() bool {
+    var k: [1]i32 = [];
+    var a: [1]i32 = [];
+    var b: [1]i32 = [];
+    var c: [1]i32 = [];
+    var d: [1]i32 = [];
+    var has = 0;
+    unsafe {
+        has = zinui_host_next_event(ptr(k), ptr(a), ptr(b), ptr(c), ptr(d));
+    }
+    if (has == 0) { return true; }
+    return false;
+}
+
+fn build_validation_scene(ui: []mut i64, text: []mut u8) i64 {
+    let clear = val_clear();
+    let ink = val_ink();
+    if (zinui_core::set_clear(ui, clear) != 0) { return 1; }
+    if (zinui_core::node_set_pad_gap(ui, 0, 10, 8) != 0) { return 2; }
+
+    let header = zinui_core::node_add(ui, 0, zinui_core::KIND_LABEL,
+                                    zinui_core::SIZE_FIXED, 200,
+                                    zinui_core::SIZE_FIXED, 12);
+    if (header != V_HEADER) { return 3; }
+    if (zinui_core::node_set_style(ui, header, 0, ink, 0, 0, 0) != 0) { return 4; }
+    if (zinui_core::node_set_text(ui, text, header, "Hi") != 0) { return 5; }
+
+    let rect = zinui_core::node_add(ui, 0, zinui_core::KIND_BOX,
+                                  zinui_core::SIZE_FIXED, 60,
+                                  zinui_core::SIZE_FIXED, 24);
+    if (rect != V_RECT) { return 6; }
+    if (zinui_core::node_set_style(ui, rect, val_rect(), 0, 0, 0, 0) != 0) {
+        return 7;
+    }
+
+    let row = zinui_core::node_add(ui, 0, zinui_core::KIND_ROW,
+                                 zinui_core::SIZE_FIXED, 620,
+                                 zinui_core::SIZE_FIXED, 40);
+    if (row != V_SHAPES) { return 8; }
+    if (zinui_core::node_set_pad_gap(ui, row, 0, 10) != 0) { return 9; }
+
+    let rounded = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+                                     zinui_core::SIZE_FIXED, 48,
+                                     zinui_core::SIZE_FIXED, 36);
+    if (rounded != V_ROUND) { return 10; }
+    if (zinui_core::node_set_style(ui, rounded, val_green(), 0, 0, 0, 12) != 0) {
+        return 11;
+    }
+
+    let border = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+                                    zinui_core::SIZE_FIXED, 56,
+                                    zinui_core::SIZE_FIXED, 40);
+    if (border != V_BORDER) { return 12; }
+    if (zinui_core::node_set_style(ui, border, val_border_fill(), 0,
+                                 val_border(), 3, 10) != 0) {
+        return 13;
+    }
+
+    let layer = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+                                   zinui_core::SIZE_FIXED, 48,
+                                   zinui_core::SIZE_FIXED, 40);
+    if (layer != V_LAYER) { return 14; }
+    if (zinui_core::node_set_style(ui, layer, val_layer(), 0, 0, 0, 0) != 0) {
+        return 15;
+    }
+    if (zinui_core::node_set_flags(ui, layer, zinui_core::FLAG_LAYER) != 0) {
+        return 16;
+    }
+    if (zinui_core::node_set_opacity(ui, layer, 128) != 0) { return 17; }
+
+    let clip = zinui_core::node_add(ui, row, zinui_core::KIND_COLUMN,
+                                  zinui_core::SIZE_FIXED, 100,
+                                  zinui_core::SIZE_FIXED, 40);
+    if (clip != V_CLIP) { return 18; }
+    if (zinui_core::node_set_pad_gap(ui, clip, 10, 0) != 0) { return 19; }
+    if (zinui_core::node_set_flags(ui, clip, zinui_core::FLAG_CLIP) != 0) {
+        return 20;
+    }
+    let clip_child = zinui_core::node_add(ui, clip, zinui_core::KIND_BOX,
+                                        zinui_core::SIZE_FIXED, 200,
+                                        zinui_core::SIZE_FIXED, 20);
+    if (clip_child != V_CLIP_CHILD) { return 21; }
+    if (zinui_core::node_set_style(ui, clip_child, val_clip(), 0, 0, 0, 0) != 0) {
+        return 22;
+    }
+
+    let controls = zinui_core::node_add(ui, 0, zinui_core::KIND_ROW,
+                                      zinui_core::SIZE_FIXED, 620,
+                                      zinui_core::SIZE_FIXED, 32);
+    if (controls != V_CONTROLS) { return 23; }
+    if (zinui_core::node_set_pad_gap(ui, controls, 0, 8) != 0) { return 24; }
+
+    let button = zinui_core::node_add(ui, controls, zinui_core::KIND_BOX,
+                                    zinui_core::SIZE_FIXED, 90,
+                                    zinui_core::SIZE_FIXED, 28);
+    if (button != V_BUTTON) { return 25; }
+    if (zinui_core::node_set_style(ui, button, val_accent(), ink, 0, 0, 4) != 0) {
+        return 26;
+    }
+    if (zinui_core::node_set_flags(ui, button,
+            zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE) != 0) {
+        return 27;
+    }
+    if (zinui_core::node_set_text(ui, text, button, "Go") != 0) { return 28; }
+
+    let field = zinui_core::node_add(ui, controls, zinui_core::KIND_BOX,
+                                   zinui_core::SIZE_FIXED, 140,
+                                   zinui_core::SIZE_FIXED, 28);
+    if (field != V_FIELD) { return 29; }
+    if (zinui_core::node_set_style(ui, field, val_field_bg(), ink, ink, 1, 3) != 0) {
+        return 30;
+    }
+    if (zinui_core::node_set_pad_gap(ui, field, 4, 0) != 0) { return 31; }
+    if (zinui_core::node_set_flags(ui, field,
+            zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE |
+            zinui_core::FLAG_EDITABLE) != 0) {
+        return 32;
+    }
+    if (zinui_core::node_set_text(ui, text, field, "A") != 0) { return 33; }
+    return 0;
+}
+
+// Frame + encode + GL draw, without swapping: callers read the back buffer
+// with glReadPixels, then swap once all pixel checks pass.
+// Returns 1 when drawn, 0 when clean, negative on error.
+fn validation_draw(ui: []mut i64, text: []mut u8, hist: []mut i64,
+                   gs: []mut i64, inst: []mut u8, gctx: []mut i64) i64 {
+    let f = zinui_core::frame_ext(ui, text, hist);
+    if (f < 0) { return -1; }
+    if (f == 0) { return 0; }
+    let dmg = zinui_core::last_damage(ui);
+    if (zinui_gpu::encode(gs, inst, zinui_core::draw_cmds(ui), text,
+                        dmg.x, dmg.y, dmg.w, dmg.h) != 0) {
+        return -2;
+    }
+    if (gl_render(gctx, gs, inst, 0) != 0) { return -3; }
+    return 1;
+}
+
+fn check_scene_pixels(vw: i64, vh: i64) i64 {
+    let clear = val_clear();
+    let ink = val_ink();
+    let rect = val_rect();
+    let green = val_green();
+    let border_fill = val_border_fill();
+    let border = val_border();
+    let layer = val_layer();
+    let clip = val_clip();
+    let field_bg = val_field_bg();
+
+    // Clear color outside and inside the root clip.
+    if (!expect_at(vw, vh, 0, 0, clear, 0)) { return 1; }
+    if (!expect_at(vw, vh, 320, 300, clear, 0)) { return 2; }
+
+    // Opaque filled rect and its immediate outside.
+    if (!expect_at(vw, vh, 40, 42, rect, 0)) { return 3; }
+    if (!expect_at(vw, vh, 12, 32, rect, 0)) { return 4; }
+    if (!expect_at(vw, vh, 72, 42, clear, 0)) { return 5; }
+
+    // Rounded rect: center/top fill, all four corner pixels stay clear.
+    if (!expect_at(vw, vh, 34, 80, green, 0)) { return 6; }
+    if (!expect_at(vw, vh, 34, 63, green, 0)) { return 7; }
+    if (!expect_at(vw, vh, 12, 64, clear, 0)) { return 8; }
+    if (!expect_at(vw, vh, 56, 64, clear, 0)) { return 9; }
+    if (!expect_at(vw, vh, 12, 96, clear, 0)) { return 10; }
+    if (!expect_at(vw, vh, 56, 96, clear, 0)) { return 11; }
+
+    // Border: ring color at edges, inner fill in the center, rounded outer
+    // corner clear.
+    if (!expect_at(vw, vh, 96, 82, border_fill, 0)) { return 12; }
+    if (!expect_at(vw, vh, 96, 63, border, 0)) { return 13; }
+    if (!expect_at(vw, vh, 69, 82, border, 0)) { return 14; }
+    if (!expect_at(vw, vh, 122, 82, border, 0)) { return 15; }
+    if (!expect_at(vw, vh, 69, 63, clear, 0)) { return 16; }
+
+    // Layer opacity 128 over the clear color (blend tolerance for rounding).
+    let layer_expected = blend_over(layer, clear, 128);
+    let lp = read_pixel(158, 82, vw, vh);
+    if (!near_color(lp, layer_expected, 3)) { return 17; }
+    if (near_color(lp, clear, 3) || near_color(lp, layer, 3)) { return 18; }
+
+    // Scissor/clip region: inside the child clip is filled; the overflowing
+    // parts to the right and below the clip rect stay clear.
+    if (!expect_at(vw, vh, 205, 80, clip, 0)) { return 19; }
+    if (!expect_at(vw, vh, 240, 80, clip, 0)) { return 20; }
+    if (!expect_at(vw, vh, 280, 80, clip, 0)) { return 21; }
+    if (!expect_at(vw, vh, 284, 80, clear, 0)) { return 22; }
+    if (!expect_at(vw, vh, 240, 94, clear, 0)) { return 23; }
+
+    // Glyph raster: header "Hi" and field "A" match the zinui_font bitmaps.
+    if (!glyph_matches(vw, vh, 10, 10, 72, ink, clear)) { return 24; }
+    if (!glyph_matches(vw, vh, 16, 10, 105, ink, clear)) { return 25; }
+    if (!expect_at(vw, vh, 15, 12, clear, 0)) { return 26; }
+    if (!glyph_matches(vw, vh, 112, 114, 65, ink, field_bg)) { return 27; }
+    return 0;
+}
+
+fn run_validation(window: Window, ui: []mut i64, text: []mut u8,
+                  hist: []mut i64, gs: []mut i64, inst: []mut u8,
+                  gctx: []mut i64, start_vw: i64, start_vh: i64,
+                  arrow: Cursor, ibeam: Cursor, hand: Cursor,
+                  cursor_state: []mut i64) i32 {
+    let clear = val_clear();
+    let ink = val_ink();
+    let rect = val_rect();
+    let green = val_green();
+    let border_fill = val_border_fill();
+    let clip = val_clip();
+    let field_bg = val_field_bg();
+
+    let brc = build_validation_scene(ui, text);
+    if (brc != 0) { return (40 + brc).trunc_i32(); }
+
+    var vw = start_vw;
+    var vh = start_vh;
+    if (vw != 640 || vh != 360) { return 89; }
+    var mouse: [2]i64 = [vw / 2, vh / 2];
+    var flags: [4]i64 = [];
+
+    // First frame and inline pixel assertions.
+    let r0 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r0 != 1) { return (90 - r0).trunc_i32(); }
+    if (!node_rect_is(ui, V_HEADER, 10, 10, 200, 12)) { return 80; }
+    if (!node_rect_is(ui, V_RECT, 10, 30, 60, 24)) { return 81; }
+    if (!node_rect_is(ui, V_ROUND, 10, 62, 48, 36)) { return 82; }
+    if (!node_rect_is(ui, V_BORDER, 68, 62, 56, 40)) { return 83; }
+    if (!node_rect_is(ui, V_LAYER, 134, 62, 48, 40)) { return 84; }
+    if (!node_rect_is(ui, V_CLIP, 192, 62, 100, 40)) { return 85; }
+    if (!node_rect_is(ui, V_CLIP_CHILD, 202, 72, 200, 20)) { return 86; }
+    if (!node_rect_is(ui, V_BUTTON, 10, 110, 90, 28)) { return 87; }
+    if (!node_rect_is(ui, V_FIELD, 108, 110, 140, 28)) { return 88; }
+    if (zinui_gpu::has_clear(gs) != 1 || zinui_gpu::clear_color(gs) != clear) {
+        return 91;
+    }
+    if (zinui_gpu::damage_flags(gs) != zinui_gpu::DAMAGE_FULL) { return 92; }
+    if (zinui_gpu::batch_count(gs) < 8 || zinui_gpu::instance_count(gs) < 12) {
+        return 93;
+    }
+    let pc = check_scene_pixels(vw, vh);
+    if (pc != 0) { return (100 + pc).trunc_i32(); }
+    window_swap(window);
+
+    // Clean frame must not rebuild/encode/draw.
+    let clean = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (clean != 0) { return 130; }
+
+    // Repeated full-frame renders must be byte-identical.
+    let h1 = framebuffer_hash(vw, vh);
+    if (h1 == -1) { return 131; }
+    if (zinui_core::invalidate(ui) != 0) { return 132; }
+    let r1 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r1 != 1) { return (133 - r1).trunc_i32(); }
+    let h2 = framebuffer_hash(vw, vh);
+    if (h2 == -1 || h2 != h1) { return 134; }
+    window_swap(window);
+
+    if (zinui_core::hot(ui) != -1 || zinui_core::focus(ui) != -1 ||
+        zinui_core::clicked(ui) != -1) {
+        return 135;
+    }
+
+    // Synthetic pointer move: shim ring -> drain_events -> zinui_core -> redraw.
+    unsafe { zinui_host_push_move_px(50, 120); }
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (!host_ring_empty()) { return 136; }
+    if (mouse[0] != 50 || mouse[1] != 120) { return 137; }
+    let r2 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r2 != 1) { return (138 - r2).trunc_i32(); }
+    if (zinui_core::hot(ui) != V_BUTTON) { return 139; }
+    update_cursor(window, ui, view_mut(mouse), cursor_state, arrow, ibeam, hand);
+    if (cursor_state[0] != zinui_core::CURSOR_HAND) { return 197; }
+    let hover_expected = blend_over(zinui_core::COLOR_HOVER, val_accent(), 64);
+    if (!near_color(read_pixel(50, 120, vw, vh), hover_expected, 3)) {
+        return 140;
+    }
+    window_swap(window);
+
+    // Button press/release through the exported GLFW callback bridge.
+    zinui_on_mouse_button(window, 0, GLFW_PRESS.trunc_i32(), 0);
+    zinui_on_mouse_button(window, 0, GLFW_RELEASE.trunc_i32(), 0);
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (!host_ring_empty()) { return 141; }
+    let r3 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r3 != 1) { return (142 - r3).trunc_i32(); }
+    if (zinui_core::clicked(ui) != V_BUTTON) { return 143; }
+    if (zinui_core::focus(ui) != V_BUTTON) { return 144; }
+    if (zinui_core::active(ui) != -1 || zinui_core::hot(ui) != V_BUTTON) {
+        return 145;
+    }
+    window_swap(window);
+
+    // TAB key moves focus to the editable field.
+    zinui_on_key(window, GLFW_KEY_TAB.trunc_i32(), 0, GLFW_PRESS.trunc_i32(), 0);
+    zinui_on_key(window, GLFW_KEY_TAB.trunc_i32(), 0, GLFW_RELEASE.trunc_i32(), 0);
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (!host_ring_empty()) { return 146; }
+    let r4 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r4 != 1) { return (147 - r4).trunc_i32(); }
+    if (zinui_core::focus(ui) != V_FIELD) { return 148; }
+    if (zinui_core::clicked(ui) != -1) { return 149; }
+    window_swap(window);
+
+    // Char callback appends 'B' to the focused field; the redraw must render
+    // the new glyph next to 'A' without a golden image.
+    zinui_on_char(window, 66u32);
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (!host_ring_empty()) { return 150; }
+    let r5 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r5 != 1) { return (151 - r5).trunc_i32(); }
+    if (zinui_core::node_text_len(ui, V_FIELD) != 2) { return 152; }
+    let ft = zinui_core::node_text(ui, text, V_FIELD);
+    if (len(ft) != 2 || ft[0] != 65 || ft[1] != 66) { return 153; }
+    if (!glyph_matches(vw, vh, 112, 114, 65, ink, field_bg)) { return 154; }
+    if (!glyph_matches(vw, vh, 118, 114, 66, ink, field_bg)) { return 155; }
+    window_swap(window);
+
+    // Host-neutral IME preedit/update/cancel and commit through the shared
+    // Zincar core APIs, followed by undo to restore the field text.
+    var ime_buf: [3]u8 = [120, 121, 122];
+    let ime_ro: []u8 = ime_buf;
+    if (zinui_core::ime_update_preedit(ui, text, ime_ro[0..2], 2) != 0) { return 200; }
+    var kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::ime_active(ui) == 0 ||
+        zinui_core::ime_preedit_len(ui) != 2) { return 200; }
+    if (zinui_core::ime_update_preedit(ui, text, ime_ro[0..3], 1) != 0) { return 201; }
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::ime_preedit_len(ui) != 3 ||
+        zinui_core::ime_preedit_caret(ui) != 1) { return 201; }
+    zinui_core::ime_cancel(ui);
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::ime_active(ui) != 0) { return 202; }
+    if (zinui_core::ime_commit(ui, text, hist, ime_ro[0..1]) != 0) { return 203; }
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 3) { return 203; }
+    press_key(window, GLFW_KEY_Z.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 2) { return 204; }
+    window_swap(window);
+
+    // Clipboard shortcuts, history and readonly suppression through the real
+    // GLFW callback bridge and the native clipboard.
+    press_key(window, GLFW_KEY_A.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0) { return (188 - kd).trunc_i32(); }
+    if (zinui_core::text_selection_start(ui, V_FIELD) != 0 ||
+        zinui_core::text_selection_end(ui, V_FIELD) != 2) { return 189; }
+    press_key(window, GLFW_KEY_C.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (!clipboard_is(window, "AB")) { return 190; }
+    press_key(window, GLFW_KEY_X.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 0) { return 191; }
+    press_key(window, GLFW_KEY_V.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 2) { return 192; }
+    let vt = zinui_core::node_text(ui, text, V_FIELD);
+    if (len(vt) != 2 || vt[0] != 65 || vt[1] != 66) { return 193; }
+    press_key(window, GLFW_KEY_Z.trunc_i32(), GLFW_MOD_CONTROL.trunc_i32());
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 0) { return 194; }
+    press_key(window, GLFW_KEY_Z.trunc_i32(),
+              (GLFW_MOD_CONTROL | GLFW_MOD_SHIFT).trunc_i32());
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 2) { return 195; }
+    zinui_core::node_set_readonly(ui, V_FIELD, 1);
+    zinui_on_char(window, 67u32);
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    kd = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (kd < 0 || zinui_core::node_text_len(ui, V_FIELD) != 2) { return 196; }
+    zinui_core::node_set_readonly(ui, V_FIELD, 0);
+    window_swap(window);
+
+    // Scroll over the field updates wheel target/delta through the shim ring.
+    unsafe {
+        zinui_host_push_move_px(178, 124);
+        zinui_host_push_scroll_px(0, 1);
+    }
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (!host_ring_empty()) { return 156; }
+    let r6 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r6 != 1) { return (157 - r6).trunc_i32(); }
+    if (zinui_core::hot(ui) != V_FIELD) { return 158; }
+    update_cursor(window, ui, view_mut(mouse), cursor_state, arrow, ibeam, hand);
+    if (cursor_state[0] != zinui_core::CURSOR_IBEAM) { return 199; }
+    if (zinui_core::wheel_target(ui) != V_FIELD) { return 159; }
+    if (zinui_core::wheel_dx(ui) != 0 || zinui_core::wheel_dy(ui) != 1) {
+        return 160;
+    }
+    window_swap(window);
+
+    // Move away: hover clears, field returns to its base background.
+    unsafe { zinui_host_push_move_px(350, 300); }
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (!host_ring_empty()) { return 161; }
+    let r7 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r7 != 1) { return (162 - r7).trunc_i32(); }
+    if (zinui_core::hot(ui) != -1) { return 163; }
+    update_cursor(window, ui, view_mut(mouse), cursor_state, arrow, ibeam, hand);
+    if (cursor_state[0] != zinui_core::CURSOR_ARROW) { return 198; }
+    if (!expect_at(vw, vh, 230, 130, field_bg, 0)) { return 164; }
+    window_swap(window);
+
+    // Real window resize: GLFW framebuffer-size callback -> shim ring ->
+    // drain_events -> zinui_core/zinui_gpu resize -> redraw at the new viewport.
+    if (window_should_close(window) != 0) { return 165; }
+    unsafe { glfwSetWindowSize(window, 400, 240); }
+    var got_resize = 0;
+    var new_vw = vw;
+    var new_vh = vh;
+    var poll_count = 0;
+    while (poll_count < 256 && got_resize == 0) {
+        if (poll_count == 32) {
+            // If the X server has not delivered the ConfigureNotify yet, block
+            // once for it instead of burning the poll budget (run_gl_linux.sh
+            // still wraps the whole run in timeout).
+            window_wait(window);
+        } else {
+            window_poll(window);
+        }
+        drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+        if (flags[3] != 0) {
+            got_resize = 1;
+            new_vw = flags[1];
+            new_vh = flags[2];
+        }
+        poll_count = poll_count + 1;
+    }
+    if (got_resize == 0) { return 166; }
+    if (!host_ring_empty()) { return 167; }
+    var size: [2]i64 = [0, 0];
+    if (window_framebuffer_size(window, view_mut(size)) != 0) { return 168; }
+    if (size[0] != new_vw || size[1] != new_vh) { return 169; }
+    if (new_vw < 320 || new_vh < 160) { return 170; }
+    if (new_vw == vw && new_vh == vh) { return 171; }
+    if (zinui_gpu::viewport_w(gs) != new_vw || zinui_gpu::viewport_h(gs) != new_vh) {
+        return 172;
+    }
+    let r8 = validation_draw(ui, text, hist, gs, inst, gctx);
+    if (r8 != 1) { return (174 - r8).trunc_i32(); }
+    if (zinui_core::viewport_w(ui) != new_vw || zinui_core::viewport_h(ui) != new_vh) {
+        return 173;
+    }
+    if (zinui_gpu::damage_flags(gs) != zinui_gpu::DAMAGE_FULL) { return 175; }
+    vw = new_vw;
+    vh = new_vh;
+    if (!expect_at(vw, vh, 0, 0, clear, 0)) { return 176; }
+    if (!expect_at(vw, vh, vw - 1, vh - 1, clear, 0)) { return 177; }
+    if (!expect_at(vw, vh, 40, 42, rect, 0)) { return 178; }
+    if (!expect_at(vw, vh, 34, 80, green, 0)) { return 179; }
+    if (!expect_at(vw, vh, 12, 64, clear, 0)) { return 180; }
+    if (!expect_at(vw, vh, 96, 82, border_fill, 0)) { return 181; }
+    if (!expect_at(vw, vh, 240, 80, clip, 0)) { return 182; }
+    if (!expect_at(vw, vh, 284, 80, clear, 0)) { return 183; }
+    if (!glyph_matches(vw, vh, 118, 114, 66, ink, field_bg)) { return 184; }
+    window_swap(window);
+
+    // Close callback through the shim ring: event consumed, close flag set,
+    // and no frame is rendered after close.
+    zinui_on_close(window);
+    drain_events(window, ui, text, hist, gs, view_mut(mouse), view_mut(flags));
+    if (!host_ring_empty()) { return 185; }
+    if (flags[0] != 1) { return 186; }
+    if (zinui_core::frame(ui, text) != 0) { return 187; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Hosted entry: CRT main calls this. Returns 0 on normal window close.
+
+export "C" fn hosted_entry() i32 {
+    let smoke_frames = smoke_limit();
+    let window = window_create(640, 360, "Zinui Gallery");
+    if (window == 0) { return 10; }
+
+    var size: [2]i64 = [640, 360];
+    if (window_framebuffer_size(window, view_mut(size)) != 0) {
+        window_destroy(window);
+        return 11;
+    }
+    var vw = size[0];
+    var vh = size[1];
+    if (vw < 1 || vh < 1 || vw > zinui_gpu::MAX_VIEWPORT || vh > zinui_gpu::MAX_VIEWPORT) {
+        window_destroy(window);
+        return 12;
+    }
+
+    var ui_mem: [12000]i64 = [];
+    var text: [4096]u8 = [];
+    var hist_mem: [1024]i64 = [];
+    var gpu_mem: [2048]i64 = [];
+    var inst: [2048 * zinui_gpu::INST_BYTES]u8 = [];
+    var atlas: [zinui_gpu::ATLAS_BYTES]u8 = [];
+    var gctx: [32]i64 = [];
+    if (len(gctx) < CTX_WORDS) { window_destroy(window); return 13; }
+
+    let ui = zinui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 96, 512, 32);
+    if (len(ui) == 0) { window_destroy(window); return 14; }
+    let hist = zinui_core::edit_init(view_mut(hist_mem), 32, 64);
+    if (len(hist) == 0) { window_destroy(window); return 24; }
+    let gs = zinui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 96);
+    if (len(gs) == 0) { window_destroy(window); return 15; }
+    if (zinui_gpu::build_atlas(view_mut(atlas)) != 0) {
+        window_destroy(window);
+        return 16;
+    }
+    if (gl_init(view_mut(gctx), view_mut(atlas), len(inst)) != 0) {
+        window_destroy(window);
+        return 17;
+    }
+    var arrow: Cursor = 0;
+    var ibeam: Cursor = 0;
+    var hand: Cursor = 0;
+    unsafe {
+        arrow = glfwCreateStandardCursor(GLFW_ARROW_CURSOR.trunc_i32());
+        ibeam = glfwCreateStandardCursor(GLFW_IBEAM_CURSOR.trunc_i32());
+        hand = glfwCreateStandardCursor(GLFW_POINTING_HAND_CURSOR.trunc_i32());
+    }
+    var cursor_state: [1]i64 = [-1];
+    if (validate_mode() != 0) {
+        let vr = run_validation(window, view_mut(ui_mem), view_mut(text),
+                                hist, view_mut(gpu_mem), view_mut(inst),
+                                view_mut(gctx), vw, vh, arrow, ibeam, hand,
+                                view_mut(cursor_state));
+        unsafe {
+            if (arrow != 0) { glfwDestroyCursor(arrow); }
+            if (ibeam != 0) { glfwDestroyCursor(ibeam); }
+            if (hand != 0) { glfwDestroyCursor(hand); }
+        }
+        gl_destroy(view_mut(gctx));
+        window_destroy(window);
+        return vr;
+    }
+    if (zinui_gallery::build(ui, view_mut(text)) != 0) {
+        gl_destroy(view_mut(gctx));
+        window_destroy(window);
+        return 19;
+    }
+    if (a11y_enabled() != 0) { dump_a11y(ui, view_mut(text)); }
+
+    var mouse: [2]i64 = [vw / 2, vh / 2];
+    var flags: [4]i64 = [];
+    var iterations = 0;
+    var rendered = 0;
+    var running = 1;
+    var result: i32 = 0;
+    while (running != 0) {
+        window_poll(window);
+        let closed = window_should_close(window);
+        drain_events(window, ui, view_mut(text), hist, gs, view_mut(mouse), view_mut(flags));
+        if (closed != 0 || flags[0] != 0) {
+            running = 0;
+        } else {
+            let redraw = zinui_core::frame_ext(ui, view_mut(text), hist);
+            if (redraw < 0) {
+                result = 20;
+                running = 0;
+            } else {
+                update_cursor(window, ui, view_mut(mouse), view_mut(cursor_state),
+                              arrow, ibeam, hand);
+                if (redraw != 0) {
+                    let dmg = zinui_core::last_damage(ui);
+                    let rc = zinui_gpu::encode(gs, view_mut(inst),
+                                             zinui_core::draw_cmds(ui),
+                                             view_mut(text),
+                                             dmg.x, dmg.y, dmg.w, dmg.h);
+                    if (rc != 0) {
+                        result = 21;
+                        running = 0;
+                    } else {
+                        let rr = gl_render(view_mut(gctx), gs, view_mut(inst), 0);
+                        if (rr != 0) {
+                            result = 22;
+                            running = 0;
+                        } else {
+                            window_swap(window);
+                            rendered = rendered + 1;
+                        }
+                    }
+                }
+                if (running != 0) {
+                    iterations = iterations + 1;
+                    if (smoke_frames > 0 && iterations >= smoke_frames) {
+                        running = 0;
+                    } else if (smoke_frames > 0 && redraw == 0) {
+                        // Bounded smoke still exercises another encode/draw.
+                        zinui_core::invalidate(ui);
+                    } else if (redraw == 0) {
+                        window_wait(window);
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        if (arrow != 0) { glfwDestroyCursor(arrow); }
+        if (ibeam != 0) { glfwDestroyCursor(ibeam); }
+        if (hand != 0) { glfwDestroyCursor(hand); }
+    }
+    gl_destroy(view_mut(gctx));
+    window_destroy(window);
+    if (result == 0 && rendered < 1) { return 23; }
+    return result;
+}

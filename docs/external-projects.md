@@ -194,7 +194,7 @@ descriptors with `sizeof`/`alignof`/`offsetof` and pointer-field access,
 `str`/`cbytes`/`cstr` string and byte-pointer parameters, writable
 `mut cbytes` buffers, `out` handle slots, `cstrs` string-pointer arrays and
 `extern "C" fn(...)` function pointers with `export "C"` callbacks cover the
-GUI/GPU binding surface; named-module `extern "C"`/`export "C"` declarations
+Zinui/GPU binding surface; named-module `extern "C"`/`export "C"` declarations
 keep their exact C symbol names. By-value C aggregates (including array
 fields), C enums, packed/aligned layouts, bitfields, flexible/zero-length
 arrays, `__declspec` markers, hosted float values/pointers/globals, arrays,

@@ -832,6 +832,52 @@ fn main(hp, sp) i64 {
     fm_ok(st, "--write rejects standard input", tst_code(r) == 2);
 
     put64(av + 0, fm);
+    put64(av + 8, "--diff");
+    put64(av + 16, 0);
+    r = fm_cap_in(av, env, "fn f(){return 1;}\n", 18,
+        get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let want_diff = "--- stdin\n+++ stdin\n@@ -1,1 +1,3 @@\n-fn f(){return 1;}\n+fn f() {\n+    return 1;\n+}\n";
+    fm_ok(st, "stdin --diff previews changes without writing",
+        tst_code(r) == 1 && tst_len(r) == zcr_strlen(want_diff) &&
+        tst_eq(get64(ctx + 32), tst_len(r), want_diff, zcr_strlen(want_diff)) == 1);
+    put64(av + 0, fm);
+    put64(av + 8, "--diff");
+    put64(av + 16, 0);
+    r = fm_cap_in(av, env, want_stdin, zcr_strlen(want_stdin),
+        get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "stdin --diff returns 0 when unchanged", tst_code(r) == 0 && tst_len(r) == 0);
+
+    put64(av + 0, fm);
+    put64(av + 8, "--eol=crlf");
+    put64(av + 16, 0);
+    r = fm_cap_in(av, env, "fn f(){\n return 1;\n}\n", 20,
+        get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let want_crlf = "fn f() {\r\n    return 1;\r\n}\r\n";
+    fm_ok(st, "--eol=crlf forces CRLF output",
+        tst_code(r) == 0 && tst_len(r) == zcr_strlen(want_crlf) &&
+        tst_eq(get64(ctx + 32), tst_len(r), want_crlf, zcr_strlen(want_crlf)) == 1);
+    put64(av + 0, fm);
+    put64(av + 8, "--eol");
+    put64(av + 16, "lf");
+    put64(av + 24, 0);
+    r = fm_cap_in(av, env, "fn f(){\r\n return 1;\r\n}\r\n", 22,
+        get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "--eol lf forces LF output",
+        tst_code(r) == 0 && tst_len(r) == zcr_strlen(want_stdin) &&
+        tst_eq(get64(ctx + 32), tst_len(r), want_stdin, zcr_strlen(want_stdin)) == 1);
+    put64(av + 0, fm);
+    put64(av + 8, "--eol=bad");
+    put64(av + 16, 0);
+    r = fm_cap_in(av, env, "fn f(){}\n", 9, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "invalid --eol exits 2", tst_code(r) == 2);
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, "--diff");
+    put64(av + 24, 0);
+    r = fm_cap_in(av, env, "fn f(){}\n", 9, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "--check and --diff are mutually exclusive", tst_code(r) == 2);
+
+    put64(av + 0, fm);
     put64(av + 8, "-");
     put64(av + 16, 0);
     r = fm_cap_in(av, env, "fn f(){return 1;}\n", 18,
@@ -865,6 +911,20 @@ fn main(hp, sp) i64 {
         tst_code(r) == 1 && tst_len(r) == clen + 1 &&
         tst_eq(get64(ctx + 32), clen, checkpath, clen) == 1 &&
         get8(get64(ctx + 32) + clen) == 10);
+    put64(av + 0, fm);
+    put64(av + 8, "--diff");
+    put64(av + 16, checkpath);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let dlen = tst_len(r);
+    let changed_still = tst_read(checkpath, get64(ctx + 40), BUF - 1);
+    fm_ok(st, "file --diff previews without modifying the source",
+        tst_code(r) == 1 && dlen > clen + 20 &&
+        tst_find(get64(ctx + 32), dlen, "--- ") == 0 &&
+        tst_find(get64(ctx + 32), dlen, "+++ ") >= 0 &&
+        tst_find(get64(ctx + 32), dlen, "@@ -") >= 0 &&
+        changed_still == zcr_strlen("fn f(){return 1;}\n") &&
+        tst_eq(get64(ctx + 40), changed_still, "fn f(){return 1;}\n", changed_still) == 1);
 
     tst_out("[4/8] --write, permissions, recursion and no partial rewrites\n");
     let wpath = malloc_path(scratch, "write.zcr");
@@ -881,6 +941,29 @@ fn main(hp, sp) i64 {
         tst_code(r) == 0 && wn == zcr_strlen(wantw) &&
         tst_eq(get64(ctx + 32), wn, wantw, zcr_strlen(wantw)) == 1);
     fm_ok(st, "--write preserves permissions", fm_mode(wpath) == 416);
+    let bpath = malloc_path(scratch, "backup.zcr");
+    let bbackup = malloc_path(scratch, "backup.zcr.bak");
+    tst_write_str(bpath, "fn b(){return 2;}\n", env);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, "--backup");
+    put64(av + 24, bpath);
+    put64(av + 32, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let bnow = tst_read(bpath, get64(ctx + 32), BUF - 1);
+    let bsave = tst_read(bbackup, get64(ctx + 40), BUF - 1);
+    fm_ok(st, "--write --backup saves the original as .bak",
+        tst_code(r) == 0 &&
+        bnow == zcr_strlen("fn b() {\n    return 2;\n}\n") &&
+        tst_eq(get64(ctx + 32), bnow, "fn b() {\n    return 2;\n}\n", bnow) == 1 &&
+        bsave == zcr_strlen("fn b(){return 2;}\n") &&
+        tst_eq(get64(ctx + 40), bsave, "fn b(){return 2;}\n", bsave) == 1);
+    put64(av + 0, fm);
+    put64(av + 8, "--backup");
+    put64(av + 16, bpath);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "--backup without --write exits 2", tst_code(r) == 2);
     put64(av + 0, fm);
     put64(av + 8, "--check");
     put64(av + 16, wpath);
@@ -1062,6 +1145,26 @@ fn main(hp, sp) i64 {
         tst_eq(get64(ctx + 32), fsn, "fn s(){}\n", zcr_strlen("fn s(){}\n")) == 1 &&
         fon == zcr_strlen("fn ok() {}\n") &&
         tst_eq(get64(ctx + 40), fon, "fn ok() {}\n", zcr_strlen("fn ok() {}\n")) == 1);
+
+    // The native source root has no historical lock.
+    tst_rm(fl);
+    let native_tools = malloc_path(fake, "tools");
+    fm_mkdir(native_tools);
+    let native_entry = malloc_path(native_tools, "bootstrap.sh");
+    tst_write_str(native_entry, "#!/bin/sh\n", env);
+    tst_write_str(fok, "fn ok(){}\n", env);
+    put64(av + 16, fake);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let native_fsn = tst_read(fsfile, get64(ctx + 32), BUF - 1);
+    let native_fon = tst_read(fok, get64(ctx + 40), BUF - 1);
+    fm_ok(st, "native root without a lock preserves frozen seed and formats live files",
+        tst_code(r) == 0 && native_fsn == zcr_strlen("fn s(){}\n") &&
+        tst_eq(get64(ctx + 32), native_fsn, "fn s(){}\n", native_fsn) == 1 &&
+        native_fon == zcr_strlen("fn ok() {}\n") &&
+        tst_eq(get64(ctx + 40), native_fon, "fn ok() {}\n", native_fon) == 1);
+    put64(av + 16, fsfile);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "explicit absolute seed path is refused in native root", tst_code(r) == 2);
 
     // A symlinked parent and a symlinked leaf must not reach frozen files.
     let alias = malloc_path(fake, "alias");

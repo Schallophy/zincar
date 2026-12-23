@@ -134,13 +134,21 @@ exact staged text inputs.
 Add `--verbose` (Windows: `-VerboseOutput`) for detailed output. The
 native entry does not yet install the multi-command CLI or JIT.
 
-The existing historical-anchor verification remains available during
-migration. Run `python3 tools/bootstrap.py --cold` on Linux/macOS or
-`python tools/bootstrap.py --cold` on Windows. This starts with only
-sources, verifies the frozen chain and discards the temporary outputs.
-It shows progress and total elapsed time; add `--verbose` for anchor timings,
-artifact fingerprints, and regression output. It does not repair or install
-anything. To install a working pair, run `--install` as above.
+The historical production snapshots and lock have been retired. The
+transitional `python3 tools/bootstrap.py --cold` command delegates to the
+native source entry. To install checkout-local development tools and JIT,
+use `python3 tools/bootstrap.py --install` (Windows: `python tools/bootstrap.py --install`).
+The installed toolchain is generated from verified current sources; the
+cold verification itself leaves no installed executable behind.
+
+For ordinary checkout development on the three native POSIX hosts,
+`bin/zincar` can refresh an intact, previously verified tool cache after
+compatible compiler or library text edits. It builds from an isolated
+snapshot of the current source manifest, verifies three compiler/assembler
+generations and runs native smoke programs before recording a new receipt.
+Changes to the source-root recipe or inventory, damaged receipts/tools, or
+an incompatible predecessor take the genuine cold path. The explicit
+source-only cold and audit commands never consume this development cache.
 
 On Linux/macOS, the separate contributor check is
 `./bin/zincar test -j 4 --strict --trust`. Windows runs its own native

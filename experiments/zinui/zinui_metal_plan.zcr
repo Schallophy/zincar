@@ -1,0 +1,237 @@
+// zinui_metal_plan — frame/batch planning and host-event mapping for the macOS
+// Metal backend. Checked-safe and OS-free: it reads the zinui_gpu arena and
+// produces pure integer decisions that zinui_metal_app.zcr turns into Metal
+// calls. tests/zinui_metal.zcr exercises every branch headlessly on all platforms.
+module zinui_metal_plan;
+
+use zinui_gpu
+use zinui_core
+
+// Host event kinds shared with the pure-Zincar Metal host.
+pub const EV_MOVE = 1;
+pub const EV_BUTTON = 2;
+pub const EV_KEY = 3;
+pub const EV_CHAR = 4;
+pub const EV_SCROLL = 5;
+pub const EV_RESIZE = 6;
+pub const EV_CLOSE = 7;
+pub const EV_IME_PREEDIT = 8;
+pub const EV_IME_COMMIT = 9;
+pub const EV_IME_CANCEL = 10;
+
+// macOS hardware key codes for the keys zinui_core understands.
+pub const KEYCODE_ESCAPE = 53;
+pub const KEYCODE_RETURN = 36;
+pub const KEYCODE_KEYPAD_ENTER = 76;
+pub const KEYCODE_TAB = 48;
+pub const KEYCODE_DELETE = 51;
+pub const KEYCODE_SPACE = 49;
+pub const KEYCODE_F12 = 111;
+pub const KEYCODE_LEFT = 123;
+pub const KEYCODE_RIGHT = 124;
+pub const KEYCODE_DOWN = 125;
+pub const KEYCODE_UP = 126;
+pub const KEYCODE_FORWARD_DELETE = 117;
+pub const KEYCODE_HOME = 115;
+pub const KEYCODE_END = 119;
+
+// Host modifier bits (bit 8 is Command; bits 1/2/4 match zinui_core MOD_*).
+pub const MOD_SHIFT = 1;
+pub const MOD_CTRL = 2;
+pub const MOD_ALT = 4;
+pub const MOD_CMD = 8;
+
+// macOS key codes for the Command shortcuts.
+pub const KEYCODE_A = 0;
+pub const KEYCODE_X = 7;
+pub const KEYCODE_C = 8;
+pub const KEYCODE_V = 9;
+pub const KEYCODE_Z = 6;
+pub const KEYCODE_Y = 16;
+
+// Editing commands handled by the app for an editable focused node.
+pub const EDIT_NONE = 0;
+pub const EDIT_SELECT_ALL = 1;
+pub const EDIT_COPY = 2;
+pub const EDIT_CUT = 3;
+pub const EDIT_PASTE = 4;
+pub const EDIT_UNDO = 5;
+pub const EDIT_REDO = 6;
+
+// Cursor shape requests passed to zinui_metal_set_cursor.
+pub const CURSOR_ARROW = 0;
+pub const CURSOR_IBEAM = 1;
+pub const CURSOR_HAND = 2;
+
+// Pipeline selection.
+pub const PIPELINE_SDF = 0;
+pub const PIPELINE_GLYPH = 1;
+
+// Clear modes passed to zinui_metal_frame_begin.
+pub const CLEAR_LOAD = 0;
+pub const CLEAR_FULL = 1;
+
+// Plan flags.
+pub const FLAG_PARTIAL = 1;     // scissor rectangles are intersected with damage
+pub const FLAG_CLEAR_QUAD = 2;  // draw a clear-colored quad at CLEAR_INDEX first
+
+// Plan output words (out is a []mut i64 of PLAN_WORDS words).
+pub const PLAN_WORDS = 16;
+pub const P_CLEAR_MODE = 0;
+pub const P_FLAGS = 1;
+pub const P_CLEAR_INDEX = 2;
+pub const P_CLEAR_X = 3;
+pub const P_CLEAR_Y = 4;
+pub const P_CLEAR_W = 5;
+pub const P_CLEAR_H = 6;
+pub const P_DAMAGE_X = 7;
+pub const P_DAMAGE_Y = 8;
+pub const P_DAMAGE_W = 9;
+pub const P_DAMAGE_H = 10;
+pub const P_CLEAR_RGBA = 11;
+pub const P_VIEW_W = 12;
+pub const P_VIEW_H = 13;
+
+// Map a macOS hardware key code to a zinui_core KEY_* constant, or -1.
+pub fn map_key(keycode: i64) i64 {
+    if (keycode == self::KEYCODE_ESCAPE) { return zinui_core::KEY_ESCAPE; }
+    if (keycode == self::KEYCODE_RETURN || keycode == self::KEYCODE_KEYPAD_ENTER) {
+        return zinui_core::KEY_ENTER;
+    }
+    if (keycode == self::KEYCODE_TAB) { return zinui_core::KEY_TAB; }
+    if (keycode == self::KEYCODE_DELETE) { return zinui_core::KEY_BACKSPACE; }
+    if (keycode == self::KEYCODE_SPACE) { return zinui_core::KEY_SPACE; }
+    if (keycode == self::KEYCODE_LEFT) { return zinui_core::KEY_LEFT; }
+    if (keycode == self::KEYCODE_RIGHT) { return zinui_core::KEY_RIGHT; }
+    if (keycode == self::KEYCODE_DOWN) { return zinui_core::KEY_DOWN; }
+    if (keycode == self::KEYCODE_UP) { return zinui_core::KEY_UP; }
+    if (keycode == self::KEYCODE_FORWARD_DELETE) { return zinui_core::KEY_DELETE; }
+    if (keycode == self::KEYCODE_HOME) { return zinui_core::KEY_HOME; }
+    if (keycode == self::KEYCODE_END) { return zinui_core::KEY_END; }
+    return -1;
+}
+
+// Map a macOS hardware key code to the shared zinui_core editing key.
+pub fn command_key(keycode: i64) i64 {
+    if (keycode == self::KEYCODE_A) { return zinui_core::KEY_A; }
+    if (keycode == self::KEYCODE_C) { return zinui_core::KEY_C; }
+    if (keycode == self::KEYCODE_X) { return zinui_core::KEY_X; }
+    if (keycode == self::KEYCODE_V) { return zinui_core::KEY_V; }
+    if (keycode == self::KEYCODE_Z) { return zinui_core::KEY_Z; }
+    if (keycode == self::KEYCODE_Y) { return zinui_core::KEY_Y; }
+    return -1;
+}
+
+pub fn edit_action(keycode: i64, mods: i64) i64 {
+    if ((mods & self::MOD_CMD) == 0) { return self::EDIT_NONE; }
+    if (keycode == self::KEYCODE_A) { return self::EDIT_SELECT_ALL; }
+    if (keycode == self::KEYCODE_C) { return self::EDIT_COPY; }
+    if (keycode == self::KEYCODE_X) { return self::EDIT_CUT; }
+    if (keycode == self::KEYCODE_V) { return self::EDIT_PASTE; }
+    if (keycode == self::KEYCODE_Z) {
+        if ((mods & self::MOD_SHIFT) != 0) { return self::EDIT_REDO; }
+        return self::EDIT_UNDO;
+    }
+    if (keycode == self::KEYCODE_Y) { return self::EDIT_REDO; }
+    return self::EDIT_NONE;
+}
+
+// Cursor shape policy for a hovered node (0/1/2). Editable fields take
+// priority over the generic interactive hand.
+pub fn cursor_for_node(flags: i64) i64 {
+    if ((flags & zinui_core::FLAG_EDITABLE) != 0) { return self::CURSOR_IBEAM; }
+    if ((flags & zinui_core::FLAG_INTERACTIVE) != 0) { return self::CURSOR_HAND; }
+    return self::CURSOR_ARROW;
+}
+
+// Which pipeline a zinui_gpu batch kind draws with.
+pub fn pipeline_for_batch(kind: i64) i64 {
+    if (kind == zinui_gpu::BATCH_GLYPH) { return self::PIPELINE_GLYPH; }
+    return self::PIPELINE_SDF;
+}
+
+// Decide how a frame starts. partial != 0 allows damage scissoring when
+// zinui_gpu classified the damage as PARTIAL. Writes PLAN_WORDS words to out.
+// Returns 0, or zinui_gpu::ERR_INVALID for an invalid state or short buffer.
+pub fn frame_plan(state: []mut i64, partial: i64, instance_capacity: i64,
+                  out: []mut i64) i64 {
+    if (zinui_gpu::valid(state) == 0 || len(out) < self::PLAN_WORDS) {
+        return zinui_gpu::ERR_INVALID;
+    }
+    let vw = zinui_gpu::viewport_w(state);
+    let vh = zinui_gpu::viewport_h(state);
+    let d = zinui_gpu::damage(state);
+    let df = zinui_gpu::damage_flags(state);
+    let has_clear = zinui_gpu::has_clear(state) != 0;
+    let clear_rgba = zinui_gpu::clear_color(state);
+    var mode = self::CLEAR_LOAD;
+    var flags = 0;
+    var use_partial = false;
+    if (partial != 0 && df == zinui_gpu::DAMAGE_PARTIAL && d.w > 0 && d.h > 0) {
+        use_partial = true;
+    }
+    if (use_partial) {
+        flags = flags | self::FLAG_PARTIAL;
+        if (has_clear) {
+            let need = (zinui_gpu::instance_count(state) + 1) * zinui_gpu::INST_BYTES;
+            if (need <= instance_capacity) {
+                flags = flags | self::FLAG_CLEAR_QUAD;
+            } else {
+                // No room for the clear quad: fall back to a full redraw so
+                // the frame stays correct.
+                mode = self::CLEAR_FULL;
+                flags = 0;
+            }
+        }
+    } else if (has_clear) {
+        mode = self::CLEAR_FULL;
+    }
+    var i = 0;
+    while (i < self::PLAN_WORDS) {
+        out[i] = 0;
+        i = i + 1;
+    }
+    out[self::P_CLEAR_MODE] = mode;
+    out[self::P_FLAGS] = flags;
+    out[self::P_CLEAR_INDEX] = zinui_gpu::instance_count(state);
+    out[self::P_CLEAR_X] = d.x;
+    out[self::P_CLEAR_Y] = d.y;
+    out[self::P_CLEAR_W] = d.w;
+    out[self::P_CLEAR_H] = d.h;
+    out[self::P_DAMAGE_X] = d.x;
+    out[self::P_DAMAGE_Y] = d.y;
+    out[self::P_DAMAGE_W] = d.w;
+    out[self::P_DAMAGE_H] = d.h;
+    out[self::P_CLEAR_RGBA] = clear_rgba;
+    out[self::P_VIEW_W] = vw;
+    out[self::P_VIEW_H] = vh;
+    return 0;
+}
+
+// Compute the logical-pixel scissor rectangle for batch idx. When plan_flags
+// has FLAG_PARTIAL the batch clip is intersected with the damage rectangle.
+// Returns 1 and writes x0,y0,x1,y1 to out[0..4] when non-empty; returns 0 when
+// the batch is empty or fully clipped away.
+pub fn batch_scissor(state: []mut i64, idx: i64, plan_flags: i64,
+                     damage_x: i64, damage_y: i64, damage_w: i64, damage_h: i64,
+                     out: []mut i64) i64 {
+    if (len(out) < 4 || zinui_gpu::valid(state) == 0) { return 0; }
+    let count = zinui_gpu::batch_word(state, idx, zinui_gpu::B_INST_COUNT);
+    if (count <= 0) { return 0; }
+    var x0 = zinui_gpu::batch_word(state, idx, zinui_gpu::B_CLIP_X0);
+    var y0 = zinui_gpu::batch_word(state, idx, zinui_gpu::B_CLIP_Y0);
+    var x1 = zinui_gpu::batch_word(state, idx, zinui_gpu::B_CLIP_X1);
+    var y1 = zinui_gpu::batch_word(state, idx, zinui_gpu::B_CLIP_Y1);
+    if ((plan_flags & self::FLAG_PARTIAL) != 0) {
+        if (x0 < damage_x) { x0 = damage_x; }
+        if (y0 < damage_y) { y0 = damage_y; }
+        if (x1 > damage_x + damage_w) { x1 = damage_x + damage_w; }
+        if (y1 > damage_y + damage_h) { y1 = damage_y + damage_h; }
+    }
+    if (x1 <= x0 || y1 <= y0) { return 0; }
+    out[0] = x0;
+    out[1] = y0;
+    out[2] = x1;
+    out[3] = y1;
+    return 1;
+}

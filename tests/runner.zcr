@@ -11,15 +11,14 @@
 include "lib/suite.zcr";
 
 const CAP = 4194304;
-const MAX = 64;
-const SLOTS = MAX * 2;
 
 // kind|name|label|fast|arg
 //
 // z = tests/<name>.zcr            arg is passed as the suite's argv[6]
 // s = tests/<name>.sh (legacy)    arg becomes FRONT_SHARD=<arg>
+// Schedule the slowest measured CI suites first; preserve every table entry.
 fn table_text() *u8 {
-    return ptr("z|runmacho|loader tool|0|\nz|inline|inline optimization|0|\nz|licm|loop-invariant code motion|0|\nz|ind|address induction|0|\nz|global|global variables|0|\nz|dce|dead code elimination|0|\nz|cfg|CFG simplification|0|\nz|opt|optimizer value facts|0|\nz|build|build driver|0|\nz|fmt|source formatter|1|\nz|compat|Examples and benchmark entry points|0|\nz|docs|Executable documentation examples|0|\nz|front|frontend 4/4|1|4\nz|front|frontend 2/4|1|2\nz|front|frontend 1/4|1|1\nz|front|frontend 3/4|1|3\nz|backend|backend|1|\nz|arm64|arm64 output|0|\nz|selfhost|self-host IR|1|\nz|seed|bootstrap seed|0|\nz|parse|self-host parser|0|\nz|regalloc|register allocation|0|\nz|safe|safe subset|0|\nz|lex|self-host lexer|0|\nz|capacity|capacity guardrails|0|\nz|stdlib|standard library layering|0|\nz|data|data abstractions|0|\nz|f64_format|f64 decimal formatting|1|\nz|f32_format|f32 decimal formatting|1|\nz|f64_parse|f64 decimal parsing|1|\nz|f32_parse|f32 decimal parsing|1|\nz|math|float math|1|\nz|transcend|elementary functions|1|\nz|env|environment access|0|\nz|writer|buffered writer|0|\nz|io|slice I/O|0|\nz|stat|file metadata|0|\nz|dir|directory listing|0|\nz|cwd|current directory|0|\nz|file|whole-file writes|0|\nz|fs|file reads and rename|0|\nz|driver|self-host driver|0|\nz|mkexe|native build driver|0|\nz|rt|runtime|0|\nz|semantics|semantic contract|0|\nz|codegen|self-host lowering|0|\nz|asm|self-host backend|0|\nz|loader|include loader|0|\nz|ir|IR|0|\nz|macho|Mach-O wrapper|0|\nz|target|target abstraction|0|\nz|windows|Windows PE structure|0|\nz|syscalls|syscall whitelist|0|\nz|fstring|f-string formatted output|0|\nz|bytes|byte-view helpers|1|\nz|gui|headless GUI core|1|\nz|gui_widgets|GUI widgets and input|1|\nz|gui_editing|GUI editing and polish|1|\nz|gpu|GPU instance encoder|1|\nz|metal|Metal backend host plan|1|\nz|zincaras|self-host assembler|0|\nz|native_driver|native single-binary proof|0|\n");
+    return ptr("z|build|build driver|0|\nz|capacity|capacity depth|0|depth\nz|capacity|capacity independent oracle|0|oracle\nz|fstring|f-string basic|0|basic\nz|fstring|f-string f64 and builders|0|f64\nz|fstring|f-string f32|0|f32\nz|fstring|f-string diagnostics|0|reject\nz|native_driver|native single-binary proof|0|\nz|asm|self-host backend|0|\nz|codegen|self-host lowering|0|\nz|runmacho|loader tool|0|\nz|inline|inline optimization|0|\nz|licm|loop-invariant code motion|0|\nz|ind|address induction|0|\nz|global|global variables|0|\nz|dce|dead code elimination|0|\nz|cfg|CFG simplification|0|\nz|opt|optimizer value facts|0|\nz|fmt|source formatter|1|\nz|compat|Examples and benchmark entry points|0|\nz|docs|Executable documentation examples|0|\nz|front|frontend 4/4|1|4\nz|front|frontend 2/4|1|2\nz|front|frontend 1/4|1|1\nz|front|frontend 3/4|1|3\nz|backend|backend|1|\nz|arm64|arm64 output|0|\nz|selfhost|self-host IR|1|\nz|seed|bootstrap seed|0|\nz|parse|self-host parser|0|\nz|regalloc|register allocation|0|\nz|safe|safe subset|0|\nz|lex|self-host lexer|0|\nz|stdlib|standard library layering|0|\nz|data|data abstractions|0|\nz|f64_format|f64 decimal formatting|1|\nz|f32_format|f32 decimal formatting|1|\nz|f64_parse|f64 decimal parsing|1|\nz|f32_parse|f32 decimal parsing|1|\nz|math|float math|1|\nz|transcend|elementary functions|1|\nz|env|environment access|0|\nz|writer|buffered writer|0|\nz|io|slice I/O|0|\nz|stat|file metadata|0|\nz|dir|directory listing|0|\nz|cwd|current directory|0|\nz|file|whole-file writes|0|\nz|fs|file reads and rename|0|\nz|driver|self-host driver|0|\nz|mkexe|native build driver|0|\nz|rt|runtime|0|\nz|semantics|semantic contract|0|\nz|loader|include loader|0|\nz|ir|IR|0|\nz|macho|Mach-O wrapper|0|\nz|target|target abstraction|0|\nz|windows|Windows PE structure|0|\nz|syscalls|syscall whitelist|0|\nz|bytes|byte-view helpers|1|\nz|zinui|headless Zinui core|1|\nz|zinui_widgets|Zinui widgets and input|1|\nz|zinui_editing|Zinui editing and polish|1|\nz|zinui_gpu|Zinui GPU instance encoder|1|\nz|zinui_metal|Zinui Metal backend host plan|1|\nz|zincaras|self-host assembler|0|\n");
 }
 
 fn table_lines() i64 {
@@ -150,56 +149,56 @@ fn build_program(z1, zas, src, tflag, out, env) i64 {
     } else if (zcr_strcmp(src, "tests/bytes.zcr") == 0) {
         put64(av + next * 8, "--module-source=lib/bytes.zcr");
         next = next + 1;
-    } else if (zcr_strcmp(src, "tests/gui.zcr") == 0) {
-        put64(av + next * 8, "--module-source=experiments/gui/gui_draw.zcr");
+    } else if (zcr_strcmp(src, "tests/zinui.zcr") == 0) {
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_draw.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_font.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_font.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_core.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_core.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_sw.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_sw.zcr");
         next = next + 1;
-    } else if (zcr_strcmp(src, "tests/gui_widgets.zcr") == 0) {
-        put64(av + next * 8, "--module-source=experiments/gui/gui_draw.zcr");
+    } else if (zcr_strcmp(src, "tests/zinui_widgets.zcr") == 0) {
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_draw.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_font.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_font.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_core.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_core.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_sw.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_sw.zcr");
         next = next + 1;
-    } else if (zcr_strcmp(src, "tests/gui_editing.zcr") == 0) {
-        put64(av + next * 8, "--module-source=experiments/gui/gui_draw.zcr");
+    } else if (zcr_strcmp(src, "tests/zinui_editing.zcr") == 0) {
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_draw.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_font.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_font.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_core.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_core.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_sw.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_sw.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_gpu.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_gpu.zcr");
         next = next + 1;
-    } else if (zcr_strcmp(src, "tests/gpu.zcr") == 0) {
-        put64(av + next * 8, "--module-source=experiments/gui/gui_draw.zcr");
+    } else if (zcr_strcmp(src, "tests/zinui_gpu.zcr") == 0) {
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_draw.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_font.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_font.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_core.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_core.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_gpu.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_gpu.zcr");
         next = next + 1;
-    } else if (zcr_strcmp(src, "tests/metal.zcr") == 0) {
-        put64(av + next * 8, "--module-source=experiments/gui/gui_draw.zcr");
+    } else if (zcr_strcmp(src, "tests/zinui_metal.zcr") == 0) {
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_draw.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_font.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_font.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_core.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_core.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_gpu.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_gpu.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_metal_plan.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_metal_plan.zcr");
         next = next + 1;
-        put64(av + next * 8, "--module-source=experiments/gui/gui_metal_shaders.zcr");
+        put64(av + next * 8, "--module-source=experiments/zinui/zinui_metal_shaders.zcr");
         next = next + 1;
     }
     put64(av + next * 8, 0);
@@ -332,6 +331,7 @@ fn start(ctx, i, slots) i64 {
     let python = get64(ctx + 128);
     let update = get64(ctx + 136);
     let env = get64(ctx + 144);
+    let prepared_build_only = get64(ctx + 152);
 
     let lp = logs + i * 256;
     var q = tst_append(lp, 0, scratch);
@@ -420,7 +420,7 @@ fn start(ctx, i, slots) i64 {
             // The build suite exercises the real cache and source invalidation.
             // Run it from a source copy so it cannot race other builds.
             let fixture = "tests/lib/build_fixture.py";
-            let bav = alloc(9 * 8);
+            let bav = alloc(10 * 8);
             put64(bav + 0, python);
             put64(bav + 8, fixture);
             put64(bav + 16, op);
@@ -430,6 +430,10 @@ fn start(ctx, i, slots) i64 {
             put64(bav + 48, path);
             put64(bav + 56, python);
             put64(bav + 64, 0);
+            if (prepared_build_only != 0) {
+                put64(bav + 64, "prepared-only");
+                put64(bav + 72, 0);
+            }
             sys_execve(python, bav, cenv);
             sys_exit(127);
         }
@@ -441,6 +445,17 @@ fn start(ctx, i, slots) i64 {
     var s2 = register(tpid, 0, i, pids, pkind, pidx, slots);
     s2 = register(jpid, 1, i, pids, pkind, pidx, s2);
     return s2;
+}
+
+// Test table cardinality is the bound; a suite can spawn two children per
+// attempt with up to three retries, plus one independent bootstrap child.
+fn runner_alloc(bytes) i64 {
+    let mem = sys_mem_alloc(bytes);
+    if (mem <= 0) {
+        tst_out("runner: cannot allocate suite tables\n");
+        sys_exit(2);
+    }
+    return mem;
 }
 
 fn main(hp, sp) i64 {
@@ -460,6 +475,7 @@ fn main(hp, sp) i64 {
     var fast = 0;
     var trust = 0;
     var keep_scratch = 0;
+    var prepared_build_only = 0;
     var i = 7;
     while (i < argc) {
         let a = zcr_argv(sp, i);
@@ -473,19 +489,23 @@ fn main(hp, sp) i64 {
             fast = 1;
         } else if (eq_str(a, "--trust")) {
             trust = 1;
+        } else if (eq_str(a, "--prepared-build-only")) {
+            prepared_build_only = 1;
         } else if (eq_str(a, "--keep-scratch")) {
             keep_scratch = 1;
         }
         i = i + 1;
     }
 
+    // The independent trust run always exercises the genuine cold fixture.
+    if (trust != 0 || sys_access("bootstrap.lock", 0) == 0) { prepared_build_only = 0; }
     let count = table_lines();
-    let nbuf = alloc(MAX * 64);
-    let lbuf = alloc(MAX * 256);
-    let abuf = alloc(MAX * 64);
-    let kinds = alloc(MAX * 8);
-    let fasts = alloc(MAX * 8);
-    let selected = alloc(MAX * 8);
+    let nbuf = runner_alloc(count * 64);
+    let lbuf = runner_alloc(count * 256);
+    let abuf = runner_alloc(count * 64);
+    let kinds = runner_alloc(count * 8);
+    let fasts = runner_alloc(count * 8);
+    let selected = runner_alloc(count * 8);
 
 
     let tflag = alloc(256);
@@ -605,7 +625,7 @@ fn main(hp, sp) i64 {
     tst_path(xbe, toolsdir, "zincar-be");
     // Only the transitional checkout-build suite preloads the historical seed pair.
     // The seed and trust suites each build their own historical inputs independently.
-    if (legacy_build_selected != 0 &&
+    if (legacy_build_selected != 0 && sys_access("bootstrap.lock", 0) == 0 &&
         (copy_file(xs1, ts1, env) != 0 || copy_file(xsa, tsa, env) != 0)) {
         tst_out("runner: build suite requires the legacy seed pair\n");
         return runner_finish(2, scratch, env, keep_scratch);
@@ -752,7 +772,31 @@ fn main(hp, sp) i64 {
     // Bootstrap self-host is independent of the suite pool: it builds the anchor chain in its own temp
     // directory. It is the trust chain, so it runs only with --trust (CI); a local full run
     // uses the already built tools. Start it in the background when it does run.
-    if (trust != 0) {
+    if (trust != 0 && sys_access("bootstrap.lock", 0) != 0) {
+        // Native trust independently reconstructs the current pair and
+        // runs the same live policy gates, without historical predecessors.
+        boot_log = alloc(256);
+        tst_path(boot_log, scratch, "bootstrap.log");
+        if (tst_write_str(boot_log, "", env) != 0) {
+            tst_out("native bootstrap: cannot create log\n");
+            failures = failures + 1;
+        } else {
+            let bav = alloc(7 * 8);
+            put64(bav + 0, "/bin/sh");
+            put64(bav + 8, "tools/native-trust-gates.sh");
+            put64(bav + 16, target);
+            put64(bav + 24, tz1);
+            put64(bav + 32, tzas);
+            put64(bav + 40, python);
+            put64(bav + 48, 0);
+            boot_pid = spawn_logged(bav, env, boot_log);
+            if (boot_pid < 0) {
+                tst_out("native bootstrap: spawn failed\n");
+                failures = failures + 1;
+                boot_pid = 0;
+            }
+        }
+    } else if (trust != 0) {
     let boot_bin = alloc(256);
     tst_path(boot_bin, scratch, "bootstrap");
     if (build_program(tz1, tzas, "tests/bootstrap.zcr", tflag, boot_bin, env) != 0) {
@@ -784,16 +828,20 @@ fn main(hp, sp) i64 {
     }
 
     // Pool.
-    let logs = alloc(MAX * 256);
-    let outs = alloc(MAX * 256);
-    let sdirs = alloc(MAX * 256);
-    let pids = alloc(SLOTS * 8);
-    let pkind = alloc(SLOTS * 8);
-    let pidx = alloc(SLOTS * 8);
-    let status = alloc(MAX * 8);
-    let retries = alloc(MAX * 8);
-    zcr_memset(retries, 0, MAX * 8);
-    let ctx = alloc(19 * 8);
+    let logs = runner_alloc(count * 256);
+    let outs = runner_alloc(count * 256);
+    let sdirs = runner_alloc(count * 256);
+    let pids = runner_alloc((count * 8 + 1) * 8);
+    let pkind = runner_alloc((count * 8 + 1) * 8);
+    let pidx = runner_alloc((count * 8 + 1) * 8);
+    let status = runner_alloc(count * 8);
+    let retries = runner_alloc(count * 8);
+    zcr_memset(retries, 0, count * 8);
+    let suite_start = runner_alloc(count * 8);
+    let suite_elapsed = runner_alloc(count * 8);
+    zcr_memset(suite_start, 0, count * 8);
+    zcr_memset(suite_elapsed, 0, count * 8);
+    let ctx = alloc(20 * 8);
     put64(ctx + 0, nbuf);
     put64(ctx + 8, abuf);
     put64(ctx + 16, kinds);
@@ -813,6 +861,7 @@ fn main(hp, sp) i64 {
     put64(ctx + 128, python);
     put64(ctx + 136, update);
     put64(ctx + 144, env);
+    put64(ctx + 152, prepared_build_only);
 
     var slots = 0;
     var next = 0;
@@ -833,6 +882,7 @@ fn main(hp, sp) i64 {
             continue;
         }
         if (running >= jobs) { break; }
+        put64(suite_start + next * 8, sys_monotonic_ns());
         slots = start(ctx, next, slots);
         running = running + 1;
         next = next + 1;
@@ -844,7 +894,11 @@ fn main(hp, sp) i64 {
         put64(st, 0);
         let pid = sys_wait4(0 - 1, st, 0, 0);
         if (pid == 0 - 4) { continue; }   // EINTR
-        if (pid < 0) { break; }
+        if (pid < 0) {
+            tst_out("runner: wait failed before all suite children completed\n");
+            failures = failures + 1;
+            break;
+        }
         var s = 0;
         while (s < slots) {
             if (get64(pids + s * 8) == pid) { break; }
@@ -862,10 +916,15 @@ fn main(hp, sp) i64 {
                 // macOS kills a fresh executable during its first exec scan now and then.
                 put64(retries + idx * 8, get64(retries + idx * 8) + 1);
                 slots = start(ctx, idx, slots);
-                running = running + 1;
+                // The retried suite already owns its running slot.
                 live = live + 2;
             } else {
                 put64(status + idx * 8, code);
+                let began = get64(suite_start + idx * 8);
+                let ended = sys_monotonic_ns();
+                if (began > 0 && ended >= began) {
+                    put64(suite_elapsed + idx * 8, ended - began);
+                }
                 running = running - 1;
                 while (next < count) {
                     if (get64(selected + next * 8) == 0) {
@@ -873,6 +932,7 @@ fn main(hp, sp) i64 {
                         continue;
                     }
                     if (running >= jobs) { break; }
+                    put64(suite_start + next * 8, sys_monotonic_ns());
                     slots = start(ctx, next, slots);
                     running = running + 1;
                     live = live + 2;
@@ -895,6 +955,12 @@ fn main(hp, sp) i64 {
             if (get64(status + i * 8) != 0) {
                 tst_out("  failed\n");
                 failures = failures + 1;
+            }
+            let elapsed = get64(suite_elapsed + i * 8);
+            if (elapsed > 0) {
+                tst_out("  suite wall time: ");
+                tst_putn(elapsed / 1000000);
+                tst_out(" ms\n");
             }
             tst_out("\n");
         }

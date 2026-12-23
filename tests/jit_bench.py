@@ -22,7 +22,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 STAGE_DIRS = ("bin", "bootstrap", "compiler", "seed", "cc", "asm0", "rt", "lib",
               "tools", "limits", "ir", "examples")
-STAGE_FILES = ("zincarc", "bootstrap.lock")
+STAGE_FILES = ("zincarc",) + (("bootstrap.lock",) if (ROOT / "bootstrap.lock").is_file() else ())
 EMPTY_SRC = "fn main() { return 0; }\n"
 FILTER_SRC = """fn main() i64 {
     var buf: [4096]u8 = [];

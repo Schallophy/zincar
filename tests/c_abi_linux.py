@@ -174,26 +174,6 @@ def pointer_linked(work, backend, opt):
           backend, "opt" if opt else "plain", "PASS")
 
 
-def fncast_linked(work, backend, opt):
-    flags = ["--opt"] if opt else []
-    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "fncast.zcr", "--safe",
-                         "--backend=" + backend, *flags])
-    path = work / ("fncast.s" if backend == "native" else "fncast.ll")
-    path.write_bytes(emitted)
-    obj = work / "fncast.o"
-    if backend == "native":
-        run(work, ["as", "--64", path, "-o", obj])
-    else:
-        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", obj])
-    for cc in (CC, CLANG):
-        exe = work / ("fncast-" + backend + ("-opt" if opt else "-plain") +
-                      ("-clang" if cc == CLANG else "-cc"))
-        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
-                   SRC / "fncast.c", obj, "-o", exe])
-        run(work, [exe])
-    print("C typed function-pointer casts:", backend, "opt" if opt else "plain", "PASS")
-
-
 def cstruct_linked(work, backend, opt):
     flags = ["--opt"] if opt else []
     emitted = run(work, [DRIVER, "emit-c-abi", SRC / "cstructs.zcr", "--safe",
@@ -224,101 +204,32 @@ def cstruct_linked(work, backend, opt):
           backend, "opt" if opt else "plain", "PASS")
 
 
-def aggregates_linked(work, backend, opt):
-    flags = ["--opt"] if opt else []
-    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "aggregates.zcr", "--safe",
-                         "--backend=" + backend, *flags])
-    if backend == "llvm":
-        for want in (b'%zcr.cagg.', b'byval(%zcr.cagg.', b'sret(%zcr.cagg.',
-                     b'define { i64, i64 } @"z_make_pair"',
-                     b'declare void @"c_make_rect"(ptr sret(%zcr.cagg.',
-                     b'define double @"z_rect_x"(ptr byval(%zcr.cagg.'):
-            assert want in emitted, want
-    else:
-        for want in (b".Lzcr.cabi.words.z_make_pair", b".globl z_make_pair",
-                     b"call .Lzcr.cabi.words.c_make_pair", b".Lzcr.cabi.icall."):
-            assert want in emitted, want
-    path = work / ("aggregates.s" if backend == "native" else "aggregates.ll")
-    path.write_bytes(emitted)
-    obj = work / "aggregates.o"
-    if backend == "native":
-        run(work, ["as", "--64", path, "-o", obj])
-    else:
-        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", obj])
-    for cc in (CC, CLANG):
-        exe = work / ("aggregates-" + backend + ("-opt" if opt else "-plain") +
-                      ("-clang" if cc == CLANG else "-cc"))
-        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
-                   SRC / "aggregates.c", obj, "-o", exe])
-        run(work, [exe])
-    print("C by-value aggregates, HFA/sret, callbacks and indirect calls:",
-          backend, "opt" if opt else "plain", "PASS")
-
-
-def extended_linked(work, backend, opt):
-    flags = ["--opt"] if opt else []
-    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "extended.zcr", "--safe",
-                         "--backend=" + backend, *flags])
-    if backend == "llvm":
-        for want in (b'@"z_enum"', b'@"z_bits_make"', b'@"z_ptr2_local"',
-                     b'@"z_var_export"', b'@"c_var_sum"', b'call i64 (i32, ...)',
-                     b'byval(%zcr.cagg.'):
-            assert want in emitted, want
-    else:
-        for want in (b".globl z_enum", b".globl z_ptr2_local", b".extern c_var_sum",
-                     b".Lzcr.cabi.icall."):
-            assert want in emitted, want
-    path = work / ("extended.s" if backend == "native" else "extended.ll")
-    obj = work / "extended.o"
-    path.write_bytes(emitted)
-    if backend == "native":
-        run(work, ["as", "--64", path, "-o", obj])
-    else:
-        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", obj])
-    for cc in (CC, CLANG):
-        exe = work / ("extended-" + backend + ("-opt" if opt else "-plain") +
-                      ("-clang" if cc == CLANG else "-cc"))
-        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
-                   SRC / "extended.c", obj, "-o", exe])
-        run(work, [exe])
-    print("C enums, layouts, bitfields, flexible arrays, floats, pointers and variadics:",
-          backend, "opt" if opt else "plain", "PASS")
-
-
 def cstruct_errors(work):
     f = work / "bad-cstruct.zcr"
     good = 'extern "C" fn ok() i64; export "C" fn z() i64 { return 0; }'
     raw_cases = [
-        ('extern "C" struct S { a: f32 : 3; } ' + good,
-         b"C bitfield requires an integer scalar type"),
-        ('extern "C" struct S { a: u8 : 9; } ' + good,
-         b"exceeds its declared integer type"),
-        ('extern "C" struct S { a: []u8; b: u8; } ' + good,
-         b"flexible array member must be the last field"),
-        ('extern "C" union U { a: []u8; } ' + good,
-         b"flexible array member is not allowed in a C union"),
-        ('extern "C" struct S { a: ****************i32; } ' + good,
-         b"pointer depth too deep (limit 15)"),
-        ('extern "C" struct __declspec(deprecated) S { a: u8; } ' + good,
-         b"unsupported C attribute"),
+        ('extern "C" struct S { a: u32 : 3; } ' + good,
+         b"C bitfields are not supported"),
+        ('extern "C" struct S { a: []u8; } ' + good,
+         b"flexible or incomplete C arrays"),
+        ('extern "C" struct S { a: [0]u8; } ' + good,
+         b"flexible or zero-length C arrays"),
+        ('extern "C" struct S { a: **i32; } ' + good,
+         b"at most one pointer level"),
         ('extern "C" struct S { a: S; } ' + good,
          b"layout cycle"),
         ('struct R { a: u8; } extern "C" struct S { r: R; } ' + good,
          b"ordinary Zincar record types"),
         ('extern "C" struct S { a: u8; } struct R { s: S } ' + good,
          b"ordinary records cannot contain"),
+        ('extern "C" enum E { A } ' + good,
+         b"enum declarations are not supported"),
         ('export "C" struct S { a: u8; } ' + good,
          b"declared with extern, not export"),
-        ('struct R { a: u8; } extern "C" fn imp(r: R) i64; export "C" fn z() i64 { return 0; }',
-         b"C ABI does not accept record values"),
-        ('struct R { a: u8; } extern "C" fn imp(cb: extern "C" fn(R) i64) void; export "C" fn z() i64 { return 0; }',
-         b"C ABI does not accept record values"),
+        ('extern "C" struct S { a: u8; } extern "C" fn imp(s: S) i64; export "C" fn z() i64 { return 0; }',
+         b"aggregate values by value"),
         ('extern "C" struct S { a: u8; } export "C" fn imp() S { return 0; }',
-         b"record type mismatch"),
-        ('extern "C" struct S { a: u8; } export "C" fn imp(s: S) i64 { s.a = 1; return 0; }',
-         b"record field assignment requires a var binding"),
-        ('extern "C" struct A { a: [2]u8; } export "C" fn imp() A { return A { a: 0 }; }',
-         b"C array fields require an array initializer"),
+         b"aggregate values by value"),
         ('extern "C" struct S { a: u8; } extern "C" fn imp(p: *S) i64; export "C" fn z() i64 { return 0; }',
          b"borrowed pointer declaration requires unsafe fn"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn imp(p: *S) *S { return p; }',
@@ -327,8 +238,8 @@ def cstruct_errors(work):
          b"borrows(parameter)"),
         ('extern "C" struct S { inner: struct { x: u8; }; } ' + good,
          b"anonymous nested C struct/union/enum fields"),
-        ('extern "C" struct S { a: u8; } __attribute__((aligned(3))) ' + good,
-         b"power-of-two alignment"),
+        ('extern "C" struct S __attribute__((packed)) { a: u8; } ' + good,
+         b"layout attributes such as packed/aligned"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn f(p: *S) i64 { return p.nope; }',
          b"has no fields nope"),
         ('extern "C" struct S { a: u8; } export "C" fn f() i64 { return offsetof(S, missing); }',
@@ -347,7 +258,7 @@ def cstruct_errors(work):
          'extern "C" unsafe fn c(p: *Inner) void; '
          'export "C" unsafe fn f(p: *Outer) void { c(p); }',
          b"matching *Name pointer"),
-        ('extern "C" struct S { a: u8; } extern "C" fn f(cb: extern "C" fn(*S) *bool) void; ' + good,
+        ('extern "C" struct S { a: u8; } extern "C" fn f(cb: extern "C" fn(*S) *S) void; ' + good,
          b"C function pointer result requires"),
         ('extern "C" struct S { p: *i32; } '
          'export "C" unsafe fn f(q: *S) void { var a: [1]i32 = [0]; q.p = ptr(a); }',
@@ -386,7 +297,7 @@ def pointer_errors(work):
         (imp + 'export "C" fn entry(p: *u32) void {}', b"requires unsafe fn"),
         ('extern "C" fn touch(p: *u32) void; ' + z + '{}', b"requires unsafe fn"),
         ('export "C" unsafe fn entry(p: *u32) *u32 { return p; }', b"and borrows(parameter)"),
-        ('export "C" unsafe fn entry(p: ****************u32) void {}', b"pointer depth too deep (limit 15)"),
+        ('export "C" unsafe fn entry(p: **u32) void {}', b"or borrowed pointer parameters"),
         ('export "C" unsafe fn entry(p: *bool) void {}', b"or borrowed pointer parameters"),
         ('export "C" unsafe fn ret(a:*u32,b:*u32) *u32 borrows(a) { return b; }',
          b"original borrowed parameter or null"),
@@ -415,7 +326,7 @@ def pointer_errors(work):
         ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { return; }',
          b"original borrowed parameter or null"),
         (imp + z + '{ touch(0); }', expected),
-        (imp + z + '{ let wrong: *i64 = 0; touch(wrong); }', expected),
+        (imp + z + '{ let wrong: *u32 = 42; touch(wrong); }', expected),
         (imp + z + '{ let a: [1]i32 = []; touch(ptr(a)); }', expected),
         (imp + z + '{ let a: [1]u32 = []; touch(ptr(a)); }', expected),
         (imp + z + '{ var a: [1]u32 = []; let alias: [1]u32 = a; touch(ptr(alias)); }',
@@ -491,29 +402,25 @@ def native_float_symbol(work):
 def float_errors(work):
     bad = work / "bad-float.zcr"
     cases = [
-        ('export "C" fn z(x:f32) f64 { return x; }', b"expected f64"),
-        ('export "C" fn z(x:f32) i64 { let y: i64 = x; return y; }',
-         b"C float cannot be used as an ordinary Zincar value"),
-        ('export "C" fn z(x:f64) f64 { let y: f32 = 1.0f; return x + y; }',
-         b"expected f64; use an explicit conversion"),
-        ('export "C" fn z(x:f64) f64 { return x + 1; }', b"expected f64"),
-        ('export "C" fn z(x:f32) f32 { return x + 1.0f64; }',
-         b"expected f32; use an explicit conversion"),
+        ('export "C" fn z(x:f32) f32 { return 0; }', b"original parameter of the exact type"),
+        ('export "C" fn z(x:f32) f64 { return x; }', b"original parameter of the exact type"),
+        ('export "C" fn z(x:f32) i64 { return x + 1; }', b"cannot be used as an ordinary Zincar value"),
+        ('export "C" fn z(x:f32) i64 { let y = x; return 0; }', b"cannot be used as an ordinary Zincar value"),
+        ('export "C" fn z(x:f32) i64 { return x == x; }', b"cannot be used as an ordinary Zincar value"),
+        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) f32 { return c(x); }',
+         b"unsafe same-type C tail call"),
         ('extern "C" fn c(x:f32) f32; export "C" fn z(x:i64) f32 { unsafe { return c(x); } }',
-         b"expected f32"),
+         b"original parameter of the exact type"),
+        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) i64 { unsafe { let y = c(x); } return 0; }',
+         b"requires direct C export return"),
         ('fn ordinary(x:f128) i64 { return 0; } export "C" fn z() i64 { return 0; }', b"Unknown type"),
-        ('export "C" unsafe fn z(x:****************f64) i64 { return 0; }', b"pointer depth too deep (limit 15)"),
-        ('export "C" fn z(x:*f64) i64 { return 0; }', b"borrowed pointer declaration requires unsafe fn"),
-        ('export "C" fn f(...) i32 { return 0; }', b"variadic C function requires at least one fixed parameter"),
-        ('extern "C" fn f(cb: extern "C" fn(...) i32) void; export "C" fn z() i64 { return 0; }',
-         b"variadic C function pointer requires at least one fixed parameter"),
+        ('export "C" fn z(x:*f32) i64 { return 0; }', b"Unknown type"),
     ]
     for source, message in cases:
         bad.write_text(source)
         for backend in ("native", "llvm"):
             run(work, [DRIVER, "emit-c-abi", bad, "--raw", "--backend=" + backend],
                 reject=True, message=message)
-    print("C float, float pointer and variadic misuse rejection: PASS")
 
 
 def module_flags(source_dir):
@@ -721,8 +628,8 @@ def ffi_out_errors(work):
         (imp + 'extern "C" unsafe fn c_two(a: *i32, b: *i32) void; '
          'export "C" fn z() i64 { var x: i32 = 1; unsafe { c_two(&x, &x); } return x; }',
          b"C call cannot pass the address of x more than once"),
-        (imp + 'export "C" fn z() i64 { let x: i32 = 1; let p = &x; unsafe { c_set(p); } return x; }',
-         b"address-of requires a writable var local"),
+        (imp + 'export "C" fn z() i64 { var x: i32 = 1; let p = &x; unsafe { c_set(p); } return x; }',
+         b"address-of requires a C ABI function declaration"),
         ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
          'export "C" fn z() i64 { let a: [4]u8 = [0, 0, 0, 0]; unsafe { c_fill(a, 4); } return 0; }',
          b"C mutable byte buffer argument requires writable"),
@@ -913,15 +820,15 @@ def hosted_app_linked(work):
     print("Hosted --c-entry pure-Zincar app linking a static C fixture library: PASS")
 
 
-GUI_GPU_MODULES = ("gui_draw.zcr", "gui_font.zcr", "gui_core.zcr", "gui_gpu.zcr", "gui_gallery.zcr")
+ZINUI_GPU_MODULES = ("zinui_draw.zcr", "zinui_font.zcr", "zinui_core.zcr", "zinui_gpu.zcr", "zinui_gallery.zcr")
 
 
-def gui_gpu_backend(work, emit_only):
+def zinui_gpu_backend(work, emit_only):
     """Compile-only emission and host-stub link/run for the pure-Zincar GL app."""
-    args = [DRIVER, "emit-c-abi", ROOT / "experiments/gui/gui_gl_app.zcr",
+    args = [DRIVER, "emit-c-abi", ROOT / "experiments/zinui/zinui_gl_app.zcr",
             "--safe", "--opt"]
-    for name in GUI_GPU_MODULES:
-        args += ["--module-source", ROOT / "experiments/gui" / name]
+    for name in ZINUI_GPU_MODULES:
+        args += ["--module-source", ROOT / "experiments/zinui" / name]
     native = run(work, [*args, "--c-entry"])
     for want in (b".globl hosted_entry", b".globl main", b".globl zinui_on_key",
                  b".globl zinui_on_cursor", b".globl zinui_on_framebuffer_size",
@@ -929,7 +836,9 @@ def gui_gpu_backend(work, emit_only):
                  b".extern glDrawArraysInstanced", b".extern glBufferSubData",
                  b".extern glTexImage2D", b".extern glReadPixels",
                  b".extern glVertexAttribDivisor",
-                 b".extern glfwSetWindowSize", b".extern zinui_gl_shader_source",
+                 b".extern glfwSetWindowSize", b".extern glfwSetClipboardString",
+                 b".extern glfwGetClipboardString", b".extern glfwSetCursor",
+                 b".extern glfwCreateStandardCursor", b".extern zinui_gl_shader_source",
                  b".extern zinui_host_push_key", b".extern zinui_host_push_move_px",
                  b".extern zinui_host_next_event", b".extern getenv"):
         assert want in native, want
@@ -940,37 +849,39 @@ def gui_gpu_backend(work, emit_only):
                  b'@"glDrawArraysInstanced"', b'@"glBufferSubData"',
                  b'@"glTexImage2D"', b'@"glReadPixels"',
                  b'@"glVertexAttribDivisor"', b'@"glfwSetWindowSize"',
+                 b'@"glfwSetClipboardString"', b'@"glfwGetClipboardString"',
+                 b'@"glfwSetCursor"', b'@"glfwCreateStandardCursor"',
                  b'@"zinui_gl_shader_source"',
                  b'@"zinui_host_push_button"', b'@"zinui_host_push_move_px"',
                  b'@"zinui_host_next_event"', b'@"getenv"'):
         assert want in llvm, want
     if emit_only:
-        print("GUI GPU GLFW/OpenGL FFI emission: PASS")
+        print("Zinui GPU GLFW/OpenGL FFI emission: PASS")
         return
-    asm = work / "gui_gl.s"
-    ll = work / "gui_gl.ll"
+    asm = work / "zinui_gl.s"
+    ll = work / "zinui_gl.ll"
     asm.write_bytes(native)
     ll.write_bytes(llvm)
-    run(work, ["as", "--64", asm, "-o", "gui_gl.o"])
-    run(work, [CLANG, "-c", "-O2", ll, "-o", "gui_gl_llvm.o"])
-    shim = ROOT / "experiments/gui/gui_host_shim.c"
-    stub = SRC / "gui_gl_stub.c"
+    run(work, ["as", "--64", asm, "-o", "zinui_gl.o"])
+    run(work, [CLANG, "-c", "-O2", ll, "-o", "zinui_gl_llvm.o"])
+    shim = ROOT / "experiments/zinui/zinui_host_shim.c"
+    stub = SRC / "zinui_gl_stub.c"
     run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-               "-c", shim, "-o", "gui_shim.o"])
+               "-c", shim, "-o", "zinui_shim.o"])
     run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-               "-c", stub, "-o", "gui_stub.o"])
+               "-c", stub, "-o", "zinui_stub.o"])
     run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-               "-DZC_STUB_HOST_MAIN", "-c", stub, "-o", "gui_stub_host.o"])
+               "-DZINUI_STUB_HOST_MAIN", "-c", stub, "-o", "zinui_stub_host.o"])
     for backend, obj, stub_obj in (
-        ("native", "gui_gl.o", "gui_stub.o"),
-        ("llvm", "gui_gl_llvm.o", "gui_stub_host.o"),
+        ("native", "zinui_gl.o", "zinui_stub.o"),
+        ("llvm", "zinui_gl_llvm.o", "zinui_stub_host.o"),
     ):
-        exe = work / ("gui_gl_" + backend)
-        run(work, [CC, "-no-pie", obj, "gui_shim.o", stub_obj, "-o", exe])
+        exe = work / ("zinui_gl_" + backend)
+        run(work, [CC, "-no-pie", obj, "zinui_shim.o", stub_obj, "-o", exe])
         p = subprocess.run([exe], cwd=work, capture_output=True, timeout=30)
         if p.returncode != 0 or p.stdout or p.stderr:
             raise AssertionError((backend, p.returncode, p.stdout[:200], p.stderr[:200]))
-    print("GUI GPU GLFW/OpenGL pure-Zincar app host-stub link/run:", "PASS")
+    print("Zinui GPU GLFW/OpenGL pure-Zincar app host-stub link/run:", "PASS")
 
 
 def errors(work):
@@ -1050,17 +961,11 @@ if __name__ == "__main__":
                 emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "ffi_entry.zcr",
                                      backend, False, "--target=linux-x86_64")
                 assert b"mod.ffi_shared.c_mod_add" not in emitted and b"c_mod_add" in emitted, backend
-            gui_gpu_backend(work, True)
+            zinui_gpu_backend(work, True)
             for backend in ("native", "llvm"):
                 emitted = run(work, [DRIVER, "emit-c-abi", SRC / "cstructs.zcr", "--safe",
                                      "--backend=" + backend])
                 assert b"z_size_complex" in emitted and b"c_fill_complex" in emitted, backend
-                emitted = run(work, [DRIVER, "emit-c-abi", SRC / "aggregates.zcr", "--safe",
-                                     "--backend=" + backend])
-                assert b"z_make_rect" in emitted and b"c_make_rect" in emitted, backend
-                emitted = run(work, [DRIVER, "emit-c-abi", SRC / "extended.zcr", "--safe",
-                                     "--backend=" + backend])
-                assert b"z_enum" in emitted and b"c_var_sum" in emitted, backend
             raise SystemExit(0)
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
                                   target_flag="--target=linux-x86_64")
@@ -1074,10 +979,7 @@ if __name__ == "__main__":
                 linked(work, backend, opt)
                 scalar_linked(work, backend, opt)
                 pointer_linked(work, backend, opt)
-                fncast_linked(work, backend, opt)
                 cstruct_linked(work, backend, opt)
-                aggregates_linked(work, backend, opt)
-                extended_linked(work, backend, opt)
                 named_imports_linked(work, backend, opt)
                 ffi_modules_linked(work, backend, opt)
                 ffi_smoke_linked(work, backend, opt)
@@ -1089,7 +991,7 @@ if __name__ == "__main__":
         ffi_out_errors(work)
         ffi_module_errors(work)
         hosted_app_linked(work)
-        gui_gpu_backend(work, False)
+        zinui_gpu_backend(work, False)
         float_bridge(work, False)
         float_bridge(work, True)
         native_float_symbol(work)

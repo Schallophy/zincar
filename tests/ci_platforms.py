@@ -127,6 +127,31 @@ class Routing(unittest.TestCase):
         self.write("new-backend.zcr", "unknown")
         self.assertEqual(self.route(*self.merge())[0], ALL)
 
+    def test_narrative_edits_skip_native_jobs(self):
+        path = "docs/ci-phases.md"
+        self.write(path, "original narrative")
+        self.git("add", path)
+        self.git("commit", "-qm", "tracked documentation")
+        self.base = self.git("rev-parse", "HEAD")
+        self.write(path, "updated narrative")
+        head, merge = self.merge()
+        selected, reason = self.route(head, merge, install="receipt")
+        self.assertEqual(selected, set())
+        self.assertIn("native checks not run", reason)
+        self.assertEqual(self.route(head, merge, install="receipt",
+                                    scope_vars={"CI_FORCE_COLD": "true"})[0], ALL)
+        (self.root / "receipt.txt").unlink()
+        self.write(path, "another narrative edit")
+        self.write(LINUX, "native change")
+        self.assertEqual(self.route(*self.merge())[0], {"linux"})
+        (self.root / "receipt.txt").unlink()
+        (self.root / path).unlink()
+        self.assertEqual(self.route(*self.merge())[0], ALL)
+
+    def test_unclassified_or_executable_documentation_stays_full(self):
+        self.write("docs/quickstart.md", "example edit")
+        self.assertEqual(self.route(*self.merge(), install="receipt")[0], ALL)
+
     def test_workflow_and_frozen_changes_force_all(self):
         for path in (".github/workflows/ci.yml", "tools/ci_platforms.py", "bootstrap.lock",
                      "seed/main.zcr", "cc/front/lexer.py", "tests/bootstrap.zcr"):
@@ -425,6 +450,10 @@ class WorkflowRouting(unittest.TestCase):
             **os.environ,
             "PATH": str(self.bin_dir) + os.pathsep + os.environ.get("PATH", ""),
             "GH_TOKEN": "fixture",
+            # A synthetic PR must not inherit the real outer push event.
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_REPOSITORY_ID": "1500105818",
             "GITHUB_REPOSITORY": "Schallophy/zincar",
             "PR_NUMBER": str(number),
@@ -513,6 +542,42 @@ class WorkflowRouting(unittest.TestCase):
         self.assertEqual(values["windows"], "skip")
         self.assertEqual(values["cold"], "skip")
         self.assertEqual(self.git("-C", str(self.dest), "rev-parse", "HEAD"), self.base)
+
+
+@unittest.skipUnless(sys.platform.startswith(("linux", "darwin")),
+                     "POSIX bash workflow route step")
+class NativeRootRouting(unittest.TestCase):
+    def select(self, *, historical=False, event="pull_request", cold="skip",
+               pin="fixture-pin", base="a" * 40):
+        script = workflow_step_script("Select fast predecessor candidate or layered cold proof")
+        with TemporaryDirectory(prefix="zincar-native-route-") as tmp:
+            root = Path(tmp)
+            (root / "source").mkdir()
+            if historical:
+                (root / "source/bootstrap.lock").touch()
+            out = root / "outputs"
+            env = {**os.environ, "EVENT": event, "SCOPE_RESULT": "success",
+                   "SCOPE_COLD": cold, "SCOPE_COLD_REASON": "fixture critical change",
+                   "PR_BASE": base, "CI_TARGET": "linux-x86_64",
+                   "PRED_LINUX": pin, "NOTE_LINUX": "fixture missing",
+                   "GITHUB_OUTPUT": str(out)}
+            subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True)
+            return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+    def test_exact_base_candidate_is_independent_of_historical_lock(self):
+        for historical in (True, False):
+            route = self.select(historical=historical)
+            self.assertEqual(route["native_root"], str(not historical).lower())
+            self.assertEqual(route["fast_candidate"], "true")
+            self.assertEqual(route["cold"], "false")
+
+    def test_native_root_still_requires_cold_on_critical_or_unavailable_inputs(self):
+        for changes in ({"cold": "run"}, {"pin": ""}, {"base": ""},
+                        {"event": "push"}, {"event": "workflow_dispatch"}):
+            route = self.select(**changes)
+            self.assertEqual(route["native_root"], "true")
+            self.assertEqual(route["fast_candidate"], "false")
+            self.assertEqual(route["cold"], "true")
 
 
 if __name__ == "__main__":

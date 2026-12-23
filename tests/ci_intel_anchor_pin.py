@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import warnings
@@ -18,6 +19,18 @@ TRIAL = runpy.run_path(str(ROOT / "tools/ci_intel_anchor_pin.py"))
 FROZEN = runpy.run_path(str(ROOT / "tools/anchor_artifact.py"))
 BASE = "a" * 40
 TARGET = "linux-x86_64"
+
+# Exercise the old authorization protocol even after its production snapshots
+# are removed. Its recipe fixture is then synthetic, while native receipt
+# tests below exercise the new exact-base/source verification contract.
+if not (ROOT / "bootstrap.lock").exists():
+    def historical_recipe(work, target, source):
+        return {"format": FROZEN["ARTIFACT_FORMAT"], "target": target,
+                "chain": [{"name": "historical-fixture"}],
+                "recipe": {"fixture": "a" * 64}}
+
+    FROZEN["stage"] = historical_recipe
+    TRIAL["frozen"].__globals__["_FROZEN"] = FROZEN
 
 
 def sha(data):
@@ -52,6 +65,25 @@ def run_doc(base=BASE, **changes):
     }
     doc.update(changes)
     return doc
+
+
+def producer_job(run, target=TARGET, **changes):
+    job = {
+        "id": 8001, "run_id": run["id"], "run_attempt": run["run_attempt"],
+        "head_sha": run["head_sha"], "name": f"Freeze {target}",
+        "workflow_name": "Trusted frozen anchors", "status": "completed",
+        "conclusion": "success",
+        "steps": [{"name": name, "status": "completed", "conclusion": "success"}
+                  for name in ("Check out exact trusted main revision",
+                               "Build predecessor and prove fast/cold parity",
+                               "Publish verified predecessor", "Record exact pin coordinates")],
+    }
+    job.update(changes)
+    return job
+
+
+def job_listing(*jobs):
+    return {"total_count": len(jobs), "jobs": list(jobs)}
 
 
 def artifact_doc(raw, target=TARGET, run=None, manifest=None, **changes):
@@ -103,7 +135,71 @@ class Fixtures:
         cls.archive = make_archive(cls.entries)
 
 
+class NativeReceiptTests(unittest.TestCase):
+    def test_native_exact_inventory_and_base_and_source_gate(self):
+        names = FROZEN["native_names"](TARGET)
+        source = b"verified source fixture\n"
+        identity = {"format": FROZEN["NATIVE_ARTIFACT_FORMAT"], "target": TARGET,
+                    "revision": BASE, "source_manifest_sha256": sha(source)}
+        tools = {names[0]: b"cc", names[1]: b"as", "source.manifest": source}
+        raw = FROZEN["json_bytes"]({**identity, "tools": {
+            name: sha(data) for name, data in tools.items()}})
+        entries = {"manifest.json": raw, **tools}
+        archive = make_archive(entries)
+        decoded, verified = TRIAL["decode_archive"](archive, sha(archive), sha(raw), TARGET)
+        self.assertEqual(decoded, entries)
+        self.assertEqual(verified, raw)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            candidate = base / "pr"
+            candidate.mkdir()
+            recipe = mock.Mock(return_value=identity)
+            proof = {**FROZEN, "native_identity": recipe}
+            check = TRIAL["check_recipe"]
+            with mock.patch.dict(check.__globals__, {"ROOT": base, "frozen": lambda: proof}), \
+                    mock.patch.object(subprocess, "check_output", return_value=b"lib/math.zcr\0"):
+                self.assertEqual(check(decoded, raw, TARGET, candidate, BASE), identity)
+                recipe.assert_called_once_with(base, TARGET, BASE, source)
+                with self.assertRaisesRegex(ValueError, "exact base revision"):
+                    check(decoded, raw, TARGET, candidate, "b" * 40)
+                with mock.patch.object(subprocess, "check_output",
+                                       return_value=b"tools/bootstrap.sh\0"):
+                    with self.assertRaisesRegex(TRIAL["Unavailable"], "bootstrap-critical"):
+                        check(decoded, raw, TARGET, candidate, BASE)
+                altered = {**decoded, names[0]: b"wrong compiler"}
+                with self.assertRaisesRegex(ValueError, "tool digest mismatch"):
+                    check(altered, raw, TARGET, candidate, BASE)
+                (candidate / "bootstrap.lock").write_bytes(b"")
+                with self.assertRaisesRegex(TRIAL["Unavailable"], "native source-root"):
+                    check(decoded, raw, TARGET, candidate, BASE)
+
+
 class PinTests(unittest.TestCase):
+    def test_incomplete_run_requires_exact_successful_target_and_steps(self):
+        run = run_doc(status="queued", conclusion=None)
+        with self.assertRaises(ValueError):
+            TRIAL["validate_run"](run, BASE)
+        self.assertEqual(TRIAL["validate_run"](run, BASE, allow_incomplete=True), run)
+        job = producer_job(run)
+        verify = TRIAL["verify_completed_target"]
+        self.assertEqual(verify(job_listing(job), run, BASE, TARGET), job)
+        for bad in (producer_job(run, status="in_progress", conclusion=None),
+                    producer_job(run, conclusion="failure"),
+                    producer_job(run, target="macos-x86_64")):
+            with self.assertRaises(TRIAL["Unavailable"]):
+                verify(job_listing(bad), run, BASE, TARGET)
+        for change in ({"run_id": 42}, {"run_attempt": 2}, {"run_attempt": True},
+                       {"head_sha": "b" * 40},
+                       {"workflow_name": "Other workflow"}, {"steps": []},
+                       {"steps": [{**step, "conclusion": "failure"}
+                                  for step in job["steps"]]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(job_listing({**job, **change}), run, BASE, TARGET)
+        with self.assertRaises(ValueError):
+            verify(job_listing(job, job), run, BASE, TARGET)
+        with self.assertRaises(TRIAL["Unavailable"]):
+            verify({"total_count": 2, "jobs": [job]}, run, BASE, TARGET)
+
     def test_pin_schema_rejects_wrong_repository_target_and_fields(self):
         Fixtures.prepare()
         run = run_doc()
@@ -199,6 +295,7 @@ class DiscoveryTests(unittest.TestCase):
     def discover(self, **overrides):
         run_listing = overrides.get("run_listing", self.run_listing)
         artifact_listing = overrides.get("artifact_listing", self.artifact_listing)
+        jobs = overrides.get("jobs", job_listing())
         raw = overrides.get("raw", Fixtures.archive)
 
         def request_json(endpoint):
@@ -206,6 +303,8 @@ class DiscoveryTests(unittest.TestCase):
                 return run_listing
             if endpoint.endswith("/artifacts?per_page=100"):
                 return artifact_listing
+            if "/attempts/" in endpoint and endpoint.endswith("/jobs?per_page=100"):
+                return jobs
             raise AssertionError(endpoint)
 
         def request_bytes(endpoint):
@@ -226,6 +325,22 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(pin["archive"], sha(Fixtures.archive))
         self.assertEqual(pin["manifest"], sha(Fixtures.manifest))
         self.assertIn("verified artifact", notes[TARGET])
+
+    def test_incomplete_matrix_only_resolves_a_successful_target(self):
+        run = run_doc(status="in_progress", conclusion=None)
+        listing = {"workflow_runs": [run]}
+        jobs = job_listing(producer_job(run), producer_job(
+            run, target="macos-x86_64", status="queued", conclusion=None))
+        pins, notes = self.discover(run_listing=listing, jobs=jobs)
+        self.assertIn(TARGET, pins)
+        self.assertIn("independently successful target producer", notes[TARGET])
+        pins, notes = self.discover(run_listing=listing,
+                                    jobs=job_listing(producer_job(run, conclusion="failure")))
+        self.assertEqual(pins, {})
+        self.assertIn("has not passed", notes[TARGET])
+        with self.assertRaises(ValueError):
+            self.discover(run_listing=listing,
+                          jobs=job_listing(producer_job(run, run_attempt=9)))
 
     def test_missing_expired_or_offline_predecessor_is_visible_fallback(self):
         pins, notes = self.discover(run_listing={"workflow_runs": []})
@@ -248,6 +363,46 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "archive does not match"):
             self.discover(raw=tampered)
 
+    def test_independent_ready_archives_download_concurrently_and_fail_closed(self):
+        target2 = "macos-aarch64"
+        recipe2 = {**Fixtures.recipe, "target": target2}
+        manifest2 = FROZEN["json_bytes"]({**recipe2, "tools": {
+            name: sha(payload) for name, payload in Fixtures.entries.items()
+            if name != "manifest.json"}})
+        archive2 = make_archive({**Fixtures.entries, "manifest.json": manifest2})
+        artifact2 = artifact_doc(archive2, target=target2, run=self.run_meta, id=9002)
+        listing = {"artifacts": [self.artifact, artifact2]}
+
+        def request_json(endpoint):
+            if "/runs?" in endpoint:
+                return self.run_listing
+            if endpoint.endswith("/artifacts?per_page=100"):
+                return listing
+            raise AssertionError(endpoint)
+
+        def execute(second):
+            barrier = threading.Barrier(2, timeout=5)
+
+            def fetch(endpoint):
+                barrier.wait()
+                if endpoint.endswith("/9001/zip"):
+                    return Fixtures.archive
+                if isinstance(second, BaseException):
+                    raise second
+                return second
+
+            return TRIAL["discover"](BASE, (TARGET, target2), request_json=request_json,
+                                     request_bytes=fetch)
+
+        pins, _ = execute(archive2)
+        self.assertEqual(set(pins), {TARGET, target2})
+        self.assertEqual(pins[target2]["manifest"], sha(manifest2))
+        pins, notes = execute(TRIAL["Unavailable"]("target unavailable"))
+        self.assertEqual(set(pins), {TARGET})
+        self.assertIn("target unavailable", notes[target2])
+        with self.assertRaisesRegex(ValueError, "archive does not match"):
+            execute(archive2[:-1] + bytes([archive2[-1] ^ 1]))
+
 
 class FetchTests(unittest.TestCase):
     @classmethod
@@ -259,14 +414,18 @@ class FetchTests(unittest.TestCase):
         cls.pin = pin_for(cls.artifact, run=cls.run_meta,
                           manifest=sha(Fixtures.manifest))
 
-    def api(self, artifact=None, listing=None, raw=None):
+    def api(self, artifact=None, listing=None, raw=None, run=None, jobs=None):
         artifact = artifact or self.artifact
+        run = run or self.run_meta
+        jobs = jobs or job_listing()
         listing = listing if listing is not None else {"artifacts": [artifact]}
         raw = Fixtures.archive if raw is None else raw
 
         def request_json(endpoint):
             if endpoint.endswith(f"/runs/{self.run_meta['id']}"):
-                return self.run_meta
+                return run
+            if "/attempts/" in endpoint and endpoint.endswith("/jobs?per_page=100"):
+                return jobs
             if endpoint.endswith(f"/runs/{self.run_meta['id']}/artifacts?per_page=100"):
                 return listing
             if endpoint.endswith(f"/artifacts/{artifact['id']}"):
@@ -297,6 +456,23 @@ class FetchTests(unittest.TestCase):
                                       out, request_json=request_json,
                                       request_bytes=request_bytes)
         return result, out
+
+    def test_fetch_rechecks_incomplete_target_evidence(self):
+        run = run_doc(status="queued", conclusion=None)
+        result, out = self.prepare(run=run, jobs=job_listing(producer_job(run)))
+        self.assertEqual(result, self.pin)
+        self.assertEqual(out.read_bytes(), Fixtures.archive)
+        for change in ({"conclusion": "failure"}, {"status": "queued", "conclusion": None}):
+            with self.assertRaises(TRIAL["Unavailable"]):
+                self.prepare(run=run, jobs=job_listing(producer_job(run, **change)))
+        with self.assertRaises(ValueError):
+            self.prepare(run=run, jobs=job_listing(producer_job(run, run_attempt=2)))
+        # A matrix that fails after routing is no longer eligible; force a
+        # real cold fallback. A different pinned attempt is still a mismatch.
+        with self.assertRaisesRegex(TRIAL["Unavailable"], "completed unsuccessfully"):
+            self.prepare(run=run_doc(conclusion="failure"))
+        with self.assertRaises(ValueError):
+            self.prepare(run=run_doc(conclusion="failure", run_attempt=2))
 
     def test_prepare_verifies_metadata_archive_manifest_and_recipe(self):
         pin, out = self.prepare()
