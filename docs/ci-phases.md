@@ -86,7 +86,11 @@ base commit and resolves exact-base predecessor coordinates:
   byte-identical, the independently reproduced base compiler and assembler
   can be reused. The backend, optimized tools, fresh base compiler byte
   comparison, application probes and live gates still run. Changed native
-  inputs retain full current-generation convergence. The four native policy
+  inputs retain full current-generation convergence. Independent live-tool
+  translations run concurrently from the same verified compiler, then the
+  new optimized assembler assembles both compiler images. The fresh base
+  must still equal the verified compiler before publishing the receipt.
+  The four native policy
   gates run concurrently in isolated fixture directories, with a validated
   checkout receipt and unchanged compiler and assembler bytes checked before
   and after; any gate failure fails the proof. The protected producers
