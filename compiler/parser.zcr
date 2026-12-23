@@ -454,7 +454,7 @@ fn c_agg_at(p, sid) {
 	return k == 13 || k == 14;
 }
 fn c_agg_type(p, tc) {
-	return (tc & 15) == 10 && c_agg_at(p, tc >> 8);
+	return (tc & 15) == 10 && ((tc >> 4) & 15) == 0 && c_agg_at(p, tc >> 8);
 }
 fn c_agg_ptr_type(p, tc) {
 	return type_pointer_depth(tc) == 1 && (tc & 15) == 10 && c_agg_at(p, tc >> 8);
@@ -549,11 +549,11 @@ fn cfn_param(d, i) {
 }
 fn cfn_param_ok(p, tc) {
 	return c_int(tc) || c_float(tc) || tc == 15 || c_opaque(tc) || c_cstr(tc) || c_cbytes(tc) ||
-		c_fnptr(tc) || c_agg_ptr_type(p, tc);
+		c_fnptr(tc) || c_agg_ptr_type(p, tc) || c_agg_type(p, tc);
 }
 fn cfn_result_ok(p, tc) {
 	return c_int(tc) || c_float(tc) || tc == 15 || c_opaque(tc) || c_cstr(tc) || c_cbytes(tc) ||
-		c_fnptr(tc);
+		c_fnptr(tc) || c_agg_type(p, tc);
 }
 fn parse_c_fnptr_type(p) {
 	let start = adv(p);                       // extern
@@ -569,7 +569,7 @@ fn parse_c_fnptr_type(p) {
 			let pt = tk(p, 0);
 			let tc = c_signature_type(p, 0, AST_C_IMPORT);
 			if (!cfn_param_ok(p, tc)) {
-				param_error(p, pt, "C function pointer parameters require fixed-width integers, f32/f64, str, cstr, cbytes, opaque handles, C aggregate pointers or C function pointers");
+				param_error(p, pt, "C function pointer parameters require fixed-width integers, f32/f64, str, cstr, cbytes, opaque handles, C aggregate pointers or C function pointers (or extern \"C\" aggregate values)");
 			}
 			let ch = nd_new(p, 38);
 			put64(ch + 48, tc);
@@ -2185,10 +2185,10 @@ fn c_signature_type(p, binder, kind) {
 	}
 	let tc = signature_type(p, binder);
 	if (is_record(tc) && kind != 2) {
-		if (c_agg_type(p, tc)) {
-			param_error(p, t, "C ABI does not accept record values or extern \"C\" aggregate values by value; use *Name pointer parameters (by-value C ABI is deferred)");
+		if (c_agg_type(p, tc) && (kind == AST_C_IMPORT || kind == AST_C_EXPORT)) {
+			return tc;
 		}
-		param_error(p, t, "C ABI does not accept record values");
+		param_error(p, t, "C ABI does not accept record values; only extern \"C\" struct/union values are allowed by value");
 	}
 	return tc;
 }

@@ -2540,8 +2540,14 @@ fn am_c_word_locs(n, table) {
 fn am_c_icall_shims(g, first) {
 	let before = alloc(8 * IR_ARGS_MAX);
 	let after = alloc(8 * IR_ARGS_MAX);
+	let plan = alloc(48 * IR_ARGS_MAX);
 	var d = first;
 	while (d) {
+		if (am_c_has_agg(get64(g), d)) {
+			am_c_agg_icall(g, get64(g), d, plan);
+			d = get64(d);
+			continue;
+		}
 		let name = get64(d + 8);
 		let n = get64(d + 16);
 		let nword = n + 1;
@@ -2575,11 +2581,520 @@ fn am_c_icall_shims(g, first) {
 	return 0;
 }
 
+// ---------------------------------------------------------------- C aggregates
+// Arm64 AAPCS64/Darwin wrappers for by-value extern "C" structs/unions.
+// The frontend descriptor supplies HFA kind/count, piece offsets and
+// indirect/pointer flags; the plan below assigns x0-x7, v0-v7 and natural
+// stack slots exactly like the AAPCS64 argument rules.
+const AM_PLAN_SCALAR = 0;
+const AM_PLAN_AGG_PTR = 1;
+const AM_PLAN_AGG_HFA = 2;
+const AM_PLAN_AGG_GP = 3;
+fn am_c_has_agg(h, d) {
+    if (c_agg_find(h, c_ret(d)) != 0) { return 1; }
+    var i = 0;
+    let n = get64(d + 16);
+    while (i < n) {
+        if (c_agg_find(h, c_param(d, i)) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn am_pl_src(p, i) { return get64(p + i * 48); }
+fn am_pl_kind(p, i) { return get64(p + i * 48 + 8); }
+fn am_pl_loc(p, i) { return get64(p + i * 48 + 16); }
+fn am_pl_count(p, i) { return get64(p + i * 48 + 24); }
+fn am_pl_stack(p, i) { return get64(p + i * 48 + 32); }
+fn am_pl_buf(p, i) { return get64(p + i * 48 + 40); }
+fn am_pl_set_buf(p, i, off) { put64(p + i * 48 + 40, off); return 0; }
+fn am_pl_put(p, i, src, kind, loc, count, stack) {
+    put64(p + i * 48, src);
+    put64(p + i * 48 + 8, kind);
+    put64(p + i * 48 + 16, loc);
+    put64(p + i * 48 + 24, count);
+    put64(p + i * 48 + 32, stack);
+    put64(p + i * 48 + 40, 0);
+    return 0;
+}
+fn am_c_agg_plan(g, h, d, table) {
+    var gp = 0;
+    var fp = 0;
+    var stack = 0;
+    let n = get64(d + 16);
+    var i = 0;
+    while (i < n) {
+        let tc = c_param(d, i);
+        let ad = c_agg_find(h, tc);
+        if (ad == 0) {
+            if (c_float(tc)) {
+                if (fp < 8) {
+                    am_pl_put(table, i, i, AM_PLAN_SCALAR, 8 + fp, 1, 0);
+                    fp = fp + 1;
+                } else {
+                    let w = am_c_width(tc);
+                    stack = (stack + w - 1) / w * w;
+                    am_pl_put(table, i, i, AM_PLAN_SCALAR, stack, 1, 1);
+                    stack = stack + w;
+                }
+            } else {
+                if (gp < 8) {
+                    am_pl_put(table, i, i, AM_PLAN_SCALAR, gp, 1, 0);
+                    gp = gp + 1;
+                } else {
+                    let w = am_c_width(tc);
+                    stack = (stack + w - 1) / w * w;
+                    am_pl_put(table, i, i, AM_PLAN_SCALAR, stack, 1, 1);
+                    stack = stack + w;
+                }
+            }
+        } else if (c_agg_arg_kind(ad) == 2) {
+            if (gp < 8) {
+                am_pl_put(table, i, i, AM_PLAN_AGG_PTR, gp, 1, 0);
+                gp = gp + 1;
+            } else {
+                stack = (stack + 7) / 8 * 8;
+                am_pl_put(table, i, i, AM_PLAN_AGG_PTR, stack, 1, 1);
+                stack = stack + 8;
+            }
+        } else if (c_agg_hfa_kind(ad) != 0) {
+            let cnt = c_agg_hfa_count(ad);
+            if (fp + cnt <= 8) {
+                am_pl_put(table, i, i, AM_PLAN_AGG_HFA, 8 + fp, cnt, 0);
+                fp = fp + cnt;
+            } else {
+                let al = c_agg_align(ad);
+                stack = (stack + al - 1) / al * al;
+                am_pl_put(table, i, i, AM_PLAN_AGG_HFA, stack, cnt, 1);
+                stack = stack + c_agg_size(ad);
+                fp = 8;
+            }
+        } else {
+            let cnt = c_agg_npieces(ad);
+            if (gp + cnt <= 8) {
+                am_pl_put(table, i, i, AM_PLAN_AGG_GP, gp, cnt, 0);
+                gp = gp + cnt;
+            } else {
+                let al = c_agg_align(ad);
+                stack = (stack + al - 1) / al * al;
+                am_pl_put(table, i, i, AM_PLAN_AGG_GP, stack, cnt, 1);
+                stack = stack + c_agg_size(ad);
+                gp = 8;
+            }
+        }
+        i = i + 1;
+    }
+    return stack;
+}
+fn am_agg_addr(g, base, off) {
+    if (off == 0) { return base; }
+    am_mov_imm(g, "x12", off);
+    am_beg(g); bo(g, "add x12, "); bo(g, base); bo(g, ", x12"); bo_end(g);
+    return "x12";
+}
+fn am_agg_ld9(g, base, off, width) {
+    let b = am_agg_addr(g, base, off);
+    am_beg(g);
+    if (width == 8) { bo(g, "ldr x9, ["); }
+    else if (width == 4) { bo(g, "ldr w9, ["); }
+    else if (width == 2) { bo(g, "ldrh w9, ["); }
+    else { bo(g, "ldrb w9, ["); }
+    bo(g, b); bo(g, "]"); bo_end(g);
+    return 0;
+}
+fn am_agg_st9(g, base, off, width) {
+    let b = am_agg_addr(g, base, off);
+    am_beg(g);
+    if (width == 8) { bo(g, "str x9, ["); }
+    else if (width == 4) { bo(g, "str w9, ["); }
+    else if (width == 2) { bo(g, "strh w9, ["); }
+    else { bo(g, "strb w9, ["); }
+    bo(g, b); bo(g, "]"); bo_end(g);
+    return 0;
+}
+fn am_agg_ldfp(g, width, slot, base, off) {
+    let b = am_agg_addr(g, base, off);
+    am_beg(g);
+    if (width == 4) { bo(g, "ldr s"); } else { bo(g, "ldr d"); }
+    bon(g, slot); bo(g, ", ["); bo(g, b); bo(g, "]"); bo_end(g);
+    return 0;
+}
+fn am_agg_stfp(g, width, slot, base, off) {
+    let b = am_agg_addr(g, base, off);
+    am_beg(g);
+    if (width == 4) { bo(g, "str s"); } else { bo(g, "str d"); }
+    bon(g, slot); bo(g, ", ["); bo(g, b); bo(g, "]"); bo_end(g);
+    return 0;
+}
+fn am_agg_lea9(g, base, off) {
+    if (off == 0) {
+        am_beg(g); bo(g, "mov x9, "); bo(g, base); bo_end(g);
+        return 0;
+    }
+    am_mov_imm(g, "x12", off);
+    am_beg(g); bo(g, "add x9, "); bo(g, base); bo(g, ", x12"); bo_end(g);
+    return 0;
+}
+fn am_agg_copy(g, srcbase, srcoff, dstbase, dstoff, size) {
+    var off = 0;
+    while (off + 8 <= size) {
+        am_agg_ld9(g, srcbase, srcoff + off, 8);
+        am_agg_st9(g, dstbase, dstoff + off, 8);
+        off = off + 8;
+    }
+    if (off + 4 <= size) {
+        am_agg_ld9(g, srcbase, srcoff + off, 4);
+        am_agg_st9(g, dstbase, dstoff + off, 4);
+        off = off + 4;
+    }
+    if (off + 2 <= size) {
+        am_agg_ld9(g, srcbase, srcoff + off, 2);
+        am_agg_st9(g, dstbase, dstoff + off, 2);
+        off = off + 2;
+    }
+    if (off + 1 <= size) {
+        am_agg_ld9(g, srcbase, srcoff + off, 1);
+        am_agg_st9(g, dstbase, dstoff + off, 1);
+    }
+    return 0;
+}
+fn am_agg_store_word_slot(g, wordbase, idx, reg) {
+    // reg is a GP register index 0..8 (x8 allowed) or "x9" preloaded.
+    if (reg >= 0) {
+        am_beg(g); bo_num(g, "mov x9, x", reg); bo_end(g);
+    }
+    am_agg_st9(g, "sp", wordbase + idx * 8, 8);
+    return 0;
+}
+fn am_agg_load_word_slot(g, wordbase, idx, reg) {
+    am_agg_ld9(g, "sp", wordbase + idx * 8, 8);
+    am_beg(g); bo_num(g, "mov x", reg); bo(g, ", x9"); bo_end(g);
+    return 0;
+}
+fn am_c_agg_stash(g, wordbase, nwords) {
+    var j = 0;
+    while (j < nwords) {
+        if (j < 8) {
+            am_agg_store_word_slot(g, wordbase, j, j);
+        } else {
+            am_agg_ld9(g, "x29", 16 + 8 * (j - 8), 8);
+            am_agg_st9(g, "sp", wordbase + j * 8, 8);
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+fn am_c_agg_c_scalar(g, tc, loc, is_stack, wordbase, widx) {
+    am_agg_ld9(g, "sp", wordbase + widx * 8, 8);
+    if (is_stack == 0) {
+        if (loc < 8) {
+            if (c_int(tc)) { am_c_extend(g, tc, loc, 9); }
+            else { am_beg(g); bo_num(g, "mov x", loc); bo(g, ", x9"); bo_end(g); }
+        } else {
+            am_c_fmove(g, tc, loc - 8, 1, 9);
+        }
+    } else {
+        am_agg_st9(g, "sp", loc, am_c_width(tc));
+    }
+    return 0;
+}
+fn am_c_agg_c_ptr(g, loc, is_stack, wordbase, widx) {
+    am_agg_ld9(g, "sp", wordbase + widx * 8, 8);
+    if (is_stack == 0) { am_beg(g); bo_num(g, "mov x", loc); bo(g, ", x9"); bo_end(g); }
+    else { am_agg_st9(g, "sp", loc, 8); }
+    return 0;
+}
+fn am_c_agg_c_agg(g, ad, loc, is_stack, wordbase, widx) {
+    am_agg_ld9(g, "sp", wordbase + widx * 8, 8);
+    am_beg(g); bo(g, "mov x11, x9"); bo_end(g);
+    if (is_stack != 0) {
+        am_agg_copy(g, "x11", 0, "sp", loc, c_agg_size(ad));
+    } else if (c_agg_hfa_kind(ad) != 0) {
+        let cnt = c_agg_hfa_count(ad);
+        var es = 4;
+        var etc = C_F32;
+        if (c_agg_hfa_kind(ad) == 2) { es = 8; etc = C_F64; }
+        var q = 0;
+        while (q < cnt) {
+            am_agg_ld9(g, "x11", c_agg_piece_off(ad, q), es);
+            am_c_fmove(g, etc, loc + q - 8, 1, 9);
+            q = q + 1;
+        }
+    } else {
+        let cnt = c_agg_npieces(ad);
+        var q = 0;
+        while (q < cnt) {
+            am_agg_ld9(g, "x11", c_agg_piece_off(ad, q), 8);
+            am_beg(g); bo_num(g, "mov x", loc + q); bo(g, ", x9"); bo_end(g);
+            q = q + 1;
+        }
+    }
+    return 0;
+}
+fn am_c_agg_c_setup_arg(g, h, d, table, i, wordbase, widx) {
+    let ad = c_agg_find(h, c_param(d, i));
+    let kind = am_pl_kind(table, i);
+    let loc = am_pl_loc(table, i);
+    let is_stack = am_pl_stack(table, i);
+    if (ad == 0) { am_c_agg_c_scalar(g, c_param(d, i), loc, is_stack, wordbase, widx); }
+    else if (kind == AM_PLAN_AGG_PTR) { am_c_agg_c_ptr(g, loc, is_stack, wordbase, widx); }
+    else { am_c_agg_c_agg(g, ad, loc, is_stack, wordbase, widx); }
+    return 0;
+}
+fn am_c_agg_set_sret(g, wordbase, wordidx) {
+    am_agg_ld9(g, "sp", wordbase + wordidx * 8, 8);
+    am_beg(g); bo(g, "mov x8, x9"); bo_end(g);
+    return 0;
+}
+fn am_c_agg_store_ret(g, ad, wordbase, dst_word) {
+    am_agg_ld9(g, "sp", wordbase + dst_word * 8, 8);
+    am_beg(g); bo(g, "mov x11, x9"); bo_end(g);
+    if (c_agg_hfa_kind(ad) != 0) {
+        let cnt = c_agg_hfa_count(ad);
+        var es = 4;
+        if (c_agg_hfa_kind(ad) == 2) { es = 8; }
+        var q = 0;
+        while (q < cnt) {
+            am_agg_stfp(g, es, q, "x11", c_agg_piece_off(ad, q));
+            q = q + 1;
+        }
+    } else {
+        let np = c_agg_npieces(ad);
+        am_beg(g); bo(g, "mov x9, x0"); bo_end(g);
+        am_agg_st9(g, "x11", 0, 8);
+        if (np == 2) {
+            am_beg(g); bo(g, "mov x9, x1"); bo_end(g);
+            am_agg_st9(g, "x11", 8, 8);
+        }
+    }
+    return 0;
+}
+fn am_c_agg_finish_call(g, rt, rtd, sret_c, wordbase, dst_word) {
+    if (rtd) {
+        if (!sret_c) { am_c_agg_store_ret(g, rtd, wordbase, dst_word); }
+        am_epi(g);
+        return 0;
+    }
+    if (rt != C_VOID && c_float(rt)) { am_c_fmove(g, rt, 0, 0, 0); }
+    am_epi(g);
+    return 0;
+}
+fn am_c_agg_call_wrapper(g, h, d, plan, is_icall) {
+    let stack_total = am_c_agg_plan(g, h, d, plan);
+    let rtd = c_agg_find(h, c_ret(d));
+    let sret_c = rtd && c_agg_ret_indirect(rtd);
+    var nwords = get64(d + 16);
+    if (is_icall) { nwords = nwords + 1; }
+    if (rtd) { nwords = nwords + 1; }
+    var dst_word = 0;
+    if (is_icall) { dst_word = get64(d + 16) + 1; }
+    let wordbase = align16(stack_total);
+    let frame = align16(wordbase + nwords * 8);
+    if (is_icall) { bo_sym(g, get64(d + 8)); bo(g, ":\n"); }
+    else { bo(g, "L.zcr.cabi.import."); bo_sym(g, get64(d + 8)); bo(g, ":\n"); }
+    aml(g, "stp x29, x30, [sp, #-16]!");
+    aml(g, "mov x29, sp");
+    am_sub_sp(g, frame);
+    am_c_agg_stash(g, wordbase, nwords);
+    var i = 0;
+    while (i < get64(d + 16)) {
+        var widx = i;
+        if (is_icall) { widx = i + 1; }
+        else if (rtd) { widx = i + 1; }
+        am_c_agg_c_setup_arg(g, h, d, plan, i, wordbase, widx);
+        i = i + 1;
+    }
+    if (rtd && sret_c) { am_c_agg_set_sret(g, wordbase, dst_word); }
+    if (is_icall) {
+        am_agg_load_word_slot(g, wordbase, 0, 9);
+        aml(g, "mov x16, x9");
+        aml(g, "blr x16");
+    } else {
+        am_beg(g); bo(g, "bl _"); bo_sym(g, get64(d + 8)); bo_end(g);
+    }
+    am_c_agg_finish_call(g, c_ret(d), rtd, sret_c, wordbase, dst_word);
+    return 0;
+}
+fn am_c_agg_export_layout(h, d, plan, res_out) {
+    let n = get64(d + 16);
+    let rtd = c_agg_find(h, c_ret(d));
+    let sret_c = rtd && c_agg_ret_indirect(rtd);
+    var nwords = n;
+    if (rtd) { nwords = nwords + 1; }
+    var out_word_stack = 0;
+    if (nwords > 8) { out_word_stack = (nwords - 8) * 8; }
+    let wordbase = align16(out_word_stack);
+    var cur = align16(wordbase + nwords * 8);
+    var i = 0;
+    while (i < n) {
+        let tc = c_param(d, i);
+        let ad = c_agg_find(h, tc);
+        if (ad && c_agg_arg_kind(ad) == 0) {
+            let size = c_agg_size(ad);
+            var pad = (size + 15) / 16 * 16;
+            if (pad < 16) { pad = 16; }
+            cur = (cur + 15) / 16 * 16;
+            am_pl_set_buf(plan, i, cur);
+            cur = cur + pad;
+        }
+        i = i + 1;
+    }
+    if (rtd && !sret_c) {
+        var pad = (c_agg_size(rtd) + 15) / 16 * 16;
+        if (pad < 16) { pad = 16; }
+        cur = (cur + 15) / 16 * 16;
+        put64(res_out, cur);
+        cur = cur + pad;
+    }
+    put64(res_out + 8, wordbase);
+    return align16(cur);
+}
+fn am_c_agg_export_scalar(g, tc, loc, is_stack, wordbase, widx) {
+    if (is_stack == 0) {
+        if (loc < 8) {
+            am_beg(g); bo_num(g, "mov x9, x", loc); bo_end(g);
+        } else {
+            am_c_fmove(g, tc, loc - 8, 0, 9);
+        }
+    } else {
+        am_agg_ld9(g, "x29", 16 + loc, am_c_width(tc));
+    }
+    am_agg_st9(g, "sp", wordbase + widx * 8, 8);
+    return 0;
+}
+fn am_c_agg_export_ptr(g, loc, is_stack, wordbase, widx) {
+    if (is_stack == 0) { am_beg(g); bo_num(g, "mov x9, x", loc); bo_end(g); }
+    else { am_agg_ld9(g, "x29", 16 + loc, 8); }
+    am_agg_st9(g, "sp", wordbase + widx * 8, 8);
+    return 0;
+}
+fn am_c_agg_export_agg(g, ad, loc, is_stack, buf, wordbase, widx) {
+    if (is_stack != 0) {
+        am_agg_copy(g, "x29", 16 + loc, "sp", buf, c_agg_size(ad));
+    } else if (c_agg_hfa_kind(ad) != 0) {
+        let cnt = c_agg_hfa_count(ad);
+        var es = 4;
+        if (c_agg_hfa_kind(ad) == 2) { es = 8; }
+        var q = 0;
+        while (q < cnt) {
+            am_agg_stfp(g, es, loc + q - 8, "sp", buf + c_agg_piece_off(ad, q));
+            q = q + 1;
+        }
+    } else {
+        let cnt = c_agg_npieces(ad);
+        var q = 0;
+        while (q < cnt) {
+            am_beg(g); bo_num(g, "mov x9, x", loc + q); bo_end(g);
+            am_agg_st9(g, "sp", buf + c_agg_piece_off(ad, q), 8);
+            q = q + 1;
+        }
+    }
+    am_agg_lea9(g, "sp", buf);
+    am_agg_st9(g, "sp", wordbase + widx * 8, 8);
+    return 0;
+}
+fn am_c_agg_export_setup_arg(g, h, d, table, i, wordbase, widx) {
+    let ad = c_agg_find(h, c_param(d, i));
+    let kind = am_pl_kind(table, i);
+    let loc = am_pl_loc(table, i);
+    let is_stack = am_pl_stack(table, i);
+    if (ad == 0) { am_c_agg_export_scalar(g, c_param(d, i), loc, is_stack, wordbase, widx); }
+    else if (kind == AM_PLAN_AGG_PTR) { am_c_agg_export_ptr(g, loc, is_stack, wordbase, widx); }
+    else { am_c_agg_export_agg(g, ad, loc, is_stack, am_pl_buf(table, i), wordbase, widx); }
+    return 0;
+}
+fn am_c_agg_export_call_internal(g, name, wordbase, nwords) {
+    var j = 0;
+    while (j < nwords) {
+        if (j < 8) { am_agg_load_word_slot(g, wordbase, j, j); }
+        else {
+            am_agg_ld9(g, "sp", wordbase + j * 8, 8);
+            am_agg_st9(g, "sp", (j - 8) * 8, 8);
+        }
+        j = j + 1;
+    }
+    am_beg(g); bo(g, "bl cfn_"); bo_sym(g, name); bo_end(g);
+    return 0;
+}
+fn am_c_agg_export_ret(g, rtd, sret_c, res_off) {
+    if (sret_c) { return 0; }
+    if (c_agg_hfa_kind(rtd) != 0) {
+        let cnt = c_agg_hfa_count(rtd);
+        var es = 4;
+        if (c_agg_hfa_kind(rtd) == 2) { es = 8; }
+        var q = 0;
+        while (q < cnt) {
+            am_agg_ldfp(g, es, q, "sp", res_off + c_agg_piece_off(rtd, q));
+            q = q + 1;
+        }
+        return 0;
+    }
+    let np = c_agg_npieces(rtd);
+    am_agg_ld9(g, "sp", res_off, 8);
+    am_beg(g); bo(g, "mov x0, x9"); bo_end(g);
+    if (np == 2) {
+        am_agg_ld9(g, "sp", res_off + 8, 8);
+        am_beg(g); bo(g, "mov x1, x9"); bo_end(g);
+    }
+    return 0;
+}
+fn am_c_agg_export(g, h, d, plan) {
+    let res = alloc(16);
+    put64(res, 0); put64(res + 8, 0);
+    am_c_agg_plan(g, h, d, plan);
+    let frame = am_c_agg_export_layout(h, d, plan, res);
+    let rtd = c_agg_find(h, c_ret(d));
+    let sret_c = rtd && c_agg_ret_indirect(rtd);
+    var nwords = get64(d + 16);
+    if (rtd) { nwords = nwords + 1; }
+    let wordbase = get64(res + 8);
+    bo(g, ".globl _"); bo_sym(g, get64(d + 8)); bo_end(g);
+    bo(g, "_"); bo_sym(g, get64(d + 8)); bo(g, ":\n");
+    aml(g, "stp x29, x30, [sp, #-16]!");
+    aml(g, "mov x29, sp");
+    am_sub_sp(g, frame);
+    if (rtd && sret_c) {
+        am_beg(g); bo(g, "mov x9, x8"); bo_end(g);
+        am_agg_st9(g, "sp", wordbase, 8);
+    }
+    if (rtd && !sret_c) {
+        am_agg_lea9(g, "sp", get64(res));
+        am_agg_st9(g, "sp", wordbase, 8);
+    }
+    var i = 0;
+    while (i < get64(d + 16)) {
+        var widx = i;
+        if (rtd) { widx = i + 1; }
+        am_c_agg_export_setup_arg(g, h, d, plan, i, wordbase, widx);
+        i = i + 1;
+    }
+    am_c_agg_export_call_internal(g, get64(d + 8), wordbase, nwords);
+    if (rtd) {
+        am_c_agg_export_ret(g, rtd, sret_c, get64(res));
+        am_epi(g);
+        return 0;
+    }
+    let rt = c_ret(d);
+    if (rt != C_VOID) {
+        if (c_float(rt)) { am_c_fmove(g, rt, 0, 1, 0); }
+        else if (c_int(rt) && am_c_width(rt) < 4) { am_c_extend(g, rt, 0, 0); }
+    }
+    am_epi(g);
+    return 0;
+}
+fn am_c_agg_import(g, h, d, plan) { return am_c_agg_call_wrapper(g, h, d, plan, 0); }
+fn am_c_agg_icall(g, h, d, plan) { return am_c_agg_call_wrapper(g, h, d, plan, 1); }
 fn am_c_shims(g, first, imported) {
 	let before = alloc(8 * IR_ARGS_MAX);
 	let after = alloc(8 * IR_ARGS_MAX);
+	let plan = alloc(48 * IR_ARGS_MAX);
 	var d = first;
 	while (d) {
+		if (am_c_has_agg(get64(g), d)) {
+			if (imported) { am_c_agg_import(g, get64(g), d, plan); }
+			else { am_c_agg_export(g, get64(g), d, plan); }
+			d = get64(d);
+			continue;
+		}
 		let name = get64(d + 8);
 		let n = get64(d + 16);
 		let rt = c_ret(d);

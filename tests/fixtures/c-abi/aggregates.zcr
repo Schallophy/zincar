@@ -1,0 +1,172 @@
+// Hosted C FFI: by-value extern "C" struct/union parameters and results.
+extern "C" struct SlicePair { location: u64; length: u64; }
+extern "C" struct Mixed { i: i64; d: f64; }
+extern "C" struct Small { a: u32; b: u32; }
+extern "C" struct FloatPair { x: f32; y: f32; }
+extern "C" struct Point { x: f64; y: f64; }
+extern "C" struct Size { width: f64; height: f64; }
+extern "C" struct Rect { origin: Point; size: Size; }
+extern "C" struct Triple { a: u64; b: u64; c: u64; }
+extern "C" union Variant { i: u64; d: f64; }
+extern "C" union WideUnion { pair: SlicePair; i: u64; }
+
+extern "C" fn c_make_pair(location: u64, length: u64) SlicePair;
+extern "C" fn c_pair_sum(r: SlicePair) u64;
+extern "C" fn c_make_mixed(i: i64, d: f64) Mixed;
+extern "C" fn c_mixed_i(m: Mixed) i64;
+extern "C" fn c_mixed_d(m: Mixed) f64;
+extern "C" fn c_make_small(a: u32, b: u32) Small;
+extern "C" fn c_small_sum(s: Small) u64;
+extern "C" fn c_make_fp(x: f32, y: f32) FloatPair;
+extern "C" fn c_fp_x(p: FloatPair) f32;
+extern "C" fn c_fp_y(p: FloatPair) f32;
+extern "C" fn c_make_point(x: f64, y: f64) Point;
+extern "C" fn c_point_sum(p: Point) f64;
+extern "C" fn c_make_rect(x: f64, y: f64, w: f64, h: f64) Rect;
+extern "C" fn c_rect_sum(r: Rect) f64;
+extern "C" fn c_make_triple(a: u64, b: u64, c: u64) Triple;
+extern "C" fn c_triple_sum(t: Triple) u64;
+extern "C" fn c_make_variant(i: u64) Variant;
+extern "C" fn c_variant_i(v: Variant) u64;
+extern "C" fn c_make_wide(p: SlicePair, i: u64) WideUnion;
+extern "C" fn c_wide_pair(w: WideUnion) SlicePair;
+extern "C" fn c_reorder(a: i64, b: i64, c: i64, d: i64, e: i64, p: SlicePair, z: i64) i64;
+extern "C" fn c_hfa_mix(a: f64, b: f64, p: Point, s: Size, t: f64) f64;
+extern "C" fn c_call_pair_cb(cb: extern "C" fn(SlicePair, u64) SlicePair, p: SlicePair, d: u64) SlicePair;
+extern "C" fn c_call_rect_cb(cb: extern "C" fn(Rect) Point, r: Rect) Point;
+
+export "C" fn z_make_pair(loc: u64, len: u64) SlicePair {
+    return SlicePair { location: loc, length: len };
+}
+export "C" fn z_pair_sum(r: SlicePair) u64 {
+    return r.location + r.length;
+}
+export "C" fn z_pair_shift(r: SlicePair, d: u64) SlicePair {
+    var out: SlicePair = r;
+    out.location = out.location + d;
+    return out;
+}
+export "C" fn z_pair_rev(r: SlicePair) SlicePair {
+    return SlicePair { location: r.length, length: r.location };
+}
+export "C" fn z_local_pair(loc: u64, len: u64) SlicePair {
+    var r: SlicePair = SlicePair { location: loc, length: len };
+    r.length = r.location + 1;
+    return r;
+}
+export "C" fn z_make_mixed(i: i64, d: f64) Mixed {
+    return Mixed { i: i, d: d };
+}
+export "C" fn z_mixed_i(m: Mixed) i64 { return m.i; }
+export "C" fn z_mixed_d(m: Mixed) f64 { return m.d; }
+export "C" fn z_make_small(a: u32, b: u32) Small {
+    return Small { a: a, b: b };
+}
+export "C" fn z_small_sum(s: Small) u64 { return (s.a + s.b).trunc_u64(); }
+export "C" fn z_make_fp(x: f32, y: f32) FloatPair {
+    return FloatPair { x: x, y: y };
+}
+export "C" fn z_fp_x(p: FloatPair) f32 { return p.x; }
+export "C" fn z_fp_y(p: FloatPair) f32 { return p.y; }
+export "C" fn z_make_point(x: f64, y: f64) Point {
+    return Point { x: x, y: y };
+}
+export "C" fn z_point_x(p: Point) f64 { return p.x; }
+export "C" fn z_point_y(p: Point) f64 { return p.y; }
+export "C" fn z_make_rect(x: f64, y: f64, w: f64, h: f64) Rect {
+    return Rect { origin: Point { x: x, y: y }, size: Size { width: w, height: h } };
+}
+export "C" fn z_rect_x(r: Rect) f64 { return r.origin.x; }
+export "C" fn z_rect_h(r: Rect) f64 { return r.size.height; }
+export "C" fn z_rect_origin(r: Rect) Point { return r.origin; }
+export "C" fn z_rect_shift(r: Rect, x: f64) Rect {
+    var out: Rect = r;
+    out.origin.x = x;
+    return out;
+}
+export "C" fn z_make_triple(a: u64, b: u64, c: u64) Triple {
+    return Triple { a: a, b: b, c: c };
+}
+export "C" fn z_triple_sum(t: Triple) u64 {
+    return t.a + t.b + t.c;
+}
+export "C" fn z_make_variant(i: u64) Variant {
+    return Variant { i: i };
+}
+export "C" fn z_variant_i(v: Variant) u64 { return v.i; }
+export "C" fn z_make_wide(p: SlicePair, i: u64) WideUnion {
+    if (i == 0) { return WideUnion { pair: p }; }
+    return WideUnion { pair: SlicePair { location: p.location + i, length: p.length } };
+}
+export "C" fn z_wide_pair(w: WideUnion) SlicePair { return w.pair; }
+
+export "C" fn z_self_pair(loc: u64, len: u64) u64 {
+    let p: SlicePair = z_make_pair(loc, len);
+    return z_pair_sum(p);
+}
+export "C" fn z_call_c_make_pair(loc: u64, len: u64) u64 {
+    unsafe { return c_pair_sum(c_make_pair(loc, len)); }
+}
+export "C" fn z_call_c_mixed_i(i: i64, d: f64) i64 {
+    unsafe { return c_mixed_i(c_make_mixed(i, d)); }
+}
+export "C" fn z_call_c_mixed_d(i: i64, d: f64) f64 {
+    unsafe { return c_mixed_d(c_make_mixed(i, d)); }
+}
+export "C" fn z_call_c_small_sum(a: u32, b: u32) u64 {
+    unsafe { return c_small_sum(c_make_small(a, b)); }
+}
+export "C" fn z_call_c_fp_x(x: f32, y: f32) f32 {
+    unsafe { return c_fp_x(c_make_fp(x, y)); }
+}
+export "C" fn z_call_c_fp_y(x: f32, y: f32) f32 {
+    unsafe { return c_fp_y(c_make_fp(x, y)); }
+}
+export "C" fn z_call_c_point_sum(x: f64, y: f64) f64 {
+    unsafe { return c_point_sum(c_make_point(x, y)); }
+}
+export "C" fn z_call_c_rect_sum(x: f64, y: f64, w: f64, h: f64) f64 {
+    unsafe { return c_rect_sum(c_make_rect(x, y, w, h)); }
+}
+export "C" fn z_call_c_triple_sum(a: u64, b: u64, c: u64) u64 {
+    unsafe { return c_triple_sum(c_make_triple(a, b, c)); }
+}
+export "C" fn z_call_c_variant_i(i: u64) u64 {
+    unsafe { return c_variant_i(c_make_variant(i)); }
+}
+export "C" fn z_call_c_wide_pair(loc: u64, len: u64, i: u64) u64 {
+    unsafe {
+        let p: SlicePair = SlicePair { location: loc, length: len };
+        let w: WideUnion = c_make_wide(p, i);
+        let q: SlicePair = c_wide_pair(w);
+        return q.location + q.length;
+    }
+}
+export "C" fn z_reorder(a: i64, b: i64, c: i64, d: i64, e: i64, p: SlicePair, z: i64) i64 {
+    unsafe { return c_reorder(a, b, c, d, e, p, z); }
+}
+export "C" fn z_hfa_mix(a: f64, b: f64, p: Point, s: Size, t: f64) f64 {
+    unsafe { return c_hfa_mix(a, b, p, s, t); }
+}
+
+export "C" fn z_pair_callback(r: SlicePair, delta: u64) SlicePair {
+    return SlicePair { location: r.location + delta, length: r.length };
+}
+export "C" fn z_rect_callback(r: Rect) Point {
+    return r.origin;
+}
+export "C" fn z_install_pair_cb(p: SlicePair, d: u64) SlicePair {
+    unsafe { return c_call_pair_cb(&z_pair_callback, p, d); }
+}
+export "C" fn z_install_rect_cb(r: Rect) Point {
+    unsafe { return c_call_rect_cb(&z_rect_callback, r); }
+}
+export "C" fn z_indirect_pair_cb(cb: extern "C" fn(SlicePair, u64) SlicePair, p: SlicePair, d: u64) SlicePair {
+    unsafe { return cb(p, d); }
+}
+export "C" fn z_indirect_rect_cb(cb: extern "C" fn(Rect) Point, r: Rect) Point {
+    unsafe { return cb(r); }
+}
+export "C" fn z_indirect_pair_sum(cb: extern "C" fn(SlicePair) u64, p: SlicePair) u64 {
+    unsafe { return cb(p); }
+}

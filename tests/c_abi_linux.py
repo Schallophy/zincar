@@ -224,6 +224,37 @@ def cstruct_linked(work, backend, opt):
           backend, "opt" if opt else "plain", "PASS")
 
 
+def aggregates_linked(work, backend, opt):
+    flags = ["--opt"] if opt else []
+    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "aggregates.zcr", "--safe",
+                         "--backend=" + backend, *flags])
+    if backend == "llvm":
+        for want in (b'%zcr.cagg.', b'byval(%zcr.cagg.', b'sret(%zcr.cagg.',
+                     b'define { i64, i64 } @"z_make_pair"',
+                     b'declare void @"c_make_rect"(ptr sret(%zcr.cagg.',
+                     b'define double @"z_rect_x"(ptr byval(%zcr.cagg.'):
+            assert want in emitted, want
+    else:
+        for want in (b".Lzcr.cabi.words.z_make_pair", b".globl z_make_pair",
+                     b"call .Lzcr.cabi.words.c_make_pair", b".Lzcr.cabi.icall."):
+            assert want in emitted, want
+    path = work / ("aggregates.s" if backend == "native" else "aggregates.ll")
+    path.write_bytes(emitted)
+    obj = work / "aggregates.o"
+    if backend == "native":
+        run(work, ["as", "--64", path, "-o", obj])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", obj])
+    for cc in (CC, CLANG):
+        exe = work / ("aggregates-" + backend + ("-opt" if opt else "-plain") +
+                      ("-clang" if cc == CLANG else "-cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   SRC / "aggregates.c", obj, "-o", exe])
+        run(work, [exe])
+    print("C by-value aggregates, HFA/sret, callbacks and indirect calls:",
+          backend, "opt" if opt else "plain", "PASS")
+
+
 def cstruct_errors(work):
     f = work / "bad-cstruct.zcr"
     good = 'extern "C" fn ok() i64; export "C" fn z() i64 { return 0; }'
@@ -246,10 +277,16 @@ def cstruct_errors(work):
          b"enum declarations are not supported"),
         ('export "C" struct S { a: u8; } ' + good,
          b"declared with extern, not export"),
-        ('extern "C" struct S { a: u8; } extern "C" fn imp(s: S) i64; export "C" fn z() i64 { return 0; }',
-         b"aggregate values by value"),
+        ('struct R { a: u8; } extern "C" fn imp(r: R) i64; export "C" fn z() i64 { return 0; }',
+         b"C ABI does not accept record values"),
+        ('struct R { a: u8; } extern "C" fn imp(cb: extern "C" fn(R) i64) void; export "C" fn z() i64 { return 0; }',
+         b"C ABI does not accept record values"),
         ('extern "C" struct S { a: u8; } export "C" fn imp() S { return 0; }',
-         b"aggregate values by value"),
+         b"record type mismatch"),
+        ('extern "C" struct S { a: u8; } export "C" fn imp(s: S) i64 { s.a = 1; return 0; }',
+         b"record field assignment requires a var binding"),
+        ('extern "C" struct A { a: [2]u8; } export "C" fn imp() A { return A { a: 0 }; }',
+         b"C aggregate values with array fields cannot be constructed"),
         ('extern "C" struct S { a: u8; } extern "C" fn imp(p: *S) i64; export "C" fn z() i64 { return 0; }',
          b"borrowed pointer declaration requires unsafe fn"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn imp(p: *S) *S { return p; }',
@@ -982,6 +1019,9 @@ if __name__ == "__main__":
                 emitted = run(work, [DRIVER, "emit-c-abi", SRC / "cstructs.zcr", "--safe",
                                      "--backend=" + backend])
                 assert b"z_size_complex" in emitted and b"c_fill_complex" in emitted, backend
+                emitted = run(work, [DRIVER, "emit-c-abi", SRC / "aggregates.zcr", "--safe",
+                                     "--backend=" + backend])
+                assert b"z_make_rect" in emitted and b"c_make_rect" in emitted, backend
             raise SystemExit(0)
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
                                   target_flag="--target=linux-x86_64")
@@ -997,6 +1037,7 @@ if __name__ == "__main__":
                 pointer_linked(work, backend, opt)
                 fncast_linked(work, backend, opt)
                 cstruct_linked(work, backend, opt)
+                aggregates_linked(work, backend, opt)
                 named_imports_linked(work, backend, opt)
                 ffi_modules_linked(work, backend, opt)
                 ffi_smoke_linked(work, backend, opt)
