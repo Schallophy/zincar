@@ -526,9 +526,11 @@ pass byte buffers; the core never calls the OS.
   arena, uses `frame_ext`, maps A/C/V/X/Y/Z with Ctrl/Super mods, intercepts
   copy/cut/paste for the GLFW clipboard, and uses `cursor_at` with standard
   GLFW cursor objects. Validation exercises Ctrl+A/C/X/V, undo/redo, readonly
-  suppression and hand/I-beam/arrow cursor state. IME preedit callbacks and
-  accessibility export are not yet wired into the GL host; the demo scene
-  includes a multiline text area and a scrollbar container.
+  suppression, shared-core IME preedit/update/cancel/commit and hand/I-beam/arrow
+  cursor state. `ZC_GUI_A11Y_DUMP=1` exports the shared `a11y_*` tree as
+  machine-readable lines (not a native AT-SPI/D-Bus bridge yet). The demo scene
+  includes a multiline text area and a scrollbar container. GLFW has no portable
+  OS IME API, so the IME APIs are pure Zincar core calls without adding shim C.
 
 ## Draw-list format
 

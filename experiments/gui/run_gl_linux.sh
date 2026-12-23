@@ -57,3 +57,17 @@ else
     echo "FAIL: Linux GLFW + OpenGL 3.3 host smoke exited $rc"
     exit "$rc"
 fi
+if run_display env ZC_GUI_SMOKE_FRAMES=1 ZC_GUI_A11Y_DUMP=1 "$tmp/gui_gl" > "$tmp/a11y.log"; then
+    if grep -Fq 'role=text_field' "$tmp/a11y.log" &&
+       grep -Fq 'role=text_area' "$tmp/a11y.log" &&
+       grep -Fq 'role=scroll' "$tmp/a11y.log"; then
+        echo "PASS: Linux accessibility tree dump (text field, text area, scrollbar)"
+    else
+        echo "FAIL: Linux accessibility tree dump is missing expected roles"
+        exit 1
+    fi
+else
+    rc=$?
+    echo "FAIL: Linux accessibility tree dump exited $rc"
+    exit "$rc"
+fi
