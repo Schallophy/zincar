@@ -132,8 +132,7 @@ extern "C" struct HostFrame {
     tex_w: i64,
     tex_h: i64,
     presented: i64,
-    offscreen: i64,
-    transaction_open: i64
+    offscreen: i64
 }
 
 extern "C" fn getenv(name: str) cstr;
@@ -2345,7 +2344,7 @@ unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
         zc_send1_void_u64(layer, "setPixelFormat:", 80);
         zc_send1_void_bool(layer, "setFramebufferOnly:", 1);
         zc_send1_void_u64(layer, "setMaximumDrawableCount:", 2);
-        zc_send1_void_bool(layer, "setPresentsWithTransaction:", 1);
+        zc_send1_void_bool(layer, "setPresentsWithTransaction:", 0);
         zc_send1_void_id(layer, "setContentsGravity:",
             zc_nsstring_utf8("topLeft"));
         let bg = CGColorCreateSRGB(15.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 1.0);
@@ -2703,16 +2702,6 @@ unsafe fn zc_frame_clear(frame: *HostFrame) {
     frame.tex_h = 0;
     frame.presented = 0;
     frame.offscreen = 0;
-    frame.transaction_open = 0;
-}
-
-unsafe fn zc_frame_end_transaction(frame: *HostFrame) {
-    if frame != 0 && frame.transaction_open != 0 {
-        let txn = zc_cls("CATransaction");
-        zc_send0_void(txn, "commit");
-        zc_send0_void(txn, "flush");
-        frame.transaction_open = 0;
-    }
 }
 
 unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRef,
@@ -2736,12 +2725,9 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
                 objc_autoreleasePoolPop(pool);
                 return 0;
             }
-            zc_send0_void(zc_cls("CATransaction"), "begin");
-            frame.transaction_open = 1;
             zc_msg_update_drawable_size(hs);
             let drawable = zc_send0(hs.layer, "nextDrawable");
             if drawable == 0 {
-                zc_frame_end_transaction(frame);
                 objc_autoreleasePoolPop(pool);
                 return 0;
             }
@@ -2754,7 +2740,6 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
         frame.tex_h = zc_send0_u64(texture, "height");
         let cmd = zc_send0(queue, "commandBuffer");
         if cmd == 0 {
-            zc_frame_end_transaction(frame);
             if frame.drawable != 0 { objc_release(frame.drawable); }
             if frame.target_texture != 0 { objc_release(frame.target_texture); }
             zc_frame_clear(frame);
@@ -2776,7 +2761,6 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
         let encoder = zc_send1_id(frame.command_buffer,
             "renderCommandEncoderWithDescriptor:", pass);
         if encoder == 0 {
-            zc_frame_end_transaction(frame);
             if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
             if frame.drawable != 0 { objc_release(frame.drawable); }
             if frame.target_texture != 0 { objc_release(frame.target_texture); }
@@ -2873,7 +2857,6 @@ unsafe fn zc_metal_frame_present(frame: *HostFrame) i32 {
         }
         zc_send0_void(frame.command_buffer, "commit");
         zc_send0_void(frame.command_buffer, "waitUntilCompleted");
-        zc_frame_end_transaction(frame);
         if zc_send0_u64(frame.command_buffer, "status") == 5 {
             objc_autoreleasePoolPop(pool);
             return -2;
@@ -2886,7 +2869,6 @@ unsafe fn zc_metal_frame_present(frame: *HostFrame) i32 {
 unsafe fn zc_metal_frame_destroy(frame: *HostFrame) {
     unsafe {
         if frame == 0 { return; }
-        zc_frame_end_transaction(frame);
         if frame.encoder != 0 { objc_release(frame.encoder); }
         if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
         if frame.drawable != 0 { objc_release(frame.drawable); }
@@ -3293,6 +3275,28 @@ export "C" fn zc_cb_view_make_layer(self: ObjCRef, cmd: ObjCRef) ObjCRef {
     unsafe { return zc_send0(zc_cls("CAMetalLayer"), "layer"); }
 }
 
+export "C" fn zc_cb_window_will_start_live_resize(self: ObjCRef, cmd: ObjCRef,
+                                                  note: ObjCRef) void {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs == 0 || hs.layer == 0 { return; }
+        // Synchronize presented drawables with AppKit's resize transaction only
+        // while live-resizing; normal frames stay asynchronous so the first
+        // frame appears immediately without an event-loop transaction flush.
+        zc_send1_void_bool(hs.layer, "setPresentsWithTransaction:", 1);
+    }
+}
+
+export "C" fn zc_cb_window_did_end_live_resize(self: ObjCRef, cmd: ObjCRef,
+                                               note: ObjCRef) void {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs == 0 || hs.layer == 0 { return; }
+        zc_send1_void_bool(hs.layer, "setPresentsWithTransaction:", 0);
+        if (zc_gallery_ctx_bits != 0) { zc_gallery_render_now(); }
+    }
+}
+
 export "C" fn zc_cb_window_will_close(self: ObjCRef, cmd: ObjCRef,
                                       note: ObjCRef) void {
     unsafe {
@@ -3656,6 +3660,16 @@ export "C" fn zc_cb_delegate_did_resize(self: ObjCRef, cmd: ObjCRef,
     unsafe { zc_cb_window_did_resize(self, cmd, note); }
 }
 
+export "C" fn zc_cb_delegate_will_start_live_resize(self: ObjCRef, cmd: ObjCRef,
+                                                    note: ObjCRef) void {
+    unsafe { zc_cb_window_will_start_live_resize(self, cmd, note); }
+}
+
+export "C" fn zc_cb_delegate_did_end_live_resize(self: ObjCRef, cmd: ObjCRef,
+                                                 note: ObjCRef) void {
+    unsafe { zc_cb_window_did_end_live_resize(self, cmd, note); }
+}
+
 unsafe fn zc_make_view_class() ObjCRef {
     let existing = zc_cls("ZcZinuiView");
     if existing != 0 { return existing; }
@@ -3675,6 +3689,12 @@ unsafe fn zc_make_delegate_class() ObjCRef {
         c_fncast(&zc_cb_delegate_will_close, extern "C" fn() void), "v@:@");
     class_addMethod(cls, zc_sel("windowDidResize:"),
         c_fncast(&zc_cb_delegate_did_resize, extern "C" fn() void), "v@:@");
+    class_addMethod(cls, zc_sel("windowWillStartLiveResize:"),
+        c_fncast(&zc_cb_delegate_will_start_live_resize, extern "C" fn() void),
+        "v@:@");
+    class_addMethod(cls, zc_sel("windowDidEndLiveResize:"),
+        c_fncast(&zc_cb_delegate_did_end_live_resize, extern "C" fn() void),
+        "v@:@");
     let proto = objc_getProtocol("NSWindowDelegate");
     if proto != 0 { class_addProtocol(cls, proto); }
     objc_registerClassPair(cls);
