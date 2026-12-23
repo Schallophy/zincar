@@ -29,6 +29,25 @@ cd "$work/source"
 test ! -e bootstrap.lock && test ! -e seed && test ! -e cc && test ! -e asm0 && test ! -e zincarc
 test -d bootstrap/native
 test "$(find bootstrap -maxdepth 1 -type d -name '20*' | wc -l | tr -d ' ')" = 0
+# Batch hashing must preserve exact digest order and argument boundaries.
+cp examples/fib.zcr 'examples/manifest space.zcr'
+sh tools/bootstrap.sh --manifest-only > "$work/batch.manifest"
+cut -c 67- "$work/batch.manifest" > "$work/manifest-paths"
+while IFS= read -r file; do
+    case "$target" in
+        linux-*) sha256sum "$file" ;;
+        *) shasum -a 256 "$file" ;;
+    esac
+done < "$work/manifest-paths" > "$work/serial.manifest"
+cmp "$work/batch.manifest" "$work/serial.manifest"
+sh tools/bootstrap.sh --verify-sources "$work/batch.manifest"
+grep -F '  examples/manifest space.zcr' "$work/batch.manifest"
+rm 'examples/manifest space.zcr'
+if sh tools/bootstrap.sh --verify-sources "$work/batch.manifest"; then
+    echo 'Manifest accepted a removed input.' >&2
+    exit 1
+fi
+echo 'PASS: batch source hashes match serial digests and exact inventory'
 python_command=${PYTHON:-python3}
 # Cold builds initiated from an unrelated project must resolve tool
 # sources relative to the checkout, while compiling the caller's file.

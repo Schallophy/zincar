@@ -817,6 +817,10 @@ fn main(hp, sp) i64 {
     let status = alloc(MAX * 8);
     let retries = alloc(MAX * 8);
     zcr_memset(retries, 0, MAX * 8);
+    let suite_start = alloc(MAX * 8);
+    let suite_elapsed = alloc(MAX * 8);
+    zcr_memset(suite_start, 0, MAX * 8);
+    zcr_memset(suite_elapsed, 0, MAX * 8);
     let ctx = alloc(19 * 8);
     put64(ctx + 0, nbuf);
     put64(ctx + 8, abuf);
@@ -857,6 +861,7 @@ fn main(hp, sp) i64 {
             continue;
         }
         if (running >= jobs) { break; }
+        put64(suite_start + next * 8, sys_monotonic_ns());
         slots = start(ctx, next, slots);
         running = running + 1;
         next = next + 1;
@@ -890,6 +895,11 @@ fn main(hp, sp) i64 {
                 live = live + 2;
             } else {
                 put64(status + idx * 8, code);
+                let began = get64(suite_start + idx * 8);
+                let ended = sys_monotonic_ns();
+                if (began > 0 && ended >= began) {
+                    put64(suite_elapsed + idx * 8, ended - began);
+                }
                 running = running - 1;
                 while (next < count) {
                     if (get64(selected + next * 8) == 0) {
@@ -897,6 +907,7 @@ fn main(hp, sp) i64 {
                         continue;
                     }
                     if (running >= jobs) { break; }
+                    put64(suite_start + next * 8, sys_monotonic_ns());
                     slots = start(ctx, next, slots);
                     running = running + 1;
                     live = live + 2;
@@ -919,6 +930,12 @@ fn main(hp, sp) i64 {
             if (get64(status + i * 8) != 0) {
                 tst_out("  failed\n");
                 failures = failures + 1;
+            }
+            let elapsed = get64(suite_elapsed + i * 8);
+            if (elapsed > 0) {
+                tst_out("  suite wall time: ");
+                tst_putn(elapsed / 1000000);
+                tst_out(" ms\n");
             }
             tst_out("\n");
         }
