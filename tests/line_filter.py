@@ -1,4 +1,5 @@
 """Exercise the stock filter using native files/pipes and the real IR interpreter."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
@@ -144,7 +145,7 @@ check(["hit"], b"hit good\r\nhit" + b"x" * 600,
 
 def exercise(compiler, root, target, source_fixture, *, env=None, full=False):
     host = [sys.executable, "-I", "-B", "-c", IR_DRIVER, str(ROOT), "full" if full else "daily"]
-    for flags in ([], ["--opt"]):
+    def check_mode(flags):
         ir = subprocess.check_output([compiler, source_fixture.as_posix(), "--emit=ir", "--safe",
                                       "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(),
                                       "--source-cwd=" + str(root.resolve()),
@@ -152,5 +153,10 @@ def exercise(compiler, root, target, source_fixture, *, env=None, full=False):
                                       "--module-source=lib/line_reader.zcr",
                                       *flags], cwd=root, env=env, timeout=90)
         subprocess.run(host, input=ir, cwd=root, env=env, timeout=90, check=True)
+    # Each mode compiles the same immutable source and runs its own
+    # interpreter and injected I/O state; wait for both real results.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in (pool.submit(check_mode, []), pool.submit(check_mode, ["--opt"])):
+            future.result()
     print(f"Growing line filter: real IR plain/opt ({'full stress' if full else 'daily'}), "
           "byte-exact limits and read/allocation failures PASS", flush=True)
