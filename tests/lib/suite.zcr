@@ -496,7 +496,7 @@ fn tst_len(r) i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Files. sys_open still has no O_CREAT; tee creates the file (a binary, not a shell).
+// Files. Use the live create/write/close primitives for fixture bytes.
 
 // Stream generated artifacts to disk. A successful child must not be
 // mistaken for a complete, but truncated, bounded diagnostic capture.
@@ -529,39 +529,30 @@ fn tst_files_equal(a, b, envp) i64 {
 }
 
 fn tst_write_n(path, p, n, envp) i64 {
-    // A fresh inode every time: macOS kills a program whose executable image was
-    // overwritten in place after it had already run (the suite reuses bin paths).
-    sys_unlink(path);
-    let fds = alloc(8);
-    if (sys_pipe(fds) != 0) { return 127; }
-    let rfd = get64(fds) & 4294967295;
-    let wfd = (get64(fds) >> 32) & 4294967295;
-    let pid = zcr_fork();
-    if (pid == 0) {
-        sys_close(wfd);
-        sys_dup2(rfd, 0);
-        sys_close(rfd);
-        let devnull = sys_open("/dev/null", 1);
-        if (devnull >= 0) {
-            sys_dup2(devnull, 1);
-            if (devnull != 1) { sys_close(devnull); }
-        }
-        let av = alloc(3 * 8);
-        put64(av + 0, "/usr/bin/tee");
-        put64(av + 8, path);
-        put64(av + 16, 0);
-        sys_execve("/usr/bin/tee", av, envp);
-        sys_exit(127);
-    }
-    sys_close(rfd);
+    // A fresh inode every time: macOS kills a program whose executable image
+    // was overwritten in place after it ran. Preserve that contract without
+    // creating a pipe and spawning tee for every fixture or binary write.
+    let removed = sys_unlink(path);
+    if (removed < 0 && removed != 0 - 2) { return 127; }
+    let fd = sys_create(path, 420);
+    if (fd < 0) { return 127; }
     var total = 0;
+    var failed = 0;
     while (total < n) {
-        let w = sys_write(wfd, p + total, n - total);
-        if (w <= 0) { break; }
+        let w = sys_write(fd, p + total, n - total);
+        if (w == 0 - 4) { continue; }
+        if (w <= 0 || w > n - total) {
+            failed = 1;
+            break;
+        }
         total = total + w;
     }
-    sys_close(wfd);
-    return tst_wait(pid);
+    if (sys_close(fd) != 0) { failed = 1; }
+    if (failed != 0 || total != n) {
+        sys_unlink(path);
+        return 127;
+    }
+    return 0;
 }
 
 fn tst_write_str(path, s, envp) i64 {

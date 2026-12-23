@@ -32,7 +32,8 @@ def posix_installed(host):
     assembler_stdin["exercise_memory"](compiler, host, cwd=ROOT)
     core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
     core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=compiler,
-                     growing_ir_workers=2 if host == "macos-x86_64" else 1)
+                     growing_ir_workers=2 if host == "macos-x86_64" else 1,
+                     native_fixture_driver=host == "linux-x86_64")
 
 
 def main():

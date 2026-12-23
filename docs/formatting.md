@@ -58,6 +58,7 @@ zincar-fmt [--check|--write|--diff] [--eol=auto|lf|crlf] [PATH...]
 | `--check` | do not write; print one path per file that would change (sorted, one per line); exit 1 if any differ |
 | `--diff` | do not write; print a `---`/`+++`/`@@` preview with `-`/`+` lines and up to three context lines; exit 1 if any differ |
 | `--write` | format files in place; unchanged files are not rewritten; requires paths |
+| `--backup` | with `--write`, atomically save each changed original as `PATH.bak` before replacing it |
 | `--eol=MODE` | force output line endings outside comments to `lf` or `crlf`; `auto` (default) detects per file. `--eol MODE` is also accepted |
 | directory path | with `--check`, `--write` or `--diff`, recurse over regular `.zcr` files in deterministic sorted order; hidden entries (names starting `.`) and symlinks are skipped |
 | explicit non-`.zcr` file | formatted as an explicit file argument; directory walks only select `.zcr` |
@@ -141,7 +142,9 @@ automatically and expressions are not reordered.
   error leaves all targets untouched. Each changed file is written to a
   sibling temporary, closed, `chmod`'d to the original permission bits
   (`0777` plus special bits from `stat`), and published by atomic rename.
-  Unchanged files are not rewritten.
+  Unchanged files are not rewritten. With `--backup`, each changed file's
+  original bytes are first published to `PATH.bak` with the same mode; a
+  backup failure stops that file before the formatted replacement is written.
 - **Line endings.** By default the formatter detects CRLF versus LF from
   existing whitespace line endings (CRLF when CRLF gaps outnumber LF gaps;
   otherwise LF, which is also the default for single-line files). `--eol=lf`

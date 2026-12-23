@@ -344,10 +344,10 @@ def main():
         prepare_installed(args.installed_root, target, payload)
         strict_before = snapshot(args.strict_root, target)
         installed_before = snapshot(args.installed_root, target)
-        # The two checkouts are independent once the exact-HEAD pair is
-        # prepared. Bound both concurrent lanes: the strict pool is halved and
-        # the installed lane runs its real CLI/JIT/core checks alongside it.
-        strict_jobs = max(1, args.jobs // 2)
+        # The installation core is predominantly a serial subprocess lane;
+        # reserve one worker for it rather than leaving half the strict pool
+        # idle. Both independent checkouts still run their complete tests.
+        strict_jobs = max(1, args.jobs - 1)
         print("note: bootstrap trust chain skipped on the fast path; verify-current proved "
               "exact-HEAD convergence and policy gates, and the cold layer keeps --trust",
               flush=True)

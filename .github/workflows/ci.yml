@@ -165,7 +165,12 @@ jobs:
           echo "base_note=$base_note" >> "$GITHUB_OUTPUT"
           python3 -I -B tools/ci_platforms.py --event pull_request --base "$base" \
             --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
-          if [[ -f tools/ci_intel_anchor_pin.py ]]; then
+          if grep -qx 'linux=skip' "$GITHUB_OUTPUT" &&
+             grep -qx 'macos_arm64=skip' "$GITHUB_OUTPUT" &&
+             grep -qx 'macos_x64=skip' "$GITHUB_OUTPUT" &&
+             grep -qx 'windows=skip' "$GITHUB_OUTPUT"; then
+            echo "No native jobs scheduled; predecessor resolution is not needed."
+          elif [[ -f tools/ci_intel_anchor_pin.py ]]; then
             python3 -I -B tools/ci_intel_anchor_pin.py --base "$base" \
               --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
           fi
@@ -210,7 +215,9 @@ jobs:
           report 'macOS arm64' "$MACOS_ARM64"
           report 'macOS x86-64' "$MACOS_X64"
           report 'Windows x64' "$WINDOWS"
-          if [[ "$ROUTE_OUTCOME" == success && "$COLD" == skip ]]; then
+          if [[ "$ROUTE_OUTCOME" == success && "$LINUX" == skip && "$MACOS_ARM64" == skip && "$MACOS_X64" == skip && "$WINDOWS" == skip ]]; then
+            cold_state='Not run: the verified route schedules no native jobs'
+          elif [[ "$ROUTE_OUTCOME" == success && "$COLD" == skip ]]; then
             cold_state='Native jobs verify the exact-base trusted predecessor and use the cold fallback if it is unavailable'
           elif [[ "$COLD" == run ]]; then
             cold_state="Full cold bootstrap and trust proof scheduled: ${COLD_REASON:-bootstrap-critical or non-PR event}"
@@ -684,10 +691,8 @@ jobs:
           python -I -B tests/ci_source_install.py verify ${{ env.CI_TARGET }}
           ./bin/zincar test -j 4 --trust --strict
 
-      - name: Native single-binary AOT proof
-        if: ${{ env.CI_TARGET == 'linux-x86_64' || env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: ./bin/zincar test native_driver
+      # native_driver is already part of the mandatory full POSIX suite in
+      # both cold and trusted-predecessor modes; do not run it a second time.
 
       - name: Full Intel test suite and independent trust chain
         if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' && steps.route-select.outputs.native_root != 'true' }}
