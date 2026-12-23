@@ -111,15 +111,66 @@ fn ca_build(compiler, assembler, tflag, src, cas, out, env, obuf, ocap, ebuf, ec
     return tst_chmod_x(out);
 }
 
-fn ca_gen(py, genpy, kind, depth, path, env) i64 {
-    let av = alloc(6 * 8);
-    put64(av + 0, py);
-    put64(av + 8, genpy);
-    put64(av + 16, kind);
-    put64(av + 24, depth);
-    put64(av + 32, path);
-    put64(av + 40, 0);
-    return tst_run_quiet(av, env);
+// Generate exactly the stress sources directly; their depth and byte
+// lengths are part of the fixture contract, not a reason to spawn Python.
+fn ca_gen(kind, depth, path, env) i64 {
+    let prefix = "fn main(a) { return ";
+    var size = 0;
+    if (zcr_strcmp(kind, "unary") == 0) {
+        size = zcr_strlen(prefix) + depth + zcr_strlen("a; }\n");
+    } else if (zcr_strcmp(kind, "expr") == 0) {
+        size = zcr_strlen(prefix) + 6 * depth + zcr_strlen("a; }\n");
+    } else if (zcr_strcmp(kind, "while") == 0) {
+        size = zcr_strlen("fn main(a) {\n  var m = a;\n") +
+            depth * (zcr_strlen("  while (m > 0) {\n") + zcr_strlen("  }\n")) +
+            zcr_strlen("    m = m - 1;\n  return 0;\n}\n");
+    } else if (zcr_strcmp(kind, "big") == 0) {
+        size = zcr_strlen(prefix) + 200 + zcr_strlen("a; }\n// ") + 600000 + 1;
+    } else { return 1; }
+    if (depth < 0 || size <= 0) { return 1; }
+    let buf = sys_mem_alloc(size);
+    if (buf <= 0) { return 1; }
+    var pos = 0;
+    if (zcr_strcmp(kind, "while") == 0) {
+        pos = tst_append(buf, pos, "fn main(a) {\n  var m = a;\n");
+        var i = 0;
+        while (i < depth) {
+            pos = tst_append(buf, pos, "  while (m > 0) {\n");
+            i = i + 1;
+        }
+        pos = tst_append(buf, pos, "    m = m - 1;\n");
+        i = 0;
+        while (i < depth) {
+            pos = tst_append(buf, pos, "  }\n");
+            i = i + 1;
+        }
+        pos = tst_append(buf, pos, "  return 0;\n}\n");
+    } else {
+        pos = tst_append(buf, pos, prefix);
+        if (zcr_strcmp(kind, "expr") == 0) {
+            zcr_memset(buf + pos, 40, depth);
+            pos = pos + depth;
+            pos = tst_append(buf, pos, "a");
+            var i = 0;
+            while (i < depth) {
+                pos = tst_append(buf, pos, " + 1)");
+                i = i + 1;
+            }
+            pos = tst_append(buf, pos, "; }\n");
+        } else if (zcr_strcmp(kind, "big") == 0) {
+            zcr_memset(buf + pos, 45, 200);
+            pos = tst_append(buf, pos + 200, "a; }\n// ");
+            zcr_memset(buf + pos, 120, 600000);
+            pos = tst_append(buf, pos + 600000, "\n");
+        } else {
+            zcr_memset(buf + pos, 45, depth);
+            pos = tst_append(buf, pos + depth, "a; }\n");
+        }
+    }
+    var rc = 1;
+    if (pos == size) { rc = tst_write_n(path, buf, pos, env); }
+    if (sys_mem_free(buf, size) != 0) { return 1; }
+    return rc;
 }
 
 fn ca_diag(ebuf, en) i64 {
@@ -131,12 +182,66 @@ fn ca_diag(ebuf, en) i64 {
     return 0;
 }
 
+// Each nonempty dump line must begin with '('; neither indentation nor
+// another output format may reappear.
+fn ca_dump_lines(buf, n) i64 {
+    var line_start = 1;
+    var i = 0;
+    while (i < n) {
+        let c = get8(buf + i);
+        if (line_start != 0 && c != 10 && c != 40) { return 0; }
+        line_start = c == 10;
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn ca_dump_size(ast, ref, small, big, env, ob, ob2, eb, stats) i64 {
+    let av = alloc(3 * 8);
+    put64(av + 0, ast);
+    put64(av + 8, small);
+    put64(av + 16, 0);
+    let a = ca_run(av, env, ob, CAP - 1, eb, ER_CAP - 1, stats);
+    put64(av + 8, big);
+    let b = ca_run(av, env, ob2, CAP - 1, eb, ER_CAP - 1, stats);
+    let an = tst_len(a);
+    let bn = tst_len(b);
+    if (tst_code(a) != 0 || tst_code(b) != 0 || an <= 0 || bn >= CAP - 1 ||
+        2 * bn < 3 * an || 2 * bn > 5 * an || ca_dump_lines(ob2, bn) == 0) { return 0; }
+    put64(av + 0, ref);
+    put64(av + 8, small);
+    let c = ca_run(av, env, ob, CAP - 1, eb, ER_CAP - 1, stats);
+    put64(av + 8, big);
+    let d = ca_run(av, env, ob, CAP - 1, eb, ER_CAP - 1, stats);
+    let cn = tst_len(c);
+    let dn = tst_len(d);
+    if (tst_code(c) != 0 || tst_code(d) != 0 || cn <= 0 || dn >= CAP - 1 ||
+        2 * dn < 3 * cn || 2 * dn > 5 * cn || ca_dump_lines(ob, dn) == 0 ||
+        tst_eq(ob, dn, ob2, bn) == 0) { return 0; }
+    tst_out("      5000->10000 levels: size ");
+    tst_putn(an);
+    tst_out(" -> ");
+    tst_putn(bn);
+    tst_out(" bytes\n");
+    return 1;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
         tst_out("usage: capacity.zcr <tools> <scratch> <target> <PATH> <python>\n");
         return 2;
     }
+    var part = ptr("all");
+    if (argc > 6) {
+        part = zcr_argv(sp, 6);
+        if (zcr_strcmp(part, "depth") != 0 && zcr_strcmp(part, "oracle") != 0) {
+            tst_out("unknown capacity shard\n");
+            return 2;
+        }
+    }
+    let depth = zcr_strcmp(part, "oracle") != 0;
+    let oracle = zcr_strcmp(part, "depth") != 0;
     let tools = zcr_argv(sp, 1);
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
@@ -162,10 +267,6 @@ fn main(hp, sp) i64 {
     tst_path(dumpast, scratch, "dumpast");
     let dumpastcas = alloc(1024);
     tst_path(dumpastcas, scratch, "dumpast.cas");
-    let genpy = alloc(1024);
-    tst_path(genpy, scratch, "gen.py");
-    let dumpy = alloc(1024);
-    tst_path(dumpy, scratch, "dumpsize.py");
     let limpy = alloc(1024);
     tst_path(limpy, scratch, "limits.py");
     let recpy = alloc(1024);
@@ -201,28 +302,30 @@ fn main(hp, sp) i64 {
         if (ca_build(z1, liveas, tflag, "compiler/astdump.zcr", astcas, ast, env,
                      obuf, CAP - 1, ebuf, ER_CAP - 1, stats) != 0) { ok = 0; }
     }
-    if (ok != 0) {
+    if (ok != 0 && oracle != 0) {
         if (ca_build(z1, liveas, tflag, "tools/dumpast.zcr", dumpastcas, dumpast, env,
                      obuf, CAP - 1, ebuf, ER_CAP - 1, stats) != 0) { ok = 0; }
     }
     if (ok != 0) {
-        tst_ok(st, "live compiler, assembler, zincar-ast and dumpast ready");
+        if (oracle != 0) { tst_ok(st, "live compiler, assembler, zincar-ast and dumpast ready"); }
     } else {
         tst_bad(st, "zincar1 / zincar-ast / dumpast build failed");
         ca_diag(ebuf, get64(stats));
         return tst_summary(st, "capacity");
     }
 
-    if (tst_write_str(genpy, "import sys\nkind, d, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]\nif kind == \"unary\":\n    s = \"fn main(a) { return \" + \"-\" * d + \"a; }\\n\"\nelif kind == \"expr\":\n    e = \"a\"\n    for _ in range(d):\n        e = f\"({e} + 1)\"\n    s = f\"fn main(a) {{ return {e}; }}\\n\"\nelif kind == \"while\":\n    s = \"fn main(a) {\\n  var m = a;\\n\" + \"  while (m > 0) {\\n\" * d + \"    m = m - 1;\\n\" + \"  }\\n\" * d + \"  return 0;\\n}\\n\"\nelif kind == \"big\":\n    s = \"fn main(a) { return \" + \"-\" * 200 + \"a; }\\n// \" + \"x\" * 600000 + \"\\n\"\nelse:\n    sys.exit(2)\nopen(path, \"w\").write(s)\n", env) != 0 ||
-        tst_write_str(dumpy, "import subprocess, sys, pathlib\ntmp = pathlib.Path(sys.argv[1])\nAST = [sys.argv[2]]\nREF = [sys.argv[3]]\n\ndef gen(d):\n    p = tmp / f\"u{d}.zcr\"\n    p.write_text('fn main(a) { return ' + '-' * d + 'a; }\\n', encoding='utf-8')\n    return p\n\ndef size(exe, path):\n    r = subprocess.run(exe + [str(path)], capture_output=True)\n    if r.returncode != 0:\n        print(f\"      {pathlib.Path(exe[0]).name} exit code {r.returncode} on {path.name}: {r.stderr[:120]!r}\")\n        sys.exit(1)\n    return r.stdout\n\nsmall, big = gen(5000), gen(10000)\nfor exe in (AST, REF):\n    a, b = size(exe, small), size(exe, big)\n    ratio = len(b) / len(a)\n    if ratio > 3.0:\n        print(f\"      {pathlib.Path(exe[0]).name}: depth 5000->10000, size {len(a)}->{len(b)}, ratio {ratio:.2f} (>3, near quadratic)\")\n        sys.exit(1)\n    # Linearly growing input has nodes and depth rising together; the size ratio should approach 2.\n    if not 1.5 <= ratio <= 2.5:\n        print(f\"      {pathlib.Path(exe[0]).name}: size ratio {ratio:.2f} is not in [1.5, 2.5]\")\n        sys.exit(1)\n    if any(line.startswith((b\" \", b\"\\t\")) for line in b.split(b\"\\n\") if line):\n        print(f\"      {pathlib.Path(exe[0]).name}: line starts with whitespace - indentation resumed\")\n        sys.exit(1)\n    if not all(line.startswith(b\"(\") for line in b.split(b\"\\n\") if line):\n        print(f\"      {pathlib.Path(exe[0]).name}: a line not starting with '(' - the format was corrupted\")\n        sys.exit(1)\n# Both sides use the same format: byte-for-byte identical.\nif size(AST, big) != size(REF, big):\n    print(\"      The dumps on both sides are not byte-identical\")\n    sys.exit(1)\nprint(f\"      5000->10000 levels: size {len(size(AST, small))} -> {len(size(AST, big))} bytes\")\nsys.exit(0)\n", env) != 0 ||
+    if (
         tst_write_str(limpy, "import sys, pathlib\nsys.path.insert(0, '.')\nfrom limits.limits import STACK_BYTES, AST_MAX, STACK_FRAME\nok = True\nif STACK_BYTES != AST_MAX * STACK_FRAME:\n    print(f\"      STACK_BYTES={STACK_BYTES} != AST_MAX({AST_MAX}) * STACK_FRAME({STACK_FRAME})\")\n    ok = False\n# The reference still has its frozen fixed reserve; the live native stack policy\n# and real image sizes are tested by tools/stack_gate.py during cold bootstrap.\nback = pathlib.Path('cc/back/x86_64.py').read_text(encoding='utf-8')\nif 'STACK_BYTES' not in back or str(STACK_BYTES) in back:\n    print(\"      cc/back/x86_64.py does not use STACK_BYTES\")\n    ok = False\n# The per-frame upper bound must cover the measured value (about 1.4 KB).\nif STACK_FRAME < 1458:\n    print(f\"      STACK_FRAME={STACK_FRAME} is less than the measured 1458 bytes per frame\")\n    ok = False\nsys.exit(0 if ok else 1)\n", env) != 0 ||
         tst_write_str(recpy, "import sys, pathlib\ntmp = pathlib.Path(sys.argv[1])\nsys.path.insert(0, '.')\nfrom limits.limits import RECURSION_LIMIT, AST_MAX, apply_recursion_limit\nif RECURSION_LIMIT < AST_MAX:\n    print(f\"      RECURSION_LIMIT={RECURSION_LIMIT} < AST_MAX={AST_MAX}\")\n    sys.exit(1)\napply_recursion_limit()\n# Measured: a 65000-level prefix chain must still parse.\nsrc = 'fn main(a) { return ' + '-' * 65000 + 'a; }\\n'\np = tmp / \"deep.zcr\"; p.write_text(src, encoding='utf-8')\nfrom cc.front.parser import parse_source\ntry:\n    parse_source(src)\nexcept RecursionError as e:\n    print(f\"      65000 levels still RecursionError: {e}\")\n    sys.exit(1)\nsys.exit(0)\n", env) != 0) {
         tst_bad(st, "cannot write the generators");
         return tst_summary(st, "capacity");
     }
 
+    var r = 0;
+    var en = 0;
+    if (depth != 0) {
     tst_out("[2/7] Loop stack: 33 levels of nesting once wrote past the buffer\n");
-    if (ca_gen(py, genpy, "while", "33", w33, env) != 0) {
+    if (ca_gen("while", 33, w33, env) != 0) {
         tst_bad(st, "cannot generate the 33-level fixture");
         return tst_summary(st, "capacity");
     }
@@ -230,8 +333,8 @@ fn main(hp, sp) i64 {
     put64(av + 8, w33);
     put64(av + 16, "--emit=ir");
     put64(av + 24, 0);
-    var r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    var en = get64(stats);
+    r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    en = get64(stats);
     if (tst_code(r) == 1 && tst_find(ebuf, en, "loop limit of 32") >= 0) {
         tst_ok(st, "33 levels: diagnostic instead of crash (exit 1, loop cap 32 levels)");
     } else {
@@ -239,7 +342,7 @@ fn main(hp, sp) i64 {
         ca_diag(ebuf, en);
     }
 
-    if (ca_gen(py, genpy, "while", "32", w32, env) != 0) {
+    if (ca_gen("while", 32, w32, env) != 0) {
         tst_bad(st, "cannot generate the 32-level fixture");
         return tst_summary(st, "capacity");
     }
@@ -257,7 +360,7 @@ fn main(hp, sp) i64 {
     }
 
     tst_out("[3/7] Depth: must not crash at any legal depth\n");
-    if (ca_gen(py, genpy, "expr", "16000", e16k, env) != 0) {
+    if (ca_gen("expr", 16000, e16k, env) != 0) {
         tst_bad(st, "cannot generate the 16000-level bracket fixture");
         return tst_summary(st, "capacity");
     }
@@ -274,7 +377,7 @@ fn main(hp, sp) i64 {
         ca_diag(ebuf, en);
     }
 
-    if (ca_gen(py, genpy, "unary", "40000", u40k, env) != 0) {
+    if (ca_gen("unary", 40000, u40k, env) != 0) {
         tst_bad(st, "cannot generate the 40000-level prefix fixture");
         return tst_summary(st, "capacity");
     }
@@ -286,8 +389,10 @@ fn main(hp, sp) i64 {
     en = get64(stats);
     if (tst_code(r) == 1 && tst_find(ebuf, en, "value record region") >= 0) {
         tst_ok(st, "Prefix chain 40000 levels: guardrail diagnostic (value record region exhausted), not SIGSEGV");
+        tst_ok(st, "zincar side: rejected by guardrail (value record region exhausted)");
     } else {
         tst_bad(st, "Prefix chain 40000 levels: expected exit 1 with the value-record diagnostic");
+        tst_bad(st, "zincar side: expected exit 1 with the value-record diagnostic");
         ca_diag(ebuf, en);
     }
 
@@ -306,7 +411,7 @@ fn main(hp, sp) i64 {
         ca_diag(ebuf, en);
     }
 
-    if (ca_gen(py, genpy, "unary", "65000", u65k, env) != 0) {
+    if (ca_gen("unary", 65000, u65k, env) != 0) {
         tst_bad(st, "cannot generate the 65000-level prefix fixture");
         return tst_summary(st, "capacity");
     }
@@ -323,37 +428,27 @@ fn main(hp, sp) i64 {
         ca_diag(ebuf, en);
     }
 
-    tst_out("[4/7] Dump size: proportional to the number of nodes, independent of depth\n");
-    put64(av + 0, py);
-    put64(av + 8, dumpy);
-    put64(av + 16, scratch);
-    put64(av + 24, ast);
-    put64(av + 32, dumpast);
-    put64(av + 40, 0);
-    r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    en = get64(stats);
-    if (tst_len(r) > 0) { tst_outn(obuf, tst_len(r)); }
-    if (en > 0) { tst_outn(ebuf, en); }
-    if (tst_code(r) == 0) {
-        tst_ok(st, "Dump size grows linearly with the number of nodes; no indentation; byte-for-byte identical on both sides");
-    } else {
-        tst_bad(st, "Dump size is not linear -- indentation or other O(d^2) decorations reappeared");
     }
+    if (oracle != 0) {
+        tst_out("[4/7] Dump size: proportional to the number of nodes, independent of depth\n");
+        let small = alloc(1024);
+        let large = alloc(1024);
+        tst_path(small, scratch, "u5000.zcr");
+        tst_path(large, scratch, "u10000.zcr");
+        if (ca_gen("unary", 5000, small, env) != 0 ||
+            ca_gen("unary", 10000, large, env) != 0) {
+            tst_bad(st, "cannot generate the dump-size fixtures");
+        } else if (ca_dump_size(ast, dumpast, small, large, env, obuf, obuf2, ebuf, stats) != 0) {
+            tst_ok(st, "Dump size grows linearly with the number of nodes; no indentation; byte-for-byte identical on both sides");
+        } else {
+            tst_bad(st, "Dump size is not linear or the dump formats differ");
+        }
 
-    tst_out("[5/7] Note: guardrails unique to the self-hosted implementation; the reference implementation does not set them per spec\n");
-    put64(av + 0, z1);
-    put64(av + 8, u40k);
-    put64(av + 16, "--emit=ir");
-    put64(av + 24, 0);
-    r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    en = get64(stats);
-    if (tst_code(r) == 1 && tst_find(ebuf, en, "value record region") >= 0) {
-        tst_ok(st, "zincar side: rejected by guardrail (value record region exhausted)");
-    } else {
-        tst_bad(st, "zincar side: expected exit 1 with the value-record diagnostic");
-        ca_diag(ebuf, en);
-    }
-
+        tst_out("[5/7] Note: guardrails unique to the self-hosted implementation; the reference implementation does not set them per spec\n");
+        if (depth == 0 && ca_gen("unary", 40000, u40k, env) != 0) {
+            tst_bad(st, "cannot generate the 40000-level prefix fixture");
+            return tst_summary(st, "capacity");
+        }
     put64(av + 0, py);
     put64(av + 8, "zincarc");
     put64(av + 16, u40k);
@@ -368,7 +463,7 @@ fn main(hp, sp) i64 {
         ca_diag(ebuf, en);
     }
 
-    if (ca_gen(py, genpy, "big", "0", big, env) != 0) {
+    if (ca_gen("big", 0, big, env) != 0) {
         tst_bad(st, "cannot generate the oversized source fixture");
         return tst_summary(st, "capacity");
     }
@@ -423,5 +518,6 @@ fn main(hp, sp) i64 {
         tst_bad(st, "Python recursion limit is insufficient (see above)");
     }
 
+    }
     return tst_summary(st, "capacity");
 }
