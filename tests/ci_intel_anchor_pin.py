@@ -66,6 +66,25 @@ def run_doc(base=BASE, **changes):
     return doc
 
 
+def producer_job(run, target=TARGET, **changes):
+    job = {
+        "id": 8001, "run_id": run["id"], "run_attempt": run["run_attempt"],
+        "head_sha": run["head_sha"], "name": f"Freeze {target}",
+        "workflow_name": "Trusted frozen anchors", "status": "completed",
+        "conclusion": "success",
+        "steps": [{"name": name, "status": "completed", "conclusion": "success"}
+                  for name in ("Check out exact trusted main revision",
+                               "Build predecessor and prove fast/cold parity",
+                               "Publish verified predecessor", "Record exact pin coordinates")],
+    }
+    job.update(changes)
+    return job
+
+
+def job_listing(*jobs):
+    return {"total_count": len(jobs), "jobs": list(jobs)}
+
+
 def artifact_doc(raw, target=TARGET, run=None, manifest=None, **changes):
     run = run or run_doc()
     doc = {
@@ -155,6 +174,31 @@ class NativeReceiptTests(unittest.TestCase):
 
 
 class PinTests(unittest.TestCase):
+    def test_incomplete_run_requires_exact_successful_target_and_steps(self):
+        run = run_doc(status="queued", conclusion=None)
+        with self.assertRaises(ValueError):
+            TRIAL["validate_run"](run, BASE)
+        self.assertEqual(TRIAL["validate_run"](run, BASE, allow_incomplete=True), run)
+        job = producer_job(run)
+        verify = TRIAL["verify_completed_target"]
+        self.assertEqual(verify(job_listing(job), run, BASE, TARGET), job)
+        for bad in (producer_job(run, status="in_progress", conclusion=None),
+                    producer_job(run, conclusion="failure"),
+                    producer_job(run, target="macos-x86_64")):
+            with self.assertRaises(TRIAL["Unavailable"]):
+                verify(job_listing(bad), run, BASE, TARGET)
+        for change in ({"run_id": 42}, {"run_attempt": 2}, {"run_attempt": True},
+                       {"head_sha": "b" * 40},
+                       {"workflow_name": "Other workflow"}, {"steps": []},
+                       {"steps": [{**step, "conclusion": "failure"}
+                                  for step in job["steps"]]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(job_listing({**job, **change}), run, BASE, TARGET)
+        with self.assertRaises(ValueError):
+            verify(job_listing(job, job), run, BASE, TARGET)
+        with self.assertRaises(TRIAL["Unavailable"]):
+            verify({"total_count": 2, "jobs": [job]}, run, BASE, TARGET)
+
     def test_pin_schema_rejects_wrong_repository_target_and_fields(self):
         Fixtures.prepare()
         run = run_doc()
@@ -250,6 +294,7 @@ class DiscoveryTests(unittest.TestCase):
     def discover(self, **overrides):
         run_listing = overrides.get("run_listing", self.run_listing)
         artifact_listing = overrides.get("artifact_listing", self.artifact_listing)
+        jobs = overrides.get("jobs", job_listing())
         raw = overrides.get("raw", Fixtures.archive)
 
         def request_json(endpoint):
@@ -257,6 +302,8 @@ class DiscoveryTests(unittest.TestCase):
                 return run_listing
             if endpoint.endswith("/artifacts?per_page=100"):
                 return artifact_listing
+            if "/attempts/" in endpoint and endpoint.endswith("/jobs?per_page=100"):
+                return jobs
             raise AssertionError(endpoint)
 
         def request_bytes(endpoint):
@@ -277,6 +324,22 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(pin["archive"], sha(Fixtures.archive))
         self.assertEqual(pin["manifest"], sha(Fixtures.manifest))
         self.assertIn("verified artifact", notes[TARGET])
+
+    def test_incomplete_matrix_only_resolves_a_successful_target(self):
+        run = run_doc(status="in_progress", conclusion=None)
+        listing = {"workflow_runs": [run]}
+        jobs = job_listing(producer_job(run), producer_job(
+            run, target="macos-x86_64", status="queued", conclusion=None))
+        pins, notes = self.discover(run_listing=listing, jobs=jobs)
+        self.assertIn(TARGET, pins)
+        self.assertIn("independently successful target producer", notes[TARGET])
+        pins, notes = self.discover(run_listing=listing,
+                                    jobs=job_listing(producer_job(run, conclusion="failure")))
+        self.assertEqual(pins, {})
+        self.assertIn("has not passed", notes[TARGET])
+        with self.assertRaises(ValueError):
+            self.discover(run_listing=listing,
+                          jobs=job_listing(producer_job(run, run_attempt=9)))
 
     def test_missing_expired_or_offline_predecessor_is_visible_fallback(self):
         pins, notes = self.discover(run_listing={"workflow_runs": []})
@@ -310,14 +373,18 @@ class FetchTests(unittest.TestCase):
         cls.pin = pin_for(cls.artifact, run=cls.run_meta,
                           manifest=sha(Fixtures.manifest))
 
-    def api(self, artifact=None, listing=None, raw=None):
+    def api(self, artifact=None, listing=None, raw=None, run=None, jobs=None):
         artifact = artifact or self.artifact
+        run = run or self.run_meta
+        jobs = jobs or job_listing()
         listing = listing if listing is not None else {"artifacts": [artifact]}
         raw = Fixtures.archive if raw is None else raw
 
         def request_json(endpoint):
             if endpoint.endswith(f"/runs/{self.run_meta['id']}"):
-                return self.run_meta
+                return run
+            if "/attempts/" in endpoint and endpoint.endswith("/jobs?per_page=100"):
+                return jobs
             if endpoint.endswith(f"/runs/{self.run_meta['id']}/artifacts?per_page=100"):
                 return listing
             if endpoint.endswith(f"/artifacts/{artifact['id']}"):
@@ -348,6 +415,17 @@ class FetchTests(unittest.TestCase):
                                       out, request_json=request_json,
                                       request_bytes=request_bytes)
         return result, out
+
+    def test_fetch_rechecks_incomplete_target_evidence(self):
+        run = run_doc(status="queued", conclusion=None)
+        result, out = self.prepare(run=run, jobs=job_listing(producer_job(run)))
+        self.assertEqual(result, self.pin)
+        self.assertEqual(out.read_bytes(), Fixtures.archive)
+        for change in ({"conclusion": "failure"}, {"status": "queued", "conclusion": None}):
+            with self.assertRaises(TRIAL["Unavailable"]):
+                self.prepare(run=run, jobs=job_listing(producer_job(run, **change)))
+        with self.assertRaises(ValueError):
+            self.prepare(run=run, jobs=job_listing(producer_job(run, run_attempt=2)))
 
     def test_prepare_verifies_metadata_archive_manifest_and_recipe(self):
         pin, out = self.prepare()

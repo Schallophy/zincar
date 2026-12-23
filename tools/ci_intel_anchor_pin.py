@@ -11,6 +11,9 @@ staged HEAD source recipe, and only then hands the artifact to the fast path.
 A missing, expired, not-yet-produced or offline artifact is reported as an
 explicit cold-path fallback. Provenance contradictions, digest mismatches and
 unsafe archives fail closed instead of quietly falling back.
+An unfinished matrix run may provide an artifact only for a target whose own
+exact-attempt producer job has completed successfully, including verification,
+publication and pin recording. Other targets continue to fall back to cold.
 """
 import argparse
 import hashlib
@@ -129,7 +132,7 @@ def positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def validate_run(run, base, pin=None):
+def validate_run(run, base, pin=None, *, allow_incomplete=False):
     if not isinstance(run, dict):
         raise ValueError("invalid trusted workflow run metadata")
     repository = run.get("repository")
@@ -144,7 +147,10 @@ def validate_run(run, base, pin=None):
         raise ValueError("trusted predecessor run is not on main")
     if run.get("event") != "push":
         raise ValueError("trusted predecessor run is not a main push")
-    if run.get("status") != "completed" or run.get("conclusion") != "success":
+    complete = run.get("status") == "completed" and run.get("conclusion") == "success"
+    incomplete = (allow_incomplete and run.get("status") in ("queued", "in_progress")
+                  and run.get("conclusion") is None)
+    if not (complete or incomplete):
         raise ValueError("trusted predecessor run did not complete successfully")
     if run.get("path") != WORKFLOW_PATH:
         raise ValueError("trusted predecessor run used the wrong workflow")
@@ -158,6 +164,47 @@ def validate_run(run, base, pin=None):
         if pin["revision"] != base:
             raise ValueError("trusted predecessor pin revision is not the PR base")
     return run
+
+
+def verify_completed_target(jobs_doc, run, base, target):
+    """Only the independently successful producer for this exact attempt counts."""
+    if not isinstance(jobs_doc, dict) or not isinstance(jobs_doc.get("jobs"), list):
+        raise Unavailable("trusted producer job listing is unavailable")
+    count = jobs_doc.get("total_count")
+    if (not isinstance(count, int) or isinstance(count, bool)
+            or count != len(jobs_doc["jobs"]) or count > 100):
+        raise Unavailable("trusted producer job listing is incomplete")
+    matches = [job for job in jobs_doc["jobs"] if isinstance(job, dict)
+               and job.get("name") == f"Freeze {target}"]
+    if not matches:
+        raise Unavailable("trusted producer target job is not available yet")
+    if len(matches) != 1:
+        raise ValueError("ambiguous trusted producer target job")
+    job = matches[0]
+    if (not all(positive_int(job.get(key)) for key in ("id", "run_id", "run_attempt"))
+            or job.get("run_id") != run["id"] or job.get("run_attempt") != run["run_attempt"]
+            or job.get("head_sha") != base
+            or job.get("workflow_name") != "Trusted frozen anchors"):
+        raise ValueError("trusted producer target job identity mismatch")
+    if job.get("status") != "completed" or job.get("conclusion") != "success":
+        raise Unavailable("trusted producer target job has not passed")
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        raise ValueError("trusted producer target has no step evidence")
+    for name in ("Check out exact trusted main revision",
+                 "Build predecessor and prove fast/cold parity",
+                 "Publish verified predecessor", "Record exact pin coordinates"):
+        matching = [step for step in steps if isinstance(step, dict)
+                    and step.get("name") == name]
+        if (len(matching) != 1 or matching[0].get("status") != "completed"
+                or matching[0].get("conclusion") != "success"):
+            raise ValueError(f"trusted producer target lacks successful step: {name}")
+    return job
+
+
+def target_jobs_endpoint(run):
+    return (f"repos/Schallophy/zincar/actions/runs/{run['id']}"
+            f"/attempts/{run['run_attempt']}/jobs?per_page=100")
 
 
 def validate_artifact(artifact, run, base, target, pin=None):
@@ -200,13 +247,13 @@ def archive_digest(artifact):
     return artifact["digest"].split(":", 1)[1]
 
 
-def select_run(runs_doc, base):
+def select_run(runs_doc, base, *, allow_incomplete=False):
     if not isinstance(runs_doc, dict) or not isinstance(runs_doc.get("workflow_runs"), list):
         raise Unavailable("GitHub workflow run listing is malformed")
     valid = []
     for run in runs_doc["workflow_runs"]:
         try:
-            validate_run(run, base)
+            validate_run(run, base, allow_incomplete=allow_incomplete)
         except ValueError:
             continue
         valid.append(run)
@@ -338,20 +385,28 @@ def discover(base, targets=TARGETS, request_json=None, request_bytes=None):
     request_bytes = request_bytes or gh_bytes
     pins, notes = {}, {}
     endpoint = ("repos/Schallophy/zincar/actions/workflows/trusted-anchor.yml/runs"
-                f"?head_sha={base}&event=push&branch=main&status=success&per_page=20")
+                f"?head_sha={base}&event=push&branch=main&per_page=20")
     try:
-        run = select_run(request_json(endpoint), base)
+        runs_doc = request_json(endpoint)
+        # Prefer a fully successful run when one exists. Only an unfinished
+        # run needs the independent, target-specific job verification below.
+        run = select_run(runs_doc, base) or select_run(
+            runs_doc, base, allow_incomplete=True)
     except Unavailable as exc:
         return {}, {target: str(exc) for target in targets}
     if run is None:
         return {}, {target: "no successful trusted-anchor main push run for exact base revision"
                     for target in targets}
+    pending = run["status"] != "completed"
     try:
+        jobs = request_json(target_jobs_endpoint(run)) if pending else None
         listing = request_json(f"repos/Schallophy/zincar/actions/runs/{run['id']}/artifacts?per_page=100")
     except Unavailable as exc:
         return {}, {target: str(exc) for target in targets}
     for target in targets:
         try:
+            if pending:
+                verify_completed_target(jobs, run, base, target)
             artifact = select_artifact(listing, run, base, target)
         except Unavailable as exc:
             notes[target] = str(exc)
@@ -372,6 +427,8 @@ def discover(base, targets=TARGETS, request_json=None, request_bytes=None):
         manifest = hashlib.sha256(manifest_raw).hexdigest()
         pins[target] = pin_document(target, run, artifact, base, digest, manifest)
         notes[target] = f"verified artifact {artifact['id']} from trusted run {run['id']}"
+        if pending:
+            notes[target] += " (independently successful target producer)"
     return pins, notes
 
 
@@ -451,7 +508,9 @@ def prepare(pin_text, base, target, source_root, archive_out,
             ["git", "rev-parse", "HEAD"], cwd=source_root, text=True).strip()
     verify_checkout(source_root, expected)
     run = validate_run(request_json(f"repos/Schallophy/zincar/actions/runs/{pin['run']}"),
-                       base, pin)
+                       base, pin, allow_incomplete=True)
+    if run["status"] != "completed":
+        verify_completed_target(request_json(target_jobs_endpoint(run)), run, base, target)
     listing = request_json(f"repos/Schallophy/zincar/actions/runs/{run['id']}/artifacts?per_page=100")
     if not isinstance(listing, dict) or not isinstance(listing.get("artifacts"), list):
         raise ValueError("trusted run artifact listing is malformed")
