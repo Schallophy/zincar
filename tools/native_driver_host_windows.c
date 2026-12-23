@@ -1399,13 +1399,11 @@ int wmain(int argc, wchar_t **wargv) {
     argv[argc] = NULL;
 
     int rc = 0;
-    char **base_argv = argv;
-    int base_argc = argc;
     if (argc >= 2 && strcmp(argv[1], "fmt") == 0) {
+        char *saved = argv[1];
         argv[1] = argv[0];
-        ++argv;
-        --argc;
-        rc = nd_run_fmt(argc, argv);
+        rc = nd_run_fmt(argc - 1, argv + 1);
+        argv[1] = saved;
     } else if (argc >= 2 && strcmp(argv[1], "run") == 0) {
         rc = nd_run_command(argc, argv, wargv);
     } else if (argc >= 2 && (strcmp(argv[1], "build") == 0 || strcmp(argv[1], "check") == 0)) {
@@ -1415,7 +1413,7 @@ int wmain(int argc, wchar_t **wargv) {
     } else {
         rc = nd_usage(0);
     }
-    for (int i = 0; i < base_argc; ++i) { free(base_argv[i]); }
-    free(base_argv);
+    for (int i = 0; i < argc; ++i) { free(argv[i]); }
+    free(argv);
     return rc;
 }
