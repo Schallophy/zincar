@@ -42,7 +42,7 @@ def host_target():
     return ""
 
 
-NATIVE_DRIVER_TARGETS = ("linux-x86_64", "macos-aarch64")
+NATIVE_DRIVER_TARGETS = ("linux-x86_64", "macos-aarch64", "macos-x86_64")
 NATIVE_DRIVER_MODULES = (
     "--module-source=tools/native_driver_core.zcr",
     "--module-source=compiler/stack_model.zcr",
@@ -391,7 +391,8 @@ def install_native_driver(root, target, c1, asm):
         tmp = Path(scratch)
         asm_path = tmp / "native-driver.s"
         bin_path = tmp / "zincar-native"
-        mode = "--emit=elf-asm" if target == "linux-x86_64" else "--emit=asm"
+        mode = ("--emit=elf-asm" if target == "linux-x86_64" else
+                "--emit=macho-intel-asm" if target == "macos-x86_64" else "--emit=asm")
         emit_args = [
             str(c1), "tools/native_driver_cabi.zcr", "--target=" + target, mode,
             "--c-abi", "--source-cwd=" + str(root.resolve()),

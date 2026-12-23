@@ -14,8 +14,8 @@ const ND_OUT_CAP = 262144;
 const ND_DIR_MAX = 16;
 
 fn nd_skip(target) i64 {
-    if (zcr_strcmp(target, "linux-x86_64") != 0 && zcr_strcmp(target, "macos-aarch64") != 0) {
-        tst_out("native_driver SKIP: requires Linux x86-64 or native Apple Silicon\n");
+    if (zcr_strcmp(target, "linux-x86_64") != 0 && zcr_strcmp(target, "macos-aarch64") != 0 && zcr_strcmp(target, "macos-x86_64") != 0) {
+        tst_out("native_driver SKIP: requires Linux x86-64 or macOS\n");
         return 1;
     }
     return 0;
@@ -197,6 +197,8 @@ fn nd_elf_static(path) i64 {
 
 fn nd_executable(path, mac) i64 {
     if (mac == 0) { return nd_elf_static(path); }
+    var cpu = 16777228;
+    if (mac == 2) { cpu = 16777223; }
     let hdr = alloc(32);
     let fd = sys_open(path, 0);
     if (fd < 0) { return 0; }
@@ -204,7 +206,7 @@ fn nd_executable(path, mac) i64 {
     sys_close(fd);
     if (n != 32) { return 0; }
     return (get64(hdr) & 4294967295) == 4277009103 &&
-           (get64(hdr + 4) & 4294967295) == 16777228 &&
+           (get64(hdr + 4) & 4294967295) == cpu &&
            (get64(hdr + 12) & 4294967295) == 2;
 }
 
@@ -387,7 +389,9 @@ fn main(hp, sp) i64 {
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
-    let mac = zcr_strcmp(target, "macos-aarch64") == 0;
+    var mac = 0;
+    if (zcr_strcmp(target, "macos-aarch64") == 0) { mac = 1; }
+    if (zcr_strcmp(target, "macos-x86_64") == 0) { mac = 2; }
     let target_arg = alloc(64);
     zcr_str_concat(target_arg, 64, "--target=", target);
     let entry = "tools/native_driver_cabi.zcr";
@@ -395,6 +399,8 @@ fn main(hp, sp) i64 {
     if (mac) {
         emit = "--emit=asm";
     }
+    var hosted_emit = emit;
+    if (mac == 2) { hosted_emit = "--emit=macho-intel-asm"; }
     if (nd_skip(target) != 0) { return 0; }
 
     let st = alloc(16);
@@ -424,7 +430,7 @@ fn main(hp, sp) i64 {
     put64(cc + 0, z1);
     put64(cc + 8, entry);
     put64(cc + 16, target_arg);
-    put64(cc + 24, emit);
+    put64(cc + 24, hosted_emit);
     put64(cc + 32, "--c-abi");
     put64(cc + 40, "--module-source=compiler/stack_model.zcr");
     put64(cc + 48, "--module-source=compiler/stack.zcr");
@@ -444,6 +450,10 @@ fn main(hp, sp) i64 {
     if (mac == 0) {
         put64(clargs + cj * 8, "-static"); cj = cj + 1;
         put64(clargs + cj * 8, "-Wl,-z,noexecstack"); cj = cj + 1;
+    }
+    if (mac == 2) {
+        put64(clargs + cj * 8, "-arch"); cj = cj + 1;
+        put64(clargs + cj * 8, "x86_64"); cj = cj + 1;
     }
     put64(clargs + cj * 8, "tools/native_driver_host.c"); cj = cj + 1;
     put64(clargs + cj * 8, driver_s); cj = cj + 1;
@@ -666,6 +676,10 @@ fn main(hp, sp) i64 {
     if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "portable float test leaves exact directory contents"); }
     else { tst_bad(st, "portable float test left unexpected files"); }
 
+    if (mac == 2) {
+        tst_out("Intel standalone AOT build/check acceptance; single-file run remains on the installed JIT runner\n");
+        return tst_summary(st, "native_driver");
+    }
     tst_out("[9/13] single-file run by name on PATH: trivial, std.io/std.math/local include\n");
     let runwork = alloc(1024);
     tst_path(runwork, scratch, "runwork");

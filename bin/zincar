@@ -31,7 +31,8 @@ _JIT_TOOLS = None
 NATIVE_DRIVER = "zincar-native"
 NATIVE_MANIFEST = "native-driver.json"
 NATIVE_SCHEMA = 1
-NATIVE_TARGETS = ("linux-x86_64", "macos-aarch64")
+NATIVE_RUN_TARGETS = ("linux-x86_64", "macos-aarch64")
+NATIVE_TARGETS = NATIVE_RUN_TARGETS + ("macos-x86_64",)
 NATIVE_INSTALL = "python3 tools/bootstrap.py --install"
 
 
@@ -1328,10 +1329,13 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                          "use zincar run --native --stack=auto for automatic stack sizing\n")
         return 2
 
-    native, action, detail = native_dispatch_target(host)
+    # The AOT-only Intel driver does not participate in script execution.
+    # Its separate installed JIT path verifies its own compiler/runner pair.
+    native, action, detail = (native_dispatch_target(host) if host in NATIVE_RUN_TARGETS
+                              else (None, "fallback", "unsupported host"))
     if action == "error":
         return report_corrupt_native_driver(detail)
-    if action == "dispatch":
+    if action == "dispatch" and host in NATIVE_RUN_TARGETS:
         argv = [native, "run"]
         if cache:
             argv.append("--cache")
@@ -1357,7 +1361,7 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                 return 1
             # A raced or unusable dispatch falls back to the source launcher path.
     if cache:
-        if host not in NATIVE_TARGETS:
+        if host not in NATIVE_RUN_TARGETS:
             sys.stderr.write("zincar: run --cache is only supported by the standalone native driver on "
                              "Linux x86-64 and macOS arm64\n")
         else:

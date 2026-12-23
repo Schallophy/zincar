@@ -25,6 +25,11 @@ def posix_installed(host):
         compiler = cache / "zincar1.macos"
         assembler = cache / "zincar-as.macos"
         run("tests/jit_macos_intel.py", "--installed-root", str(ROOT))
+        launcher = runpy.run_path(str(ROOT / "bin/zincar"))
+        driver, status, detail = launcher["validate_native_driver"](ROOT, cache, host)
+        if status != "ok" or driver is None:
+            raise AssertionError(f"Intel native build driver installation {status}: {detail}")
+        print("Intel native build driver installation: validated", flush=True)
     else:
         raise RuntimeError(f"unhandled install target: {host}")
     assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
