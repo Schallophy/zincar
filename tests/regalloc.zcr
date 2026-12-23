@@ -360,6 +360,14 @@ fn main(hp, sp) i64 {
         tst_out("usage: regalloc.zcr <tools> <scratch> <target> <PATH> <python>\n");
         return 2;
     }
+    var probe_only = 0;
+    var behavior_only = 0;
+    if (argc > 6) {
+        let role = zcr_argv(sp, 6);
+        if (zcr_strcmp(role, "probes") == 0) { probe_only = 1; }
+        else if (zcr_strcmp(role, "behavior") == 0) { behavior_only = 1; }
+        else { return 2; }
+    }
     let tools = zcr_argv(sp, 1);
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
@@ -380,7 +388,7 @@ fn main(hp, sp) i64 {
 
     tst_out("[1/6] Toolchain\n");
     if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
-        tst_ok(st, "live zincar1 / zincar-as ready");
+        if (behavior_only == 0) { tst_ok(st, "live zincar1 / zincar-as ready"); }
     } else {
         tst_bad(st, "failed to build the toolchain");
         return tst_summary(st, "regalloc");
@@ -403,11 +411,15 @@ fn main(hp, sp) i64 {
     qmod = tst_append(smod, qmod, "/compiler/stack_model.zcr");
     put8(smod + qmod, 0);
 
+    let pcas = alloc(1024);
+    ra_path(pcas, scratch, "ra_probe", ".s");
+    var p = 0;
+    if (behavior_only == 0) {
     // --- [2/6] probe compilation --------------------------------------------
     tst_out("[2/6] probe compilation\n");
 
     let probe_src = alloc(16384);
-    var p = tst_append(probe_src, 0, "include \"");
+    p = tst_append(probe_src, 0, "include \"");
     p = tst_append(probe_src, p, root);
     p = tst_append(probe_src, p, "/compiler/backend.zcr\";\ninclude \"");
     p = tst_append(probe_src, p, root);
@@ -430,8 +442,6 @@ fn main(hp, sp) i64 {
     ra_path(psrc, scratch, "ra_probe", ".zcr");
     let asrc = alloc(1024);
     ra_path(asrc, scratch, "ra_all", ".zcr");
-    let pcas = alloc(1024);
-    ra_path(pcas, scratch, "ra_probe", ".s");
     let acas = alloc(1024);
     ra_path(acas, scratch, "ra_all", ".s");
 
@@ -621,6 +631,9 @@ fn main(hp, sp) i64 {
             }
         }
     }
+
+    }
+    if (probe_only != 0) { return tst_summary(st, "regalloc"); }
 
     // --- [5/6] behaviour -----------------------------------------------------
     tst_out("[5/6] Behavior: --opt output of leaf/non-leaf functions matches default/disabled allocation\n");
