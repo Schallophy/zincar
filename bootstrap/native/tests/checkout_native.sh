@@ -95,6 +95,14 @@ if sh tools/checkout-bootstrap-cache.sh check; then
     echo 'Changed compiler source was accepted by the old receipt.' >&2
     exit 1
 fi
+mkdir "$work/existing-output"
+printf 'preserve\n' > "$work/existing-output/sentinel"
+if sh tools/checkout-bootstrap-cache.sh refresh "$work/existing-output"; then
+    echo 'Refresh unexpectedly replaced an existing output directory.' >&2
+    exit 1
+fi
+test "$(cat "$work/existing-output/sentinel")" = preserve
+test "$(find "$work/existing-output" -type f | wc -l | tr -d ' ')" = 1
 "$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/refreshed" > "$work/refreshed.log" 2>&1
 grep -F 'Native checkout: verified predecessor rebuilt current three-generation fixed points.' "$work/refreshed.log"
 if grep -F 'Zincar native bootstrap' "$work/refreshed.log"; then

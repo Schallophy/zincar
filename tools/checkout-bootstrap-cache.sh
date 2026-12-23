@@ -157,6 +157,25 @@ publish=$(mktemp -d "$parent/.native-refresh.XXXXXXXX")
 cp -p "$work/third/zincar1" "$work/third/zincar-as" "$publish/"
 cp "$work/current.sources" "$publish/SOURCE_SHA256SUMS"
 [ ! -e "$destination" ] && [ ! -L "$destination" ] || exit 1
-mv "$publish" "$destination"
-publish=
+# Match the source-only export's no-replacement publication rule.
+case "$target" in
+    linux-*)
+        (cd "$publish"; sha256sum zincar1 zincar-as SOURCE_SHA256SUMS > SHA256SUMS)
+        mv -T --no-clobber "$publish" "$destination"
+        [ ! -e "$publish" ] || exit 1
+        publish=
+        ;;
+    macos-*)
+        (cd "$publish"; shasum -a 256 zincar1 zincar-as SOURCE_SHA256SUMS > SHA256SUMS)
+        mkdir -m 700 "$destination" || exit 1
+        if ! (cp -p "$publish/zincar1" "$publish/zincar-as" "$publish/SOURCE_SHA256SUMS" "$destination/" &&
+              cp "$publish/SHA256SUMS" "$destination/" &&
+              cd "$destination" && shasum -a 256 -c --status SHA256SUMS); then
+            rm -f -- "$destination/zincar1" "$destination/zincar-as" \
+                "$destination/SHA256SUMS" "$destination/SOURCE_SHA256SUMS"
+            rmdir "$destination" || :
+            exit 1
+        fi
+        ;;
+esac
 echo 'Native checkout: verified predecessor rebuilt current three-generation fixed points.' >&2
