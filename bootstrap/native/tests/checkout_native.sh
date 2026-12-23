@@ -53,7 +53,9 @@ python_command=${PYTHON:-python3}
 # sources relative to the checkout, while compiling the caller's file.
 mkdir "$work/project"
 printf '%s\n' 'fn main() i64 { return 42; }' > "$work/project/main.zcr"
+started=$(date +%s)
 (cd "$work/project"; "$python_command" -I -B "$work/source/bin/zincar" build main.zcr --raw -o probe)
+printf 'Checkout cold build: %ss\n' "$(( $(date +%s) - started ))"
 rc=0; "$work/project/probe" || rc=$?
 test "$rc" = 42
 "$python_command" -I -B bin/zincar test -j 2 math
@@ -103,7 +105,9 @@ if sh tools/checkout-bootstrap-cache.sh refresh "$work/existing-output"; then
 fi
 test "$(cat "$work/existing-output/sentinel")" = preserve
 test "$(find "$work/existing-output" -type f | wc -l | tr -d ' ')" = 1
+started=$(date +%s)
 "$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/refreshed" > "$work/refreshed.log" 2>&1
+printf 'Checkout verified refresh: %ss\n' "$(( $(date +%s) - started ))"
 grep -F 'Native checkout: verified predecessor rebuilt current three-generation fixed points.' "$work/refreshed.log"
 if grep -F 'Zincar native bootstrap' "$work/refreshed.log"; then
     echo 'Ordinary source edit unexpectedly replayed the cold root.' >&2
