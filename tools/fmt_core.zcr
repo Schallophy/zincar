@@ -59,6 +59,7 @@ const FMT_NUMBER = 12;
 const FMT_UNMATCH = 13;
 const FMT_UNCLOSED = 14;
 const FMT_TOKEN_CHANGE = 15;
+const FMT_SHORT_BINDING = 16;
 
 const MAX_IO = 4611686018427387903;
 
@@ -256,6 +257,9 @@ unsafe fn err_message(code) str {
     }
     if (code == FMT_UNCLOSED) {
         return "unclosed delimiter";
+    }
+    if (code == FMT_SHORT_BINDING) {
+        return "short ':=' declaration is no longer supported; use 'let' for an immutable binding or 'var' for a mutable local";
     }
     return "malformed input";
 }
@@ -634,9 +638,6 @@ unsafe fn scan_two_op(src, i, n) i64 {
     if (a == 47 && b == 61) {
         return 2;
     } // /=
-    if (a == 58 && b == 61) {
-        return 2;
-    } // :=
     if (a == 58 && b == 58) {
         return 2;
     } // ::
@@ -829,6 +830,10 @@ unsafe fn scan_tokens(src, n, ts, err, eol_out) i64 {
             col = col + tlen;
             i = j;
         } else {
+            if (b == 58 && i + 1 < n && get8(src + i + 1) == 61) {
+                err_set(err, FMT_SHORT_BINDING, tline, tcol);
+                return 0;
+            }
             let two = scan_two_op(src, i, n);
             if (two != 0) {
                 tlen = 2;
@@ -1026,6 +1031,7 @@ unsafe fn can_end_expr(src, ts, idx) i64 {
             tok_eq(src, t, "defer") != 0 || tok_eq(src, t, "include") != 0 ||
             tok_eq(src, t, "module") != 0 || tok_eq(src, t, "use") != 0 ||
             tok_eq(src, t, "pub") != 0 || tok_eq(src, t, "scoped") != 0 ||
+            tok_eq(src, t, "readonly") != 0 ||
             tok_eq(src, t, "extern") != 0 || tok_eq(src, t, "export") != 0 ||
             tok_eq(src, t, "as") != 0) {
             return 0;
@@ -1083,7 +1089,7 @@ unsafe fn fn_param_close(src, ts, close_idx) i64 {
         if (k == TK_OP) {
             if (tok_eq(src, tj, ";") != 0 || tok_eq(src, tj, "{") != 0 ||
                 tok_eq(src, tj, "}") != 0 || tok_eq(src, tj, "=") != 0 ||
-                tok_eq(src, tj, ":=") != 0 || tok_eq(src, tj, "(") != 0) {
+                tok_eq(src, tj, "(") != 0) {
                 return 0;
             }
         }
@@ -1149,8 +1155,7 @@ unsafe fn brace_kind(src, ts, ti) i64 {
         }
         if (k == TK_OP) {
             if (tok_eq(src, t, ";") != 0 || tok_eq(src, t, "{") != 0 ||
-                tok_eq(src, t, "}") != 0 || tok_eq(src, t, "=") != 0 ||
-                tok_eq(src, t, ":=") != 0) {
+                tok_eq(src, t, "}") != 0 || tok_eq(src, t, "=") != 0) {
                 break;
             }
         }
@@ -1635,7 +1640,7 @@ unsafe fn format_tokens(src, n, ts, eol, out, err) i64 {
                                 tok_eq(src, nt, "||") != 0 || tok_eq(src, nt, "&") != 0 ||
                                 tok_eq(src, nt, "|") != 0 || tok_eq(src, nt, "^") != 0 ||
                                 tok_eq(src, nt, "<<") != 0 || tok_eq(src, nt, ">>") != 0 ||
-                                tok_eq(src, nt, "=") != 0 || tok_eq(src, nt, ":=") != 0 ||
+                                tok_eq(src, nt, "=") != 0 ||
                                 tok_eq(src, nt, "+=") != 0 || tok_eq(src, nt, "-=") != 0 ||
                                 tok_eq(src, nt, "*=") != 0 || tok_eq(src, nt, "/=") != 0) {
                                 keep = 0;

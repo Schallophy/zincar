@@ -1,4 +1,5 @@
 """Exercise opaque local owners, including deterministic syscall injection."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import platform
 import shutil
@@ -84,12 +85,18 @@ def check_rejections(work):
                         call + " return 0; }\n", want))
     sources.append(("fn main(x: mut owned_bytes) i64 { return 0; }\n",
                     "ordinary safe non-entry Zincar function"))
-    for i, (source, want) in enumerate(sources):
+    def check_case(case):
+        i, (source, want) = case
         src = work / f"reject-{i}.zcr"
         src.write_text(source, encoding="utf-8")
         for flags in ([], ["--safe", "--opt"]):
             p = run([CLI, "check", src, *flags], want=1)
             assert want in p.stderr, (source, p.stderr)
+
+    # Positive native builds above prepare the shared toolchain. Each
+    # rejection uses its own source path and still checks both flag modes.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check_case, enumerate(sources)))
 
     ffi = work / "reject-ffi.zcr"
     ffi.write_text('extern "C" fn f(x: mut owned_bytes) i64;\n', encoding="utf-8")
@@ -98,7 +105,7 @@ def check_rejections(work):
 
     module = work / "borrow-module.zcr"
     module.write_text("module bmod;\n"
-                      "pub fn append(x: mut owned_bytes, src: []u8) i64 { "
+                      "pub fn append(x: mut owned_bytes, src: readonly u8[]) i64 { "
                       "return bytes_append(x, src); }\n", encoding="utf-8")
     module_main = work / "borrow-module-main.zcr"
     module_main.write_text('use bmod\n'
@@ -220,7 +227,7 @@ def main():
             '    if (text_append(t, f"x={123} y=true") != -12) { return 2; }\n'
             '    if (text_len(t) != 3) { return 3; }\n'
             '    let b = owned_bytes();\n'
-            '    let lit: []u8 = "abc";\n'
+            '    let lit: readonly u8[] = "abc";\n'
             '    if (bytes_append(b, lit) != 0) { return 4; }\n'
             '    if (bytes_append(b, f"x={123} y=true") != -12) { return 5; }\n'
             '    if (bytes_len(b) != 3 || bytes_read(b, 0) != 97 || bytes_read(b, 2) != 99) { return 6; }\n'

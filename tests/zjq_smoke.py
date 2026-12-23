@@ -80,7 +80,7 @@ def assert_checked_build(command, cwd, temp, label, env=None):
     # Use the same build entry as the validator. An unrelated build failure
     # cannot satisfy the explicit checker diagnostic below.
     source = temp / "unchecked-allocation.zcr"
-    source.write_bytes(b"fn main() i64 { let buf: []u8 = alloc(8); return len(buf); }\n")
+    source.write_bytes(b"fn main() i64 { let buf: readonly u8[] = alloc(8); return len(buf); }\n")
     output = temp / "unexpected-safe.exe"
     if cwd == temp:
         source = source.name

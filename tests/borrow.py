@@ -1,4 +1,5 @@
 """Call-site mutable borrow checks: native, LLVM, IR, diagnostics and IR shape."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import platform
 import re
@@ -135,12 +136,20 @@ def check_rejections(work, check_cmd=None, raw_compiler=False, cwd=ROOT, env=Non
          "fn h(s: mut S) i64 { return s.g(); } fn main() i64 { var s = S { x: 1 }; return h(mut s); }",
          "mutably borrowed record cannot be copied"),
     )
-    for name, source, message in cases:
+    def check_case(case):
+        name, source, message = case
         path = write(work, name, BASE + source)
         for flags in ((), ("--safe",), ("--safe", "--opt")):
             p = run(base + [str(path), *flags], code=1, cwd=cwd, env=env)
             assert not p.stdout and message in p.stderr, (name, flags, p.stderr)
-        print("rejected", name)
+        return name
+
+    # First exercise the public launcher serially, so a clean standalone run
+    # prepares its toolchain before concurrent read-only compiler requests.
+    print("rejected", check_case(cases[0]))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for name in pool.map(check_case, cases[1:]):
+            print("rejected", name)
 
 
 def compiler_path():

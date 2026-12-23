@@ -104,13 +104,13 @@ legacy `tests/lib/suite.zcr` reporter; `smoke.zcr` is built with `--safe` by
 
 The core never allocates. The caller owns three buffers:
 
-- `ui []mut i64` — one arena holding header, node table, draw list and event ring.
-- `text []mut u8` — byte arena for node labels (fixed 64-byte slots).
-- `framebuffer []mut u8` — RGBA8888 bytes, `width * height * 4` for the software renderer.
+- `ui i64[]` — one arena holding header, node table, draw list and event ring.
+- `text u8[]` — byte arena for node labels (fixed 64-byte slots).
+- `framebuffer u8[]` — RGBA8888 bytes, `width * height * 4` for the software renderer.
 
 `zinui_core::arena_words(nodes, cmds, events)` computes the required `i64` word
 count. `zinui_core::init(mem, text, width, height, nodes, cmds, events)` zeroes
-exactly the used subrange and returns it as a `[]mut i64`; an undersized buffer
+exactly the used subrange and returns it as a `i64[]`; an undersized buffer
 returns an empty slice. Every API revalidates magic, version, capacities and
 offsets, so a truncated or foreign slice cannot cause an out-of-bounds access.
 
@@ -443,7 +443,7 @@ new features are opt-in via flags/APIs or a separate caller-owned history arena.
 
 ### Undo/redo history arena
 
-- `edit_arena_words(nodes, records)` sizes a separate caller-owned `[]mut i64`
+- `edit_arena_words(nodes, records)` sizes a separate caller-owned `i64[]`
   arena: an 8-word header, 2 words per node (undo/redo heads), and fixed
   12-word records (link, text length, caret, anchor, 8 packed words = 64 text
   bytes). `edit_init(mem, nodes, records)` initializes it and returns the used
@@ -630,7 +630,7 @@ multiplicative `0xRRGGBBAA` color. `image_add(...)` creates a leaf image node
 with `FLAG_IMAGE`, and `node_set_image(...)` / `node_image_offset/dims/tint`
 manage it; image nodes return `ROLE_IMAGE` from the accessibility query.
 `draw_cmds(ui)` returns the current command words as a read-only
-`[]i64`; `draw_count(ui)` is the command count. A container with `FLAG_CLIP`
+`readonly i64[]`; `draw_count(ui)` is the command count. A container with `FLAG_CLIP`
 wraps its children in `OP_CLIP_PUSH(content rect)`/`OP_CLIP_POP`. A node with
 `FLAG_LAYER` wraps its own drawing and children in `OP_LAYER_PUSH`/`OP_LAYER_POP`;
 the layer bounds clip enclosed draws and scale their alpha by `opacity / 255`.
@@ -909,8 +909,8 @@ The plan to stay inside the budget once real backends run:
 
 ## GPU encoder core (`zinui_gpu`)
 
-`zinui_gpu` consumes the unchanged headless-core draw list (`[]i64`, 8-word commands)
-and `[]u8` text arena and converts them into GPU-oriented batches and
+`zinui_gpu` consumes the unchanged headless-core draw list (`readonly i64[]`, 8-word commands)
+and `readonly u8[]` text arena and converts them into GPU-oriented batches and
 fixed-stride instance bytes. It is checked-safe (no `unsafe`, no OS/GPU calls,
 no allocator) and caller-owned:
 

@@ -1,7 +1,7 @@
 // lib — whole-file writes on top of the normalized create primitive.
 //
 // sys_create is raw (it changes the filesystem), so the call and the fd handling sit inside
-// unsafe blocks; a --safe caller passes a path, a mode and a []u8 and sees nothing else.
+// unsafe blocks; a --safe caller passes a path, a mode and a readonly u8[] and sees nothing else.
 
 include "../rt/zcr.zcr";
 include "readfile.zcr";
@@ -14,7 +14,7 @@ const FILE_RUN  = 493;      // 0755: executable artifacts
 // Create-or-truncate path, write every byte, close. 0 when the file is complete and closed;
 // otherwise the first negative errno. A write that ends short without an error is -5 (EIO):
 // the file exists but it is not what the caller handed over.
-fn fl_put(path: str, mode: i64, data: []u8) i64 {
+fn fl_put(path: str, mode: i64, data: readonly u8[]) i64 {
     var fd = 0;
     unsafe { fd = sys_create(path, mode); }
     if (fd < 0) { return fd; }
@@ -50,7 +50,7 @@ fn fl_put_str(path: str, mode: i64, s: str) i64 {
 // or a negative errno; a short write without an error is -5 (EIO). This promises
 // no atomicity across multiple writes: concurrent writers can interleave between
 // separate write calls, and io_write_all may split one slice across several.
-fn fl_append(path: str, mode: i64, data: []u8) i64 {
+fn fl_append(path: str, mode: i64, data: readonly u8[]) i64 {
     var fd = 0;
     unsafe { fd = sys_open_append(path, mode); }
     if (fd < 0) { return fd; }

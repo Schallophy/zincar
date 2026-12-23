@@ -6,7 +6,7 @@
 use f32_format
 include "lib/suite.zcr";
 
-fn fb_same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
+fn fb_same(buf: u8[], n: i64, want: scoped readonly u8[]) i64 {
     if (n != len(want)) { return 0; }
     var i = 0;
     while (i < n) {
@@ -16,15 +16,15 @@ fn fb_same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
     return 1;
 }
 
-fn fb_one(bv: u64, want: scoped []u8) i64 {
+fn fb_one(bv: u64, want: scoped readonly u8[]) i64 {
     var buf: [16]u8 = [];
-    let view = view_mut(buf);
+    let view = buf[0..len(buf)];
     let n = f32_format::format_bits(bv, view);
     if (n <= 0 || n > f32_format::MAX_BYTES) { return 0; }
     if (fb_same(view, n, want) == 0) { return 0; }
     if (f32_format::formatted_len(bv) != n) { return 0; }
     var zbuf: [17]u8 = [];
-    let zview = view_mut(zbuf);
+    let zview = zbuf[0..len(zbuf)];
     if (f32_format::format_bits_z(bv, zview) != n || zbuf[n] != 0) { return 0; }
     if (fb_same(zview, n, want) == 0) { return 0; }
     return 1;
@@ -81,7 +81,7 @@ fn main(hp, sp) i64 {
     if (fb_one(0xb8e03aa6, "-0.000106920765") == 0) { ok = 0; }
     if (fb_one(0x112233443f800000, "1") == 0) { ok = 0; }
     var dbuf: [16]u8 = [];
-    let dv = view_mut(dbuf);
+    let dv = dbuf[0..len(dbuf)];
     var rep = 0;
     while (rep < 3) {
         if (f32_format::format_bits(0x3f800005, dv) != 9 ||
@@ -103,28 +103,28 @@ fn main(hp, sp) i64 {
     ok = 1;
     if (f32_format::MAX_BYTES != 15 || f32_format::ERANGE != -34 || f32_format::EIO != -5) { ok = 0; }
     if (f32_format::formatted_len(longest) != 15) { ok = 0; }
-    if (f32_format::format_bits(longest, view_mut(guard)[0..14]) != f32_format::ERANGE) { ok = 0; }
+    if (f32_format::format_bits(longest, guard[0..14]) != f32_format::ERANGE) { ok = 0; }
     i = 0;
     while (i < 17) {
         if (guard[i] != 90) { ok = 0; }
         i = i + 1;
     }
-    if (f32_format::format_bits_z(longest, view_mut(guard)[0..15]) != f32_format::ERANGE) { ok = 0; }
+    if (f32_format::format_bits_z(longest, guard[0..15]) != f32_format::ERANGE) { ok = 0; }
     i = 0;
     while (i < 17) {
         if (guard[i] != 90) { ok = 0; }
         i = i + 1;
     }
     var out: [17]u8 = [];
-    if (f32_format::format_bits(longest, view_mut(out)[0..15]) != 15) { ok = 0; }
-    if (fb_same(view_mut(out), 15, "-1.28031695e-36") == 0) { ok = 0; }
+    if (f32_format::format_bits(longest, out[0..15]) != 15) { ok = 0; }
+    if (fb_same(out, 15, "-1.28031695e-36") == 0) { ok = 0; }
     if (out[15] != 0) { ok = 0; }
-    if (f32_format::format_bits_z(longest, view_mut(out)) != 15 || out[15] != 0) { ok = 0; }
-    if (f32_format::format_bits_z(0, view_mut(out)) != 1 || out[1] != 0) { ok = 0; }
-    if (f32_format::format_bits(0, view_mut(guard)[0..0]) != f32_format::ERANGE) { ok = 0; }
-    if (f32_format::format_bits(0x80000000, view_mut(guard)[0..2]) != 2) { ok = 0; }
+    if (f32_format::format_bits_z(longest, out) != 15 || out[15] != 0) { ok = 0; }
+    if (f32_format::format_bits_z(0, out) != 1 || out[1] != 0) { ok = 0; }
+    if (f32_format::format_bits(0, guard[0..0]) != f32_format::ERANGE) { ok = 0; }
+    if (f32_format::format_bits(0x80000000, guard[0..2]) != 2) { ok = 0; }
     if (guard[0] != 45 || guard[1] != 48 || guard[2] != 90) { ok = 0; }
-    if (f32_format::f32_format_bits(0x3f800000, view_mut(out)) != 1 || out[0] != 49) { ok = 0; }
+    if (f32_format::f32_format_bits(0x3f800000, out) != 1 || out[0] != 49) { ok = 0; }
     if (ok != 0) { tst_ok(st, "exact capacity, ERANGE preservation, NUL termination"); }
     else { tst_bad(st, "buffer status contract differs"); }
 
@@ -152,7 +152,7 @@ fn main(hp, sp) i64 {
             ok = 0;
         } else {
             var got: [25]u8 = [];
-            let gotv = view_mut(got);
+            let gotv = got[0..len(got)];
             let n = read_view(rfd, gotv);
             if (f32_format::write_bits(rfd, 0) >= 0) { ok = 0; }
             unsafe {

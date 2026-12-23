@@ -615,7 +615,7 @@ fn parse_c_fnptr_type(p) {
 	put64(desc + 48, rt);
 	return cfn_intern(p, desc);
 }
-// The type code of `[]T`: bit8 = the array/slice flag, the length bits are 0 (the length of `[N]T` is >= 1).
+// The type code of `readonly T[]`: bit8 = the array/slice flag, the length bits are 0 (the length of `[N]T` is >= 1).
 // Both named types store their id starting at bit 8.
 fn is_named(c) { return (c & 15) == 10 || (c & 15) == 11; }
 fn is_enum(c) { return (c & 15) == 11; }
@@ -732,6 +732,27 @@ fn type_base_here(p, t) {
 	}
 	return type_base(p, t);
 }
+fn parse_view_type(p, b, bt, ro) i64 {
+    if (c_handle(b)) {
+        param_error(p, bt, "C handle types are not supported as array elements");
+    }
+    no_enum(p, bt, b);
+    if (b == 0) {
+        perr_begin(p, tk_line(bt), tk_col(bt));
+        w("Unknown type ");
+        wn(tk_ptr(bt), tk_len(bt));
+        perr_end();
+    }
+    if ((b & 15) == 10) {
+        perr_begin(p, tk_line(bt), tk_col(bt));
+        w("struct is not yet supported for slice elements");
+        perr_end();
+    }
+    var perm = 0;
+    if (ro == 0) { perm = SLICE_RW; }
+    return (1 << 8) | b | perm;
+}
+
 fn parse_type(p) {
 	if (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "extern") &&
 		tk_kind(tk(p, 1)) == 2 && tk_is_text(tk(p, 1), "C") &&
@@ -743,47 +764,31 @@ fn parse_type(p) {
 		}
 		return parse_c_fnptr_type(p);
 	}
+    var ro = 0;
+    if (tk_is_text(tk(p, 0), "readonly")) {
+        ro = 1;
+        adv(p);
+    }
 	// `[N]T`: a fixed-length array type. **The length is used for the compile-time bounds check**; semantically it is just
 	// an address pointing at N Ts (an array degenerates into a pointer). N takes part in the width derivation and the check of `[i]`.
 	//
-	// `[]T`: a slice of a scalar element type. The value is a pair (ptr, len) and the length is a run-time value;
-	// the encoding reuses the array flag with length 0, see is_slice_code.
+    // `T[]` is a writable view and `readonly T[]` is a read-only view. Both are a pair
+    // (ptr, len) with a run-time length; the encoding reuses the array flag with length 0,
+    // see is_slice_code.
 	if (at_op(p, "[")) {
-		adv(p);
-		if (at_op(p, "]")) {
-			adv(p);
-			var perm = 0;
-			if (tk_is_text(tk(p, 0), "mut")) { adv(p); perm = SLICE_RW; }
-			let sb = tk(p, 0);
-			if (tk_kind(sb) != 3) {
-				perr_begin(p, tk_line(sb), tk_col(sb));
-				w("Expected element type name");
-				w_tok(p);
-				perr_end();
-			}
-			if (get64(p + 152) && (tk_is_text(sb, "f32") || tk_is_text(sb, "f64"))) {
-				adv(p);
-				var fb = C_F32;
-				if (tk_is_text(sb, "f64")) { fb = C_F32 | C_F64_ELEM_FLAG; }
-				return (1 << 8) | fb | perm;
-			}
-			let b = type_base_here(p, sb);
-			if (c_handle(b)) { param_error(p, sb, "C handle types are not supported as array elements"); }
-			no_enum(p, sb, b);
-			if (b == 0) {
-				perr_begin(p, tk_line(sb), tk_col(sb));
-				w("Unknown type ");
-				wn(tk_ptr(sb), tk_len(sb));
-				perr_end();
-			}
-			if ((b & 15) == 10) {
-				perr_begin(p, tk_line(sb), tk_col(sb));
-				w("struct is not yet supported for slice elements");
+        if (at_op1(p, "]")) {
+            let old = tk(p, 0);
+            perr_begin(p, tk_line(old), tk_col(old));
+            w("slice syntax is T[] or readonly T[]");
+            perr_end();
+        }
+        if (ro) {
+            let rt = tk(p, 0);
+            perr_begin(p, tk_line(rt), tk_col(rt));
+            w("readonly applies to a view type T[], not a fixed array");
 				perr_end();
 			}
 			adv(p);
-			return (1 << 8) | b | perm;
-		}
 		let len = parse_array_bound(p);
 		need_op(p, "]", "(array type)");
 		let bt = tk(p, 0);
@@ -801,7 +806,7 @@ fn parse_type(p) {
 		}
 		let b = type_base_here(p, bt);
 		if (b == TYPE_PARAM) {
-			param_error(p, bt, "fixed arrays cannot have a generic element type; use []T");
+            param_error(p, bt, "fixed arrays cannot have a generic element type; use T[] or readonly T[]");
 		}
 		if (c_handle(b)) { param_error(p, bt, "C handle types are not supported as array elements"); }
 		no_enum(p, bt, b);
@@ -830,6 +835,12 @@ fn parse_type(p) {
 		w("pointer depth too deep (limit 15)");
 		perr_end();
 	}
+    if (ro && depth > 0) {
+        let rt = tk(p, 0);
+        perr_begin(p, tk_line(rt), tk_col(rt));
+        w("readonly applies to a view type T[], not a pointer");
+        perr_end();
+    }
 	let t = tk(p, 0);
 	if (tk_kind(t) != 3) {
 		perr_begin(p, tk_line(t), tk_col(t));
@@ -843,17 +854,40 @@ fn parse_type(p) {
 			w("C declarations require emit-c-abi");
 			perr_end();
 		}
-		if (depth) { param_error(p, t, "C pointer handles do not take *"); }
+        if (depth) {
+            param_error(p, t, "C pointer handles do not take *");
+        }
+        if (ro) {
+            param_error(p, t, "readonly applies to a view type T[]");
+        }
 		adv(p);
 		if (tk_is_text(t, "cstr")) { return C_CSTR; }
 		if (tk_is_text(t, "cstrs")) { return C_CSTRS; }
 		return C_CBYTES;
 	}
 	if (!depth && tk_is_text(t, "f32") && !type_base_here(p, t)) {
+        if (get64(p + 152) && at_op1(p, "[") && tk_is_text(tk(p, 2), "]")) {
+            adv(p); adv(p); adv(p);
+            var perm = 0;
+            if (!ro) { perm = SLICE_RW; }
+            return (1 << 8) | C_F32 | perm;
+        }
+        if (ro || at_op1(p, "[")) {
+            param_error(p, t, "f32 views are not supported");
+        }
 		adv(p);
 		return LANG_F32;
 	}
 	if (!depth && tk_is_text(t, "f64") && !type_base_here(p, t)) {
+        if (get64(p + 152) && at_op1(p, "[") && tk_is_text(tk(p, 2), "]")) {
+            adv(p); adv(p); adv(p);
+            var perm = 0;
+            if (!ro) { perm = SLICE_RW; }
+            return (1 << 8) | C_F32 | C_F64_ELEM_FLAG | perm;
+        }
+        if (ro || at_op1(p, "[")) {
+            param_error(p, t, "f64 views are not supported");
+        }
 		adv(p);
 		return LANG_F64;
 	}
@@ -882,8 +916,31 @@ fn parse_type(p) {
 		perr_end();
 	}
 	adv(p);
-	if (is_enum(b) && enum_binders(p, b)) { b = enum_arguments(p, t, b); }
-	if (depth > 0) { no_enum(p, t, b); }
+    if (is_enum(b) && enum_binders(p, b)) {
+        b = enum_arguments(p, t, b);
+    }
+    if (at_op(p, "[")) {
+        if (depth > 0) {
+            param_error(p, t, "a view element cannot be a pointer");
+        }
+        let lbr = adv(p);
+        if (!at_op(p, "]")) {
+            perr_begin(p, tk_line(lbr), tk_col(lbr));
+            w("view type suffix must be []");
+            perr_end();
+        }
+        adv(p);
+        return parse_view_type(p, b, t, ro);
+    }
+    if (ro) {
+        let rt = tk(p, 0);
+        perr_begin(p, tk_line(rt), tk_col(rt));
+        w("readonly requires a view type T[]");
+        perr_end();
+    }
+    if (depth > 0) {
+        no_enum(p, t, b);
+    }
 	return (depth << 4) | b;
 }
 // The annotation supplies the type and the binding owns the storage.
@@ -912,30 +969,32 @@ fn parse_initializer(p, ann) {
 }
 const AST_TRY_BIND = 48;
 const AST_METHOD = 54;
-fn parse_binding(p, short) {
+fn short_binding_error(p, name, colon) {
+    perr_begin(p, tk_line(colon), tk_col(colon));
+    w("short ':=' declaration is no longer supported; use 'let ");
+    wn(tk_ptr(name), tk_len(name));
+    w(" = ...;' for an immutable binding or 'var ");
+    wn(tk_ptr(name), tk_len(name));
+    w(" = ...;' for a mutable local");
+    perr_end();
+    return 0;
+}
+fn parse_binding(p) {
 	let kw = adv(p);
-	var nt = kw;
-	var mutable = 1;
+    var mutable = tk_is_text(kw, "var");
+    let nt = need_ident(p, "(variable name)");
 	var tcode = 0;
-	if (short) {
-		let colon = adv(p);
-		let eq = adv(p);
-		if (tk_line(colon) != tk_line(eq) || tk_col(colon) + 1 != tk_col(eq)) {
-			enum_error(p, colon, "write := without whitespace between : and =");
-		}
-	} else {
-		mutable = tk_is_text(kw, "var");
-		nt = need_ident(p, "(variable name)");
 		if (at_op(p, ":")) {
 			adv(p);
 			tcode = parse_type(p);
 		}
 		need_op(p, "=", "(binding must be initialized)");
-	}
 	let v = parse_initializer(p, tcode);
 	var kind = 5;
 	if (eat_op(p, "?")) {
-		if (mutable && !short) { enum_error(p, kw, "? requires an immutable let binding or a short := declaration"); }
+        if (mutable) {
+            enum_error(p, kw, "? requires an immutable let binding; use let instead of var");
+        }
 		kind = AST_TRY_BIND;
 	}
 	end_stmt(p, "(end of bind statement)");
@@ -1350,7 +1409,7 @@ fn parse_stmt(p) {
 		return blk;
 	}
 	if (at_kw(p, "let") || at_kw(p, "var")) {
-		return parse_binding(p, 0);
+        return parse_binding(p);
 	}
 	if (at_kw(p, "if")) {
 		return parse_if(p);
@@ -1399,10 +1458,13 @@ fn parse_stmt(p) {
 	if (at_op(p, "{")) {
 		return parse_block(p);
 	}
-	// Recognize := at local declaration sites without changing lexer tokens or anchor syntax.
+    // Reject the retired := short declaration with a repair hint. Comments and
+    // whitespace between ':' and '=' are still rejected at the ':' anchor.
 	if (tk_kind(t) == 3 && at_op1(p, ":")) {
 		let eq = tk(p, 2);
-		if (tk_kind(eq) == 5 && tk_is_text(eq, "=")) { return parse_binding(p, 1); }
+        if (tk_kind(eq) == 5 && tk_is_text(eq, "=")) {
+            short_binding_error(p, t, tk(p, 1));
+        }
 	}
 	// Assignment vs expression statement. `==` is a separate token, so an assignment is never mistaken.
 	// The subscript of `p[i] = v` may contain an arbitrary expression, so peek_index_assign scans it first.
@@ -2245,17 +2307,26 @@ fn cft_raw_of(p, tc) i64 {
 	return -2;
 }
 fn parse_c_field_type(p, owner) {
+    let t = tk(p, 0);
+    let elem = parse_c_field_element(p, owner);
+    if (at_op(p, "[")) {
+        if (!at_op1(p, "]")) { param_error(p, t, "flexible array type suffix must be []"); }
+        if (c_cft(elem)) { param_error(p, t, "flexible array element must be a complete field type"); }
+        adv(p); adv(p);
+        return cft_intern(p, tk_line(t), elem, 0 - 1);
+    }
+    return elem;
+}
+fn parse_c_field_element(p, owner) {
 	var t = tk(p, 0);
+    if (tk_is_text(t, "readonly")) {
+        param_error(p, t, "C aggregate fields do not support array views");
+    }
 	if (at_op(p, "[")) {
 		let bt = adv(p);
-		if (at_op(p, "]")) {
-			adv(p);
-			let felem = parse_c_field_type(p, owner);
-			if (c_cft(felem)) {
-				param_error(p, bt, "flexible array element must be a complete field type");
-			}
-			return cft_intern(p, tk_line(bt), felem, 0 - 1);
-		}
+        if (at_op(p, "]")) {
+            param_error(p, bt, "flexible C array syntax is T[]");
+        }
 		var len = 0;
 		let nt = tk(p, 0);
 		if (tk_kind(nt) == 1 && tk_val(nt) == 0 && at_op1(p, "]")) {
@@ -2264,7 +2335,7 @@ fn parse_c_field_type(p, owner) {
 			len = parse_array_bound(p);
 		}
 		need_op(p, "]", "(C array field type)");
-		let elem = parse_c_field_type(p, owner);
+		let elem = parse_c_field_element(p, owner);
 		return cft_intern(p, tk_line(bt), elem, len);
 	}
 	if (at_kw(p, "struct") || tk_is_text(t, "enum") || tk_is_text(t, "union")) {
@@ -2711,7 +2782,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
 		put64(pn + 56, PARAM_INPUT_READ);
 		return 0;
 	}
-	let scoped = tk_is_text(tk(p, 0), "scoped") && at_op1(p, "[");
+    let scoped = tk_is_text(tk(p, 0), "scoped");
 	if (scoped) {
 		if (decl_kind != 2 || uns || binder || tk_is_text(nt, "main")) {
 			param_error(p, pt, "a scoped byte view requires an ordinary safe non-entry Zincar function");
@@ -2745,7 +2816,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
 	}
 	var borrow_mut = 0;
 	if (tk_is_text(tk(p, 0), "mut") &&
-		(tk_kind(tk(p, 1)) == 3 || at_op1(p, "*") || at_op1(p, "["))) {
+        (tk_kind(tk(p, 1)) == 3 || at_op1(p, "*"))) {
 		adv(p);
 		borrow_mut = 1;
 	}
@@ -2798,7 +2869,9 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
 		put64(pn + 56, PARAM_BORROW_MUT);
 	}
 	if (scoped) {
-		if (code != 261) { param_error(p, pt, "a scoped byte view must be scoped []u8"); }
+        if (code != 261) {
+            param_error(p, pt, "a scoped byte view must be scoped readonly u8[]");
+        }
 		put64(pn + 56, PARAM_SCOPED_BYTES);
 	}
 	enum_check_public_signature(p, nt, code);
@@ -3318,11 +3391,14 @@ fn dump_type(p, code) {
 		}
 		return 0;
 	}
-	if (is_slice_code(code)) {          // []T: the array flag with length 0
-		ob(p, "[]");
-		if ((code & SLICE_RW) != 0) { ob(p, "mut "); }
-		if ((code & 15) == 14) { if ((code & C_F64_ELEM_FLAG) != 0) { ob(p, "f64"); } else { ob(p, "f32"); } return 0; }
-		ob(p, type_name_of(code & 15));
+    if (is_slice_code(code)) { // T[] / readonly T[]: the array flag with length 0
+        if ((code & SLICE_RW) == 0) {
+            ob(p, "readonly ");
+        }
+        if ((code & 15) == 14) {
+            if ((code & C_F64_ELEM_FLAG) != 0) { ob(p, "f64"); } else { ob(p, "f32"); }
+        } else { ob(p, type_name_of(code & 15)); }
+        ob(p, "[]");
 		return 0;
 	}
 	if ((code >> 8) & 1) {              // [N]T: bit8 = the array flag, bit9+ = the length
@@ -3536,7 +3612,7 @@ fn ast_dump(p, n, nl) {
 	} else if (k == 40) {
 		ob(p, "match");
 	} else if (k == AST_TRY_BIND) {
-		if (get64(n + 48)) { ob(p, "short? "); } else { ob(p, "let? "); }
+        ob(p, "let? ");
 		onb(p, get64(n + 16), get64(n + 24));
 		if (get64(n + 56)) { ob(p, ": "); dump_type(p, get64(n + 56)); }
 	} else if (k == AST_DEFER) {

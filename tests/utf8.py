@@ -51,7 +51,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
 
     bad = work / "utf8-owned-alias.zcr"
     bad.write_text(
-        "fn copy(dst: mut owned_bytes, src: scoped []u8) i64 { "
+        "fn copy(dst: mut owned_bytes, src: scoped readonly u8[]) i64 { "
         "return bytes_append(dst, src); }\n"
         "fn main() i64 { let dst = owned_bytes(); "
         "return copy(mut dst, bytes_view(dst)); }\n", encoding="utf-8")

@@ -1,6 +1,6 @@
 // bytes — checked, length-carrying byte-view scanning and emission helpers.
 //
-// Every input is a scoped []u8 view: slices, fixed arrays, literals, Text views
+// Every input is a scoped readonly u8[] view: slices, fixed arrays, literals, Text views
 // and scoped parameters can be passed without copying. No helper allocates or
 // returns a view; spans are offsets in the caller's original bytes.
 module bytes;
@@ -20,7 +20,7 @@ fn escaped_len(c: i64) i64 {
     return 1;
 }
 
-pub fn equal(a: scoped []u8, b: scoped []u8) bool {
+pub fn equal(a: scoped readonly u8[], b: scoped readonly u8[]) bool {
     let n = len(a);
     if (n != len(b)) { return false; }
     for (var i = 0; i < n; i = i + 1) {
@@ -30,7 +30,7 @@ pub fn equal(a: scoped []u8, b: scoped []u8) bool {
 }
 
 // Lexicographic unsigned-byte order: -1, 0 or 1.
-pub fn compare(a: scoped []u8, b: scoped []u8) i64 {
+pub fn compare(a: scoped readonly u8[], b: scoped readonly u8[]) i64 {
     let na = len(a);
     let nb = len(b);
     var n = na;
@@ -44,7 +44,7 @@ pub fn compare(a: scoped []u8, b: scoped []u8) i64 {
     return 0;
 }
 
-pub fn starts_with(src: scoped []u8, prefix: scoped []u8) bool {
+pub fn starts_with(src: scoped readonly u8[], prefix: scoped readonly u8[]) bool {
     let n = len(prefix);
     if (n > len(src)) { return false; }
     for (var i = 0; i < n; i = i + 1) {
@@ -53,7 +53,7 @@ pub fn starts_with(src: scoped []u8, prefix: scoped []u8) bool {
     return true;
 }
 
-pub fn ends_with(src: scoped []u8, suffix: scoped []u8) bool {
+pub fn ends_with(src: scoped readonly u8[], suffix: scoped readonly u8[]) bool {
     let n = len(suffix);
     let ns = len(src);
     if (n > ns) { return false; }
@@ -65,7 +65,7 @@ pub fn ends_with(src: scoped []u8, suffix: scoped []u8) bool {
 }
 
 // Returns the first matching byte offset, or -1. Invalid starts return -1.
-pub fn find_byte_from(src: scoped []u8, start: i64, byte: u8) i64 {
+pub fn find_byte_from(src: scoped readonly u8[], start: i64, byte: u8) i64 {
     let n = len(src);
     if (start < 0 || start > n) { return -1; }
     var i = start;
@@ -76,11 +76,11 @@ pub fn find_byte_from(src: scoped []u8, start: i64, byte: u8) i64 {
     return -1;
 }
 
-pub fn find_byte(src: scoped []u8, byte: u8) i64 {
+pub fn find_byte(src: scoped readonly u8[], byte: u8) i64 {
     return self::find_byte_from(src, 0, byte);
 }
 
-pub fn rfind_byte(src: scoped []u8, byte: u8) i64 {
+pub fn rfind_byte(src: scoped readonly u8[], byte: u8) i64 {
     var i = len(src);
     while (i > 0) {
         i = i - 1;
@@ -91,7 +91,7 @@ pub fn rfind_byte(src: scoped []u8, byte: u8) i64 {
 
 // Returns the first needle offset, or -1. An empty needle is found at any
 // valid start (including start == len(src)); invalid starts return -1.
-pub fn find_from(src: scoped []u8, start: i64, needle: scoped []u8) i64 {
+pub fn find_from(src: scoped readonly u8[], start: i64, needle: scoped readonly u8[]) i64 {
     let n = len(src);
     let m = len(needle);
     if (start < 0 || start > n) { return -1; }
@@ -107,32 +107,32 @@ pub fn find_from(src: scoped []u8, start: i64, needle: scoped []u8) i64 {
     return -1;
 }
 
-pub fn find(src: scoped []u8, needle: scoped []u8) i64 {
+pub fn find(src: scoped readonly u8[], needle: scoped readonly u8[]) i64 {
     return self::find_from(src, 0, needle);
 }
 
 // Offsets for trim: left is the first kept byte, right is one past the last.
-pub fn trim_left(src: scoped []u8, byte: u8) i64 {
+pub fn trim_left(src: scoped readonly u8[], byte: u8) i64 {
     let n = len(src);
     var i = 0;
     while (i < n && src[i] == byte) { i = i + 1; }
     return i;
 }
 
-pub fn trim_right(src: scoped []u8, byte: u8) i64 {
+pub fn trim_right(src: scoped readonly u8[], byte: u8) i64 {
     var i = len(src);
     while (i > 0 && src[i - 1] == byte) { i = i - 1; }
     return i;
 }
 
-pub fn trim_ascii_left(src: scoped []u8) i64 {
+pub fn trim_ascii_left(src: scoped readonly u8[]) i64 {
     let n = len(src);
     var i = 0;
     while (i < n && self::ascii_space(src[i])) { i = i + 1; }
     return i;
 }
 
-pub fn trim_ascii_right(src: scoped []u8) i64 {
+pub fn trim_ascii_right(src: scoped readonly u8[]) i64 {
     var i = len(src);
     while (i > 0 && self::ascii_space(src[i - 1])) { i = i - 1; }
     return i;
@@ -141,7 +141,7 @@ pub fn trim_ascii_right(src: scoped []u8) i64 {
 // Byte count of a double-quoted, C/Zincar-style escaped rendering, including
 // both quotes. Printable ASCII stays; quote, backslash, NUL, tab, LF and CR
 // use short escapes; every other byte is \xhh (lowercase hex). -1 on overflow.
-pub fn quoted_len(src: scoped []u8) i64 {
+pub fn quoted_len(src: scoped readonly u8[]) i64 {
     var total = 2;
     let n = len(src);
     for (var i = 0; i < n; i = i + 1) {
@@ -154,7 +154,7 @@ pub fn quoted_len(src: scoped []u8) i64 {
 
 // Write the quoted rendering into out and return the byte count, or -34
 // without modifying out when the destination is too small.
-pub fn quote_into(out: []mut u8, src: scoped []u8) i64 {
+pub fn quote_into(out: u8[], src: scoped readonly u8[]) i64 {
     let total = self::quoted_len(src);
     if (total < 0 || total > len(out)) { return -34; }
     var w = 0;
@@ -193,7 +193,7 @@ pub fn quote_into(out: []mut u8, src: scoped []u8) i64 {
 // (so the destination holds count + 1 bytes), or -34 without modifying out if
 // it cannot hold the terminator. Embedded NUL bytes are copied; ordinary str
 // operations still stop at the first one.
-pub fn to_str(out: []mut u8, src: scoped []u8) i64 {
+pub fn to_str(out: u8[], src: scoped readonly u8[]) i64 {
     let cap = len(out);
     if (cap == 0) { return -34; }
     let n = len(src);

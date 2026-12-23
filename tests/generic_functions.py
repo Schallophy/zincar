@@ -13,8 +13,8 @@ CLI = ROOT / "bin/zincar"
 COMPILER = ROOT / ".build/zincar1"
 FIRST = ROOT / "tests/fixtures/generics-first.zcr"
 FIRST_OR = """
-fn first_or<T>(xs: []T, fallback: T) T {
-    let view: []T = xs;
+fn first_or<T>(xs: readonly T[], fallback: T) T {
+    let view: readonly T[] = xs;
     if (len(view) == 0) { return fallback; }
     let first: T = view[0];
     return first;
@@ -130,8 +130,8 @@ def check(work):
     platforms(work, work/"first.zcr")
 
     positive(work, "local_domains", """
-fn size_and_keep<T>(xs: []T, fallback: T) i64 {
-    let view: []T = xs[0..len(xs)];
+fn size_and_keep<T>(xs: readonly T[], fallback: T) i64 {
+    let view: readonly T[] = xs[0..len(xs)];
     var val: T = fallback;
     switch (len(view)) {
         case 0 { return 0; }
@@ -157,7 +157,7 @@ fn main() i64 {
 """)
     rec = positive(work, "recursive", """
 fn main() i64 { let a: [4]i16 = [9, 10, 13, 42]; return last(a, 3); }
-fn last<T>(a: []T, n: i64) T {
+fn last<T>(a: readonly T[], n: i64) T {
     if (n == 0) { return a[0]; }
     return last(a[1..len(a)], n - 1);
 }
@@ -189,29 +189,29 @@ fn main() i64 { return answer(1, 0); }
 """)
     positive(work, "literal_type", FIRST_OR + """
 fn id<T>(x: T) T { return x; }
-fn pick<T>(fallback: T, xs: []T) T { if (len(xs) == 0) { return fallback; } return xs[0]; }
+fn pick<T>(fallback: T, xs: readonly T[]) T { if (len(xs) == 0) { return fallback; } return xs[0]; }
 fn main() i64 {
-    let empty: []i16 = 0;
+    let empty: readonly i16[] = 0;
     if (!id(true)) { return 1; }
     if (pick(-10, empty) != -10) { return 2; }
     return first_or("*", 0) + id(0);
 }
 """)
     positive(work, "concrete_literal_parity", FIRST_OR + """
-fn fallback_str(s: []str, value: str) str {
+fn fallback_str(s: readonly str[], value: str) str {
     if (len(s) == 0) { return value; }
     return s[0];
 }
-fn fallback_u8(s: []u8, value: u8) u8 {
+fn fallback_u8(s: readonly u8[], value: u8) u8 {
     if (len(s) == 0) { return value; }
     return s[0];
 }
 fn main() i64 {
     let a: [1]str = ["live"];
-    let b: []str = 0;
+    let b: readonly str[] = 0;
     if (first_or(a, 0) != fallback_str(a, 0)) { return 1; }
     if (first_or(b, 0) != 0 || fallback_str(b, 0) != 0) { return 2; }
-    let bytes: []u8 = 0;
+    let bytes: readonly u8[] = 0;
     unsafe {
         if (first_or(bytes, 298.trunc_u8()) != 42) { return 3; }
         if (first_or(bytes, 298.trunc_u8()) != fallback_u8(bytes, 298.trunc_u8())) { return 4; }
@@ -285,7 +285,7 @@ fn extra<T>(x:T) T { if ("temp" == "entry") { return x; } return x; }
         "cannot return i64 from a function returning i8", "note: checking latent<i8>")
     bad("unused_narrow", "fn latent<T>(x:T) T { return 256; }\n" + MAIN,
         "does not fit i8", "note: checking latent<i8>")
-    bad("unused_nested", FIRST_OR + "fn latent<T>(xs:[]T, val:i16) T { return first_or(xs, val); }\n" + MAIN,
+    bad("unused_nested", FIRST_OR + "fn latent<T>(xs:readonly T[], val:i16) T { return first_or(xs, val); }\n" + MAIN,
         "conflicting T at argument 2", "note: checking latent<i8>", "note: inferring first_or declared at")
     bad("bare_return", "fn latent<T>(x:T) T { return; }\n"+MAIN,
         "a generic function must return a value")
@@ -314,7 +314,7 @@ fn extra<T>(x:T) T { if ("temp" == "entry") { return x; } return x; }
     bad("bool_conflict", FIRST_OR + "fn main() { let x: [1]u8 = [0]; return first_or(x, false); }",
         "conflicting T at argument 2: expected u8, got bool")
     bad("not_view", FIRST_OR+"fn main() { return first_or(42,0); }",
-        "expected a typed array, slice or string literal for []T")
+        "expected a typed array, view or string literal for T[]")
     bad("arity", FIRST_OR+"fn main() { return first_or(42); }", "generic function first_or requires 2 arguments")
     bad("ret_only", "fn make<T>() T { return 0; }\n"+MAIN, "cannot infer the type parameter")
     bad("two_params", "fn second<T,U>(a:T,b:U) U { return b; }\n"+MAIN, "expected one type parameter")

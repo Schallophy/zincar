@@ -1,12 +1,12 @@
 use std.time
 
-fn good(src: []u8, seconds: i64, ns: i64, canonical: []u8) bool {
+fn good(src: readonly u8[], seconds: i64, ns: i64, canonical: readonly u8[]) bool {
     match (time::parse_rfc3339(src)) {
         case Ok(parsed_seconds, parsed_ns) {
             let value = time::Timestamp { seconds: parsed_seconds, nanoseconds: parsed_ns };
             if (parsed_seconds != seconds || parsed_ns != ns) { return false; }
             var out: [time::RFC3339_MAX_BYTES]u8 = [];
-            match (time::format_rfc3339(value, view_mut(out))) {
+            match (time::format_rfc3339(value, out)) {
                 case Written(n) {
                     if (n != len(canonical)) { return false; }
                     var i = 0;
@@ -25,7 +25,7 @@ fn good(src: []u8, seconds: i64, ns: i64, canonical: []u8) bool {
     return false;
 }
 
-fn bad(src: []u8, expected: i64, at: i64) bool {
+fn bad(src: readonly u8[], expected: i64, at: i64) bool {
     match (time::parse_rfc3339(src)) {
         case Ok(seconds, ns) { return false; }
         case Error(code, pos) { return code == expected && pos == at; }
@@ -46,38 +46,38 @@ fn format_again() i64 {
     var out: [29]u8 = [];
     out[0] = 90;
     out[28] = 65;
-    match (time::format_rfc3339(minus_one, view_mut(out))) {
+    match (time::format_rfc3339(minus_one, out)) {
         case Need(n) { if (n != 30) { return 39; } }
         case Written(n) { return 40; }
         case Error(code) { return 41; }
     }
     if (out[0] != 90 || out[28] != 65 || out[4] != 0) { return 42; }
     var empty: [1]u8 = [];
-    match (time::format_rfc3339_offset(minus_one, -1439, view_mut(empty))) {
+    match (time::format_rfc3339_offset(minus_one, -1439, empty)) {
         case Need(n) { if (n != time::RFC3339_MAX_BYTES) { return 43; } }
         case Written(n) { return 44; }
         case Error(code) { return 45; }
     }
     if (empty[0] != 0) { return 46; }
     let invalid_fraction = time::Timestamp { seconds: 0, nanoseconds: 1000000000 };
-    match (time::format_rfc3339(invalid_fraction, view_mut(out))) {
+    match (time::format_rfc3339(invalid_fraction, out)) {
         case Error(code) { if (code != time::INVALID) { return 47; } }
         case Written(n) { return 48; }
         case Need(n) { return 49; }
     }
     let earliest = time::Timestamp { seconds: time::TIMESTAMP_MIN_SECONDS, nanoseconds: 0 };
-    match (time::format_rfc3339_offset(earliest, -1, view_mut(out))) {
+    match (time::format_rfc3339_offset(earliest, -1, out)) {
         case Error(code) { if (code != time::TIMESTAMP_RANGE) { return 50; } }
         case Written(n) { return 51; }
         case Need(n) { return 52; }
     }
     let latest = time::Timestamp { seconds: time::TIMESTAMP_MAX_SECONDS, nanoseconds: 0 };
-    match (time::format_rfc3339_offset(latest, 1, view_mut(out))) {
+    match (time::format_rfc3339_offset(latest, 1, out)) {
         case Error(code) { if (code != time::TIMESTAMP_RANGE) { return 53; } }
         case Written(n) { return 54; }
         case Need(n) { return 55; }
     }
-    match (time::format_rfc3339_offset(minus_one, -9223372036854775807 - 1, view_mut(out))) {
+    match (time::format_rfc3339_offset(minus_one, -9223372036854775807 - 1, out)) {
         case Error(code) { if (code != time::INVALID) { return 56; } }
         case Written(n) { return 57; }
         case Need(n) { return 58; }
@@ -91,8 +91,8 @@ fn format_again() i64 {
     // RFC 3339 formatting accepts an exact-size, non-NUL-terminated buffer.
     let zero = time::Timestamp { seconds: 0, nanoseconds: 0 };
     var fixed: [25]u8 = [];
-    let expected: []u8 = "1969-12-31T18:15:00-05:45";
-    match (time::format_rfc3339_offset(zero, -345, view_mut(fixed))) {
+    let expected: readonly u8[] = "1969-12-31T18:15:00-05:45";
+    match (time::format_rfc3339_offset(zero, -345, fixed)) {
         case Written(n) { if (n != len(fixed)) { return 64; } }
         case Need(n) { return 65; }
         case Error(code) { return 66; }
@@ -152,9 +152,9 @@ fn main() i64 {
     match (epoch_values) {
         case Ok(seconds, ns) {
             let value = time::Timestamp { seconds: seconds, nanoseconds: ns };
-            let wanted: []u8 = "1970-01-01T23:58:59.999999999+23:59";
+            let wanted: readonly u8[] = "1970-01-01T23:58:59.999999999+23:59";
             output[35] = 79;
-            match (time::format_rfc3339_offset(value, 1439, view_mut(output))) {
+            match (time::format_rfc3339_offset(value, 1439, output)) {
                 case Written(n) {
                     if (n != 35 || n != len(wanted) || output[35] != 79) { return 34; }
                     var i = 0;

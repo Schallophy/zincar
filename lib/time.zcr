@@ -271,12 +271,12 @@ fn date_from_days(unix_days: i64) self::CalendarDate {
 // Outside the input returns a non-ASCII sentinel. For fixed digit fields,
 // network bytes are accumulated only after validation, and -(position + 1)
 // records the first missing or non-digit byte.
-fn timestamp_byte(src: scoped []u8, at: i64) i64 {
+fn timestamp_byte(src: scoped readonly u8[], at: i64) i64 {
     if (at >= len(src)) { return -1; }
     return src[at];
 }
 
-fn timestamp_digits(src: scoped []u8, pos: i64, n: i64) i64 {
+fn timestamp_digits(src: scoped readonly u8[], pos: i64, n: i64) i64 {
     var value = 0;
     var i = 0;
     while (i < n) {
@@ -289,7 +289,7 @@ fn timestamp_digits(src: scoped []u8, pos: i64, n: i64) i64 {
 }
 
 /// Parse a complete RFC 3339 timestamp into UTC; an invalid input reports a byte offset.
-pub fn parse_rfc3339(src: scoped []u8) self::TimestampResult {
+pub fn parse_rfc3339(src: scoped readonly u8[]) self::TimestampResult {
     let year = self::timestamp_digits(src, 0, 4);
     if (year < 0) { return self::TimestampResult.Error(self::INVALID, 0 - year - 1); }
     if (self::timestamp_byte(src, 4) != 45) { return self::TimestampResult.Error(self::INVALID, 4); }
@@ -364,7 +364,7 @@ pub fn parse_rfc3339(src: scoped []u8) self::TimestampResult {
     return self::TimestampResult.Ok(utc, ns);
 }
 
-fn timestamp_put_digits(out: []mut u8, at: i64, n: i64, value: i64) {
+fn timestamp_put_digits(out: u8[], at: i64, n: i64, value: i64) {
     var p = at + n;
     var v = value;
     while (p > at) {
@@ -376,7 +376,7 @@ fn timestamp_put_digits(out: []mut u8, at: i64, n: i64, value: i64) {
     }
 }
 
-fn timestamp_write(value: self::Timestamp, offset_minutes: i64, fixed: bool, out: []mut u8) self::TimestampFormat {
+fn timestamp_write(value: self::Timestamp, offset_minutes: i64, fixed: bool, out: u8[]) self::TimestampFormat {
     let status = self::timestamp_valid(value);
     if (status != 0) { return self::TimestampFormat.Error(status); }
     if (offset_minutes < -1439 || offset_minutes > 1439) { return self::TimestampFormat.Error(self::INVALID); }
@@ -438,11 +438,11 @@ fn timestamp_write(value: self::Timestamp, offset_minutes: i64, fixed: bool, out
 }
 
 /// Format an RFC 3339 timestamp in UTC into the caller's buffer.
-pub fn format_rfc3339(value: self::Timestamp, out: []mut u8) self::TimestampFormat {
+pub fn format_rfc3339(value: self::Timestamp, out: u8[]) self::TimestampFormat {
     return self::timestamp_write(value, 0, false, out);
 }
 
 /// Format with a fixed minute offset; no local time-zone lookup is performed.
-pub fn format_rfc3339_offset(value: self::Timestamp, offset_minutes: i64, out: []mut u8) self::TimestampFormat {
+pub fn format_rfc3339_offset(value: self::Timestamp, offset_minutes: i64, out: u8[]) self::TimestampFormat {
     return self::timestamp_write(value, offset_minutes, true, out);
 }

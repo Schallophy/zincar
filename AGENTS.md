@@ -12,6 +12,14 @@
 - Test the actual entry point and relevant supported backends. Prefer small semantic assertions over rolling source snapshots. Don't weaken checks, relax frozen bootstrap guarantees, or count skipped tests as passes to get green CI. A passing safety corpus is evidence, not a proof.
 - Report what the change does in plain language before referencing a PR number. Distinguish local execution, CI, and anything not run.
 
+## Optimize for first-contact learnability
+
+- Treat "a capable LLM that has never seen Zincar source can write ordinary Zincar from the quickstart and specification with few compile-fix iterations" as a language design goal, alongside self-hosting, correctness, and measured performance.
+- Prefer conventional, uniform syntax and predictable names. Extend an existing pattern instead of adding a parallel special case; reject or remove confusing legacy forms rather than silently coexisting with them.
+- Diagnostics must name the offending source span, the expected form, and a concrete repair where possible. A rejection with a misleading message is still a language bug.
+- When changing syntax, diagnostics, builtins, or library entry points, update the quickstart/specification/examples and consider a first-contact task using only those docs, without injecting Zincar examples into the prompt.
+- Do not trade away checked semantics, explicit unsafe boundaries, frozen-bootstrap compatibility, or measured performance for ergonomics.
+
 ## Keep changes isolated
 
 - Use a separate worktree or checkout. Keep the diff focused, preserve other contributors' uncommitted work, and use Conventional Commits.

@@ -59,8 +59,8 @@ propagation and consuming match already work for the existing owner.
 Illustrative source target, not accepted syntax today:
 
 ```text
-a := text_from("\xe7\x8c\xab")?
-b := a
+let a = text_from("\xe7\x8c\xab")?
+var b = a
 append(mut b, "!")?
 # a == "\xe7\x8c\xab"; b == "\xe7\x8c\xab!"
 ```

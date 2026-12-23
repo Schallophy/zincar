@@ -1,25 +1,30 @@
-# Slice `[]T` design (tier (b) of the memory-model ADR)
+# Array view `readonly T[]` design (tier (b) of the memory-model ADR)
 
 > Historical design record. For current ownership, readonly/writable views, and
-> migration, see [spec/v0.md §3.18](v0.md#318-array-views-t-and-mut-t). The
+> migration, see [spec/v0.md §3.18](v0.md#318-array-views-t-and-readonly-t). The
 > representation below is shared by both types; old mutability examples are
 > not the current language contract.
+>
+> **Syntax update:** current views are written `T[]` (writable) and
+> `readonly T[]` (read-only). The old `[]T` / `[]mut T` forms and `view_mut`
+> helper were removed; arrays convert to views implicitly and ranges preserve
+> the source capability.
 
 > Status: **the v2 subset is implemented (IMPLEMENTED, 2026-12)**. It corresponds to
 > section 4 (b) of [`spec/memory-model.md`](memory-model.md): a `(ptr,len)` value; the goal is to make
 > the length travel with the pointer instead of relying on hand-passed conventions such as `st.n` / `wl` / `cap`.
 >
-> **Implemented**: `[]T` for all integer widths, `bool` and `str`;
-> construction accepts `alloc(N)` (only `[]u8`), `[N]T` decay, string literals (only `[]u8`),
+> **Implemented**: `readonly T[]` for all integer widths, `bool` and `str`;
+> construction accepts `alloc(N)` (only `readonly u8[]`), `[N]T` decay, string literals (only `readonly u8[]`),
 > `null` (`0`), and `s[a..b]`; slices live in local variables and function parameters (including assignment and argument passing);
 > reading `s[i]`, writing `s[i] = v` (a runtime check `0 <= i < len(s)`, an out-of-range access traps);
 > range checks `a>=0`, `b>=a`, `b<=len(s)`; `len(s)`; `ptr(s)` (the raw exit).
 >
-> **v0.4 additions**: slice fields (`struct { buf: []u8 }`, a 16-byte slot; supporting
+> **v0.4 additions**: slice fields (`struct { buf: readonly u8[] }`, a 16-byte slot; supporting
 > `p.f[i]` / `len` / `ptr` / `p.f[a..b]` / `p.f = s` / `p.f == 0`);
 > slice returns (a hidden sret slot: the caller allocas 16 bytes and passes it as the hidden p0).
 >
-> **Still not implemented**: comparison between slices, `[]struct`, VLA.
+> **Still not implemented**: comparison between views, views of struct elements, VLA.
 > The entries marked **[v1]** / **[v2]** below follow the list given here.
 >
 > This document answers only four questions: what problem is being solved, what a value looks like,
@@ -49,7 +54,7 @@ But `*T` and "the length lives in a variable next to it" are still not checked a
 
 A slice buys exactly three things:
 
-1. One value carrying both address and length: `let s: []u8 = buf[0..n];`;
+1. One value carrying both address and length: `let s: readonly u8[] = buf[0..n];`;
 2. `s[i]` / `s[i] = v` automatically check `0 <= i < len(s)`, without the caller having to pass an `n` again;
 3. `len(s)` is an attribute of the type, not a second convention; the parallel variables `st.n`, `wl`, `cap`
    disappear from the parameter lists and the structs.
@@ -90,7 +95,7 @@ The language level writes the slice as `struct Slice { ptr: *T, len: i64 }`.
 - **Cost**: the type code can no longer determine the length on its own; every `[N]T` value becomes a pair; all
   the call sites of `tc_arr_len` / `tc_is_arr` have to distinguish static from dynamic; the user cannot tell where `N` comes
   from. A dynamic array usually also implies a capacity, growth and mutability, while here only a "view" is needed.
-- Conclusion: do not convert `[N]T`. Add `[]T` for the view, and keep `[N]T` as the compile-time block.
+- Conclusion: do not convert `[N]T`. Add `readonly T[]` for the view, and keep `[N]T` as the compile-time block.
 
 ### (iv) The bounded pointer `*T`, with the length attached to the type
 
@@ -103,13 +108,13 @@ The language level writes the slice as `struct Slice { ptr: *T, len: i64 }`.
 
 ### Recommendation: the layout of (ii) for the value, the paired temporaries of (i) for the lowering
 
-Add the type `[]T`, which semantically is one value:
+Add the type `readonly T[]`, which semantically is one value:
 
 ```
-[]T  =  (ptr: *T, len: i64)
+readonly T[]  =  (ptr: *T, len: i64)
 ```
 
-But the IR has **no** `[]T` type and no new value shape. The frontend lowers a slice expression into
+But the IR has **no** `readonly T[]` type and no new value shape. The frontend lowers a slice expression into
 two ordinary i64 temporaries; at a function boundary it is two ordinary parameters. The language level does not expose
 `struct Slice`, so there is no by-value struct, no extra allocation and no lifetime.
 This keeps the IR waist intact, reuses the endpoint layout, and writes "the length is bound to the pointer" into the type.
@@ -118,7 +123,7 @@ The reasons, ordered by the repository constraints:
 
 1. **Self-hosting**: `compiler/` is raw code as a whole and cannot be made checked first; a slice must be an addition,
     it cannot require the compiler itself to use it first. Paired temporaries impose zero requirements on `compiler/`.
-2. **No generics**: the element type of `[]T` is a concrete type and needs no monomorphization; the stride
+2. **No generics**: the element type of `readonly T[]` is a concrete type and needs no monomorphization; the stride
     is the scalar width defined in §3.15.
 3. **The single i64 value model**: a pair of i64 is the most natural extension and introduces no new value category.
 4. **The dynamic Mach-O/ELF backend**: it only emits `load/store/add/cmp/br/syscall` and does not touch
@@ -161,10 +166,10 @@ The IR interpreter therefore remains an independent referee for slice behavior: 
 
 | Position | How a slice passes | Cost / constraint |
 |---|---|---|
-| **Function parameters** | `fn f(s: []T)` expands into two IR parameters `p(2k)`, `p(2k+1)`; the call site pushes the ptr/len of the argument expression into the parameter table in order | IR is still a contiguous `p0..pN-1` (`ir/README.md` §4); the backend `Call` already supports any argument count and stack arguments from the 7th on (`compiler/backend.zcr:556`), so no new ABI is needed. A slice parameter takes two register slots: on x86-64 three slice parameters use up all 6 integer argument registers, arm64 has 8 |
+| **Function parameters** | `fn f(s: readonly T[])` expands into two IR parameters `p(2k)`, `p(2k+1)`; the call site pushes the ptr/len of the argument expression into the parameter table in order | IR is still a contiguous `p0..pN-1` (`ir/README.md` §4); the backend `Call` already supports any argument count and stack arguments from the 7th on (`compiler/backend.zcr:556`), so no new ABI is needed. A slice parameter takes two register slots: on x86-64 three slice parameters use up all 6 integer argument registers, arm64 has 8 |
 | **Function return** (implemented) | A hidden return slot: the caller `alloca 16`s it and passes the address as the extra first argument p0; the callee `store[p0+0]=ptr; store[p0+8]=len; ret 0`s; the caller then `load`s both. `return s` / `s[a..b]` / `f()` / `0` / `return;` (null) are all supported | `Ret` has only one value, and this is the only way that adds no IR instruction. Signature offset: the declared parameters of a slice-returning function start at p1. The call result can be bound, passed, used with `len`/`ptr`, indexed or ranged. |
-| **struct field** (implemented) | `buf: []u8` is two 8-byte slots: `ptr @ off`, `len @ off+8`; the struct size is rounded up to 8 | `field_width` returns 16; `p.f` reads two `load`s and `p.f = s` writes two `store`s. **A field access still has to load ptr and len every time**, so the hot path is no faster than today's `st.buf/st.n`; what is saved is "forgetting to pass n", not the two loads. |
-| **Assignment / `let`** | `s = t` is two `Copy`s; `let s: []T = ...` occupies two variable slots | The variable record is 48 bytes now (`compiler/limits.zcr:65`) and needs a second slot (64 is recommended). The meaning of `VARS_MAX` is unchanged. |
+| **struct field** (implemented) | `buf: readonly u8[]` is two 8-byte slots: `ptr @ off`, `len @ off+8`; the struct size is rounded up to 8 | `field_width` returns 16; `p.f` reads two `load`s and `p.f = s` writes two `store`s. **A field access still has to load ptr and len every time**, so the hot path is no faster than today's `st.buf/st.n`; what is saved is "forgetting to pass n", not the two loads. |
+| **Assignment / `let`** | `s = t` is two `Copy`s; `let s: readonly T[] = ...` occupies two variable slots | The variable record is 48 bytes now (`compiler/limits.zcr:65`) and needs a second slot (64 is recommended). The meaning of `VARS_MAX` is unchanged. |
 | **Comparison** | Only `s == 0` / `s != 0` are defined to mean null (checking `ptr == 0`); an empty slice uses `len(s) == 0` | No `==` between slices: that would compare either the address (identity) or the contents, and neither is the semantics wanted here. Not defining it produces no ambiguity. |
 | **Condition** | `if (s)` is a semantic error; you must write `if (s != 0)` or `if (len(s) > 0)` | The condition is still an i64; a slice is not silently treated as a boolean. |
 | **Length / address** | `len(s)` returns the length temporary; `ptr(s)` returns the base address (`*T`) | Both are **inlined in the frontend** and emit no IR instruction. `ptr(s)` is the raw boundary: adding after it puts you back in unsafe. |
@@ -173,7 +178,7 @@ The IR interpreter therefore remains an independent referee for slice behavior: 
 
 `compiler/` and `rt/` keep using `alloc`, `halloc`, `get64`/`put64`, integer-to-pointer
 conversion and arena bump. A slice is a new type for user code and does not require the compiler to migrate first; the ADR's
-division into "safe user code, explicit raw boundaries" is unchanged. A `[]T` appearing in `compiler/` can only
+division into "safe user code, explicit raw boundaries" is unchanged. A `readonly T[]` appearing in `compiler/` can only
 happen in some future generation of a **deliberate** rewrite, not in the premises of this round.
 
 ## 4. Spec increment (the next edition of `spec/v0.md`)
@@ -186,36 +191,36 @@ happen in some future generation of a **deliberate** rewrite, not in the premise
 ```
 type := "*"* TYPE_NAME
       | "[" INT "]" TYPE_NAME     // [N]T: compile-time length
-      | "[]" TYPE_NAME            // [v1] []T: slice, runtime length
+      | "[]" TYPE_NAME            // [v1] readonly T[]: slice, runtime length
 ```
 
-- The element type of `[]T` can be any scalar in §3.15. A `str` element is an 8-byte address.
+- The element type of `readonly T[]` can be any scalar in §3.15. A `str` element is an 8-byte address.
   Struct elements are still rejected. Copying a pair preserves the element type, including
   for ranges, field accesses and call results. Equal-size types are not interchangeable:
   a view cannot implicitly turn integers into strings or bytes into booleans. Deliberate
   same-width reinterpretation requires an unsafe context. Different strides are always rejected.
-- `[]T` is not an alias of `*T`: `*T` is still a raw pointer without a length, and `[N]T` is still a compile-time block.
-- Type inference: `buf[0..n]`, `st.buf` (a `[]T` field) and a `[]T` parameter of `f` infer `[]T`;
+- `readonly T[]` is not an alias of `*T`: `*T` is still a raw pointer without a length, and `[N]T` is still a compile-time block.
+- Type inference: `buf[0..n]`, `st.buf` (a `readonly T[]` field) and a `readonly T[]` parameter of `f` infer `readonly T[]`;
   `alloc(N)` is still **not inferred** and must be annotated (the existing rule of `§3.17`).
 
 ### 4.2 Construction
 
 | Syntax | Result | Notes |
 |---|---|---|
-| `let s: []u8 = alloc(N);` | `(addr, N)` | **[v1]** `alloc` allocates by bytes, so only `[]u8` is allowed; `[]i64` has to be written as a `[N]i64` view first. The old syntax `let p: *u8 = alloc(N)` is unchanged and still raw |
-| `let s: []T = a;` (`a: [N]T`) | `(a, N)` | **[v1]** the array decays into a slice, with the length taken as N |
-| `let s: []u8 = "abc";` | `(addr, 3)` | **[v1]** the length is the byte count of the literal, excluding the trailing 0 |
+| `let s: readonly u8[] = alloc(N);` | `(addr, N)` | **[v1]** `alloc` allocates by bytes, so only `readonly u8[]` is allowed; `readonly i64[]` has to be written as a `[N]i64` view first. The old syntax `let p: *u8 = alloc(N)` is unchanged and still raw |
+| `let s: readonly T[] = a;` (`a: [N]T`) | `(a, N)` | **[v1]** the array decays into a slice, with the length taken as N |
+| `let s: readonly u8[] = "abc";` | `(addr, 3)` | **[v1]** the length is the byte count of the literal, excluding the trailing 0 |
 | `s[a..b]` | `(s.ptr + a*W, b-a)` | **[v1]** see §4.3 |
-| `f(s)` (`f`'s parameter is `[]T`) | copies both slots | **[v1]** the argument must be an expression of slice type (a variable/field/slice expression); `f(alloc(N))` has to bind first |
+| `f(s)` (`f`'s parameter is `readonly T[]`) | copies both slots | **[v1]** the argument must be an expression of slice type (a variable/field/slice expression); `f(alloc(N))` has to bind first |
 | `p.f = s` | writes both slots | **[v2]** slice field |
 | `return s` | hidden return slot | **[v2]** |
 
-No implicit conversion from `*T` to `[]T`: that would turn "where does the length come from" back into a guess. To build a slice
+No implicit conversion from `*T` to `readonly T[]`: that would turn "where does the length come from" back into a guess. To build a slice
 from a raw pointer you can only go through the explicit unsafe conversion (see §4.5).
 
 ### 4.3 Indexing and slices
 
-- `s[i]` reads and `s[i] = v` writes; `s` must be a `[]T`. Address = `s.ptr + i * W`.
+- `s[i]` reads and `s[i] = v` writes; `s` must be a `readonly T[]`. Address = `s.ptr + i * W`.
 - Check: `i < 0 || i >= len(s)` → write
   `<file>:<line>: index out of bounds\n` to stderr and `exit(1)`. It uses the same message and the same
   exit code as `[N]T`, without adding a diagnostic category.
@@ -264,7 +269,7 @@ a reviewer knows at this point that the boundary of the slice has been crossed.
 const N = 8;
 
 // The parameter is a single slice; the length is no longer passed separately by the caller.
-fn sum(s: []i64) i64 {
+fn sum(s: readonly i64[]) i64 {
     var i = 0;
     var r = 0;
     while (i < len(s)) {
@@ -279,8 +284,8 @@ fn main() i64 {
     a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4;
     a[4] = 5; a[5] = 6; a[6] = 7; a[7] = 8;
 
-    let s: []i64 = a;                // (a, 8)
-    let t: []i64 = s[2..5];          // it checks 2<=5<=8, with length 3
+    let s: readonly i64[] = a;                // (a, 8)
+    let t: readonly i64[] = s[2..5];          // it checks 2<=5<=8, with length 3
     return sum(t);                   // 3+4+5 = 12
 }
 ```
@@ -296,7 +301,7 @@ The three types coexist, each covering a section without replacing the others:
 |---|---|---|---|
 | `*T` | none | none (unsafe) | `compiler/`, `rt/`, arena, the old syntax of `alloc` |
 | `[N]T` | compile-time constant | a trap inserted by the frontend | fixed-size blocks, node arrays, stack buffers |
-| `[]T` | runtime value | a trap inserted by the frontend | input views, `buf[0..n]`, passing buffers across functions |
+| `readonly T[]` | runtime value | a trap inserted by the frontend | input views, `buf[0..n]`, passing buffers across functions |
 
 **No semantic migration from `[N]T` or `*T`**: `[N]T` is still "an address of N Ts, with no allocation";
 `*T` is still explicitly unchecked. A slice is an addition, not a replacement. So the `seed/` snapshots and the old `zincar1`
@@ -304,8 +309,8 @@ can still compile the old sources.
 
 The order (consistent with `spec/json-language-features.md` §4 and `seed/README.md`):
 
-1. Implement `[]T`, slices and
-   `len`/`ptr` with the **old syntax** in `compiler/parser.zcr` / `compiler/codegen.zcr`; `compiler/` itself does not write `[]T`;
+1. Implement `readonly T[]`, slices and
+   `len`/`ptr` with the **old syntax** in `compiler/parser.zcr` / `compiler/codegen.zcr`; `compiler/` itself does not write `readonly T[]`;
 2. `PY=python3.12 ./tools/bootstrap.py` for the three-generation hash; `seed1` compiles only `seed/`,
    and `seed/` has no slices, so the first step is unaffected;
 3. Add tests and goldens: the new test files may write slices; not a single byte of the existing goldens changes;
@@ -315,7 +320,7 @@ The order (consistent with `spec/json-language-features.md` §4 and `seed/README
 5. Re-baseline the stable `compiler/*.zcr` into `seed/` (once at the end of each tier, see `json-language-features.md`).
 
 The key to **avoiding a second language** is: no change to the semantics of `*T`/`[N]T`, no new backend, no new
-IR instruction -- `[]T` is just one type in the same grammar. The Python side does not follow, and does not
+IR instruction -- `readonly T[]` is just one type in the same grammar. The Python side does not follow, and does not
 need to: it compiles only `seed/`.
 
 ## 6. Cost, risk, first increment
@@ -324,7 +329,7 @@ need to: it compiles only `seed/`.
 
 | Part | Estimate | Notes |
 |---|---|---|
-| parser/lexer | 60–100 lines | the `[]T` branch; `..` needs the two `.` merged into one token (`compiler/lex.zcr:242` currently treats `.` as a single character), or recognize adjacent `DOT DOT` in the parser |
+| parser/lexer | 60–100 lines | the `readonly T[]` branch; `..` needs the two `.` merged into one token (`compiler/lex.zcr:242` currently treats `.` as a single character), or recognize adjacent `DOT DOT` in the parser |
 | type encoding and inference | 30–50 lines | add a tier to `tc_is_slice` / `tc_elem_type`; `expr_type` recognizes slice expressions, the `st.f` field and `len`/`ptr` |
 | codegen variables/bindings/assignment | 100–150 lines | add a second slot to the variable record (`VARS_BYTES 48→64`); `declare` / `gen_binding` / `gen_assign` write twice |
 | codegen parameters/calls | 60–100 lines | `sig_add` records the slot count; `gen_args` expands slice arguments; `gen_fn` declares parameters with two slots. `compiler/backend.zcr` is not changed |
@@ -348,32 +353,32 @@ need to: it compiles only `seed/`.
    `[N]T`, not from the dynamic n of `alloc(n)`; the third item of section 6 of the ADR is still open.
 4. **Frame escape is not done**: returning a slice of the current frame is still legal; a slice only turns "out of range" into a defined failure,
    it does not solve dangling.
-5. **Element width (resolved)**: `[]i16`, `[]u16`, `[]i32` and `[]u32` now reuse the same width-aware loads and stores as globals.
+5. **Element width (resolved)**: `readonly i16[]`, `readonly u16[]`, `readonly i32[]` and `readonly u32[]` now reuse the same width-aware loads and stores as globals.
 6. **`ptr(s)` is a new raw exit**: without it, `sys_read`/`sys_write` cannot get
    the address; with it, it must be written into the unsafe list, otherwise the "safe zone" leaks another piece.
 
 ### 6.3 The recommended first implementable increment (v1)
 
-**Scope**: `[]T` appears only in local variables, function parameters, assignments and `[i]` / `[a..b]`;
-construction allows only `alloc(N)` (only `[]u8`), `[N]T` decay and string literals; `len`/`ptr`
+**Scope**: `readonly T[]` appears only in local variables, function parameters, assignments and `[i]` / `[a..b]`;
+construction allows only `alloc(N)` (only `readonly u8[]`), `[N]T` decay and string literals; `len`/`ptr`
 are inlined; **no** slice fields, slice returns, slice comparison or struct slice elements. That way:
 
 - Not a single line of IR/interpreter/backend changes;
-- The `buf` of `json_safe` can still be a `[]u8` local (or `st.buf` stays a `*u8` +
+- The `buf` of `json_safe` can still be a `readonly u8[]` local (or `st.buf` stays a `*u8` +
   `st.n`, until the v2 fields);
 - The most common path, "`buf[0..n]` + passing the slice to a function", no longer passes the length by hand.
 
 **Acceptance tests** (suggested as a new section of `tests/front.sh`, leaving the old goldens alone):
 
-1. **IR shape**: `fn f(s: []i64) i64 { return s[0]; }` compiles to `fn f(p0, p1)`,
+1. **IR shape**: `fn f(s: readonly i64[]) i64 { return s[0]; }` compiles to `fn f(p0, p1)`,
    with two comparisons + two `br`s + the `syscall exit` of the failure block in the IR, and no new instruction;
    the `p[0]` of a `*T` still produces no trap message (guarding that `*T` is unchecked).
-2. **Correct at runtime**: `let a: [8]i64 = alloc(64); let s: []i64 = a; let t = s[2..5];
+2. **Correct at runtime**: `let a: [8]i64 = alloc(64); let s: readonly i64[] = a; let t = s[2..5];
    sum(t)` returns 12; the `len` of `s[0..0]` is 0; `a[0]` is evaluated only once in the same expression
    (following the shape of `once.zcr`).
 3. **trap**: `s[len(s)]` → exit 1 + `<file>:<line>: index out of bounds`;
    `s[3..2]` / `s[0..len(s)+1]` → exit 1 + `<file>:<line>: slice out of range`; a negative index behaves the same.
-4. **null/empty**: `var n: []u8 = 0; if (n == 0) ...` is legal; `len(n) == 0`;
+4. **null/empty**: `var n: readonly u8[] = 0; if (n == 0) ...` is legal; `len(n) == 0`;
    `n[0]` traps; `n[0..0]` is still null and does not trap.
 5. **Regression**: `PY=python3.12 ./tools/bootstrap.py` gives the same three-generation hash;
    `tests/front.sh` and `tests/semantics.sh` pass; `experiments/json_safe.zcr`
@@ -393,7 +398,7 @@ are inlined; **no** slice fields, slice returns, slice comparison or struct slic
 
 ### 6.5 v1a implementation record (2026-12)
 
-- Frontend: `compiler/parser.zcr` accepts `[]u8` and rejects other element types and slice returns on the spot;
+- Frontend: `compiler/parser.zcr` accepts `readonly u8[]` and rejects other element types and slice returns on the spot;
   `compiler/codegen.zcr` lowers a slice into a pair of ordinary i64 (ptr/len), the variable record grows 48→64 bytes,
   and the signature record 32→40 bytes (the declared parameter count and the IR slot count are kept apart); `compiler/limits.zcr` follows
   with `VARS_BYTES` / `FNS_BYTES`. `seed/` has been re-baselined against the new source.

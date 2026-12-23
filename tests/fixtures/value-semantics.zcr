@@ -1,9 +1,9 @@
-struct Packed { tag:u8, count:i16, code:u32, next:*Packed, view:[]mut u8 }
+struct Packed { tag:u8, count:i16, code:u32, next:*Packed, view:u8[] }
 enum Pair { Empty, Words(i8, i16) }
 enum Borrowed { Empty, Item(str, i16) }
 
-fn array_view(a:[]mut u8) []mut u8 { a[2] = 40; return a; }
-unsafe fn struct_view(p:*Packed, view:[]mut u8) *Packed {
+fn array_view(a:u8[]) u8[] { a[2] = 40; return a; }
+unsafe fn struct_view(p:*Packed, view:u8[]) *Packed {
     p.tag = 1;
     p.count = -42;
     p.code = 70000;
@@ -11,8 +11,8 @@ unsafe fn struct_view(p:*Packed, view:[]mut u8) *Packed {
     p.view = view;
     return p;
 }
-fn slice_view(s:[]mut u8) []mut u8 { s[1] = 21; return s[1..3]; }
-fn slice_forward(s:[]mut u8) []mut u8 { return slice_view(s); }
+fn slice_view(s:u8[]) u8[] { s[1] = 21; return s[1..3]; }
+fn slice_forward(s:u8[]) u8[] { return slice_view(s); }
 fn enum_forward(x:Pair) Pair { return x; }
 fn string_forward(x:Borrowed) Borrowed { return x; }
 fn string_address(x:Borrowed) str {
@@ -21,17 +21,17 @@ fn string_address(x:Borrowed) str {
 fn main() i64 {
     var a:[3]u8 = [0, 0, 0];
     var b:[3]u8 = [0, 0, 0];
-    var array_alias = view_mut(a);
+    var array_alias = a[0..len(a)];
     array_alias[0] = 20;
-    array_alias = view_mut(b);
+    array_alias = b[0..len(b)];
     array_alias[0] = 11;
     if (a[0] != 20 || b[0] != 11) { return 1; }
-    let c = array_view(view_mut(a));
+    let c = array_view(a);
     c[2] = 22;
     if (a[2] != 22) { return 2; }
-    var slice_alias = view_mut(a);
+    var slice_alias = a[0..len(a)];
     let copied = slice_alias;
-    slice_alias = view_mut(b)[0..1];
+    slice_alias = b[0..1];
     copied[2] = 23;
     let tail = slice_forward(copied);
     tail[0] = 24;

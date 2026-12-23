@@ -13,7 +13,7 @@ module jsonref;
 //
 // parse returns a Value; syntax errors are returned as kind T_ERROR with
 // error position in start and error code in flags.  error_message maps codes
-// to stable text.  Iterators and Writers are caller-owned []mut u8 handles of
+// to stable text.  Iterators and Writers are caller-owned u8[] handles of
 // ITERATOR_BYTES / WRITER_BYTES bytes; no hidden allocation is performed.
 
 pub const MAX_DEPTH = 256;
@@ -117,7 +117,7 @@ pub fn string_escaped(v: self::Value) i64 {
     return 0;
 }
 
-pub fn error_line(src: []u8, pos: i64) i64 {
+pub fn error_line(src: readonly u8[], pos: i64) i64 {
     var line = 1;
     var i = 0;
     var end = pos;
@@ -129,7 +129,7 @@ pub fn error_line(src: []u8, pos: i64) i64 {
     return line;
 }
 
-pub fn error_column(src: []u8, pos: i64) i64 {
+pub fn error_column(src: readonly u8[], pos: i64) i64 {
     var col = 1;
     var i = 0;
     var end = pos;
@@ -143,7 +143,7 @@ pub fn error_column(src: []u8, pos: i64) i64 {
 
 // ---------------------------------------------------------------- parser
 
-fn js_skip_ws(src: []u8, pos: i64) i64 {
+fn js_skip_ws(src: readonly u8[], pos: i64) i64 {
     var i = pos;
     while (i < len(src)) {
         let c = src[i];
@@ -159,7 +159,7 @@ fn js_hexval(c: i64) i64 {
     return 0 - 1;
 }
 
-unsafe fn js_hex4(src: []u8, at: i64) self::Value {
+unsafe fn js_hex4(src: readonly u8[], at: i64) self::Value {
     var v = 0;
     var k = 0;
     while (k < 4) {
@@ -173,7 +173,7 @@ unsafe fn js_hex4(src: []u8, at: i64) self::Value {
     return self::mkval(0, v, 0, 0);
 }
 
-fn js_cont(src: []u8, idx: i64) i64 {
+fn js_cont(src: readonly u8[], idx: i64) i64 {
     if (idx >= len(src)) { return 0 - 1; }
     let b = src[idx];
     if (b < 128 || b > 191) { return 0 - 1; }
@@ -182,7 +182,7 @@ fn js_cont(src: []u8, idx: i64) i64 {
 
 // Return the next position after a UTF-8 scalar starting at i, or a
 // negative -(error_pos + 1) naming the first byte that failed validation.
-fn js_utf8_next(src: []u8, i: i64) i64 {
+fn js_utf8_next(src: readonly u8[], i: i64) i64 {
     let n = len(src);
     let c = src[i];
     if (c >= 194 && c <= 223) {
@@ -223,7 +223,7 @@ fn js_utf8_next(src: []u8, i: i64) i64 {
     return 0 - (i + 1);
 }
 
-unsafe fn js_scan_u(src: []u8, u: i64) self::Value {
+unsafe fn js_scan_u(src: readonly u8[], u: i64) self::Value {
     let esc = u - 1;
     let hi_r = self::js_hex4(src, u + 1);
     if (hi_r.kind == self::T_ERROR) { return hi_r; }
@@ -243,7 +243,7 @@ unsafe fn js_scan_u(src: []u8, u: i64) self::Value {
     return self::mkval(0, next, 0, 0);
 }
 
-unsafe fn js_scan_string(src: []u8, pos: i64) self::Value {
+unsafe fn js_scan_string(src: readonly u8[], pos: i64) self::Value {
     let n = len(src);
     var i = pos + 1;
     var escaped = 0;
@@ -278,7 +278,7 @@ unsafe fn js_scan_string(src: []u8, pos: i64) self::Value {
     return self::errval(self::E_END, n);
 }
 
-unsafe fn js_scan_number(src: []u8, pos: i64) self::Value {
+unsafe fn js_scan_number(src: readonly u8[], pos: i64) self::Value {
     let n = len(src);
     var i = pos;
     if (i < n && src[i] == 45) { i = i + 1; }
@@ -309,7 +309,7 @@ unsafe fn js_scan_number(src: []u8, pos: i64) self::Value {
     return self::mkval(self::T_NUMBER, pos, i, 0);
 }
 
-unsafe fn js_scan_literal(src: []u8, pos: i64, word: str, wl: i64, kind: i64) self::Value {
+unsafe fn js_scan_literal(src: readonly u8[], pos: i64, word: str, wl: i64, kind: i64) self::Value {
     var k = 0;
     while (k < wl) {
         let idx = pos + k;
@@ -320,7 +320,7 @@ unsafe fn js_scan_literal(src: []u8, pos: i64, word: str, wl: i64, kind: i64) se
     return self::mkval(kind, pos, pos + wl, 0);
 }
 
-unsafe fn js_scan_value(src: []u8, pos: i64, depth: i64) self::Value {
+unsafe fn js_scan_value(src: readonly u8[], pos: i64, depth: i64) self::Value {
     let i = self::js_skip_ws(src, pos);
     let n = len(src);
     if (i >= n) { return self::errval(self::E_END, n); }
@@ -338,7 +338,7 @@ unsafe fn js_scan_value(src: []u8, pos: i64, depth: i64) self::Value {
     return self::errval(self::E_CHAR, i);
 }
 
-unsafe fn js_scan_array(src: []u8, pos: i64, depth: i64) self::Value {
+unsafe fn js_scan_array(src: readonly u8[], pos: i64, depth: i64) self::Value {
     let n = len(src);
     var i = self::js_skip_ws(src, pos + 1);
     if (i >= n) { return self::errval(self::E_END, n); }
@@ -359,7 +359,7 @@ unsafe fn js_scan_array(src: []u8, pos: i64, depth: i64) self::Value {
     return self::errval(self::E_COMMA_A, pos);
 }
 
-unsafe fn js_scan_object(src: []u8, pos: i64, depth: i64) self::Value {
+unsafe fn js_scan_object(src: readonly u8[], pos: i64, depth: i64) self::Value {
     let n = len(src);
     var i = self::js_skip_ws(src, pos + 1);
     if (i >= n) { return self::errval(self::E_END, n); }
@@ -387,7 +387,7 @@ unsafe fn js_scan_object(src: []u8, pos: i64, depth: i64) self::Value {
     return self::errval(self::E_COMMA_O, pos);
 }
 
-pub fn parse(src: []u8) self::Value {
+pub fn parse(src: readonly u8[]) self::Value {
     unsafe {
         let p = self::js_skip_ws(src, 0);
         let v = self::js_scan_value(src, p, 0);
@@ -404,7 +404,7 @@ pub fn parse(src: []u8) self::Value {
 // Iterator handle layout (8-byte slots):
 //  0 kind, 8 pos, 16 end, 24 state (0 first, 1 after item, 2 done),
 //  32 key_kind, 40 key_start, 48 key_end, 56 key_flags.
-pub fn iter_init(src: []u8, v: self::Value, it: []mut u8) i64 {
+pub fn iter_init(src: readonly u8[], v: self::Value, it: u8[]) i64 {
     if (len(it) < self::ITERATOR_BYTES) { return self::W_EINVAL; }
     if (v.kind != self::T_ARRAY && v.kind != self::T_OBJECT) { return self::W_EINVAL; }
     if (v.start < 0 || v.end <= v.start + 1 || v.end > len(src)) { return self::W_EINVAL; }
@@ -424,7 +424,7 @@ pub fn iter_init(src: []u8, v: self::Value, it: []mut u8) i64 {
     return 0;
 }
 
-pub fn iter_next(src: []u8, it: []mut u8) self::Value {
+pub fn iter_next(src: readonly u8[], it: u8[]) self::Value {
     if (len(it) < self::ITERATOR_BYTES) { return self::errval(self::E_ARG, 0); }
     unsafe {
         let hp = ptr(it);
@@ -485,7 +485,7 @@ pub fn iter_next(src: []u8, it: []mut u8) self::Value {
     return self::errval(self::E_END, 0);
 }
 
-pub fn iter_key(it: []mut u8) self::Value {
+pub fn iter_key(it: u8[]) self::Value {
     if (len(it) < self::ITERATOR_BYTES) { return self::errval(self::E_ARG, 0); }
     unsafe {
         let hp = ptr(it);
@@ -496,7 +496,7 @@ pub fn iter_key(it: []mut u8) self::Value {
 
 // ---------------------------------------------------------------- accessors
 
-pub fn string_raw(src: []u8, v: self::Value) []u8 {
+pub fn string_raw(src: readonly u8[], v: self::Value) readonly u8[] {
     if (v.kind != self::T_STRING) { return src[0..0]; }
     let a = v.start + 1;
     let b = v.end - 1;
@@ -504,7 +504,7 @@ pub fn string_raw(src: []u8, v: self::Value) []u8 {
     return src[a..b];
 }
 
-unsafe fn js_hex4_any(src: []u8, a: i64, b: i64) i64 {
+unsafe fn js_hex4_any(src: readonly u8[], a: i64, b: i64) i64 {
     if (a + 3 >= b) { return 0 - 1; }
     var v = 0;
     var k = 0;
@@ -517,7 +517,7 @@ unsafe fn js_hex4_any(src: []u8, a: i64, b: i64) i64 {
     return v;
 }
 
-unsafe fn js_put_utf8(out: []mut u8, w: i64, cp: i64) i64 {
+unsafe fn js_put_utf8(out: u8[], w: i64, cp: i64) i64 {
     if (cp < 128) {
         if (w >= len(out)) { return self::W_ERANGE; }
         out[w] = cp.trunc_u8();
@@ -544,7 +544,7 @@ unsafe fn js_put_utf8(out: []mut u8, w: i64, cp: i64) i64 {
     return w + 4;
 }
 
-pub fn string_decode(src: []u8, v: self::Value, out: []mut u8) i64 {
+pub fn string_decode(src: readonly u8[], v: self::Value, out: u8[]) i64 {
     if (v.kind != self::T_STRING) { return self::W_EINVAL; }
     let a = v.start + 1;
     let b = v.end - 1;
@@ -613,7 +613,7 @@ pub fn string_decode(src: []u8, v: self::Value, out: []mut u8) i64 {
     return self::W_EINVAL;
 }
 
-pub fn string_eq(src: []u8, v: self::Value, expected: []u8) i64 {
+pub fn string_eq(src: readonly u8[], v: self::Value, expected: readonly u8[]) i64 {
     if (v.kind != self::T_STRING) { return 0; }
     let a = v.start + 1;
     let b = v.end - 1;
@@ -699,7 +699,7 @@ pub fn string_eq(src: []u8, v: self::Value, expected: []u8) i64 {
     return 0;
 }
 
-pub fn number_raw(src: []u8, v: self::Value) []u8 {
+pub fn number_raw(src: readonly u8[], v: self::Value) readonly u8[] {
     if (v.kind != self::T_NUMBER) { return src[0..0]; }
     let a = v.start;
     let b = v.end;
@@ -707,7 +707,7 @@ pub fn number_raw(src: []u8, v: self::Value) []u8 {
     return src[a..b];
 }
 
-pub fn number_i64(src: []u8, v: self::Value) self::IntValue {
+pub fn number_i64(src: readonly u8[], v: self::Value) self::IntValue {
     if (v.kind != self::T_NUMBER) { return self::IntValue.Invalid(); }
     var i = v.start;
     let end = v.end;
@@ -797,7 +797,7 @@ unsafe fn w_putc(hp: i64, c: i64) i64 {
     return 0;
 }
 
-unsafe fn w_bytes(hp: i64, s: []u8) i64 {
+unsafe fn w_bytes(hp: i64, s: readonly u8[]) i64 {
     var i = 0;
     while (i < len(s)) {
         let err = get64(hp + self::WB_ERR);
@@ -926,33 +926,33 @@ unsafe fn w_init(hp: i64, base: i64, cap: i64, fd: i64, pretty: i64) i64 {
     return 0;
 }
 
-pub fn writer_init_buffer(w: []mut u8, out: []mut u8, pretty: i64) i64 {
+pub fn writer_init_buffer(w: u8[], out: u8[], pretty: i64) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     if (len(out) == 0) { return self::W_EINVAL; }
     unsafe { self::w_init(ptr(w), ptr(out), len(out), 0 - 1, pretty); }
     return 0;
 }
 
-pub fn writer_init_stream(w: []mut u8, fd: i64, scratch: []mut u8, pretty: i64) i64 {
+pub fn writer_init_stream(w: u8[], fd: i64, scratch: u8[], pretty: i64) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     if (fd < 0 || len(scratch) == 0) { return self::W_EINVAL; }
     unsafe { self::w_init(ptr(w), ptr(scratch), len(scratch), fd, pretty); }
     return 0;
 }
 
-pub fn writer_used(w: []mut u8) i64 {
+pub fn writer_used(w: u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return 0; }
     unsafe { return get64(ptr(w) + self::WB_USED); }
     return 0;
 }
 
-pub fn writer_error(w: []mut u8) i64 {
+pub fn writer_error(w: u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe { return get64(ptr(w) + self::WB_ERR); }
     return self::W_EINVAL;
 }
 
-pub fn writer_finish(w: []mut u8) i64 {
+pub fn writer_finish(w: u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe {
         let hp = ptr(w);
@@ -985,7 +985,7 @@ unsafe fn w_begin_array(hp: i64) i64 {
     return 0;
 }
 
-pub fn writer_begin_array(w: []mut u8) i64 {
+pub fn writer_begin_array(w: u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe { return self::w_begin_array(ptr(w)); }
     return self::W_EINVAL;
@@ -1007,7 +1007,7 @@ unsafe fn w_begin_object(hp: i64) i64 {
     return 0;
 }
 
-pub fn writer_begin_object(w: []mut u8) i64 {
+pub fn writer_begin_object(w: u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe { return self::w_begin_object(ptr(w)); }
     return self::W_EINVAL;
@@ -1033,7 +1033,7 @@ unsafe fn w_end_array(hp: i64) i64 {
     return 0;
 }
 
-pub fn writer_end_array(w: []mut u8) i64 {
+pub fn writer_end_array(w: u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe { return self::w_end_array(ptr(w)); }
     return self::W_EINVAL;
@@ -1059,13 +1059,13 @@ unsafe fn w_end_object(hp: i64) i64 {
     return 0;
 }
 
-pub fn writer_end_object(w: []mut u8) i64 {
+pub fn writer_end_object(w: u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe { return self::w_end_object(ptr(w)); }
     return self::W_EINVAL;
 }
 
-unsafe fn js_utf8_ok(s: []u8) i64 {
+unsafe fn js_utf8_ok(s: readonly u8[]) i64 {
     var i = 0;
     let n = len(s);
     while (i < n) {
@@ -1116,7 +1116,7 @@ unsafe fn w_emit_string_byte(hp: i64, c: i64) i64 {
 }
 
 // Encode a string whose bytes the caller already validated as UTF-8.
-unsafe fn w_encode_string_valid(hp: i64, s: []u8) i64 {
+unsafe fn w_encode_string_valid(hp: i64, s: readonly u8[]) i64 {
     var r = self::w_putc(hp, 34);
     if (r < 0) { return r; }
     var i = 0;
@@ -1141,7 +1141,7 @@ unsafe fn w_encode_string_valid(hp: i64, s: []u8) i64 {
     return self::w_putc(hp, 34);
 }
 
-pub fn writer_key(w: []mut u8, key: []u8) i64 {
+pub fn writer_key(w: u8[], key: readonly u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe {
         let hp = ptr(w);
@@ -1165,7 +1165,7 @@ pub fn writer_key(w: []mut u8, key: []u8) i64 {
     return self::W_EINVAL;
 }
 
-pub fn writer_string(w: []mut u8, s: []u8) i64 {
+pub fn writer_string(w: u8[], s: readonly u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe {
         let hp = ptr(w);
@@ -1178,7 +1178,7 @@ pub fn writer_string(w: []mut u8, s: []u8) i64 {
     return self::W_EINVAL;
 }
 
-pub fn writer_null(w: []mut u8) i64 {
+pub fn writer_null(w: u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe {
         let hp = ptr(w);
@@ -1189,7 +1189,7 @@ pub fn writer_null(w: []mut u8) i64 {
     return self::W_EINVAL;
 }
 
-pub fn writer_bool(w: []mut u8, v: i64) i64 {
+pub fn writer_bool(w: u8[], v: i64) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe {
         let hp = ptr(w);
@@ -1201,7 +1201,7 @@ pub fn writer_bool(w: []mut u8, v: i64) i64 {
     return self::W_EINVAL;
 }
 
-pub fn writer_i64(w: []mut u8, v: i64) i64 {
+pub fn writer_i64(w: u8[], v: i64) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe {
         let hp = ptr(w);
@@ -1226,7 +1226,7 @@ pub fn writer_i64(w: []mut u8, v: i64) i64 {
     return self::W_EINVAL;
 }
 
-unsafe fn js_number_ok(raw: []u8) i64 {
+unsafe fn js_number_ok(raw: readonly u8[]) i64 {
     var i = 0;
     let n = len(raw);
     if (n == 0) { return 0; }
@@ -1257,7 +1257,7 @@ unsafe fn js_number_ok(raw: []u8) i64 {
     return 0;
 }
 
-pub fn writer_number_raw(w: []mut u8, raw: []u8) i64 {
+pub fn writer_number_raw(w: u8[], raw: readonly u8[]) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     unsafe {
         let hp = ptr(w);
@@ -1270,12 +1270,12 @@ pub fn writer_number_raw(w: []mut u8, raw: []u8) i64 {
     return self::W_EINVAL;
 }
 
-unsafe fn w_flush_pending(hp: i64, pend: []u8, n: i64) i64 {
+unsafe fn w_flush_pending(hp: i64, pend: readonly u8[], n: i64) i64 {
     if (n <= 0) { return 0; }
     return self::w_bytes(hp, pend[0..n]);
 }
 
-unsafe fn w_parsed_string(hp: i64, src: []u8, v: self::Value) i64 {
+unsafe fn w_parsed_string(hp: i64, src: readonly u8[], v: self::Value) i64 {
     let a = v.start + 1;
     let b = v.end - 1;
     if (a < 0 || b < a || b > len(src)) { return self::w_fail(hp, self::W_EINVAL); }
@@ -1387,7 +1387,7 @@ unsafe fn w_parsed_string(hp: i64, src: []u8, v: self::Value) i64 {
     return self::w_putc(hp, 34);
 }
 
-unsafe fn w_before_key_parsed(hp: i64, src: []u8, key: self::Value) i64 {
+unsafe fn w_before_key_parsed(hp: i64, src: readonly u8[], key: self::Value) i64 {
     let err = get64(hp + self::WB_ERR);
     if (err < 0) { return err; }
     if (key.kind != self::T_STRING) { return self::w_fail(hp, self::W_EINVAL); }
@@ -1410,7 +1410,7 @@ unsafe fn w_before_key_parsed(hp: i64, src: []u8, key: self::Value) i64 {
     return 0;
 }
 
-unsafe fn w_lit_match(src: []u8, pos: i64, limit: i64, lit: str, n: i64) i64 {
+unsafe fn w_lit_match(src: readonly u8[], pos: i64, limit: i64, lit: str, n: i64) i64 {
     if (pos + n > limit) { return 0; }
     var k = 0;
     while (k < n) {
@@ -1423,7 +1423,7 @@ unsafe fn w_lit_match(src: []u8, pos: i64, limit: i64, lit: str, n: i64) i64 {
 // Copy one JSON value from src[pos..limit] to the writer, consuming it
 // directly from the validated input without re-scanning nested children.
 // Returns the position just after the value, or a negative writer error.
-unsafe fn w_copy_raw(hp: i64, src: []u8, pos: i64, limit: i64) i64 {
+unsafe fn w_copy_raw(hp: i64, src: readonly u8[], pos: i64, limit: i64) i64 {
     if (pos < 0 || pos >= limit || limit > len(src)) { return self::w_fail(hp, self::W_EINVAL); }
     let c = src[pos];
     if (c == 34) {
@@ -1535,7 +1535,7 @@ unsafe fn w_copy_raw(hp: i64, src: []u8, pos: i64, limit: i64) i64 {
     return self::w_fail(hp, self::W_EINVAL);
 }
 
-pub fn write_value(w: []mut u8, src: []u8, v: self::Value) i64 {
+pub fn write_value(w: u8[], src: readonly u8[], v: self::Value) i64 {
     if (len(w) < self::WRITER_BYTES) { return self::W_EINVAL; }
     if (v.kind < self::T_NULL || v.kind > self::T_OBJECT) { return self::W_EINVAL; }
     if (v.start < 0 || v.end <= v.start || v.end > len(src)) { return self::W_EINVAL; }

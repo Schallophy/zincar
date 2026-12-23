@@ -11,7 +11,7 @@ fn error(message: str) i64 {
 
 fn report(number: i64, message: str) i64 {
     var storage: [256]u8 = [];
-    let out = view_mut(storage);
+    let out = storage[0..len(storage)];
     wr_init(out, io::STDERR);
     wr_str(out, "line-filter: line ");
     wr_num(out, number);
@@ -22,7 +22,7 @@ fn report(number: i64, message: str) i64 {
     return 1;
 }
 
-fn contains(line: scoped []u8, needle: scoped []u8) bool {
+fn contains(line: scoped readonly u8[], needle: scoped readonly u8[]) bool {
     let count = len(needle);
     let rest = len(line) - count;
     if (count == 0) { return true; }
@@ -41,7 +41,7 @@ fn read_error(number: i64, code: i64) i64 {
 }
 
 // Chunk output so the user's line limit is not a platform's syscall count.
-fn write_match(line: scoped []u8) i64 {
+fn write_match(line: scoped readonly u8[]) i64 {
     var offset = 0;
     while (offset < len(line)) {
         var count = len(line) - offset;
@@ -53,7 +53,7 @@ fn write_match(line: scoped []u8) i64 {
 }
 
 // Only a complete Line is eligible for matching or publication.
-fn process(record: line_reader::GrowingNext, line: scoped []u8, needle: scoped []u8, number: i64) i64 {
+fn process(record: line_reader::GrowingNext, line: scoped readonly u8[], needle: scoped readonly u8[], number: i64) i64 {
     match (record) {
         case End() { return 0; }
         case Failed(code) { return read_error(number, code); }
@@ -67,13 +67,13 @@ fn process(record: line_reader::GrowingNext, line: scoped []u8, needle: scoped [
     return 1;
 }
 
-fn filter(input: scoped Input, needle: scoped []u8, limit: i64) i64 {
+fn filter(input: scoped Input, needle: scoped readonly u8[], limit: i64) i64 {
     var reader = line_reader::init_input();
     var scratch: [8192]u8 = [];
     let line = owned_bytes();
     var number = 1;
     while (1) {
-        let record = line_reader::next_input(mut reader, mut input, view_mut(scratch), mut line, limit);
+        let record = line_reader::next_input(mut reader, mut input, scratch, mut line, limit);
         let status = process(record, bytes_view(line), needle, number);
         if (status >= 0) { return status; }
         number = number + 1;

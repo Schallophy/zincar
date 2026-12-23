@@ -1,13 +1,13 @@
 // lib — directory listing on top of the normalized getdents stream.
 //
-// The handle is a caller-owned []u8 of 48 bytes: fd (+0), buffer (+8), capacity (+16), filled
+// The handle is a caller-owned u8[] of 48 bytes: fd (+0), buffer (+8), capacity (+16), filled
 // length (+24), next-record offset (+32), current-record offset (+40). The buffer is a second
-// caller-owned []u8. All raw work (sys_open_dir, sys_getdents, byte reads) sits in unsafe blocks.
+// caller-owned u8[]. All raw work (sys_open_dir, sys_getdents, byte reads) sits in unsafe blocks.
 // All operations on this forgeable state require explicit unsafe authority.
 
 include "../rt/zcr.zcr";
 
-unsafe fn dr_next(h: []mut u8) i64 {
+unsafe fn dr_next(h: u8[]) i64 {
     var hp = 0;
     var len = 0;
     var pos = 0;
@@ -39,7 +39,7 @@ unsafe fn dr_next(h: []mut u8) i64 {
     return 1;
 }
 
-unsafe fn dr_init(h: []mut u8, path: str, buf: []mut u8) i64 {
+unsafe fn dr_init(h: u8[], path: str, buf: u8[]) i64 {
     var fd = 0;
     unsafe { fd = sys_open_dir(path); }
     if (fd < 0) { return fd; }
@@ -55,7 +55,7 @@ unsafe fn dr_init(h: []mut u8, path: str, buf: []mut u8) i64 {
     return 0;
 }
 
-unsafe fn dr_name(h: []mut u8) str {
+unsafe fn dr_name(h: u8[]) str {
     var hp = 0;
     unsafe { hp = ptr(h); }
     var s = "";
@@ -63,7 +63,7 @@ unsafe fn dr_name(h: []mut u8) str {
     return s;
 }
 
-unsafe fn dr_type(h: []mut u8) i64 {
+unsafe fn dr_type(h: u8[]) i64 {
     var hp = 0;
     unsafe { hp = ptr(h); }
     var t = 0;
@@ -71,13 +71,13 @@ unsafe fn dr_type(h: []mut u8) i64 {
     return t;
 }
 
-unsafe fn dr_name_is(h: []mut u8, s: str) i64 {
+unsafe fn dr_name_is(h: u8[], s: str) i64 {
     var eq = 0;
     unsafe { eq = zcr_strcmp(dr_name(h), s) == 0; }
     return eq;
 }
 
-unsafe fn dr_close_raw(h: []mut u8) i64 {
+unsafe fn dr_close_raw(h: u8[]) i64 {
     var fd = 0;
     unsafe { fd = get64(ptr(h) + 0); }
     if (fd < 0) { return 0; }
@@ -88,4 +88,4 @@ unsafe fn dr_close_raw(h: []mut u8) i64 {
     }
     return r;
 }
-unsafe fn dr_close(h: []mut u8) i64 { return dr_close_raw(h); }
+unsafe fn dr_close(h: u8[]) i64 { return dr_close_raw(h); }

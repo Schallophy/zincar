@@ -333,7 +333,7 @@ compiler code was modified in this PR.
      Dead `ar_cmp_lit`/`ar_from_str`/`ar_eq_str` helpers were removed and
      `ar_eq_lit` compares lengths before bytes.
    - Remaining gap: arena string handles and `str` values still cannot be
-     passed as `scoped []u8` views, so `mstr_byte` remains for literal/arena
+     passed as `scoped readonly u8[]` views, so `mstr_byte` remains for literal/arena
      strings (`main.zcr`, `mem.zcr`, `comment_find`), `main.zcr` still rejects
      `-oFILE`, and `out_handle`/`escape_c_string` cannot use the slice-based
      quote helpers directly.
@@ -378,7 +378,7 @@ compiler code was modified in this PR.
      diagnostics can be ordinary matched values instead of tagged integers.
 
 5. **Records and generic element types in arrays/slices.**
-   - `[N]T` / `[]T` currently exclude struct/value-record elements, and
+   - `[N]T` / `readonly T[]` currently exclude struct/value-record elements, and
      `lib/vec` is `i64`-only; the translator stores record tables as word
      arrays and cannot write `[N]TypeRec` or return slices of records.
    - Proposal: permit eligible value records (and generic type parameters) as
@@ -405,7 +405,7 @@ compiler code was modified in this PR.
      initialization and release require a direct safe function body
      statement`), and explicit close inside error branches is rejected.
      `bytes_view(owner)` is accepted only as an immediate argument to a
-     `scoped []u8` helper parameter, not stored or returned.
+     `scoped readonly u8[]` helper parameter, not stored or returned.
    - Workarounds: `emit_stmt.zcr:emit_header`, `read_file_into`, and
      `write_output_file` rely on automatic cleanup (no explicit close on error
      paths), stream license bytes through an `owned_bytes` line buffer (the

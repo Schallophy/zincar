@@ -1,6 +1,6 @@
 // strbuf — a bounded, NUL-terminated string builder.
 //
-// The handle is a []u8 block with a 16-byte header (len, capacity) followed by the bytes.
+// The handle is a writable u8[] block with a 16-byte header (len, capacity) followed by the bytes.
 // Memory comes from a region, so the backing store is caller-owned; the builder never
 // allocates behind the caller's back. Every append checks capacity and traps on overflow.
 //
@@ -21,7 +21,7 @@ fn strbuf_fail() i64 {
     return 0;
 }
 
-fn strbuf_ok(b: []mut u8) i64 {
+fn strbuf_ok(b: u8[]) i64 {
     if (len(b) < STRBUF_HDR + 1) { return 0; }
     var n = 0;
     var cap = 0;
@@ -35,7 +35,7 @@ fn strbuf_ok(b: []mut u8) i64 {
 }
 
 // Carve a builder with room for cap-1 bytes plus the terminating NUL.
-fn strbuf_new(r: []mut u8, cap: i64) []mut u8 {
+fn strbuf_new(r: u8[], cap: i64) u8[] {
     if (cap < 1 || cap > STRBUF_MAX) { return region_fail_u8(r); }
     let b = region_alloc(r, STRBUF_HDR + cap);
     unsafe {
@@ -47,7 +47,7 @@ fn strbuf_new(r: []mut u8, cap: i64) []mut u8 {
 }
 
 // Use a caller-supplied block as the builder (its capacity is len(buf)-HDR).
-fn strbuf_init(buf: []mut u8) []mut u8 {
+fn strbuf_init(buf: u8[]) u8[] {
     if (len(buf) < STRBUF_HDR + 1) { return region_fail_u8(buf); }
     unsafe {
         put64(ptr(buf) + 0, 0);
@@ -57,19 +57,19 @@ fn strbuf_init(buf: []mut u8) []mut u8 {
     return buf;
 }
 
-fn strbuf_len(b: []mut u8) i64 {
+fn strbuf_len(b: u8[]) i64 {
     if (strbuf_ok(b) == 0) { return region_fail_i64(); }
     unsafe { return get64(ptr(b) + 0); }
     return 0;
 }
 
-fn strbuf_capacity(b: []mut u8) i64 {
+fn strbuf_capacity(b: u8[]) i64 {
     if (strbuf_ok(b) == 0) { return region_fail_i64(); }
     unsafe { return get64(ptr(b) + 8); }
     return 0;
 }
 
-fn strbuf_reset(b: []mut u8) {
+fn strbuf_reset(b: u8[]) {
     if (strbuf_ok(b) == 0) {
         let z = strbuf_fail();
         return;
@@ -80,7 +80,7 @@ fn strbuf_reset(b: []mut u8) {
     }
 }
 
-fn strbuf_truncate(b: []mut u8, n: i64) {
+fn strbuf_truncate(b: u8[], n: i64) {
     if (strbuf_ok(b) == 0) {
         let z = strbuf_fail();
         return;
@@ -97,7 +97,7 @@ fn strbuf_truncate(b: []mut u8, n: i64) {
     }
 }
 
-fn strbuf_append(b: []mut u8, s: str) {
+fn strbuf_append(b: u8[], s: str) {
     if (strbuf_ok(b) == 0) {
         let z = strbuf_fail();
         return;
@@ -123,7 +123,7 @@ fn strbuf_append(b: []mut u8, s: str) {
 }
 
 // Append a length-bearing byte view, including embedded NUL bytes.
-fn strbuf_append_bytes(b: []mut u8, s: []u8) {
+fn strbuf_append_bytes(b: u8[], s: readonly u8[]) {
     if (strbuf_ok(b) == 0) {
         let z = strbuf_fail();
         return;
@@ -152,7 +152,7 @@ fn strbuf_append_bytes(b: []mut u8, s: []u8) {
     }
 }
 
-fn strbuf_putc(b: []mut u8, c: i64) {
+fn strbuf_putc(b: u8[], c: i64) {
     if (strbuf_ok(b) == 0) {
         let z = strbuf_fail();
         return;
@@ -175,7 +175,7 @@ fn strbuf_putc(b: []mut u8, c: i64) {
 }
 
 // Signed decimal. Splitting the magnitude without negating v also covers the i64 minimum.
-fn strbuf_put_i64(b: []mut u8, v: i64) {
+fn strbuf_put_i64(b: u8[], v: i64) {
     if (strbuf_ok(b) == 0) {
         let z = strbuf_fail();
         return;
@@ -206,7 +206,7 @@ fn strbuf_put_i64(b: []mut u8, v: i64) {
 
 // 0x plus lowercase hexadecimal digits. Non-negative values drop leading zeros;
 // negative values show the full 16-digit two's-complement form.
-fn strbuf_put_hex(b: []mut u8, v: i64) {
+fn strbuf_put_hex(b: u8[], v: i64) {
     let digits = "0123456789abcdef";
     strbuf_append(b, "0x");
     var start = 60;
@@ -225,7 +225,7 @@ fn strbuf_put_hex(b: []mut u8, v: i64) {
     }
 }
 
-fn strbuf_put_bool(b: []mut u8, v: i64) {
+fn strbuf_put_bool(b: u8[], v: i64) {
     if (v != 0) {
         strbuf_append(b, "true");
     } else {
@@ -234,7 +234,7 @@ fn strbuf_put_bool(b: []mut u8, v: i64) {
 }
 
 // Finish the builder: the bytes are already NUL-terminated at data[len].
-fn strbuf_finish(b: []mut u8) str {
+fn strbuf_finish(b: u8[]) str {
     if (strbuf_ok(b) == 0) {
         let z = strbuf_fail();
         return 0;

@@ -19,7 +19,7 @@ const ARENA_CAP = 8388608;         // 8 MiB: nodes + decoded strings
 const OUT_CAP   = 8192;            // streaming output buffer
 
 struct Writer {
-    buf: []mut u8,
+    buf: u8[],
     n: i64,
     pretty: i64
 }
@@ -52,7 +52,7 @@ fn w_indent(w: *Writer, depth: i64) {
     return 0;
 }
 
-fn w_bytes(w: *Writer, s: []u8) {
+fn w_bytes(w: *Writer, s: readonly u8[]) {
     var i = 0;
     while (i < len(s)) {
         w_ch(w, s[i]);
@@ -70,7 +70,7 @@ fn w_cstr(w: *Writer, s: str) {
     return 0;
 }
 
-fn w_string(w: *Writer, s: []u8) {
+fn w_string(w: *Writer, s: readonly u8[]) {
     w_ch(w, 34);
     var i = 0;
     while (i < len(s)) {
@@ -319,7 +319,7 @@ fn main(h, sp) i64 {
     }
 
     var input: [SRC_CAP]u8 = [];
-    let src = view_mut(input);
+    let src = input[0..len(input)];
     var n = 0;
     var from_stdin = 0;
     if (file == 0) {
@@ -345,7 +345,7 @@ fn main(h, sp) i64 {
     }
 
     unsafe {
-        let arena: []mut u8 = view_mut(alloc(ARENA_CAP));
+        let arena: u8[] = alloc(ARENA_CAP);
         match (jsonparse::parse(src[0..n], arena)) {
             case Ok(root) { return write_query(root, path, compact); }
             case Err(offset, message) {
@@ -380,7 +380,7 @@ fn write_query(root: *jsonparse::Node, path: *u8, compact: i64) i64 {
     }
 
     var output: [OUT_CAP]u8 = [];
-    let wbuf = view_mut(output);
+    let wbuf = output[0..len(output)];
     let wr: *Writer = alloc(sizeof(Writer));
     wr.buf = wbuf;
     wr.n = 0;

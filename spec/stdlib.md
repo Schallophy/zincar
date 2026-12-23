@@ -142,7 +142,7 @@ moves a policy explosion into every product.
 What really turns "light" into "heavy" is not formatting, but the **syscall**. `zcr_putc` is one allocation + one
 syscall: printing one character takes half a microsecond. For high-frequency output you have to buffer.
 
-`lib/writer.zcr` implements the contract. The handle is a `[]u8` block with a 24-byte header, followed by the data:
+`lib/writer.zcr` implements the contract. The handle is a `u8[]` block with a 24-byte header, followed by the data:
 
 ```
 w +0    fd
@@ -155,14 +155,14 @@ w +24   data...
 wr_init(w, fd);      // 0 on success; capacity is len(w)-WR_HDR, must be >= 1
 wr_flush(w);         // write the buffered bytes and reset length; empty flush is a no-op
 wr_byte(w, c);
-wr_bytes(w, s);      // []u8
+wr_bytes(w, s);      // readonly u8[]
 wr_str(w, s);
 wr_num(w, n);        // signed i64, including the minimum
 wr_len(w); wr_capacity(w); wr_fd(w);
 ```
 
 The why is the same as `region`/`strbuf`: the caller owns the memory, the public functions are safe, and the
-handle is `[]u8` so safe code cannot forge a `*Writer`. There is no zero-capacity/unbuffered mode; a writer with
+handle is `u8[]` so safe code cannot forge a `*Writer`. There is no zero-capacity/unbuffered mode; a writer with
 no room is a programming error. `wr_flush` delegates the short-write loop to `zcr_write_n`; a failed or partial
 write is fatal instead of silently dropping output. `wr_bytes` rejects source/destination overlap
 with the handle, and header/cursor corruption traps through `wr_ok`.
@@ -232,7 +232,7 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/path.zcr` | 130 | legacy join / dir / base / ext / absolute checks |
 | `lib/path_bytes.zcr` | 111 | checked lexical POSIX/Windows byte paths |
 | `lib/env.zcr` | 96 | environment: count / get / has; borrowed and read-only |
-| `lib/writer.zcr` | 176 | buffered output into a caller-owned []u8 block |
+| `lib/writer.zcr` | 176 | buffered output into a caller-owned u8[] block |
 | `lib/proc.zcr` | 31 | process helpers |
 | `lib/process.zcr` | — | [synchronous subprocesses](subprocess.md) (`std.process`, POSIX) |
 | `lib/tool.zcr` | 289 | test/tool helpers |
@@ -258,11 +258,11 @@ If both answers are "no", do not write it.
 ## 9. Data abstractions (`lib`)
 
 The first data layer follows one ownership rule: **the backing memory is allocated by the caller**;
-the library only carves bounded blocks out of a `region`. A `region` is itself a `[]u8` with a
+the library only carves bounded blocks out of a `region`. A `region` is itself a `u8[]` with a
 32-byte header (used / capacity). This is not a convenience limit; in v0 `alloc` belongs to the
 function frame, so a library cannot allocate a block and return it safely.
 
-Handles are `[]u8`, never raw pointers, so safe code cannot forge them by passing an integer.
+Handles are `u8[]`, never raw pointers, so safe code cannot forge them by passing an integer.
 The library's raw header access is inside `unsafe`; the public functions are ordinary safe
 functions. Capacity is fixed at construction; overflow traps or returns a status (see each API).
 There is no hidden allocation, no realloc, and no destruction: the region owner decides when the
@@ -271,14 +271,14 @@ whole block is reclaimed.
 | File | API | Notes |
 |---|---|---|
 | `lib/vec.zcr` | `vec_new`, `vec_push`, `vec_get`, `vec_set`, `vec_pop`, `vec_last`, `vec_clear`, `vec_len`, `vec_capacity` | element type is `i64`; header + `cap*8` bytes |
-| `lib/strbuf.zcr` | `strbuf_new`, `strbuf_init`, `strbuf_append`, `strbuf_append_bytes`, `strbuf_putc`, `strbuf_put_i64`, `strbuf_put_hex`, `strbuf_put_bool`, `strbuf_finish`, `strbuf_len`, `strbuf_capacity`, `strbuf_reset`, `strbuf_truncate` | capacity includes the terminating NUL; `strbuf_append_bytes` copies a `[]u8` including embedded NUL; overflow traps |
+| `lib/strbuf.zcr` | `strbuf_new`, `strbuf_init`, `strbuf_append`, `strbuf_append_bytes`, `strbuf_putc`, `strbuf_put_i64`, `strbuf_put_hex`, `strbuf_put_bool`, `strbuf_finish`, `strbuf_len`, `strbuf_capacity`, `strbuf_reset`, `strbuf_truncate` | capacity includes the terminating NUL; `strbuf_append_bytes` copies a `readonly u8[]` including embedded NUL; overflow traps |
 | `lib/map.zcr` | `map_new`, `map_put`, `map_get`, `map_has`, `map_del`, `map_len`, `map_capacity`, `map_clear`, `map_slot_used`, `map_key_at`, `map_val_at`, `map_next` | key is a borrowed `str`; value is `i64`; empty key allowed, null key rejected; open addressing + tombstones; no resize |
-| `lib/path.zcr` | `path_is_abs`, `path_base`, `path_ext`, `path_dir`, `path_join` | pure string operations; functions that produce a new string write into a caller `[]u8` |
+| `lib/path.zcr` | `path_is_abs`, `path_base`, `path_ext`, `path_dir`, `path_join` | pure string operations; functions that produce a new string write into a caller `u8[]` |
 
 Example (the public functions are callable from `--safe` code; only the backing `alloc` is unsafe):
 
 ```c
-var r: []u8 = 0;
+var r: u8[] = 0;
 unsafe { r = alloc(65536); }
 region_init(r);
 
@@ -297,7 +297,7 @@ region block). Iteration is explicit: `map_next(m, start)` returns the next used
 `map_key_at` / `map_val_at` read it. This avoids function pointers and closures, which v0 does
 not have. Operations revalidate slice lengths, header capacities, cursors and live/tombstone
 counts before touching memory; malformed headers trap instead of wrapping. Because the handle
-is still a `[]u8`, safe code can corrupt its bytes, so treat it as unique storage and keep
+is still a `u8[]`, safe code can corrupt its bytes, so treat it as unique storage and keep
 borrowed keys valid; see [`memory-safety.md`](memory-safety.md).
 
 ---
@@ -337,10 +337,10 @@ invalid address is undefined and may fault. Pass the `sp` that `main(hp, sp)` re
 
 This lives in its own file: `lib/io.zcr` is included by `examples/hello.zcr`, and the frozen
 Python seed compiler only parses the anchor-era syntax (no parameter annotations, no return
-types). The slice API needs typed `[]u8` parameters, so it cannot share that file until the
+types). The slice API needs typed byte view parameters, so it cannot share that file until the
 seed is rebaselined.
 
-`io_read(fd, buf: []u8)`, `io_write(fd, buf: []u8)` and `io_write_all(fd, buf: []u8)` take the
+`io_read(fd, buf: u8[])`, `io_write(fd, buf: readonly u8[])` and `io_write_all(fd, buf: scoped readonly u8[])` take the
 slice; the address is derived inside one `unsafe { ... }` block, so a `--safe` program never
 names a pointer. The return value is the syscall's: bytes transferred, or the negative errno.
 
@@ -355,7 +355,7 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   error stops and returns it.
 - The one-call read/write and `io_write_all` return 0 for an empty slice without a syscall.
 - `examples/io.zcr` is the `--safe` acceptance case: one `unsafe { alloc }` for the buffer,
-  everything else passes `[]u8`. `tests/io.zcr` feeds it a pipe and checks the echo, the short
+  everything else passes byte views (`readonly u8[]` for writes). `tests/io.zcr` feeds it a pipe and checks the echo, the short
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
@@ -439,7 +439,7 @@ atomicity and literal-NUL rules in §3.29 and owned-text/owned-byte-buffer.md.
 
 ### Writing a byte view as a line (`std.io`)
 
-`io::write_bytes_line(fd, buf: scoped []u8)` writes the entire view, then
+`io::write_bytes_line(fd, buf: scoped readonly u8[])` writes the entire view, then
 exactly one LF, including for an empty view. It preserves embedded NUL
 bytes and accepts `text_view(owner)` without copying or allocating a
 newline-extended buffer. The call returns 0 on success or a negative
@@ -453,7 +453,7 @@ NUL-terminated `str`.
 ### Checked file I/O and automatic close
 
 Use `let file = file_open_read(path)` in a checked function. Read into a
-writable byte view with `file_read(file, view_mut(buffer))`; it returns bytes
+writable byte view with `file_read(file, buffer)`; it returns bytes
 read, zero at EOF with a nonempty view, or a negative error (including a
 failed open). Successful opens close automatically on return. If you need
 to release the file earlier, use `file_close(file);` or bind the result with
@@ -472,7 +472,7 @@ Use a checked `Result<T,i64>` function and direct File call bindings with
 
 A checked script can reuse the bytes from an argument without a scratch
 copy: `let text = args::get(1);` then `find(str_view(text))`, where `find`
-takes `scoped []u8`. See the [proven backing and scope rules](v0.md).
+takes `scoped readonly u8[]`. See the [proven backing and scope rules](v0.md).
 An out-of-range `args::get` remains null; the view has zero bytes, just as
 for empty text. Test `text == 0` first if absence matters.
 
@@ -527,7 +527,7 @@ backend copies the four fields out of its own target structure (Linux `stat`, Da
 ### Checked byte views (`lib/bytes.zcr`)
 
 Use `use bytes` with `--module-source lib/bytes.zcr` for
-[`lib/bytes.zcr`](../lib/bytes.zcr). Every input is a `scoped []u8` view
+[`lib/bytes.zcr`](../lib/bytes.zcr). Every input is a `scoped readonly u8[]` view
 (slices, fixed arrays, literals, `text_view`, or forwarded scoped parameters),
 so no helper copies, allocates, or returns a view; spans are offsets into the
 caller's original bytes.
@@ -546,14 +546,14 @@ caller's original bytes.
 - `quoted_len(src)` returns the byte count of a double-quoted C/Zincar-style
   escaped rendering (`\"`, `\\`, `\0`, `\t`, `\n`, `\r`, or lowercase `\xhh`
   for other control/high bytes; printable ASCII unchanged). `quote_into(out,
-  src)` writes it into a caller `[]mut u8` and returns the byte count, or `-34`
+  src)` writes it into a caller `u8[]` and returns the byte count, or `-34`
   without modifying `out` when too small.
 - `to_str(out, src)` copies arbitrary bytes and appends a NUL terminator; it
   returns the source byte count or `-34` without modifying `out` when it cannot
   hold the terminator. Embedded NULs are copied, but ordinary `str` operations
   still stop at the first one.
 
-These are checked convenience operations over existing `[]T`/`scoped []u8`
+These are checked convenience operations over existing `readonly T[]`/`scoped readonly u8[]`
 and `Text` views; they add no new lifetime model and require no `unsafe`.
 
 ### Checked lexical path bytes
@@ -638,7 +638,7 @@ and the `--safe` caller.
 `fl_put(path, mode, data)` creates or truncates `path`, writes every byte, and closes; it returns
 0 when the file is complete and closed, otherwise the first negative errno (a write that ends
 short without an error is `-5`, EIO — the file exists but is not what the caller handed over).
-`fl_put_str` is the same for a string body: a `[]u8` cannot be built from a `str` variable, so
+`fl_put_str` is the same for a string body: a `readonly u8[]` cannot be built from a `str` variable, so
 it walks the bytes with the same retry rule as `io_write_all`. `FILE_READ` (0644) and
 `FILE_RUN` (0755) name the two permission sets the build needs; the umask still applies.
 The primitive is `sys_create(path, mode)`: Linux uses its `creat` syscall, macOS (which has none)
@@ -863,10 +863,10 @@ pub enum TimestampFormat { Written(i64), Need(i64), Error(i64) }
 
 pub fn utc_now() TimestampResult;
 pub fn timestamp_from_unix(seconds: i64, nanoseconds: i64) TimestampResult;
-pub fn parse_rfc3339(src: scoped []u8) TimestampResult;
-pub fn format_rfc3339(value: Timestamp, out: []mut u8) TimestampFormat;
+pub fn parse_rfc3339(src: scoped readonly u8[]) TimestampResult;
+pub fn format_rfc3339(value: Timestamp, out: u8[]) TimestampFormat;
 pub fn format_rfc3339_offset(value: Timestamp, offset_minutes: i64,
-                              out: []mut u8) TimestampFormat;
+                              out: u8[]) TimestampFormat;
 ```
 
 `Ok(seconds, nanoseconds)` carries checked components, e.g. match the
@@ -917,56 +917,56 @@ pub struct Value { kind: i64, start: i64, end: i64, flags: i64 }
 pub struct WriterState { used: i64, depth: i64, err: i64, flags: i64 }
 pub enum IntValue { Ok(i64), Invalid(), Overflow() }
 
-pub fn parse(src: scoped []u8) Value;
+pub fn parse(src: scoped readonly u8[]) Value;
 pub fn is_error(v: Value) i64;
 pub fn error_code(v: Value) i64;
 pub fn error_pos(v: Value) i64;
 pub fn error_message(code: i64) str;
-pub fn error_line(src: scoped []u8, pos: i64) i64;
-pub fn error_column(src: scoped []u8, pos: i64) i64;
+pub fn error_line(src: scoped readonly u8[], pos: i64) i64;
+pub fn error_column(src: scoped readonly u8[], pos: i64) i64;
 
-pub fn iter_init(src: scoped []u8, v: Value, it: []mut u8) i64;
-pub fn iter_next(src: scoped []u8, it: []mut u8) Value;
-pub fn iter_key(it: []mut u8) Value;
+pub fn iter_init(src: scoped readonly u8[], v: Value, it: u8[]) i64;
+pub fn iter_next(src: scoped readonly u8[], it: u8[]) Value;
+pub fn iter_key(it: u8[]) Value;
 
 pub fn string_escaped(v: Value) i64;
-pub fn string_raw(src: []u8, v: Value) []u8;
-pub fn string_decode(src: scoped []u8, v: Value, out: []mut u8) i64;
-pub fn string_eq(src: scoped []u8, v: Value, expected: scoped []u8) i64;
-pub fn number_raw(src: []u8, v: Value) []u8;
-pub fn number_i64(src: scoped []u8, v: Value) IntValue;
+pub fn string_raw(src: readonly u8[], v: Value) readonly u8[];
+pub fn string_decode(src: scoped readonly u8[], v: Value, out: u8[]) i64;
+pub fn string_eq(src: scoped readonly u8[], v: Value, expected: scoped readonly u8[]) i64;
+pub fn number_raw(src: readonly u8[], v: Value) readonly u8[];
+pub fn number_i64(src: scoped readonly u8[], v: Value) IntValue;
 
-pub fn writer_init_buffer(st: mut WriterState, seen: []mut u8, kind: []mut u8,
-                          want: []mut u8, out: []mut u8, flags: i64) i64;
-pub fn writer_init_stream(st: mut WriterState, seen: []mut u8, kind: []mut u8,
-                          want: []mut u8, fd: i64, scratch: []mut u8, flags: i64) i64;
-pub fn writer_begin_array(st: mut WriterState, seen: []mut u8, kind: []mut u8,
-                          want: []mut u8, out: []mut u8, fd: i64) i64;
-pub fn writer_end_array(st: mut WriterState, seen: []mut u8, kind: []mut u8,
-                        want: []mut u8, out: []mut u8, fd: i64) i64;
-pub fn writer_begin_object(st: mut WriterState, seen: []mut u8, kind: []mut u8,
-                           want: []mut u8, out: []mut u8, fd: i64) i64;
-pub fn writer_end_object(st: mut WriterState, seen: []mut u8, kind: []mut u8,
-                         want: []mut u8, out: []mut u8, fd: i64) i64;
-pub fn writer_key(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                  out: []mut u8, fd: i64, key: scoped []u8) i64;
-pub fn writer_string(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                     out: []mut u8, fd: i64, s: scoped []u8) i64;
-pub fn writer_string_verbatim(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                              out: []mut u8, fd: i64, s: scoped []u8) i64;
-pub fn writer_number_raw(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                         out: []mut u8, fd: i64, raw: scoped []u8) i64;
-pub fn writer_i64(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                  out: []mut u8, fd: i64, v: i64) i64;
-pub fn writer_bool(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                   out: []mut u8, fd: i64, v: i64) i64;
-pub fn writer_null(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                   out: []mut u8, fd: i64) i64;
+pub fn writer_init_buffer(st: mut WriterState, seen: u8[], kind: u8[],
+                          want: u8[], out: u8[], flags: i64) i64;
+pub fn writer_init_stream(st: mut WriterState, seen: u8[], kind: u8[],
+                          want: u8[], fd: i64, scratch: u8[], flags: i64) i64;
+pub fn writer_begin_array(st: mut WriterState, seen: u8[], kind: u8[],
+                          want: u8[], out: u8[], fd: i64) i64;
+pub fn writer_end_array(st: mut WriterState, seen: u8[], kind: u8[],
+                        want: u8[], out: u8[], fd: i64) i64;
+pub fn writer_begin_object(st: mut WriterState, seen: u8[], kind: u8[],
+                           want: u8[], out: u8[], fd: i64) i64;
+pub fn writer_end_object(st: mut WriterState, seen: u8[], kind: u8[],
+                         want: u8[], out: u8[], fd: i64) i64;
+pub fn writer_key(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
+                  out: u8[], fd: i64, key: scoped readonly u8[]) i64;
+pub fn writer_string(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
+                     out: u8[], fd: i64, s: scoped readonly u8[]) i64;
+pub fn writer_string_verbatim(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
+                              out: u8[], fd: i64, s: scoped readonly u8[]) i64;
+pub fn writer_number_raw(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
+                         out: u8[], fd: i64, raw: scoped readonly u8[]) i64;
+pub fn writer_i64(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
+                  out: u8[], fd: i64, v: i64) i64;
+pub fn writer_bool(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
+                   out: u8[], fd: i64, v: i64) i64;
+pub fn writer_null(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
+                   out: u8[], fd: i64) i64;
 pub fn writer_used(st: mut WriterState) i64;
 pub fn writer_error(st: mut WriterState) i64;
-pub fn writer_finish(st: mut WriterState, out: []mut u8, fd: i64) i64;
-pub fn write_value(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                   out: []mut u8, fd: i64, src: scoped []u8, v: Value) i64;
+pub fn writer_finish(st: mut WriterState, out: u8[], fd: i64) i64;
+pub fn write_value(st: mut WriterState, seen: u8[], kind: u8[], want: u8[],
+                   out: u8[], fd: i64, src: scoped readonly u8[], v: Value) i64;
 ```
 
 ### Parsing and lifetimes
@@ -1006,7 +1006,7 @@ container and pass the same `src` used for `parse`.
 
 ### Writing
 
-**Migration from #83.** The original #83 writer exposed a 160-byte `[]mut u8`
+**Migration from #83.** The original #83 writer exposed a 160-byte `u8[]`
 handle that stored the output pointer, capacity, fd and three 32-byte dirty
 maps, and had no separate string policy or verbatim string call. This revision
 replaces that handle with the 32-byte `WriterState` cursor record below; every
@@ -1160,7 +1160,7 @@ no copy, allocation, terminator scan, or locale rules.
 ```zincar
 use decimal
 
-fn positive_count(bytes: scoped []u8) i64 {
+fn positive_count(bytes: scoped readonly u8[]) i64 {
     match (decimal::parse_i64(bytes)) {
         case Value(n) { if (n > 0) { return n; } return -1; }
         case Invalid(_) { return -1; }
@@ -1322,7 +1322,7 @@ use std.base64;
 
 fn main() i64 {
     var out: [8]u8 = [];
-    let count = base64::encode("foo", view_mut(out), base64::STANDARD_PADDED);
+    let count = base64::encode("foo", out, base64::STANDARD_PADDED);
     if (count != 4) { return 1; }
     return 0;
 }
@@ -1466,7 +1466,7 @@ use f64_format
 
 fn main() i64 {
     var out: [f64_format::MAX_BYTES]u8 = [];
-    let n = f64_format::format_bits(0x3ff0000000000000, view_mut(out));
+    let n = f64_format::format_bits(0x3ff0000000000000, out);
     if (n != 1 || out[0] != 49) { return 1; }
     return 0;
 }
@@ -1524,7 +1524,7 @@ use f32_format
 
 fn main() i64 {
     var out: [f32_format::MAX_BYTES]u8 = [];
-    let n = f32_format::format_bits(0x3f800000, view_mut(out));
+    let n = f32_format::format_bits(0x3f800000, out);
     if (n != 1 || out[0] != 49) { return 1; }
     return 0;
 }
@@ -1565,7 +1565,7 @@ Select the public standard module with `use std.f64_parse` (resolved from the
 configured `--stdlib-root` or an embedded table). Existing explicit local source
 sets keep working with `use f64_parse` and
 `--module-source lib/f64_parse.zcr` (or a project manifest). The module parses
-strict decimal text from a `scoped []u8` into an exact binary64 bit pattern
+strict decimal text from a `scoped readonly u8[]` into an exact binary64 bit pattern
 using bounded stack big integers; it does not use host floating point, libc
 `strtod`, locale state, or heap allocation. It is available on every target
 and backend. Its relative includes `lib/float_parse.zcr` and
@@ -1575,7 +1575,7 @@ and are not public `std.*` modules.
 ```zincar
 use std.f64_parse
 
-fn f64_roundtrip(src: scoped []u8) i64 {
+fn f64_roundtrip(src: scoped readonly u8[]) i64 {
     match (f64_parse::parse_bits(src)) {
         case Value(bits) { if (bits != 4609434218613702656) { return 1; } }
         case Invalid(_) { return 2; }

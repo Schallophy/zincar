@@ -19,7 +19,7 @@ fn close_fd(fd:i64) i64 {
 fn read_one(fd:i64) result::Result<i8,bool> {
     reads = reads + 1;
     var scratch:[1]u8 = [];
-    if (io_read(fd, view_mut(scratch)[0..1]) != 1) { return result::Result<i8,bool>.Err(true); }
+    if (io_read(fd, scratch[0..1]) != 1) { return result::Result<i8,bool>.Err(true); }
     let v:i8 = 41;
     return result::Result<i8,bool>.Ok(v);
 }
@@ -32,7 +32,8 @@ fn read_path(path:str) result::Result<i64,bool> {
     defer mark(1);
     let value:i8 = read_one(fd)?;
     defer mark(2);
-    copy := result::Result<i8,bool>.Ok(value)?;
+    let propagated = result::Result<i8,bool>.Ok(value)?;
+    var copy = propagated;
     copy = (copy + 1).trunc_i8();
     return result::Result<i64,bool>.Ok(copy);
 }
@@ -41,7 +42,8 @@ fn get_text(use:bool) option::Option<i64> {
     var mode:bool = use;
     if (!mode) { return option::Option<i64>.None(); }
     let text:str = option::Option<str>.Some("yes")?;
-    n := option::Option<i8>.Some(41)?;
+    let propagated = option::Option<i8>.Some(41)?;
+    var n = propagated;
     n = (n + 1).trunc_i8();
     var separate = n;
     separate = 7;
@@ -51,7 +53,7 @@ fn get_text(use:bool) option::Option<i64> {
 }
 
 fn narrow_error() result::Result<i64,i8> {
-    ignored := result::Result<i8,i8>.Err(-7)?;
+    let ignored = result::Result<i8,i8>.Err(-7)?;
     return result::Result<i64,i8>.Ok(99);
 }
 
@@ -78,7 +80,7 @@ fn main(hp,sp) i64 {
         case Ok(n) { if (n != 42 || closes != 2 || reads != 2 || trace != 21) { return 7; } }
     }
     var check:[1]u8 = [];
-    if (io_read(fd_after_close, view_mut(check)[0..1]) >= 0) { return 8; }
+    if (io_read(fd_after_close, check[0..1]) >= 0) { return 8; }
     match (narrow_error()) {
         case Ok(_) { return 9; }
         case Err(e) { if (e != -7) { return 10; } }

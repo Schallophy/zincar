@@ -16,17 +16,16 @@ use zinui_draw;
 use zinui_core;
 use zinui_sw;
 use zinui_gallery;
-include "../../lib/file.zcr";
 
 const WIDTH = 640;
 const HEIGHT = 360;
 
-fn write_ppm(path: str, fb: []u8) i64 {
-    let hdr: []u8 = "P6\n640 360\n255\n";
+fn write_ppm(path: str, fb: readonly u8[]) i64 {
+    let hdr: readonly u8[] = "P6\n640 360\n255\n";
     let hdr_len = len(hdr);
     let pixels = WIDTH * HEIGHT;
     var ppm: [15 + WIDTH * HEIGHT * 3]u8 = [];
-    let out = view_mut(ppm);
+    let out = ppm[0..len(ppm)];
     var i = 0;
     while (i < hdr_len) {
         out[i] = hdr[i];
@@ -39,22 +38,33 @@ fn write_ppm(path: str, fb: []u8) i64 {
         out[hdr_len + p * 3 + 2] = fb[p * 4 + 2];
         p = p + 1;
     }
-    return fl_put(path, 420, out[0..hdr_len + pixels * 3]);
+    let file = file_open_truncate(path, 420);
+    if (file_status(file) < 0) { return file_status(file); }
+    let count = hdr_len + pixels * 3;
+    let written = file_write_all(file, out[0..count]);
+    let closed = file_close_checked(file);
+    if (written < 0) { return written; }
+    if (written != count) { return 0 - 5; }
+    return closed;
 }
 
 fn main() i64 {
     var mem: [12000]i64 = [];
     var text: [8192]u8 = [];
-    let ta = view_mut(text);
-    let ui = zinui_core::init(view_mut(mem), ta, WIDTH, HEIGHT, 96, 512, 32);
+    let ta = text[0..len(text)];
+    let ui = zinui_core::init(mem, ta, WIDTH, HEIGHT, 96, 512, 32);
     if (len(ui) == 0) { return 1; }
     if (zinui_gallery::build(ui, ta) != 0) { return 2; }
     if (zinui_core::frame(ui, ta) < 0) { return 2; }
     var fb: [WIDTH * HEIGHT * 4]u8 = [];
-    if (zinui_sw::render(zinui_core::draw_cmds(ui), ta, view_mut(fb), WIDTH, HEIGHT) != 0) {
+    let image_tex: [16]u8 = [
+        255, 0, 0, 255,    0, 255, 0, 255,
+        0, 0, 255, 255,    255, 255, 255, 255
+    ];
+    if (zinui_sw::render_ex(zinui_core::draw_cmds(ui), ta, image_tex, fb, WIDTH, HEIGHT) != 0) {
         return 3;
     }
-    let fb_ro: []u8 = fb;
+    let fb_ro: readonly u8[] = fb;
     let sum = zinui_draw::fnv1a64(fb_ro);
     if (args::count() >= 2) {
         if (write_ppm(args::get(1), fb_ro) != 0) { return 4; }

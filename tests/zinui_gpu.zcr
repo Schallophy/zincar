@@ -18,7 +18,7 @@ fn g_chk(st, ok, desc) {
     return 0;
 }
 
-fn g_cmd_put(buf: []mut i64, idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
+fn g_cmd_put(buf: i64[], idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
              p4: i64, p5: i64, p6: i64, p7: i64) {
     let b = idx * zinui_draw::CMD_WORDS;
     buf[b] = op;
@@ -31,7 +31,7 @@ fn g_cmd_put(buf: []mut i64, idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
     buf[b + 7] = p7;
 }
 
-fn g_fb_same(a: []u8, b: []u8) i64 {
+fn g_fb_same(a: readonly u8[], b: readonly u8[]) i64 {
     if (len(a) != len(b)) { return 0; }
     var i = 0;
     while (i < len(a)) {
@@ -41,7 +41,7 @@ fn g_fb_same(a: []u8, b: []u8) i64 {
     return 1;
 }
 
-fn g_fb_fill(fb: []mut u8, value: u8) {
+fn g_fb_fill(fb: u8[], value: u8) {
     var i = 0;
     while (i < len(fb)) {
         fb[i] = value;
@@ -65,23 +65,23 @@ fn gpu_test(st) {
     g_chk(st, zinui_gpu::instance_bytes(8) == 8 * 48 && zinui_gpu::instance_bytes(0) == -1, "gpu instance_bytes sizes fixed stride");
     var gm: [512]i64 = [];
     var gi: [16 * 48]u8 = [];
-    g_fb_fill(view_mut(gi), 170);
-    let gs = zinui_gpu::init(view_mut(gm), view_mut(gi), 100, 60, 8);
+    g_fb_fill(gi, 170);
+    let gs = zinui_gpu::init(gm, gi, 100, 60, 8);
     g_chk(st, len(gs) == zinui_gpu::arena_words(8), "gpu init returns the used state subrange");
     g_chk(st, zinui_gpu::valid(gs) == 1 && zinui_gpu::batch_count(gs) == 0 && zinui_gpu::instance_count(gs) == 0, "gpu init starts empty");
     g_chk(st, zinui_gpu::last_error(gs) == 0 && zinui_gpu::has_clear(gs) == 0 && zinui_gpu::damage_flags(gs) == zinui_gpu::DAMAGE_NONE, "gpu init resets clear, error and damage");
     g_chk(st, zinui_gpu::viewport_w(gs) == 100 && zinui_gpu::viewport_h(gs) == 60, "gpu init stores the viewport");
-    g_chk(st, len(zinui_gpu::init(view_mut(gm), view_mut(gi), -1, 60, 8)) == 0, "gpu init rejects a negative viewport");
-    g_chk(st, len(zinui_gpu::init(view_mut(gm), view_mut(gi), 1000001, 60, 8)) == 0, "gpu init rejects an oversized viewport");
-    g_chk(st, len(zinui_gpu::init(view_mut(gm)[0..100], view_mut(gi), 100, 60, 8)) == 0, "gpu init rejects undersized state");
+    g_chk(st, len(zinui_gpu::init(gm, gi, -1, 60, 8)) == 0, "gpu init rejects a negative viewport");
+    g_chk(st, len(zinui_gpu::init(gm, gi, 1000001, 60, 8)) == 0, "gpu init rejects an oversized viewport");
+    g_chk(st, len(zinui_gpu::init(gm[0..100], gi, 100, 60, 8)) == 0, "gpu init rejects undersized state");
     var tiny: [47]u8 = [];
-    g_chk(st, len(zinui_gpu::init(view_mut(gm), view_mut(tiny), 100, 60, 8)) == 0, "gpu init rejects an instance buffer below one stride");
-    let none_gpu: []mut i64 = 0;
+    g_chk(st, len(zinui_gpu::init(gm, tiny, 100, 60, 8)) == 0, "gpu init rejects an instance buffer below one stride");
+    let none_gpu: i64[] = 0;
     let gempty: [8]i64 = [];
     var gtext: [16]u8 = [];
-    g_chk(st, zinui_gpu::encode(none_gpu, view_mut(gi), gempty[0..0], view_mut(gtext)[0..0], 0, 0, 0, 0) == zinui_gpu::ERR_INVALID, "gpu encode rejects an empty state handle");
+    g_chk(st, zinui_gpu::encode(none_gpu, gi, gempty[0..0], gtext[0..0], 0, 0, 0, 0) == zinui_gpu::ERR_INVALID, "gpu encode rejects an empty state handle");
     g_chk(st, zinui_gpu::valid(none_gpu) == 0 && zinui_gpu::batch_count(none_gpu) == 0 && zinui_gpu::damage(none_gpu).w == 0, "gpu accessors tolerate empty handles");
-    g_chk(st, zinui_gpu::instance_i32(view_mut(gi), -1, 0) == 0 && zinui_gpu::instance_i32(view_mut(gi), 0, 99) == 0, "gpu instance decode rejects bad indices");
+    g_chk(st, zinui_gpu::instance_i32(gi, -1, 0) == 0 && zinui_gpu::instance_i32(gi, 0, 99) == 0, "gpu instance decode rejects bad indices");
     g_chk(st, zinui_gpu::resize(gs, 120, 80) == 0 && zinui_gpu::viewport_w(gs) == 120 && zinui_gpu::viewport_h(gs) == 80, "gpu resize updates the viewport");
     g_chk(st, zinui_gpu::resize(gs, -1, 80) == zinui_gpu::ERR_RANGE && zinui_gpu::viewport_w(gs) == 120, "gpu resize rejects invalid dimensions");
     g_chk(st, zinui_gpu::resize(gs, 100, 60) == 0, "gpu resize restores the test viewport");
@@ -90,12 +90,12 @@ fn gpu_test(st) {
     // Glyph atlas: deterministic, zero padded and matches zinui_font bits.
     var atlas: [zinui_gpu::ATLAS_BYTES]u8 = [];
     var atlas2: [zinui_gpu::ATLAS_BYTES]u8 = [];
-    g_chk(st, zinui_gpu::build_atlas(view_mut(atlas)[0..zinui_gpu::ATLAS_BYTES - 1]) == zinui_gpu::ERR_INVALID, "atlas rejects a short buffer");
-    g_fb_fill(view_mut(atlas), 85);
-    g_chk(st, zinui_gpu::build_atlas(view_mut(atlas)) == 0, "atlas builds into the caller buffer");
-    g_chk(st, zinui_gpu::build_atlas(view_mut(atlas2)) == 0, "atlas builds deterministically into a second buffer");
-    let atlas_ro: []u8 = atlas;
-    let atlas2_ro: []u8 = atlas2;
+    g_chk(st, zinui_gpu::build_atlas(atlas[0..zinui_gpu::ATLAS_BYTES - 1]) == zinui_gpu::ERR_INVALID, "atlas rejects a short buffer");
+    g_fb_fill(atlas, 85);
+    g_chk(st, zinui_gpu::build_atlas(atlas) == 0, "atlas builds into the caller buffer");
+    g_chk(st, zinui_gpu::build_atlas(atlas2) == 0, "atlas builds deterministically into a second buffer");
+    let atlas_ro: readonly u8[] = atlas;
+    let atlas2_ro: readonly u8[] = atlas2;
     g_chk(st, g_fb_same(atlas_ro, atlas2_ro) == 1, "atlas bytes are deterministic");
     g_chk(st, atlas[0] == 0 && atlas[7] == 0 && atlas[7 * zinui_gpu::ATLAS_W + 7] == 0, "atlas padding stays zero");
     g_chk(st, atlas[10] == 255, "atlas holds the '!' glyph at its 8x8 cell");
@@ -136,7 +136,7 @@ fn gpu_test(st) {
 
     // Full scene encode: clear, clip, offset, SDF shapes, layer, text, damage.
     var lcmds: [24 * 8]i64 = [];
-    let gc = view_mut(lcmds);
+    let gc = lcmds[0..len(lcmds)];
     g_cmd_put(gc, 0, zinui_draw::OP_CLEAR, zinui_draw::rgba(10, 20, 30, 255), 0, 0, 0, 0, 0, 0);
     g_cmd_put(gc, 1, zinui_draw::OP_CLIP_PUSH, 0, 0, 100, 60, 0, 0, 0);
     g_cmd_put(gc, 2, zinui_draw::OP_OFFSET_PUSH, 10, 5, 0, 0, 0, 0, 0);
@@ -150,7 +150,7 @@ fn gpu_test(st) {
     g_cmd_put(gc, 10, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
     gtext[0] = 65;
     gtext[1] = 33;
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..11 * 8], view_mut(gtext), 10, 10, 20, 20) == 0, "gpu encodes the full scene");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..11 * 8], gtext, 10, 10, 20, 20) == 0, "gpu encodes the full scene");
     g_chk(st, zinui_gpu::batch_count(gs) == 2 && zinui_gpu::instance_count(gs) == 5 && zinui_gpu::instance_bytes_used(gs) == 5 * 48, "gpu scene emits two batches and five instances");
     g_chk(st, zinui_gpu::has_clear(gs) == 1 && zinui_gpu::clear_color(gs) == zinui_draw::rgba(10, 20, 30, 255), "gpu records the clear color");
     g_chk(st, zinui_gpu::cmd_count(gs) == 11 && zinui_gpu::last_error(gs) == 0, "gpu records processed commands and no error");
@@ -176,7 +176,7 @@ fn gpu_test(st) {
               zinui_gpu::batch_word(gs, 1, zinui_gpu::B_FIRST_INST) == 3 &&
               zinui_gpu::batch_word(gs, 1, zinui_gpu::B_INST_COUNT) == 2 &&
               zinui_gpu::batch_word(gs, 1, zinui_gpu::B_FIRST_CMD) == 7, "glyph batch records layer id, depth, opacity and range");
-    let gi_ro: []u8 = gi;
+    let gi_ro: readonly u8[] = gi;
     g_chk(st, zinui_gpu::instance_i32(gi_ro, 0, zinui_gpu::I_X) == 10 &&
               zinui_gpu::instance_i32(gi_ro, 0, zinui_gpu::I_Y) == 5 &&
               zinui_gpu::instance_i32(gi_ro, 0, zinui_gpu::I_W) == 20 &&
@@ -220,7 +220,7 @@ fn gpu_test(st) {
     g_cmd_put(gc, 8, zinui_draw::OP_RECT, 120, 0, 5, 5, red, 0, 0);
     g_cmd_put(gc, 9, zinui_draw::OP_LAYER_PUSH, 3, 40, 0, 10, 10, 100, 0);
     g_cmd_put(gc, 10, zinui_draw::OP_LAYER_POP, 3, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..11 * 8], view_mut(gtext), 0, 0, 100, 60) == 0, "layer transition list encodes");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..11 * 8], gtext, 0, 0, 100, 60) == 0, "layer transition list encodes");
     g_chk(st, zinui_gpu::batch_count(gs) == 3 && zinui_gpu::instance_count(gs) == 3, "layer changes split batches; culled and empty layers add nothing");
     g_chk(st, zinui_gpu::batch_word(gs, 0, zinui_gpu::B_LAYER_ID) == 1 && zinui_gpu::batch_word(gs, 0, zinui_gpu::B_OPACITY) == 200 &&
               zinui_gpu::batch_word(gs, 0, zinui_gpu::B_CLIP_X1) == 80 && zinui_gpu::batch_word(gs, 0, zinui_gpu::B_CLIP_Y1) == 50, "first layer batch scissor and opacity");
@@ -236,7 +236,7 @@ fn gpu_test(st) {
     g_cmd_put(gc, 4, zinui_draw::OP_LAYER_POP, 2, 0, 0, 0, 0, 0, 0);
     g_cmd_put(gc, 5, zinui_draw::OP_RECT, 40, 40, 10, 10, blue, 0, 0);
     g_cmd_put(gc, 6, zinui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..7 * 8], view_mut(gtext), 0, 0, 100, 60) == 0, "nested layer list encodes");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..7 * 8], gtext, 0, 0, 100, 60) == 0, "nested layer list encodes");
     g_chk(st, zinui_gpu::batch_count(gs) == 2 && zinui_gpu::instance_count(gs) == 2, "nested layers produce two batches");
     g_chk(st, zinui_gpu::batch_word(gs, 0, zinui_gpu::B_LAYER_ID) == 2 &&
               zinui_gpu::batch_word(gs, 0, zinui_gpu::B_LAYER_DEPTH) == 2 &&
@@ -262,7 +262,7 @@ fn gpu_test(st) {
     g_cmd_put(gc, 7, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
     g_cmd_put(gc, 8, zinui_draw::OP_RECT, 0, 0, 10, 10, red, 0, 0);
     g_cmd_put(gc, 9, zinui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..10 * 8], view_mut(gtext), 0, 0, 0, 0) == 0, "offset and clip stack list encodes");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..10 * 8], gtext, 0, 0, 0, 0) == 0, "offset and clip stack list encodes");
     g_chk(st, zinui_gpu::batch_count(gs) == 3 && zinui_gpu::instance_count(gs) == 3, "clip changes split batches without adding state commands");
     g_chk(st, zinui_gpu::batch_word(gs, 0, zinui_gpu::B_CLIP_X0) == 25 && zinui_gpu::batch_word(gs, 0, zinui_gpu::B_CLIP_Y0) == 17 &&
               zinui_gpu::batch_word(gs, 0, zinui_gpu::B_CLIP_X1) == 45 && zinui_gpu::batch_word(gs, 0, zinui_gpu::B_CLIP_Y1) == 37, "nested clips intersect in absolute coordinates");
@@ -286,7 +286,7 @@ fn gpu_test(st) {
     g_cmd_put(gc, 12, zinui_draw::OP_TEXT, -100, 0, white, 0, 2, 1, 0);
     g_cmd_put(gc, 13, zinui_draw::OP_TEXT, -2, 0, white, 0, 1, 1, 0);
     g_cmd_put(gc, 14, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..15 * 8], view_mut(gtext), 0, 0, 0, 0) == 0, "culling list encodes");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..15 * 8], gtext, 0, 0, 0, 0) == 0, "culling list encodes");
     g_chk(st, zinui_gpu::batch_count(gs) == 2 && zinui_gpu::instance_count(gs) == 2, "degenerate, transparent, out-of-clip and zero-opacity shapes emit nothing");
     g_chk(st, zinui_gpu::instance_i32(gi_ro, 0, zinui_gpu::I_X) == 0 && zinui_gpu::instance_i32(gi_ro, 0, zinui_gpu::I_W) == 10, "layer-clipped rect emitted");
     g_chk(st, zinui_gpu::instance_i32(gi_ro, 1, zinui_gpu::I_X) == -2 && zinui_gpu::instance_i32(gi_ro, 1, zinui_gpu::I_GLYPH) == 33 &&
@@ -295,24 +295,24 @@ fn gpu_test(st) {
 
     // Damage variants.
     g_cmd_put(gc, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
-    zinui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), -10, -10, 20, 20);
+    zinui_gpu::encode(gs, gi, gc[0..8], gtext, -10, -10, 20, 20);
     let d2 = zinui_gpu::damage(gs);
     g_chk(st, d2.x == 0 && d2.y == 0 && d2.w == 10 && d2.h == 10 && zinui_gpu::damage_flags(gs) == zinui_gpu::DAMAGE_PARTIAL, "damage clamps against the viewport origin");
-    zinui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), 200, 200, 10, 10);
+    zinui_gpu::encode(gs, gi, gc[0..8], gtext, 200, 200, 10, 10);
     g_chk(st, zinui_gpu::damage_flags(gs) == zinui_gpu::DAMAGE_NONE && zinui_gpu::damage(gs).w == 0 && zinui_gpu::damage(gs).h == 0, "disjoint damage becomes empty");
-    zinui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), 10, 10, -5, 10);
+    zinui_gpu::encode(gs, gi, gc[0..8], gtext, 10, 10, -5, 10);
     g_chk(st, zinui_gpu::damage_flags(gs) == zinui_gpu::DAMAGE_NONE, "non-positive damage becomes empty");
-    zinui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), -10, -10, 500, 500);
+    zinui_gpu::encode(gs, gi, gc[0..8], gtext, -10, -10, 500, 500);
     g_chk(st, zinui_gpu::damage_flags(gs) == zinui_gpu::DAMAGE_FULL && zinui_gpu::damage(gs).w == 100 && zinui_gpu::damage(gs).h == 60, "oversized damage clamps to full viewport");
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..0], view_mut(gtext), 0, 0, 10, 10) == 0 && zinui_gpu::has_clear(gs) == 0 && zinui_gpu::clear_color(gs) == 0, "empty list encodes without clear");
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..7], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_INVALID, "partial command word rejected");
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), 0, 0, 0, 0) == 0 && zinui_gpu::last_error(gs) == 0, "next encode clears a previous error");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..0], gtext, 0, 0, 10, 10) == 0 && zinui_gpu::has_clear(gs) == 0 && zinui_gpu::clear_color(gs) == 0, "empty list encodes without clear");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..7], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_INVALID, "partial command word rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..8], gtext, 0, 0, 0, 0) == 0 && zinui_gpu::last_error(gs) == 0, "next encode clears a previous error");
 
     // Large viewport, saturating bounds and i32 instance range.
     g_chk(st, zinui_gpu::resize(gs, 1000000, 1000000) == 0, "large viewport accepted");
     g_cmd_put(gc, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
     g_cmd_put(gc, 1, zinui_draw::OP_RECT, 999000, 999000, 100, 100, red, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..2 * 8], view_mut(gtext), 999000, 999000, 100, 100) == 0, "large frame encodes");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..2 * 8], gtext, 999000, 999000, 100, 100) == 0, "large frame encodes");
     g_chk(st, zinui_gpu::instance_i32(gi_ro, 0, zinui_gpu::I_X) == 999000 && zinui_gpu::instance_i32(gi_ro, 0, zinui_gpu::I_Y) == 999000, "large-frame instance coordinates survive");
     let d3 = zinui_gpu::damage(gs);
     g_chk(st, d3.x == 999000 && d3.y == 999000 && d3.w == 100 && d3.h == 100, "large-frame damage clamps correctly");
@@ -324,73 +324,73 @@ fn gpu_test(st) {
     g_cmd_put(gc, 4, zinui_draw::OP_OFFSET_PUSH, -9223372036854775807, 0, 0, 0, 0, 0, 0);
     g_cmd_put(gc, 5, zinui_draw::OP_RECT, 0, 0, 10, 10, red, 0, 0);
     g_cmd_put(gc, 6, zinui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..7 * 8], view_mut(gtext), 0, 0, 0, 0) == 0 &&
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..7 * 8], gtext, 0, 0, 0, 0) == 0 &&
               zinui_gpu::batch_count(gs) == 0 && zinui_gpu::instance_count(gs) == 0, "saturating offsets cull instead of overflowing");
     g_cmd_put(gc, 0, zinui_draw::OP_RECT, 0, 0, 3000000000, 10, red, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "instance fields outside i32 are rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gc[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "instance fields outside i32 are rejected");
 
     // Stack depth, malformed streams and ranges.
     var deep: [80 * 8]i64 = [];
-    let gd = view_mut(deep);
+    let gd = deep[0..len(deep)];
     var di = 0;
     while (di < 33) {
         g_cmd_put(gd, di, zinui_draw::OP_CLIP_PUSH, 0, 0, 4, 4, 0, 0, 0);
         di = di + 1;
     }
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..33 * 8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_DEPTH, "gpu clip depth limit enforced");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..33 * 8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_DEPTH, "gpu clip depth limit enforced");
     di = 0;
     while (di < 33) {
         g_cmd_put(gd, di, zinui_draw::OP_OFFSET_PUSH, 1, 1, 0, 0, 0, 0, 0);
         di = di + 1;
     }
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..33 * 8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_DEPTH, "gpu offset depth limit enforced");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..33 * 8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_DEPTH, "gpu offset depth limit enforced");
     di = 0;
     while (di < 17) {
         g_cmd_put(gd, di, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 4, 255, 0);
         di = di + 1;
     }
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..17 * 8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_DEPTH, "gpu layer depth limit enforced");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..17 * 8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_DEPTH, "gpu layer depth limit enforced");
     g_cmd_put(gd, 0, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 4, 256, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "gpu layer opacity over 255 rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "gpu layer opacity over 255 rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_TEXT, 0, 0, white, 0, 1, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "gpu text scale zero rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "gpu text scale zero rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_TEXT, 0, 0, white, 0, 1, 17, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "gpu text scale above 16 rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "gpu text scale above 16 rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_TEXT, 0, 0, white, 15, 2, 1, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "gpu text range past text buffer rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_RANGE, "gpu text range past text buffer rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
     g_cmd_put(gd, 1, zinui_draw::OP_RECT, 0, 0, 4, 4, red, 0, 0);
     g_cmd_put(gd, 2, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..3 * 8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_SEQUENCE, "clear after geometry rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..3 * 8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_SEQUENCE, "clear after geometry rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu clip pop underflow rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu clip pop underflow rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu offset pop underflow rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu offset pop underflow rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu layer pop underflow rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu layer pop underflow rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_CLIP_PUSH, 0, 0, 4, 4, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu unclosed clip rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu unclosed clip rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_OFFSET_PUSH, 1, 1, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu unclosed offset rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu unclosed offset rejected");
     g_cmd_put(gd, 0, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 4, 255, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu unclosed layer rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_STACK, "gpu unclosed layer rejected");
     g_cmd_put(gd, 0, 99, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_INVALID && zinui_gpu::last_error(gs) == zinui_gpu::ERR_INVALID, "gpu unknown opcode rejected and stored");
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi)[0..47], gd[0..0], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_INVALID, "gpu shortened instance buffer rejected");
-    g_chk(st, zinui_gpu::encode(gs, view_mut(gi), gd[0..0], view_mut(gtext), 0, 0, 0, 0) == 0, "gpu state recovers after errors");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_INVALID && zinui_gpu::last_error(gs) == zinui_gpu::ERR_INVALID, "gpu unknown opcode rejected and stored");
+    g_chk(st, zinui_gpu::encode(gs, gi[0..47], gd[0..0], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_INVALID, "gpu shortened instance buffer rejected");
+    g_chk(st, zinui_gpu::encode(gs, gi, gd[0..0], gtext, 0, 0, 0, 0) == 0, "gpu state recovers after errors");
 
     // Capacity limits: instance and batch overflow stop deterministically.
     var sm_mem: [64]i64 = [];
     var sm_inst: [4 * 48]u8 = [];
-    let sgs = zinui_gpu::init(view_mut(sm_mem), view_mut(sm_inst), 100, 60, 2);
+    let sgs = zinui_gpu::init(sm_mem, sm_inst, 100, 60, 2);
     di = 0;
     while (di < 5) {
         g_cmd_put(gd, di, zinui_draw::OP_RECT, 0, di, 10, 4, red, 0, 0);
         di = di + 1;
     }
-    g_chk(st, zinui_gpu::encode(sgs, view_mut(sm_inst), gd[0..5 * 8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_FULL, "gpu instance capacity enforced");
+    g_chk(st, zinui_gpu::encode(sgs, sm_inst, gd[0..5 * 8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_FULL, "gpu instance capacity enforced");
     g_chk(st, zinui_gpu::instance_count(sgs) == 4 && zinui_gpu::batch_count(sgs) == 1 && zinui_gpu::last_error(sgs) == zinui_gpu::ERR_FULL, "instance overflow keeps full prefix and records error");
-    g_chk(st, zinui_gpu::encode(sgs, view_mut(sm_inst), gd[0..4 * 8], view_mut(gtext), 0, 0, 0, 0) == 0 && zinui_gpu::instance_count(sgs) == 4, "instance capacity accepts an exact fit after reset");
+    g_chk(st, zinui_gpu::encode(sgs, sm_inst, gd[0..4 * 8], gtext, 0, 0, 0, 0) == 0 && zinui_gpu::instance_count(sgs) == 4, "instance capacity accepts an exact fit after reset");
     g_cmd_put(gd, 0, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 50, 50, 255, 0);
     g_cmd_put(gd, 1, zinui_draw::OP_RECT, 0, 0, 5, 5, red, 0, 0);
     g_cmd_put(gd, 2, zinui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
@@ -400,7 +400,7 @@ fn gpu_test(st) {
     g_cmd_put(gd, 6, zinui_draw::OP_LAYER_PUSH, 3, 0, 0, 50, 50, 255, 0);
     g_cmd_put(gd, 7, zinui_draw::OP_RECT, 0, 0, 5, 5, red, 0, 0);
     g_cmd_put(gd, 8, zinui_draw::OP_LAYER_POP, 3, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_gpu::encode(sgs, view_mut(sm_inst), gd[0..9 * 8], view_mut(gtext), 0, 0, 0, 0) == zinui_gpu::ERR_FULL, "gpu batch capacity enforced");
+    g_chk(st, zinui_gpu::encode(sgs, sm_inst, gd[0..9 * 8], gtext, 0, 0, 0, 0) == zinui_gpu::ERR_FULL, "gpu batch capacity enforced");
     g_chk(st, zinui_gpu::batch_count(sgs) == 2 && zinui_gpu::instance_count(sgs) == 2, "batch overflow leaves the completed batches intact");
 
     // Encoder integration with the retained core: structural equality and no growth.
@@ -408,24 +408,24 @@ fn gpu_test(st) {
     var itext: [128]u8 = [];
     var im_mem: [512]i64 = [];
     var im_inst: [128 * 48]u8 = [];
-    let iui = zinui_core::init(view_mut(imem), view_mut(itext), 160, 96, 8, 64, 8);
+    let iui = zinui_core::init(imem, itext, 160, 96, 8, 64, 8);
     zinui_core::node_set_pad_gap(iui, 0, 4, 3);
     let ibtn = zinui_core::node_add(iui, 0, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 48, zinui_core::SIZE_FIXED, 22);
     zinui_core::node_set_style(iui, ibtn, zinui_draw::rgba(40, 80, 130, 255), white, white, 1, 4);
     zinui_core::node_set_flags(iui, ibtn, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE | zinui_core::FLAG_LAYER);
     zinui_core::node_set_opacity(iui, ibtn, 180);
-    zinui_core::node_set_text(iui, view_mut(itext), ibtn, "Go");
-    g_chk(st, zinui_core::frame(iui, view_mut(itext)) == 1, "core scene frame builds");
-    let igs = zinui_gpu::init(view_mut(im_mem), view_mut(im_inst), 160, 96, 16);
+    zinui_core::node_set_text(iui, itext, ibtn, "Go");
+    g_chk(st, zinui_core::frame(iui, itext) == 1, "core scene frame builds");
+    let igs = zinui_gpu::init(im_mem, im_inst, 160, 96, 16);
     g_chk(st, len(igs) == zinui_gpu::arena_words(16) && zinui_core::draw_count(iui) > 0, "gpu integration arena sized");
     let idmg = zinui_core::last_damage(iui);
-    g_chk(st, zinui_gpu::encode(igs, view_mut(im_inst), zinui_core::draw_cmds(iui), view_mut(itext), idmg.x, idmg.y, idmg.w, idmg.h) == 0, "core draw list encodes to GPU instances");
+    g_chk(st, zinui_gpu::encode(igs, im_inst, zinui_core::draw_cmds(iui), itext, idmg.x, idmg.y, idmg.w, idmg.h) == 0, "core draw list encodes to GPU instances");
     let ibatches = zinui_gpu::batch_count(igs);
     let iinst = zinui_gpu::instance_count(igs);
     g_chk(st, ibatches >= 2 && iinst >= 2 && zinui_gpu::instance_bytes_used(igs) <= len(im_inst), "core scene produces bounded batches and instances");
     g_chk(st, zinui_gpu::has_clear(igs) == 1 && zinui_gpu::clear_color(igs) == zinui_core::COLOR_BG, "core clear color reaches GPU state");
     g_chk(st, zinui_gpu::damage_flags(igs) == zinui_gpu::DAMAGE_FULL && zinui_gpu::damage(igs).w == 160 && zinui_gpu::damage(igs).h == 96, "initial core damage encodes as full viewport");
-    let im_ro: []u8 = im_inst;
+    let im_ro: readonly u8[] = im_inst;
     let used_bytes = zinui_gpu::instance_bytes_used(igs);
     let h1 = zinui_draw::fnv1a64(im_ro[0..used_bytes]);
     var saw_sdf = 0;
@@ -438,13 +438,13 @@ fn gpu_test(st) {
         ii = ii + 1;
     }
     g_chk(st, saw_sdf == 1 && saw_glyph == 1, "core scene emits both SDF shapes and glyph quads");
-    g_chk(st, zinui_gpu::encode(igs, view_mut(im_inst), zinui_core::draw_cmds(iui), view_mut(itext), idmg.x, idmg.y, idmg.w, idmg.h) == 0 &&
+    g_chk(st, zinui_gpu::encode(igs, im_inst, zinui_core::draw_cmds(iui), itext, idmg.x, idmg.y, idmg.w, idmg.h) == 0 &&
               zinui_gpu::batch_count(igs) == ibatches && zinui_gpu::instance_count(igs) == iinst &&
               zinui_draw::fnv1a64(im_ro[0..used_bytes]) == h1, "repeated encoding is byte-identical without golden files");
     zinui_core::pointer_move(iui, 10, 10);
-    g_chk(st, zinui_core::frame(iui, view_mut(itext)) == 1, "core hover frame rebuilds");
+    g_chk(st, zinui_core::frame(iui, itext) == 1, "core hover frame rebuilds");
     let hdmg = zinui_core::last_damage(iui);
-    g_chk(st, zinui_gpu::encode(igs, view_mut(im_inst), zinui_core::draw_cmds(iui), view_mut(itext), hdmg.x, hdmg.y, hdmg.w, hdmg.h) == 0, "hover frame encodes");
+    g_chk(st, zinui_gpu::encode(igs, im_inst, zinui_core::draw_cmds(iui), itext, hdmg.x, hdmg.y, hdmg.w, hdmg.h) == 0, "hover frame encodes");
     g_chk(st, zinui_gpu::damage_flags(igs) == zinui_gpu::DAMAGE_PARTIAL &&
               zinui_gpu::damage(igs).x == hdmg.x && zinui_gpu::damage(igs).y == hdmg.y &&
               zinui_gpu::damage(igs).w == hdmg.w && zinui_gpu::damage(igs).h == hdmg.h, "hover damage matrix matches core damage");

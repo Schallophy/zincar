@@ -68,7 +68,7 @@ fn main() i64 { return common() + left_value() + right_value(); }
 include "{legacy_writer}";
 fn main() i64 {{
     var storage: [64]u8 = [];
-    let out = view_mut(storage);
+    let out = storage[0..len(storage)];
     wr_init(out, io::STDOUT);
     wr_num(out, 42);
     wr_flush(out);

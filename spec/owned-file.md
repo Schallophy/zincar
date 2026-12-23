@@ -26,7 +26,7 @@ choice; these are not exclusive creation or atomic replacement operations.
 writable owner. The compiler rejects cross-use.
 
 - `file_status(file)` returns zero if open succeeded or a negative errno (including `-22` for a null path).
-- `file_read(file, view_mut(buffer))` takes a writable byte view and returns
+- `file_read(file, buffer)` takes a writable byte view and returns
   the count (zero at EOF with a nonempty view) or a negative error. On open
   failure it returns the original error; it never reads a negative handle.
   A zero-length view of a live file reads nothing.
@@ -64,12 +64,13 @@ provided by this slice.
 ## Propagate errors with `?`
 
 In an ordinary checked function returning the standard `Result<T,i64>`,
-append `?` to a direct File call in a checked binding. It passes through
-the exact negative errno and runs normal return cleanup. The short form
-`file := file_open_read(path)?` creates the same immovable File owner, not
+append `?` to a direct File call in a `let` binding. It passes through
+the exact negative errno and runs normal return cleanup.
+`let file = file_open_read(path)?;` creates an immovable File owner, not
 a reassignable descriptor. Scalar results such as
-`count := file_read(file, view_mut(buffer))?` are ordinary inferred mutable
-locals. All existing owner and borrow restrictions still apply:
+`let count = file_read(file, buffer)?;` are immutable locals; bind with
+`let` first and copy into a separate `var` if rebinding is needed. All
+existing owner and borrow restrictions still apply:
 
 ```zincar
 use std.result;
@@ -78,7 +79,7 @@ fn copy_one_chunk(src: str, dst: str) result::Result<i64,i64> {
     let input = file_open_read(src)?;
     let output = file_open_truncate(dst, 384)?;
     var buffer: [4096]u8 = [];
-    let count = file_read(input, view_mut(buffer))?;
+    let count = file_read(input, buffer)?;
     let written = file_write_all(output, buffer[0..count])?;
     let closed = file_close_checked(output)?;
     return result::Result<i64,i64>.Ok(written);
@@ -107,14 +108,14 @@ File value.
 A known ordinary checked helper can take an exclusive call-duration loan:
 
 ```zincar
-fn pull(input: mut File(read), out: []mut u8) i64 {
+fn pull(input: mut File(read), out: u8[]) i64 {
     return file_read(input, out);
 }
 
 fn read_file(path: str) i64 {
     let input = file_open_read(path);
     var bytes: [4096]u8 = [];
-    return pull(mut input, view_mut(bytes));
+    return pull(mut input, bytes);
 }
 ```
 
@@ -160,14 +161,14 @@ or closed by this capability. Opening a file that happens to receive the
 same descriptor number as stdin does not change its ownership.
 
 ```zincar
-fn first(source: scoped Input, out: []mut u8) i64 {
+fn first(source: scoped Input, out: u8[]) i64 {
     return input_read(source, out);
 }
-fn from_file(path: str, out: []mut u8) i64 {
+fn from_file(path: str, out: u8[]) i64 {
     let file = file_open_read(path);
     return first(mut file, out);
 }
-fn from_stdin(out: []mut u8) i64 {
+fn from_stdin(out: u8[]) i64 {
     return first(stdin_input(), out);
 }
 ```

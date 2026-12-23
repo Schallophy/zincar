@@ -49,7 +49,7 @@ safe, caller-owned Writer while keeping parser and read APIs unchanged.
 
 ### Public contract change
 
-The old 160-byte `[]mut u8` handle API is replaced by `WriterState` plus
+The old 160-byte `u8[]` handle API is replaced by `WriterState` plus
 explicit bitmap/output/`fd` arguments, `writer_init_*` takes `flags`
 (`WRITER_FLAG_PRETTY`, `WRITER_FLAG_DOTNET`) instead of `pretty`, and all
 intersecting input/output/bitmap slice ranges are rejected at runtime with

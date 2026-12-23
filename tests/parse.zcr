@@ -147,7 +147,6 @@ fn ps_node_head_ok(p, n, pos) i64 {
     if (ps_head_ok(p, n, pos, "while-let") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "match") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "let?") != 0) { return 1; }
-    if (ps_head_ok(p, n, pos, "short?") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "defer") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "mut") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "fstr") != 0) { return 1; }
@@ -746,12 +745,12 @@ fn main(hp, sp) i64 {
     ps_ast(st, ast, f, "edge-struct.zcr", "(struct Node\n(field tag: i64)\n(field c: *Node))\x1e(fn f [n: *Node]: i64\x1e(member-assign tag\n(var-ref n)\n(int 1))\x1e(return\n(member tag\n(member c\n(var-ref n))))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "slice.zcr");
-    tst_write_str(f, "fn f(s: []u8, n: i64) { let t: []u8 = s; var u: []u8 = 0; return 0; }\n", env);
-    ps_ast(st, ast, f, "edge-slice.zcr", "(fn f [s: []u8, n: i64]\x1e(let t: []u8\n(var-ref s))\x1e(var u: []u8\n(int 0))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    tst_write_str(f, "fn f(s: readonly u8[], w: u8[], n: i64) { let t: readonly u8[] = s; var u: readonly u8[] = 0; var v: u8[] = w; return 0; }\n", env);
+    ps_ast(st, ast, f, "edge-slice.zcr", "(fn f [s: readonly u8[], w: u8[], n: i64]\x1e(let t: readonly u8[]\n(var-ref s))\x1e(var u: readonly u8[]\n(int 0))\x1e(var v: u8[]\n(var-ref w))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "slice64.zcr");
-    tst_write_str(f, "fn f(s: []i64, n: i64) { let t: []i64 = s; return t[0]; }\n", env);
-    ps_ast(st, ast, f, "edge-slice64.zcr", "(fn f [s: []i64, n: i64]\x1e(let t: []i64\n(var-ref s))\x1e(return\n(index-expr\n(var-ref t)\n(int 0)))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    tst_write_str(f, "fn f(s: readonly i64[], n: i64) { let t: readonly i64[] = s; return t[0]; }\n", env);
+    ps_ast(st, ast, f, "edge-slice64.zcr", "(fn f [s: readonly i64[], n: i64]\x1e(let t: readonly i64[]\n(var-ref s))\x1e(return\n(index-expr\n(var-ref t)\n(int 0)))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "intlit.zcr");
     tst_write_str(f, "const MASK: u64 = 0xFFFFFFFFFFFFFFFFu64; const MIN = -9223372036854775808i64;\nfn f() { let a = 0x80i8; let b = 1u32; let c = -0xFFi8; let d = 0x7Fi8; }\n", env);
@@ -811,6 +810,10 @@ fn main(hp, sp) i64 {
     tst_path(b, edge, "bad9.zcr");
     tst_write_str(b, "fn f() { let x = 1 }\n", env);
     ps_reject(st, ast, b, "binding missing semicolon", "1:20|syntax error|Expected ';'(end of bind statement), actually read '}'", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "retired-short.zcr");
+    tst_write_str(b, "fn f() { x := 1; }\n", env);
+    ps_reject(st, ast, b, "retired short declaration", "1:12|syntax error|short ':=' declaration is no longer supported; use 'let x = ...;' for an immutable binding or 'var x = ...;' for a mutable local", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad10.zcr");
     tst_write_str(b, "fn f();\n", env);
@@ -893,12 +896,36 @@ fn main(hp, sp) i64 {
     ps_reject(st, ast, b, "duplicate struct field", "1:20|syntax error|field a duplicate", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad30.zcr");
-    tst_write_str(b, "struct S { x: i32 } fn f(a: []S) { }\n", env);
-    ps_reject(st, ast, b, "slice of struct by value", "1:31|syntax error|struct is not yet supported for slice elements", scratch, env, errb, ERR_CAP - 1);
+    tst_write_str(b, "struct S { x: i32 } fn f(a: readonly S[]) { }\n", env);
+    ps_reject(st, ast, b, "slice of struct by value", "1:38|syntax error|struct is not yet supported for slice elements", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad31.zcr");
-    tst_write_str(b, "fn f() []missing { return 0; }\n", env);
-    ps_reject(st, ast, b, "unknown element type in slice return", "1:10|syntax error|Unknown type missing", scratch, env, errb, ERR_CAP - 1);
+    tst_write_str(b, "fn f() missing[] { return 0; }\n", env);
+    ps_reject(st, ast, b, "unknown element type in slice return", "1:8|syntax error|Unknown type missing", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "old1.zcr");
+    tst_write_str(b, "fn f(s: []u8) { }\n", env);
+    ps_reject(st, ast, b, "old prefix slice syntax", "1:9|syntax error|slice syntax is T[] or readonly T[]", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "old2.zcr");
+    tst_write_str(b, "fn f(s: []mut u8) { }\n", env);
+    ps_reject(st, ast, b, "old mutable prefix slice syntax", "1:9|syntax error|slice syntax is T[] or readonly T[]", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "ro_fixed.zcr");
+    tst_write_str(b, "fn f(s: readonly [4]u8) { }\n", env);
+    ps_reject(st, ast, b, "readonly fixed array", "1:18|syntax error|readonly applies to a view type T[], not a fixed array", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "ro_base.zcr");
+    tst_write_str(b, "fn f(s: readonly u8) { }\n", env);
+    ps_reject(st, ast, b, "readonly without view suffix", "1:20|syntax error|readonly requires a view type T[]", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "view_suffix.zcr");
+    tst_write_str(b, "fn f(s: u8[4]) { }\n", env);
+    ps_reject(st, ast, b, "view suffix requires empty brackets", "1:11|syntax error|view type suffix must be []", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "view_ptr.zcr");
+    tst_write_str(b, "fn f(s: *u8[]) { }\n", env);
+    ps_reject(st, ast, b, "view element cannot be a pointer", "1:10|syntax error|a view element cannot be a pointer", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad32.zcr");
     tst_write_str(b, "fn f() { let x = 9223372036854775808i64; }\n", env);

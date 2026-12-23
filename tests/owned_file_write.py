@@ -120,7 +120,7 @@ def exercise(compiler, root, target, work, source_fixture, *, build, env=None):
         for opening, tail, diagnostic in (
             ('file_open_read("a")', 'return file_write(f, b);', "requires a writable file"),
             ('file_open_read("a")', 'return file_write_all(f, b);', "requires a writable file"),
-            ('file_open_append("a", 384)', 'return file_read(f, view_mut(b));', "requires a readable file"),
+            ('file_open_append("a", 384)', 'return file_read(f, b);', "requires a readable file"),
             ('file_open_truncate("a", 384)', 'let alias = f;', "cannot be copied"),
             ('file_open_append("a", 384)', 'return sink(f);', "cannot be copied"),
             ('file_open_append("a", 384)', 'let c = file_close_checked(f); return file_write(f, b);', "after close"),

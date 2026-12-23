@@ -6,24 +6,24 @@ fn mark() i64 { return io::write_text(io::STDOUT, "D"); }
 
 fn missing(first:str, second:str) result::Result<i64,i64> {
     let a = file_open_read(first)?;
-    b := file_open_read(second)?;
+    let b = file_open_read(second)?;
     return result::Result<i64,i64>.Ok(0);
 }
 
 fn read_error(path:str) result::Result<i64,i64> {
-    input := file_open_read(path)?;
+    let input = file_open_read(path)?;
     var buf: [1]u8 = [];
     defer mark();
-    let empty: i64 = file_read(input, view_mut(buf)[0..0])?;
+    let empty: i64 = file_read(input, buf[0..0])?;
     if (empty != 0) { return result::Result<i64,i64>.Err(-99); }
-    let count = file_read(input, view_mut(buf))?;
+    let count = file_read(input, buf)?;
     return result::Result<i64,i64>.Ok(count);
 }
 
 fn write_error(path:str) result::Result<i64,i64> {
     let file = file_open_truncate(path, 384)?;
     let attached = file_status(file)?;
-    let payload: []u8 = "ab";
+    let payload: readonly u8[] = "ab";
     let short = file_write(file, payload)?;
     if (short != 1 || attached != 0) { return result::Result<i64,i64>.Err(-99); }
     let total = file_write_all(file, payload)?;
@@ -34,21 +34,22 @@ fn close_error(path:str) result::Result<i64,i64> {
     let input = file_open_read(path)?;
     let file = file_open_append(path, 384)?;
     var buf: [1]u8 = [];
-    let eof = file_read(input, view_mut(buf))?;
+    let eof = file_read(input, buf)?;
     if (eof != 0) { return result::Result<i64,i64>.Err(-99); }
     let closed = file_close_checked(file)?;
     return result::Result<i64,i64>.Ok(closed);
 }
 
 fn copy(src:str, dst:str) result::Result<i64,i64> {
-    from := file_open_read(src)?;
-    to := file_open_truncate(dst, 384)?;
+    let from = file_open_read(src)?;
+    let to = file_open_truncate(dst, 384)?;
     var buf: [4096]u8 = [];
     var total = 0;
     while (true) {
-        let count = file_read(from, view_mut(buf))?;
+        let count = file_read(from, buf)?;
         if (count == 0) { break; }
-        written := file_write_all(to, buf[0..count])?;
+        let written_value = file_write_all(to, buf[0..count])?;
+        var written = written_value;
         written = written + 0;
         total = total + written;
     }

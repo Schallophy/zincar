@@ -220,14 +220,14 @@ API. It is not available in hosted C ABI objects. The raw
 `main(hp, sp)` ABI is unchanged and confers no safe address-conversion right.
 
 For byte-oriented code, pass `argv_view(i)` directly to an ordinary safe
-function parameter declared `scoped []u8`. For optional arguments, check
+function parameter declared `scoped readonly u8[]`. For optional arguments, check
 the ordinal first:
 
 ```zincar
 use std.args;
 use std.io;
 
-fn echo(input: scoped []u8) i64 {
+fn echo(input: scoped readonly u8[]) i64 {
     return io::write_all(io::STDOUT, input);
 }
 

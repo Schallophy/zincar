@@ -12,7 +12,7 @@ fn gate(mode: i64) result::Result<i64,i64> {
     return result::Result<i64,i64>.Ok(0);
 }
 
-fn make(source: scoped []u8, mode: i64) result::Result<Text,i64> {
+fn make(source: scoped readonly u8[], mode: i64) result::Result<Text,i64> {
     let out = text(4);
     let unused = text(1);
     if (text_append(unused, "X") != 0) { return result::Result<Text,i64>.Err(-12); }
@@ -23,18 +23,18 @@ fn make(source: scoped []u8, mode: i64) result::Result<Text,i64> {
     return result::Result<Text,i64>.Ok(out);
 }
 
-fn relay(source: scoped []u8, mode: i64) result::Result<Text,i64> {
+fn relay(source: scoped readonly u8[], mode: i64) result::Result<Text,i64> {
     let value = make(source, mode)?;
     defer note(2);
     return result::Result<Text,i64>.Ok(value);
 }
 
-fn forward(source: scoped []u8, mode: i64) result::Result<Text,i64> {
+fn forward(source: scoped readonly u8[], mode: i64) result::Result<Text,i64> {
     defer note(4);
     return relay(source, mode);
 }
 
-fn measure(source: scoped []u8, mode: i64) result::Result<i64,i64> {
+fn measure(source: scoped readonly u8[], mode: i64) result::Result<i64,i64> {
     let before = text();
     if (text_append(before, "Y") != 0) { return result::Result<i64,i64>.Err(-12); }
     let value = forward(source, mode)?;
@@ -42,7 +42,7 @@ fn measure(source: scoped []u8, mode: i64) result::Result<i64,i64> {
     return result::Result<i64,i64>.Ok(text_len(value));
 }
 
-fn run_case(source: scoped []u8, mode: i64, want: i64, marks: i64) i64 {
+fn run_case(source: scoped readonly u8[], mode: i64, want: i64, marks: i64) i64 {
     trace = 0;
     match (measure(source, mode)) {
         case Ok(n) { if (n == want && trace == marks) { return 0; } return 1; }
@@ -52,7 +52,7 @@ fn run_case(source: scoped []u8, mode: i64, want: i64, marks: i64) i64 {
 }
 
 fn main() i64 {
-    let bad: []u8 = "\xff";
+    let bad: readonly u8[] = "\xff";
     if (run_case("\xe7\x8c\xab", 0, 3, 1243) != 0) { return 10; }
     if (run_case(bad, 0, -84, 14) != 0) { return 11; }
     if (run_case("valid", 0, -34, 14) != 0) { return 12; }

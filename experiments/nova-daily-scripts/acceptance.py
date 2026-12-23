@@ -16,9 +16,9 @@ SOURCES = {
 }
 
 DIAGNOSTICS = (
-    ("assignment", "fn main() i64 {\n    count := 1\n    counter = count + 1\n    return count\n}\n",
+    ("assignment", "fn main() i64 {\n    let count = 1\n    counter = count + 1\n    return count\n}\n",
      3, b"undefined variable counter"),
-    ("same-line", "fn main() i64 {\n    value := 1 value = 2\n    return value\n}\n",
+    ("same-line", "fn main() i64 {\n    var value = 1 value = 2\n    return value\n}\n",
      2, b"Expected ';'"),
     ("unsafe-context", "fn main() i64 {\n    let buffer = alloc(64)\n    return buffer == 0\n}\n",
      2, b"raw built-in requires an unsafe context"),

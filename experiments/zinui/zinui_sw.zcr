@@ -1,6 +1,6 @@
 // zinui_sw — deterministic pure-Zincar software renderer for zinui_draw command lists.
 //
-// The caller owns the framebuffer: a []mut u8 of at least width * height * 4
+// The caller owns the framebuffer: a u8[] of at least width * height * 4
 // bytes in RGBA8888 order. Rendering is integer-only and single-threaded:
 // opaque fills replace bytes, translucent fills use src-over with truncating
 // integer division, rounded rectangles use binary coverage (no anti-aliasing),
@@ -30,7 +30,7 @@ fn min_i64(a: i64, b: i64) i64 {
     return b;
 }
 
-fn clear_fb(fb: []mut u8, width: i64, height: i64, color: i64) {
+fn clear_fb(fb: u8[], width: i64, height: i64, color: i64) {
     let r = ((color >> 24) & 255).trunc_u8();
     let g = ((color >> 16) & 255).trunc_u8();
     let b = ((color >> 8) & 255).trunc_u8();
@@ -48,7 +48,7 @@ fn clear_fb(fb: []mut u8, width: i64, height: i64, color: i64) {
 
 // Source-over blend of one pixel. alpha_mul is the product of enclosing layer
 // opacities in 0..255.
-fn blend_pixel(fb: []mut u8, width: i64, x: i64, y: i64, color: i64, alpha_mul: i64) {
+fn blend_pixel(fb: u8[], width: i64, x: i64, y: i64, color: i64, alpha_mul: i64) {
     let ca = ((color & 255) * alpha_mul) / 255;
     if (ca <= 0) { return; }
     let idx = (y * width + x) * 4;
@@ -73,7 +73,7 @@ fn blend_pixel(fb: []mut u8, width: i64, x: i64, y: i64, color: i64, alpha_mul: 
     fb[idx + 3] = ((255 * ca + da * inv) / 255).trunc_u8();
 }
 
-fn fill_rect(fb: []mut u8, width: i64, x: i64, y: i64, w: i64, h: i64,
+fn fill_rect(fb: u8[], width: i64, x: i64, y: i64, w: i64, h: i64,
              color: i64, cx0: i64, cy0: i64, cx1: i64, cy1: i64, alpha_mul: i64) {
     if (w <= 0 || h <= 0) { return; }
     var x0 = x;
@@ -123,7 +123,7 @@ fn in_rounded(px: i64, py: i64, x: i64, y: i64, w: i64, h: i64, radius: i64) boo
     return false;
 }
 
-fn fill_rounded(fb: []mut u8, width: i64, x: i64, y: i64, w: i64, h: i64,
+fn fill_rounded(fb: u8[], width: i64, x: i64, y: i64, w: i64, h: i64,
                 radius: i64, color: i64, cx0: i64, cy0: i64, cx1: i64, cy1: i64,
                 alpha_mul: i64) {
     if (w <= 0 || h <= 0) { return; }
@@ -148,7 +148,7 @@ fn fill_rounded(fb: []mut u8, width: i64, x: i64, y: i64, w: i64, h: i64,
     }
 }
 
-fn fill_border(fb: []mut u8, width: i64, x: i64, y: i64, w: i64, h: i64,
+fn fill_border(fb: u8[], width: i64, x: i64, y: i64, w: i64, h: i64,
                radius: i64, thickness: i64, color: i64,
                cx0: i64, cy0: i64, cx1: i64, cy1: i64, alpha_mul: i64) {
     if (w <= 0 || h <= 0 || thickness <= 0) { return; }
@@ -183,7 +183,7 @@ fn fill_border(fb: []mut u8, width: i64, x: i64, y: i64, w: i64, h: i64,
     }
 }
 
-fn draw_text(fb: []mut u8, width: i64, text: []u8, x: i64, y: i64,
+fn draw_text(fb: u8[], width: i64, text: readonly u8[], x: i64, y: i64,
              color: i64, offset: i64, length: i64, scale: i64,
              cx0: i64, cy0: i64, cx1: i64, cy1: i64, alpha_mul: i64) {
     var pen_x = x;
@@ -211,7 +211,7 @@ fn draw_text(fb: []mut u8, width: i64, text: []u8, x: i64, y: i64,
 // Nearest-neighbor scaled RGBA8 image with multiplicative tint. The texture
 // arena is caller-owned; tex_off is a byte offset and dims packs 16-bit
 // source width/height.
-fn draw_image(fb: []mut u8, width: i64, tex: []u8, x: i64, y: i64,
+fn draw_image(fb: u8[], width: i64, tex: readonly u8[], x: i64, y: i64,
               dst_w: i64, dst_h: i64, tex_off: i64, dims: i64, tint: i64,
               cx0: i64, cy0: i64, cx1: i64, cy1: i64, alpha_mul: i64) i64 {
     let tw = zinui_draw::image_src_w(dims);
@@ -264,7 +264,7 @@ fn draw_image(fb: []mut u8, width: i64, tex: []u8, x: i64, y: i64,
 
 // Read one pixel as packed 0xRRGGBBAA, or 0 when the coordinate is outside
 // the framebuffer.
-pub fn pixel(fb: []u8, width: i64, height: i64, x: i64, y: i64) i64 {
+pub fn pixel(fb: readonly u8[], width: i64, height: i64, x: i64, y: i64) i64 {
     if (width < 0 || height < 0) { return 0; }
     if (x < 0 || y < 0 || x >= width || y >= height) { return 0; }
     let idx = (y * width + x) * 4;
@@ -280,12 +280,12 @@ pub fn pixel(fb: []u8, width: i64, height: i64, x: i64, y: i64) i64 {
 // CLEAR is the only command that ignores clip, offset and layer alpha; it
 // rewrites every framebuffer pixel. All other commands respect the active
 // clip rectangle, translation and layer opacity.
-pub fn render(cmds: []i64, text: []u8, fb: []mut u8, width: i64, height: i64) i64 {
-    let empty: []u8 = 0;
+pub fn render(cmds: readonly i64[], text: readonly u8[], fb: u8[], width: i64, height: i64) i64 {
+    let empty: readonly u8[] = 0;
     return self::render_ex(cmds, text, empty, fb, width, height);
 }
 
-pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
+pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], fb: u8[],
                  width: i64, height: i64) i64 {
     if (width < 0 || height < 0 || width > 1000000 || height > 1000000) {
         return self::ERR_RANGE;

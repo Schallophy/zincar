@@ -4,7 +4,7 @@
 use std.json
 use std.io
 
-fn lit_eq(s: []u8, lit: []u8) i64 {
+fn lit_eq(s: readonly u8[], lit: readonly u8[]) i64 {
     let n = len(lit);
     if (len(s) != n) { return 0; }
     var i = 0;
@@ -15,9 +15,9 @@ fn lit_eq(s: []u8, lit: []u8) i64 {
     return 1;
 }
 
-fn find_key(src: []u8, obj: json::Value, name: []u8) json::Value {
+fn find_key(src: readonly u8[], obj: json::Value, name: readonly u8[]) json::Value {
     var it: [json::ITERATOR_BYTES]u8 = [];
-    let ih = view_mut(it);
+    let ih = it[0..len(it)];
     if (json::iter_init(src, obj, ih) != 0) { return json::Value { kind: json::T_ERROR, start: 0, end: 0, flags: json::E_ARG }; }
     while (1) {
         let v = json::iter_next(src, ih);
@@ -29,7 +29,7 @@ fn find_key(src: []u8, obj: json::Value, name: []u8) json::Value {
     return json::Value { kind: json::T_END, start: 0, end: 0, flags: 0 };
 }
 
-fn expect_err(src: []u8, code: i64, pos: i64) i64 {
+fn expect_err(src: readonly u8[], code: i64, pos: i64) i64 {
     let e = json::parse(src);
     if (e.kind != json::T_ERROR) { return 0; }
     if (json::error_code(e) != code) { return 0; }
@@ -37,7 +37,7 @@ fn expect_err(src: []u8, code: i64, pos: i64) i64 {
     return 1;
 }
 
-fn expect_i64(src: []u8, want: i64) i64 {
+fn expect_i64(src: readonly u8[], want: i64) i64 {
     let v = json::parse(src);
     if (v.kind != json::T_NUMBER) { return 0; }
     match (json::number_i64(src, v)) {
@@ -50,7 +50,7 @@ fn expect_i64(src: []u8, want: i64) i64 {
 
 fn main() i64 {
     // ---- parse spans, borrowed strings, on-demand decoding ----
-    let doc: []u8 = "{\"s\":\"hello\",\"e\":\"a\\nb\\u4e2d\\uD83D\\uDE00\",\"n\":-12.5e+3,\"t\":true,\"f\":false,\"z\":null,\"a\":[1,\"x\"]}";
+    let doc: readonly u8[] = "{\"s\":\"hello\",\"e\":\"a\\nb\\u4e2d\\uD83D\\uDE00\",\"n\":-12.5e+3,\"t\":true,\"f\":false,\"z\":null,\"a\":[1,\"x\"]}";
     let root = json::parse(doc);
     if (root.kind != json::T_OBJECT) { return 1; }
     if (root.start != 0 || root.end != len(doc)) { return 2; }
@@ -63,15 +63,15 @@ fn main() i64 {
     if (json::string_eq(doc, sv, "hello") != 1) { return 6; }
     if (json::string_eq(doc, sv, "hell") != 0) { return 7; }
     var dec: [64]u8 = [];
-    let dn = json::string_decode(doc, sv, view_mut(dec));
+    let dn = json::string_decode(doc, sv, dec);
     if (dn != 5 || dec[0] != 104 || dec[4] != 111) { return 8; }
     var tiny: [3]u8 = [];
-    if (json::string_decode(doc, sv, view_mut(tiny)) != json::W_ERANGE) { return 9; }
+    if (json::string_decode(doc, sv, tiny) != json::W_ERANGE) { return 9; }
 
     let ev = find_key(doc, root, "e");
     if (ev.kind != json::T_STRING || json::string_escaped(ev) != 1) { return 10; }
     if (!lit_eq(json::string_raw(doc, ev), "a\\nb\\u4e2d\\uD83D\\uDE00")) { return 11; }
-    let en = json::string_decode(doc, ev, view_mut(dec));
+    let en = json::string_decode(doc, ev, dec);
     if (en != 10) { return 12; }
     if (dec[0] != 97 || dec[1] != 10 || dec[2] != 98) { return 13; }
     if (dec[3] != 228 || dec[4] != 184 || dec[5] != 173) { return 14; }
@@ -95,7 +95,7 @@ fn main() i64 {
     // ---- iterator traversal, including empty containers ----
     let av = find_key(doc, root, "a");
     var it: [json::ITERATOR_BYTES]u8 = [];
-    let ih = view_mut(it);
+    let ih = it[0..len(it)];
     if (json::iter_init(doc, av, ih) != 0) { return 25; }
     let a0 = json::iter_next(doc, ih);
     if (a0.kind != json::T_NUMBER || !expect_i64(json::number_raw(doc, a0), 1)) { return 26; }
@@ -105,14 +105,14 @@ fn main() i64 {
     if (json::iter_next(doc, ih).kind != json::T_END) { return 29; }
     if (json::iter_key(ih).kind != json::T_END) { return 30; }
 
-    let empty: []u8 = "[]";
+    let empty: readonly u8[] = "[]";
     let empt = json::parse(empty);
     if (json::iter_init(empty, empt, ih) != 0) { return 31; }
     if (json::iter_next(empty, ih).kind != json::T_END) { return 32; }
     if (json::iter_init(empty, a0, ih) != json::W_EINVAL) { return 33; }
     var short_it: [8]u8 = [];
-    if (json::iter_init(doc, av, view_mut(short_it)) != json::W_EINVAL) { return 34; }
-    let badit = json::iter_next(doc, view_mut(short_it));
+    if (json::iter_init(doc, av, short_it) != json::W_EINVAL) { return 34; }
+    let badit = json::iter_next(doc, short_it);
     if (badit.kind != json::T_ERROR || badit.flags != json::E_ARG) { return 35; }
 
     // ---- number conversion boundaries ----
@@ -180,10 +180,10 @@ fn main() i64 {
     if (!expect_err(u4, json::E_UTF8, 2)) { return 75; }
     if (!expect_err(u5, json::E_UTF8, 2)) { return 76; }
     let gv = json::parse(good);
-    if (gv.kind != json::T_STRING || json::string_decode(good, gv, view_mut(dec)) != 3) { return 77; }
+    if (gv.kind != json::T_STRING || json::string_decode(good, gv, dec) != 3) { return 77; }
 
     // ---- line/column diagnostics ----
-    let diag: []u8 = "{\n  \"a\": x}";
+    let diag: readonly u8[] = "{\n  \"a\": x}";
     let de = json::parse(diag);
     if (de.kind != json::T_ERROR) { return 78; }
     let dp = json::error_pos(de);
@@ -212,10 +212,10 @@ fn main() i64 {
     var kind: [json::WRITER_BITMAP_BYTES]u8 = [];
     var want: [json::WRITER_BITMAP_BYTES]u8 = [];
     var ws = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
-    let sh = view_mut(seen);
-    let kh = view_mut(kind);
-    let wh = view_mut(want);
-    let out = view_mut(wbuf);
+    let sh = seen[0..len(seen)];
+    let kh = kind[0..len(kind)];
+    let wh = want[0..len(want)];
+    let out = wbuf[0..len(wbuf)];
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 82; }
     if (json::writer_begin_object(mut ws, sh, kh, wh, out, -1) != 0) { return 83; }
     if (json::writer_key(mut ws, sh, kh, wh, out, -1, "k") != 0) { return 84; }
@@ -231,7 +231,7 @@ fn main() i64 {
     if (json::writer_end_object(mut ws, sh, kh, wh, out, -1) != 0) { return 94; }
     if (json::writer_finish(mut ws, out, -1) != 0) { return 95; }
     let wn = json::writer_used(mut ws);
-    let wout: []u8 = wbuf[0..wn];
+    let wout: readonly u8[] = wbuf[0..wn];
     if (!lit_eq(wout, "{\"k\":\"hi\",\"n\":-7,\"a\":[true,false,null]}")) { return 96; }
     if (json::parse(wout).kind != json::T_OBJECT) { return 97; }
 
@@ -242,7 +242,7 @@ fn main() i64 {
     if (json::writer_finish(mut ws, out, -1) != 0) { return 100; }
     if (!lit_eq(wbuf[0..json::writer_used(mut ws)], "\"a\\\"\\n\"")) { return 101; }
 
-    let canon_src: []u8 = "{\"s\":\"a\\u0041\\n\\\"b\\\"\",\"n\":1.2300}";
+    let canon_src: readonly u8[] = "{\"s\":\"a\\u0041\\n\\\"b\\\"\",\"n\":1.2300}";
     let canon = json::parse(canon_src);
     if (canon.kind != json::T_OBJECT) { return 102; }
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 103; }
@@ -251,7 +251,7 @@ fn main() i64 {
     if (!lit_eq(wbuf[0..json::writer_used(mut ws)], "{\"s\":\"aA\\n\\\"b\\\"\",\"n\":1.2300}")) { return 106; }
 
     // Pretty output exact formatting.
-    let pretty_src: []u8 = "{\"a\":[1,true]}";
+    let pretty_src: readonly u8[] = "{\"a\":[1,true]}";
     let pv = json::parse(pretty_src);
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 1) != 0) { return 107; }
     if (json::write_value(mut ws, sh, kh, wh, out, -1, pretty_src, pv) != 0) { return 108; }
@@ -263,11 +263,11 @@ fn main() i64 {
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 111; }
     if (json::writer_string(mut ws, sh, kh, wh, out, -1, ctl) != 0) { return 112; }
     if (json::writer_finish(mut ws, out, -1) != 0) { return 113; }
-    let ctl_out: []u8 = wbuf[0..json::writer_used(mut ws)];
+    let ctl_out: readonly u8[] = wbuf[0..json::writer_used(mut ws)];
     let cv = json::parse(ctl_out);
     if (cv.kind != json::T_STRING || json::string_escaped(cv) != 1) { return 114; }
     var dec2: [64]u8 = [];
-    let cn = json::string_decode(ctl_out, cv, view_mut(dec2));
+    let cn = json::string_decode(ctl_out, cv, dec2);
     if (cn != 8) { return 115; }
     k = 0;
     while (k < 8) {
@@ -310,7 +310,7 @@ fn main() i64 {
 
     // Buffer exhaustion: bytes before the failure are retained and used reports them.
     var small: [8]u8 = [];
-    let smallh = view_mut(small);
+    let smallh = small[0..len(small)];
     if (json::writer_init_buffer(mut ws, sh, kh, wh, smallh, 0) != 0) { return 142; }
     if (json::writer_string(mut ws, sh, kh, wh, smallh, -1, "too long") != json::W_ERANGE) { return 143; }
     if (json::writer_error(mut ws) != json::W_ERANGE) { return 144; }
@@ -360,12 +360,12 @@ fn main() i64 {
     if (json::writer_finish(mut ws, out, -1) != 0) { return 173; }
 
     // Init rejects zero-length output, short bitmaps and invalid stream arguments.
-    if (json::writer_init_buffer(mut ws, sh, kh, wh, view_mut(wbuf)[0..0], 0) != json::W_EINVAL) { return 174; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, wbuf[0..0], 0) != json::W_EINVAL) { return 174; }
     var short_map: [31]u8 = [];
-    if (json::writer_init_buffer(mut ws, view_mut(short_map), kh, wh, out, 0) != json::W_EINVAL) { return 175; }
-    if (json::writer_init_buffer(mut ws, sh, kh, view_mut(short_map), out, 0) != json::W_EINVAL) { return 176; }
+    if (json::writer_init_buffer(mut ws, short_map, kh, wh, out, 0) != json::W_EINVAL) { return 175; }
+    if (json::writer_init_buffer(mut ws, sh, kh, short_map, out, 0) != json::W_EINVAL) { return 176; }
     var scratch: [4]u8 = [];
-    let scr = view_mut(scratch);
+    let scr = scratch[0..len(scratch)];
     if (json::writer_init_stream(mut ws, sh, kh, wh, -1, scr, 0) != json::W_EINVAL) { return 177; }
     if (json::writer_init_stream(mut ws, sh, kh, wh, io::STDOUT, scr[0..0], 0) != json::W_EINVAL) { return 178; }
 
@@ -403,16 +403,16 @@ fn main() i64 {
     if (json::writer_error(mut ws) != json::W_EINVAL) { return 198; }
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 199; }
     if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 200; }
-    if (json::writer_i64(mut ws, sh, kh, view_mut(short_map), out, -1, 5) != json::W_EINVAL) { return 201; }
+    if (json::writer_i64(mut ws, sh, kh, short_map, out, -1, 5) != json::W_EINVAL) { return 201; }
     if (json::writer_error(mut ws) != json::W_EINVAL) { return 202; }
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 203; }
     if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 204; }
-    if (json::writer_i64(mut ws, sh, view_mut(short_map), wh, out, -1, 5) != json::W_EINVAL) { return 205; }
+    if (json::writer_i64(mut ws, sh, short_map, wh, out, -1, 5) != json::W_EINVAL) { return 205; }
     if (json::writer_error(mut ws) != json::W_EINVAL) { return 206; }
 
     // Swapping to a longer buffer continues at the persisted cursor without copying.
     var swapbuf: [16]u8 = [];
-    let swo = view_mut(swapbuf);
+    let swo = swapbuf[0..len(swapbuf)];
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 207; }
     if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 208; }
     if (json::writer_i64(mut ws, sh, kh, wh, swo, -1, 5) != 0) { return 209; }
@@ -421,12 +421,12 @@ fn main() i64 {
     if (json::writer_used(mut ws) != 3 || swapbuf[1] != 53 || swapbuf[2] != 93) { return 212; }
 
     // Overlapping input/output storage is rejected before any output or bitmap write.
-    let ov_lit: []u8 = "[1, 2]";
+    let ov_lit: readonly u8[] = "[1, 2]";
     var ov_buf: [64]u8 = [];
     k = 0;
     while (k < 6) { ov_buf[k] = ov_lit[k]; k = k + 1; }
-    let ov_src: []u8 = ov_buf[0..6];
-    let ov_out = view_mut(ov_buf);
+    let ov_src: readonly u8[] = ov_buf[0..6];
+    let ov_out = ov_buf[0..len(ov_buf)];
     let ov_v = json::parse(ov_src);
     if (json::writer_init_buffer(mut ws, sh, kh, wh, ov_out, 0) != 0) { return 245; }
     if (json::write_value(mut ws, sh, kh, wh, ov_out, -1, ov_src, ov_v) != json::W_EINVAL) { return 246; }
@@ -438,8 +438,8 @@ fn main() i64 {
     var ov_buf2: [64]u8 = [];
     k = 0;
     while (k < 6) { ov_buf2[k] = ov_lit[k]; k = k + 1; }
-    let ov_src2: []u8 = ov_buf2[0..6];
-    let ov_out2 = view_mut(ov_buf2)[2..64];
+    let ov_src2: readonly u8[] = ov_buf2[0..6];
+    let ov_out2 = ov_buf2[0..len(ov_buf2)][2..64];
     let ov_v2 = json::parse(ov_src2);
     if (json::writer_init_buffer(mut ws, sh, kh, wh, ov_out2, 0) != 0) { return 250; }
     if (json::write_value(mut ws, sh, kh, wh, ov_out2, -1, ov_src2, ov_v2) != json::W_EINVAL) { return 251; }
@@ -448,8 +448,8 @@ fn main() i64 {
     var ov_buf3: [64]u8 = [];
     k = 0;
     while (k < 6) { ov_buf3[4 + k] = ov_lit[k]; k = k + 1; }
-    let ov_src3: []u8 = ov_buf3[4..10];
-    let ov_out3 = view_mut(ov_buf3)[0..8];
+    let ov_src3: readonly u8[] = ov_buf3[4..10];
+    let ov_out3 = ov_buf3[0..len(ov_buf3)][0..8];
     let ov_v3 = json::parse(ov_src3);
     if (json::writer_init_buffer(mut ws, sh, kh, wh, ov_out3, 0) != 0) { return 253; }
     if (json::write_value(mut ws, sh, kh, wh, ov_out3, -1, ov_src3, ov_v3) != json::W_EINVAL) { return 254; }
@@ -459,8 +459,8 @@ fn main() i64 {
     var ov_buf4: [128]u8 = [];
     k = 0;
     while (k < 6) { ov_buf4[k] = ov_lit[k]; k = k + 1; }
-    let ov_src4: []u8 = ov_buf4[0..6];
-    let ov_out4 = view_mut(ov_buf4)[64..128];
+    let ov_src4: readonly u8[] = ov_buf4[0..6];
+    let ov_out4 = ov_buf4[0..len(ov_buf4)][64..128];
     let ov_v4 = json::parse(ov_src4);
     if (json::writer_init_buffer(mut ws, sh, kh, wh, ov_out4, 0) != 0) { return 256; }
     if (json::write_value(mut ws, sh, kh, wh, ov_out4, -1, ov_src4, ov_v4) != 0) { return 257; }
@@ -473,9 +473,9 @@ fn main() i64 {
     while (k < 32) { alias_bits[k] = 7; k = k + 1; }
     var alias_st = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
     wbuf[0] = 9;
-    if (json::writer_init_buffer(mut alias_st, view_mut(alias_bits), view_mut(alias_bits), wh, out, 0) != json::W_EINVAL) { return 260; }
+    if (json::writer_init_buffer(mut alias_st, alias_bits, alias_bits, wh, out, 0) != json::W_EINVAL) { return 260; }
     if (alias_st.err != 0 || alias_bits[0] != 7 || wbuf[0] != 9) { return 261; }
-    if (json::writer_init_buffer(mut alias_st, sh, kh, view_mut(alias_bits), view_mut(alias_bits), 0) != json::W_EINVAL) { return 262; }
+    if (json::writer_init_buffer(mut alias_st, sh, kh, alias_bits, alias_bits, 0) != json::W_EINVAL) { return 262; }
     if (alias_bits[0] != 7) { return 263; }
 
     // Operation-time bitmap alias and out-bitmap alias: sticky EINVAL, no append.
@@ -487,7 +487,7 @@ fn main() i64 {
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 268; }
     if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 269; }
     wbuf[1] = 56;
-    if (json::writer_i64(mut ws, view_mut(seen), kh, wh, view_mut(seen), -1, 5) != json::W_EINVAL) { return 270; }
+    if (json::writer_i64(mut ws, seen, kh, wh, seen, -1, 5) != json::W_EINVAL) { return 270; }
     if (json::writer_used(mut ws) != 1 || wbuf[1] != 56) { return 271; }
 
     // Construct input slices overlapping out or a bitmap are rejected before separators.
@@ -503,11 +503,11 @@ fn main() i64 {
     if (json::writer_key(mut ws, sh, kh, wh, out, -1, "a") != 0) { return 280; }
     if (json::writer_i64(mut ws, sh, kh, wh, out, -1, 1) != 0) { return 281; }
     let before_key_ov: i64 = json::writer_used(mut ws);
-    if (json::writer_key(mut ws, sh, kh, wh, out, -1, view_mut(seen)[0..2]) != json::W_EINVAL) { return 282; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, seen[0..2]) != json::W_EINVAL) { return 282; }
     if (json::writer_used(mut ws) != before_key_ov) { return 283; }
 
     // Verbatim strings (pre-formatted tokens) and the DOTNET escape policy.
-    let stamp: []u8 = "2026-12-16T07:39:56.956027+00:00";
+    let stamp: readonly u8[] = "2026-12-16T07:39:56.956027+00:00";
     if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 226; }
     if (json::writer_string_verbatim(mut ws, sh, kh, wh, out, -1, stamp) != 0) { return 227; }
     if (json::writer_finish(mut ws, out, -1) != 0) { return 228; }
@@ -523,7 +523,7 @@ fn main() i64 {
     if (json::writer_string(mut ws, sh, kh, wh, out, -1, dnb) != 0) { return 236; }
     if (json::writer_end_object(mut ws, sh, kh, wh, out, -1) != 0) { return 237; }
     if (json::writer_finish(mut ws, out, -1) != 0) { return 238; }
-    let dnout: []u8 = wbuf[0..json::writer_used(mut ws)];
+    let dnout: readonly u8[] = wbuf[0..json::writer_used(mut ws)];
     if (!lit_eq(dnout, "{\n  \"k\": \"\\u0022\\u002B\\u003C\\u4E2D\\uD83D\\uDE00\"\n}")) { return 239; }
     if (json::parse(dnout).kind != json::T_OBJECT) { return 240; }
 
@@ -550,7 +550,7 @@ fn main() i64 {
     k = 0;
     while (k < 64) { alias_out[k] = 173; k = k + 1; }
     var alias_st2 = json::WriterState { used: 4, depth: 2, err: 0, flags: 3 };
-    if (json::writer_init_buffer(mut alias_st2, sh, kh, view_mut(alias_out)[0..32], view_mut(alias_out), 0) != json::W_EINVAL) { return 295; }
+    if (json::writer_init_buffer(mut alias_st2, sh, kh, alias_out[0..32], alias_out, 0) != json::W_EINVAL) { return 295; }
     if (alias_st2.used != 4 || alias_st2.depth != 2 || alias_st2.flags != 3 || alias_out[0] != 173) { return 296; }
 
     // Stream writer through a tiny scratch buffer into stdout.

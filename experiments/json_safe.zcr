@@ -3,14 +3,14 @@
 // The same JSON parser as experiments/json.zcr. There is exactly one difference: the places where
 // the current raw model "is not checked by the compiler and relies on the human to remember" all become **explicit checks**:
 //
-//   - the input is the `st.buf: []u8` slice in the parse context, and every byte read goes through
+//   - the input is the `st.buf: readonly u8[]` slice in the parse context, and every byte read goes through
 //     byte_at(st, i): it returns -1 when i < 0 || i >= len(st.buf);
 //   - every node carved out of the arena checks the lower bound, the upper bound and integer overflow (st.abase / st.aend);
 //   - look before you leap: the node of stat and the value v of an object key both do if (== 0) first;
 //   - stat changes from void to i64 (0 success / -1 corrupt structure), so a failure can bubble up to main.
 //
 // After v0.4 the hand-written length parameters are replaced by slices: `match_word`/`parse_lit` take
-// only `w: []u8`, and the length comes from `len(w)`; in main the input is cut into a view with
+// only `w: readonly u8[]`, and the length comes from `len(w)`; in main the input is cut into a view with
 // `raw[0..n]` and written straight into the slice field `st.buf`, so one pointer to the parse context
 // carries both data and length and no parse_* has to carry an input slice parameter. Loops use
 // `for` (continue skips to the step, break exits), single-byte dispatch uses `switch` (no fallthrough),
@@ -19,7 +19,7 @@
 // Where `unsafe` is still needed: the lines marked [unsafe] below. The honest list has only two kinds:
 //
 //   1. alloc returns a raw block (raw / arena / st / stats). alloc allocates by bytes and the length
-//      is the compile-time constant next to it; `let raw: []u8 = alloc(N)` binds the length to a slice,
+//      is the compile-time constant next to it; `let raw: readonly u8[] = alloc(N)` binds the length to a slice,
 //      but arena / st / stats still rely on a bump pointer and raw addresses.
 //   2. arena bump: st.bp is i64, reinterpreted as *Node (st.bp -> *Node), and then pointer
 //      arithmetic +NODE on it. Integer/pointer conversion has no type check in the current language.
@@ -56,7 +56,7 @@ struct Node {
 }
 
 struct P {
-    buf: []u8,        // the input view: two 8-byte slots, ptr + len
+    buf: readonly u8[],        // the input view: two 8-byte slots, ptr + len
     pos: i64,
     bp: i64,
     aend: i64,
@@ -141,7 +141,7 @@ fn new_node(st: *P, tag: i64) *Node {
 //
 // The old version also passed wl and the comment had to say "wl must equal the real length of the
 // literal"; now `len(w)` is that contract, and the call site is just the literal itself.
-fn match_word(st: *P, w: []u8) i64 {
+fn match_word(st: *P, w: readonly u8[]) i64 {
     let i = st.pos;
     let wl = len(w);
     if (i < 0 || i + wl > len(st.buf)) {
@@ -222,7 +222,7 @@ fn parse_int(st: *P) *Node {
     return node;
 }
 
-fn parse_lit(st: *P, w: []u8, tag: i64) *Node {
+fn parse_lit(st: *P, w: readonly u8[], tag: i64) *Node {
     if (match_word(st, w) == 0) {
         return 0 - 1;
     }
@@ -411,7 +411,7 @@ fn stat(node: *Node, depth: i64, s: *Stats) i64 {
 // Read until raw is full or EOF. The slice carries the capacity, so the call site no longer passes cap.
 // [unsafe] ptr(raw) + total: the raw escape hatch. The loop condition guarantees total < len(raw),
 // so it lands inside [0, len(raw)) of raw, but the language does not check that.
-fn read_stdin(raw: []u8) i64 {
+fn read_stdin(raw: readonly u8[]) i64 {
     var total = 0;
     let cap = len(raw);
     while (total < cap) {
@@ -428,7 +428,7 @@ fn read_stdin(raw: []u8) i64 {
 }
 
 fn main() i64 {
-    let raw: []u8 = alloc(BUF_CAP);    // [unsafe] raw alloc, the length is bound onto the slice
+    let raw: readonly u8[] = alloc(BUF_CAP);    // [unsafe] raw alloc, the length is bound onto the slice
     let n = read_stdin(raw);
     if (n < 0) {
         zcr_eprintln("json: failed to read input");

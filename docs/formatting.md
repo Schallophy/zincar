@@ -134,7 +134,8 @@ automatically and expressions are not reordered.
 - **Lexical validation before output.** The scanner validates string and
   f-string escapes, rejects raw newlines in strings/f-strings, rejects
   unterminated strings, f-strings and block comments, validates integer literal
-  suffixes, and checks delimiter balance. Malformed input exits 2 with a
+  suffixes, and checks delimiter balance. The retired `:=` short declaration is
+  rejected with a format error; use `let` or `var`. Malformed input exits 2 with a
   `path:line:column` diagnostic and produces no output. This is a conservative
   scanner, not a complete parser; grammar or semantic errors that still have
   balanced delimiters are left for the compiler to report.

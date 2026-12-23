@@ -1,4 +1,5 @@
 """Safe byte range-copy checks across native, LLVM and IR artifacts."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import platform
 import shutil
@@ -33,23 +34,21 @@ def check_rejections(work, check_cmd=None, raw_compiler=False, cwd=ROOT, env=Non
         if raw_compiler:
             base.append("--emit=ir")
     cases = (
-        ("readonly-dst", "fn main() i64 { var a:[4]u8=[]; let r:[]u8=a; return slice_copy(r,0,a,0,1); }",
-         "writable []mut u8 view"),
-        ("nonbyte-dst", "fn main() i64 { var a:[2]u16=[]; return slice_copy(view_mut(a),0,a,0,1); }",
-         "writable []mut u8 view"),
-        ("array-dst", "fn main() i64 { var a:[4]u8=[]; return slice_copy(a,0,a,0,1); }",
-         "writable []mut u8 view"),
-        ("nonbyte-src", "fn main() i64 { var a:[4]u8=[]; var b:[2]u16=[]; return slice_copy(view_mut(a),0,b,0,1); }",
-         "source must be a []u8 view or [N]u8 array"),
-        ("str-src", 'fn main() i64 { var a:[4]u8=[]; return slice_copy(view_mut(a),0,"x",0,1); }',
-         "source must be a []u8 view or [N]u8 array"),
-        ("bool-off", "fn main() i64 { var a:[4]u8=[]; let x:bool=true; return slice_copy(view_mut(a),x,a,0,1); }",
+        ("readonly-dst", "fn main() i64 { var a:[4]u8=[]; let r:readonly u8[]=a; return slice_copy(r,0,a,0,1); }",
+         "writable u8[] view"),
+        ("nonbyte-dst", "fn main() i64 { var a:[2]u16=[]; return slice_copy(a,0,a,0,1); }",
+         "writable u8[] view"),
+        ("nonbyte-src", "fn main() i64 { var a:[4]u8=[]; var b:[2]u16=[]; return slice_copy(a,0,b,0,1); }",
+         "source must be a readonly u8[] view or [N]u8 array"),
+        ("str-src", 'fn main() i64 { var a:[4]u8=[]; return slice_copy(a,0,"x",0,1); }',
+         "source must be a readonly u8[] view or [N]u8 array"),
+        ("bool-off", "fn main() i64 { var a:[4]u8=[]; let x:bool=true; return slice_copy(a,x,a,0,1); }",
          "offset and count must be integers"),
-        ("str-off", 'fn main() i64 { var a:[4]u8=[]; let x:str="1"; return slice_copy(view_mut(a),x,a,0,1); }',
+        ("str-off", 'fn main() i64 { var a:[4]u8=[]; let x:str="1"; return slice_copy(a,x,a,0,1); }',
          "offset and count must be integers"),
-        ("ptr-off", "fn main() i64 { var a:[4]u8=[]; let x:*u8=0; return slice_copy(view_mut(a),x,a,0,1); }",
+        ("ptr-off", "fn main() i64 { var a:[4]u8=[]; let x:*u8=0; return slice_copy(a,x,a,0,1); }",
          "offset and count must be integers"),
-        ("view-count", "fn main() i64 { var a:[4]u8=[]; let c:[]u8=a; return slice_copy(view_mut(a),0,a,0,c); }",
+        ("view-count", "fn main() i64 { var a:[4]u8=[]; let c:readonly u8[]=a; return slice_copy(a,0,a,0,c); }",
          "offset and count must be integers"),
         ("overlap-nonbyte", "fn main() i64 { var a:[2]u16=[]; var b:[4]u8=[]; return slice_overlaps(a,b); }",
          "slice_overlaps requires two byte views"),
@@ -60,12 +59,20 @@ def check_rejections(work, check_cmd=None, raw_compiler=False, cwd=ROOT, env=Non
         ("overlap-int", "fn main() i64 { var a:[4]u8=[]; return slice_overlaps(a,1); }",
          "slice_overlaps requires two byte views"),
     )
-    for name, source, message in cases:
+    def check_case(case):
+        name, source, message = case
         path = write(work, name, source)
         for flags in ((), ("--safe",)):
             p = run(base + [str(path), *flags], code=1, cwd=cwd, env=env)
             assert not p.stdout and message in p.stderr, (name, flags, p.stderr)
-        print("rejected", name)
+        return name
+
+    # First exercise the public launcher serially, so a clean standalone run
+    # prepares its toolchain before concurrent read-only compiler requests.
+    print("rejected", check_case(cases[0]))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for name in pool.map(check_case, cases[1:]):
+            print("rejected", name)
 
 
 def run_ir(cwd, compiler, source, work, target=None, env=None):

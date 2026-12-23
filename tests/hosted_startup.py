@@ -12,7 +12,7 @@ use std.args
 use std.io
 include "ENV_INCLUDE";
 
-fn echo(bytes: scoped []u8) i64 {
+fn echo(bytes: scoped readonly u8[]) i64 {
     if (io::write_all(io::STDOUT, bytes) < 0) { return -1; }
     return len(bytes);
 }
@@ -36,17 +36,17 @@ export "C" fn hosted_entry() i32 {
     if (echo(argv_view(2)) != 7) { return 4; }
 
     var small: [2]u8 = [65, 66];
-    if (hosted_env_lookup_into(str_view("KEY"), view_mut(small)) != -34) { return 5; }
+    if (hosted_env_lookup_into(str_view("KEY"), small) != -34) { return 5; }
     if (small[0] != 65 || small[1] != 66) { return 6; }
-    if (hosted_env_lookup_into(str_view("KEY_MISSING"), view_mut(small)) != -2) { return 7; }
-    if (hosted_env_lookup_into(str_view("KEY_EMPTY"), view_mut(small)) != 0) { return 8; }
-    if (hosted_env_lookup_into(str_view(""), view_mut(small)) != -22) { return 9; }
-    if (hosted_env_lookup_into(str_view("KEY="), view_mut(small)) != -22) { return 10; }
+    if (hosted_env_lookup_into(str_view("KEY_MISSING"), small) != -2) { return 7; }
+    if (hosted_env_lookup_into(str_view("KEY_EMPTY"), small) != 0) { return 8; }
+    if (hosted_env_lookup_into(str_view(""), small) != -22) { return 9; }
+    if (hosted_env_lookup_into(str_view("KEY="), small) != -22) { return 10; }
     if (small[0] != 65 || small[1] != 66) { return 11; }
 
     var exact: [9]u8 = [];
-    if (hosted_env_lookup_into(str_view("KEY"), view_mut(exact)) != 9) { return 12; }
-    if (echo(view_mut(exact)) != 9) { return 13; }
+    if (hosted_env_lookup_into(str_view("KEY"), exact) != 9) { return 12; }
+    if (echo(exact) != 9) { return 13; }
     return 42;
 }
 """

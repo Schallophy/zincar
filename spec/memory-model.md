@@ -5,7 +5,7 @@
 > This record describes the older aliasing model, not current array assignment rules.
 > For the current checked-mode guarantees and limits, see [memory-safety.md](memory-safety.md).
 
-> Status at the time of this record: **checked pointers/arrays and slice values are implemented** (2026-12: `[N]T`/`[]T` index and range
+> Status at the time of this record: **checked pointers/arrays and slice values are implemented** (2026-12: `[N]T`/`readonly T[]` index and range
 > checks, slices, `ptr`, slice fields, slice returns); **the unsafe boundary is implemented** (`--safe` +
 > `unsafe fn` / `unsafe { ... }`). A safe function's arguments cannot be `*T` / `[N]T`;
 > the region/arena library prototype is in `lib/region.zcr`, `lib/vec.zcr`, `spec/safe-alloc.md`.
@@ -65,8 +65,8 @@ The compiler itself is that bounded block, and is actually easier to review.
 
 | Tier | What it buys | Cost (spec / IR / backend) | Verdict |
 |---|---|---|---|
-| **(a) C-like but checked** | keep `*T` + i64; give pointers a runtime length, check `0 <= i < len` on `p[i]`; check null before dereference; `alloc` results carry a length; statically reject "returning a pointer to this frame" | spec: `§3.9` defines the alloc length and escape, `§3.15` defines out-of-bounds as a **diagnostic** rather than UB. IR: **zero changes for checked pointers** — the frontend lowers `p[i]` to `if (i<len) load else trap`. | **Done**: `[N]T`/`[]T` index and range checks; `--safe` puts raw operations (`*T`, alloc, ptr) inside the unsafe boundary, so safe code no longer produces null/frame escape |
-| **(b) slices (ptr+len)** | `alloc` returns a slice; indexing is a built-in check; raw pointers only in unsafe; the length travels with the value, killing hand-passed `wl`/`st.n` | a slice is a two-word value → the IR must express `(ptr,len)`, the backend must pass it in two registers/stack slots; struct fields may need slices; the internal ABI changes (the C ABI waist does not) | **Done**: `[]T`, ranges, `ptr`, slice fields, slice returns (sret) |
+| **(a) C-like but checked** | keep `*T` + i64; give pointers a runtime length, check `0 <= i < len` on `p[i]`; check null before dereference; `alloc` results carry a length; statically reject "returning a pointer to this frame" | spec: `§3.9` defines the alloc length and escape, `§3.15` defines out-of-bounds as a **diagnostic** rather than UB. IR: **zero changes for checked pointers** — the frontend lowers `p[i]` to `if (i<len) load else trap`. | **Done**: `[N]T`/`readonly T[]` index and range checks; `--safe` puts raw operations (`*T`, alloc, ptr) inside the unsafe boundary, so safe code no longer produces null/frame escape |
+| **(b) slices (ptr+len)** | `alloc` returns a slice; indexing is a built-in check; raw pointers only in unsafe; the length travels with the value, killing hand-passed `wl`/`st.n` | a slice is a two-word value → the IR must express `(ptr,len)`, the backend must pass it in two registers/stack slots; struct fields may need slices; the internal ABI changes (the C ABI waist does not) | **Done**: `readonly T[]`, ranges, `ptr`, slice fields, slice returns (sret) |
 | **(c) ownership / borrowing** | compile-time proof of no dangling, no aliasing | needs a full type system + lifetimes + mutability checks, i.e. a different language; spec/IR/backend all rewritten | not in v0 |
 | **(d) GC / RC** | no manual lifetimes | **Rejected**: freestanding has only 5 syscalls, no libc, requires determinism; GC would need new syscalls and nondeterministic pauses | not doing |
 
@@ -155,7 +155,7 @@ The index expression is evaluated once; `*T` explicitly gets no check inserted. 
 **Gap 1 is closed for `[N]T` and still open for `*T`/hand-passed lengths.**
 
 **Advanced in 2026-12:** slices/ranges/`ptr`/slice fields/slice returns are implemented; `--safe` has implemented the
-unsafe boundary (`tests/safe.sh`); `json_safe.zcr` has switched to `[]u8` and slice fields.
+unsafe boundary (`tests/safe.sh`); `json_safe.zcr` has switched to `readonly u8[]` and slice fields.
 **Advanced in 2026-12:** a safe function cannot have `*T` / `[N]T` parameters (the call site can no longer disguise an
 integer as a pointer); the region/arena library prototype (`lib/region.zcr`, `lib/vec.zcr`)
 lets safe code cut blocks by runtime length, with the backing `alloc` appearing only once in the caller's frame.

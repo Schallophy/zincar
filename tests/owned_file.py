@@ -180,10 +180,10 @@ fn early() result::Result<i64,i64> {
     let two = file_open_read("two");
     let bad = file_open_read("missing");
     var byte:[1]u8 = [];
-    if (file_status(bad) != -2 || file_read(bad, view_mut(byte)) != -2) {
+    if (file_status(bad) != -2 || file_read(bad, byte) != -2) {
         return result::Result<i64,i64>.Err(8);
     }
-    if (file_read(two, view_mut(byte)[0..0]) != 0) {
+    if (file_read(two, byte[0..0]) != 0) {
         return result::Result<i64,i64>.Err(9);
     }
     defer mark();
@@ -217,7 +217,7 @@ fn main() i64 {
         for tail, diag in (
             ("file_close(f); file_close(f);", "after close"),
             ("file_close(f); return file_status(f);", "after close"),
-            ("file_close(f); var b:[1]u8=[]; return file_read(f, view_mut(b));", "after close"),
+            ("file_close(f); var b:[1]u8=[]; return file_read(f, b);", "after close"),
             ("let other = f;", "file owner cannot be copied"),
             ("return f;", "file owner cannot be copied"),
             ("return sink(f);", "file owner cannot be copied"),
@@ -242,12 +242,12 @@ fn main() i64 {
         for signature, tail, diag in (
             ("i64", 'let f = file_open_read("f")?;', "standard Result with i64 error"),
             ("result::Result<i64,i32>", 'let f = file_open_read("f")?;', "standard Result with i64 error"),
-            ("result::Result<i64,i64>", 'f := file_open_read("f")?; let buf: []u8 = "x"; count := file_read(f, buf)?;', "writable byte view"),
-            ("result::Result<i64,i64>", 'f := file_open_read("f")?; var buf:[1]u8 = []; count := file_read(f, view_mut(buf)[0..file_status(f)])?;', "mutably borrowed"),
-            ("result::Result<i64,i64>", 'f := file_open_read("f")?; let alias = f;', "cannot be copied"),
-            ("result::Result<i64,i64>", 'f := file_open_read("f")?; f = f;', "cannot be copied"),
-            ("result::Result<i64,i64>", 'f := file_open_read("f")?; file_close(f); n := file_status(f)?;', "after close"),
-            ("result::Result<i64,i64>", 'f := file_open_read("f")?; file_close(f); file_close(f);', "after close"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let buf: readonly u8[] = "x"; let count = file_read(f, buf)?;', "writable byte view"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; var buf:[1]u8 = []; let count = file_read(f, buf[0..file_status(f)])?;', "mutably borrowed"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let alias = f;', "cannot be copied"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; f = f;', "cannot be copied"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; file_close(f); let n = file_status(f)?;', "after close"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; file_close(f); file_close(f);', "after close"),
             ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let alias = f;', "cannot be copied"),
             ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let status = file_close_checked(f)?; file_close(f);', "after close"),
             ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let status: i32 = file_status(f)?;', "annotation must be i64"),
@@ -264,12 +264,12 @@ fn main() i64 {
 
 def check_scoped_input(root, command, fixture, env):
     fixture.write_text('''
-fn pull(src: scoped Input, out: []mut u8) i64 {
+fn pull(src: scoped Input, out: u8[]) i64 {
     return input_read(src, out);
 }
 fn relay(src: scoped Input) i64 {
     var buf: [1]u8 = [];
-    return pull(mut src, view_mut(buf));
+    return pull(mut src, buf);
 }
 fn named(path: str) i64 {
     let f = file_open_read(path);
@@ -329,7 +329,7 @@ fn both(src: scoped Input, f: mut File(read)) i64 { return 0; }
         ('fn fail(src: scoped Input) i64 { src = 0; return 0; }', "scoped Input cannot be copied"),
         ('fn fail(src: scoped Input) i64 { file_close(src); return 0; }', "expected a named local file owner"),
         ('fn fail(src: scoped Input) i64 { return file_write(src, "x"); }', "expected a named local file owner"),
-        ('fn fail(src: scoped Input, buf: []u8) i64 { return input_read(src, buf); }', "writable byte view"),
+        ('fn fail(src: scoped Input, buf: readonly u8[]) i64 { return input_read(src, buf); }', "writable byte view"),
         ('fn fail(src: scoped Input) i64 { defer pull(mut src); return 0; }', "defer cannot capture a scoped Input"),
         ('fn fail(a: scoped Input, b: scoped Input) i64 { return 0; }', "at most one scoped Input"),
         ('unsafe fn fail(src: scoped Input) i64 { return 0; }', "Input parameters require"),
