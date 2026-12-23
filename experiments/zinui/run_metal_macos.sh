@@ -6,8 +6,9 @@
 # compiles zinui_metal_host.m with the system clang and links Foundation, Cocoa,
 # QuartzCore and Metal only. Then runs:
 #   1. the inline self-test (offscreen Metal pixel readback for rect, rounded
-#      corner, border, clip/scissor, layer opacity, glyph pixels; partial
-#      damage; real AppKit mouse/key/text/wheel events; resize; close),
+#      corner, border, clip/scissor, layer opacity, glyph pixels, image texture
+#      scaling/tint; partial damage; real AppKit mouse/key/text/wheel events;
+#      resize; close),
 #   2. a bounded 3-frame and 60-frame window-present smoke with measured
 #      maximum RSS and peak memory footprint from /usr/bin/time -l.
 set -eu

@@ -38,11 +38,14 @@
 //     5 layer id (-1 outside layers)    6 layer depth
 //     7 opacity (0..255)                8 first instance
 //     9 instance count                 10 first draw-list command index
-//    11..15 reserved (0)
+//    11 image texture byte offset      12 image packed source dimensions
+//    13..15 reserved (0)
 //
 // A new batch is started whenever the batch kind, clip rectangle, layer id,
-// layer depth or opacity changes. Stack changes that do not draw (or draw
-// only culled geometry) never create empty batches.
+// layer depth or opacity changes; image batches also split when the texture
+// byte offset or packed source dimensions change so each image batch binds
+// exactly one uploaded texture. Stack changes that do not draw (or draw only
+// culled geometry) never create empty batches.
 //
 // The glyph atlas is a deterministic 128x48 single-channel R8 image:
 // 16 columns x 6 rows of 8x8 cells, each holding one 5x7 zinui_font glyph in
@@ -110,6 +113,8 @@ pub const B_OPACITY = 7;
 pub const B_FIRST_INST = 8;
 pub const B_INST_COUNT = 9;
 pub const B_FIRST_CMD = 10;
+pub const B_TEX_OFF = 11;
+pub const B_TEX_DIMS = 12;
 
 // Instance word offsets.
 pub const I_X = 0;
@@ -414,7 +419,7 @@ pub fn instance_i32(inst: []u8, idx: i64, word: i64) i64 {
 // ---------------------------------------------------------------------------
 // Batch and instance emission.
 
-fn batch_matches(state: []mut i64, kind: i64) bool {
+fn batch_matches(state: []mut i64, kind: i64, tex_off: i64, tex_dims: i64) bool {
     if (state[self::H_BATCH_COUNT] <= 0) { return false; }
     let idx = state[self::H_BATCH_COUNT] - 1;
     let base = self::batch_base(state, idx);
@@ -426,6 +431,8 @@ fn batch_matches(state: []mut i64, kind: i64) bool {
     if (state[base + self::B_LAYER_ID] != state[self::H_LAYER_ID]) { return false; }
     if (state[base + self::B_LAYER_DEPTH] != state[self::H_LAYER_DEPTH]) { return false; }
     if (state[base + self::B_OPACITY] != state[self::H_ALPHA]) { return false; }
+    if (state[base + self::B_TEX_OFF] != tex_off) { return false; }
+    if (state[base + self::B_TEX_DIMS] != tex_dims) { return false; }
     return true;
 }
 
@@ -447,7 +454,13 @@ fn emit_instance(state: []mut i64, inst: []mut u8, kind: i64,
     }
     let ic = state[self::H_INST_COUNT];
     if (ic >= state[self::H_INST_CAP]) { return self::fail(state, self::ERR_FULL); }
-    let new_batch = !self::batch_matches(state, kind);
+    var b_tex_off = 0;
+    var b_tex_dims = 0;
+    if (kind == self::BATCH_IMAGE) {
+        b_tex_off = radius;
+        b_tex_dims = thickness;
+    }
+    let new_batch = !self::batch_matches(state, kind, b_tex_off, b_tex_dims);
     if (new_batch && state[self::H_BATCH_COUNT] >= state[self::H_BATCH_CAP]) {
         return self::fail(state, self::ERR_FULL);
     }
@@ -470,6 +483,8 @@ fn emit_instance(state: []mut i64, inst: []mut u8, kind: i64,
         state[base + self::B_FIRST_INST] = ic;
         state[base + self::B_INST_COUNT] = 0;
         state[base + self::B_FIRST_CMD] = state[self::H_CMD_INDEX];
+        state[base + self::B_TEX_OFF] = b_tex_off;
+        state[base + self::B_TEX_DIMS] = b_tex_dims;
         state[self::H_BATCH_COUNT] = bi + 1;
     }
     let ib = ic * self::INST_BYTES;

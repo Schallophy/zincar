@@ -1057,10 +1057,12 @@ void zc_metal_target_destroy(void *target) {
 // Frame object: one command buffer + one render encoder.
 
 @interface ZcMetalFrameHandle : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandBuffer> commandBuffer;
 @property (nonatomic, strong) id<MTLRenderCommandEncoder> encoder;
 @property (nonatomic, strong) id<CAMetalDrawable> drawable;
 @property (nonatomic, strong) id<MTLTexture> targetTexture;
+@property (nonatomic, strong) NSMutableArray *uploadedTextures;
 @property (nonatomic, assign) double scaleX;
 @property (nonatomic, assign) double scaleY;
 @property (nonatomic, assign) BOOL presented;
@@ -1077,10 +1079,10 @@ void *zc_metal_frame_begin(void *device, void *queue, void *window, void *target
                            int32_t logical_w, int32_t logical_h) {
     @autoreleasepool {
         zc_clear_error();
-        (void)device;
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
         id<MTLCommandQueue> cmd_queue = (__bridge id<MTLCommandQueue>)queue;
-        if (!cmd_queue) {
-            zc_set_status(-1, "frame_begin: null queue");
+        if (!dev || !cmd_queue) {
+            zc_set_status(-1, "frame_begin: null device or queue");
             return NULL;
         }
         if (logical_w < 1 || logical_h < 1) {
@@ -1088,6 +1090,8 @@ void *zc_metal_frame_begin(void *device, void *queue, void *window, void *target
             return NULL;
         }
         ZcMetalFrameHandle *frame = [[ZcMetalFrameHandle alloc] init];
+        frame.device = dev;
+        frame.uploadedTextures = [NSMutableArray array];
         id<MTLTexture> texture = nil;
         if (target) {
             id<MTLTexture> tex = (__bridge id<MTLTexture>)target;
@@ -1202,6 +1206,40 @@ void zc_metal_frame_bind_atlas(void *frame, void *texture) {
         id<MTLTexture> tex = (__bridge id<MTLTexture>)texture;
         if (!handle || !handle.encoder || !tex) { return; }
         [handle.encoder setFragmentTexture:tex atIndex:0];
+    }
+}
+
+int32_t zc_metal_frame_bind_image_rgba8(void *frame, int32_t width, int32_t height,
+                                        const uint8_t *pixels) {
+    @autoreleasepool {
+        ZcMetalFrameHandle *handle = (__bridge ZcMetalFrameHandle *)frame;
+        if (!handle || !handle.encoder || !handle.device ||
+            width < 1 || height < 1 || width > 16384 || height > 16384 || !pixels) {
+            zc_set_status(-1, "frame_bind_image: invalid argument");
+            return -1;
+        }
+        MTLTextureDescriptor *descriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:(NSUInteger)width
+                                                              height:(NSUInteger)height
+                                                           mipmapped:NO];
+        descriptor.usage = MTLTextureUsageShaderRead;
+        descriptor.storageMode = MTLStorageModeShared;
+        id<MTLTexture> texture = [handle.device newTextureWithDescriptor:descriptor];
+        if (!texture) {
+            zc_set_status(-1, "frame_bind_image: newTextureWithDescriptor failed");
+            return -1;
+        }
+        [texture replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)width, (NSUInteger)height)
+                   mipmapLevel:0
+                     withBytes:pixels
+                   bytesPerRow:(NSUInteger)width * 4];
+        if (!handle.uploadedTextures) {
+            handle.uploadedTextures = [NSMutableArray array];
+        }
+        [handle.uploadedTextures addObject:texture];
+        [handle.encoder setFragmentTexture:texture atIndex:0];
+        return 0;
     }
 }
 
