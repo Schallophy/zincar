@@ -26,6 +26,33 @@ def verify_producer_context(env, actual_head):
         raise ValueError("frozen-anchor publication requires an exact upstream main run")
 
 
+def cold_cli_fixture(target, pair, parent):
+    """Exercise a real empty-cache build using the independently source-built pair."""
+    if os.path.lexists(ROOT / ".build"):
+        raise ValueError("cold CLI acceptance requires an empty checkout")
+    compiler, assembler = pair / "zincar1", pair / "zincar-as"
+    suite = parent / "cold-build-suite"
+    cas = parent / "cold-build-suite.cas"
+    tag = "--target=" + target
+    with cas.open("wb") as output:
+        subprocess.run([compiler, "tests/build.zcr", tag, "--stack=compiler"],
+                       cwd=ROOT, stdout=output, check=True)
+    with suite.open("wb") as output:
+        subprocess.run([assembler, cas, tag], cwd=ROOT, stdout=output, check=True)
+    suite.chmod(0o700)
+    scratch = parent / "cold-build-scratch"
+    scratch.mkdir()
+    result = subprocess.run([suite, pair, scratch, target, os.environ.get("PATH", ""),
+                             sys.executable, "cold-only"], cwd=ROOT,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    log = result.stdout.decode("utf-8", errors="replace")
+    print(log, end="", flush=True)
+    passed = re.findall(r"^build cold PASS \(([0-9]+) items\)$", log, re.MULTILINE)
+    if result.returncode != 0 or len(passed) != 1 or int(passed[0]) < 4:
+        raise ValueError("independent empty-checkout CLI build proof failed")
+    print("NATIVE PREDECESSOR: genuine cold CLI build, output parity and execution verified")
+
+
 def produce_native(proof, target, head, parent, artifact):
     """Publish a source-root pair only after independent reconstruction and live gates."""
     if os.path.lexists(ROOT / ".build"):
@@ -50,8 +77,9 @@ def produce_native(proof, target, head, parent, artifact):
         proof["BOOT"]["publish_windows"](ROOT / ".build/windows-x86_64",
                                           compiler.read_bytes(), assembler.read_bytes())
     else:
-        subprocess.run([*PY, "bin/zincar", "--bootstrap=native", "rebootstrap"],
-                       cwd=ROOT, check=True)
+        # The genuine cold-only CLI fixture performs the second independent
+        # reconstruction and proves the public build entry, not just rebootstrap.
+        cold_cli_fixture(target, pair, parent)
         for name in names:
             if (pair / name).read_bytes() != (ROOT / ".build/test" / name).read_bytes():
                 raise ValueError("independent POSIX root tools disagree")

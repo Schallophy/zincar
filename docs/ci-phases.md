@@ -88,7 +88,14 @@ checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
 without the independent cold-root replay) and the clean installed
 CLI/JIT/core acceptance concurrently in bounded lanes. One worker is
 reserved for the predominantly serial installed lane; the remaining workers
-execute the strict suite. The full POSIX suite already includes the native
+execute the strict suite. For an authenticated native predecessor, the build
+fixture executes all 40 prepared and invalidation assertions; the four
+empty-checkout cold assertions and cold/warm output comparison are explicitly
+reported as not run. The protected main predecessor producer exercises the
+real cold CLI fixture as its second independent source-root reconstruction,
+compares the two compiler and assembler images and retains the live gates.
+Default, trust and cold suites still execute both fixture roles and compare
+their outputs. The full POSIX suite already includes the native
 single-binary AOT proof, so no separate repeat is needed. Native test fixtures
 write directly using create/write/close, retaining fresh inode and error
 semantics. Each native suite reports its wall time. Ordinary installed native
@@ -178,7 +185,9 @@ The cold proof runs the existing phases on all four platforms:
 - Windows x64: cold bootstrap and full source installation with installed
   CLI/JIT/ABI/core and publication/recovery checks running concurrently.
 
-A cold proof is mandatory on `push` to `main`, the scheduled nightly run,
+A cold proof is mandatory on `push` to `main` unless the exact merged tree
+qualifies for trusted full PR proof reuse (the protected predecessor producer
+still runs), the scheduled nightly run,
 manual `workflow_dispatch`, when PR routing is unavailable or unverified, and
 when PR changes touch any bootstrap-critical input. The audited classes in
 `tools/ci_platforms.py` cover frozen recipe inputs, bootstrap/seed/anchor
@@ -186,7 +195,7 @@ directories and pins, `cc/`, `asm0/`, `rt/`, `ir/`, `limits/`,
 `compiler/limits.zcr`, `examples/hello.zcr`, launchers (`bin/zincar`,
 `zincarc`), tool policy/gates, Windows cold/bridge sources, the native
 `.github/workflows/ci.yml` and `.github/workflows/trusted-anchor.yml`
-workflows, CI/trust scripts, and anchor/bootstrap tests. Normal compiler,
+workflows, CI/trust scripts, the build fixture and suite runner, and anchor/bootstrap tests. Normal compiler,
 library and test changes use the fast path. Edits to unrelated workflow files
 (for example `translation.yml` or the standalone cross-build pilots) still
 select all four native checks because they are unclassified paths, but they do
