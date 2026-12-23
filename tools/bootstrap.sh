@@ -61,16 +61,20 @@ inventory() (
         printf '%s\n' "$file" >> "$work/inputs"
     done
     sort "$work/inputs" > "$work/sorted"
+    uniq -d "$work/sorted" > "$work/duplicates"
+    [ ! -s "$work/duplicates" ] || { echo 'Duplicate source inventory entries.' >&2; exit 1; }
 )
 inventory
+# Both staging and hashing consume the same ordered list. Each file remains
+# independently checked, including a NUL-free valid UTF-8 boundary.
+while IFS= read -r file; do
+    printf '%s\000' "$file"
+done < "$work/sorted" > "$work/hash-inputs"
 # Feed the exact sorted inventory to the host hasher in batches; xargs
 # preserves argument boundaries and order, and propagates a failed batch.
 # This does not change any source digest or the manifest format.
 hash_inventory() (
     cd "$1"
-    while IFS= read -r file; do
-        printf '%s\000' "$file"
-    done < "$work/sorted" > "$work/hash-inputs"
     case "$target" in
         linux-*) xargs -0 sha256sum < "$work/hash-inputs" ;;
         *) xargs -0 shasum -a 256 < "$work/hash-inputs" ;;
@@ -100,16 +104,24 @@ printf 'Zincar native bootstrap (%s)\n' "$target"
 printf '%s\n' '  Checking and staging text sources...'
 (
     cd "$root"
-    while IFS= read -r file; do
-        [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
-        mkdir -p "$staged/$(dirname -- "$file")"
-        cp "$file" "$staged/$file"
-        if ! iconv -f UTF-8 -t UTF-8 "$staged/$file" >/dev/null 2>&1 ||
-           ! tr -d '\000' < "$staged/$file" | cmp -s - "$staged/$file"; then
-            echo "Expected UTF-8 text: $file" >&2
-            exit 1
-        fi
-    done < "$work/sorted"
+    # Bounded worker batches copy distinct regular source files in parallel.
+    # The same per-file validity checks run before any staged module is read.
+    # A failed worker propagates through xargs and stops before publication.
+    xargs -0 -P 4 -n 32 sh -eu -c '
+        staged=$1
+        shift
+        for file do
+            [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
+            parent="$staged/${file%/*}"
+            [ -d "$parent" ] || mkdir -p "$parent"
+            cp "$file" "$staged/$file"
+            if ! iconv -f UTF-8 -t UTF-8 "$staged/$file" >/dev/null 2>&1 ||
+               ! tr -d "\000" < "$staged/$file" | cmp -s - "$staged/$file"; then
+                echo "Expected UTF-8 text: $file" >&2
+                exit 1
+            fi
+        done
+    ' sh "$staged" < "$work/hash-inputs"
     # The native source bridge resolves manifest entries from its source
     # root. Ensure declared inputs are themselves in this isolated tree.
     while IFS= read -r file; do
