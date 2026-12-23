@@ -1181,8 +1181,9 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   AppKit commits the resize transaction so drawable size and layer bounds change together.
   Live resize in the gallery does not enqueue stale `EV_RESIZE` records behind AppKit's
   tracking loop; the layer presents drawables with the current Core Animation transaction
-  (`presentsWithTransaction = YES`) so layer bounds and new drawable content commit together,
-  and keeps old drawables top-left anchored over the scene background color between updates.
+  (`presentsWithTransaction = YES`) and flushes the CATransaction after each presented drawable so
+  layer bounds and new drawable content commit together (including the initial frame), and keeps
+  old drawables top-left anchored over the scene background color between updates.
 - `c_ptrcast` carries the `HostState` pointer through one module-level scalar cell so exported
   Zincar callbacks can recover the host state from their `self`/`_cmd` IMP context.
 - Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, two
