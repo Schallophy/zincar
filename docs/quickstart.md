@@ -197,14 +197,15 @@ fn find_positive(value: i64) option::Option<i64> {
 
 fn check(value: i64) result::Result<i64,i64> {
     match find_positive(value) {
-        case Some(found) { return result::Result<i64,i64>.Ok(found); }
-        case None() { return result::Result<i64,i64>.Err(-22); }
+        Some(found) { return result::Result<i64,i64>.Ok(found); }
+        None() { return result::Result<i64,i64>.Err(-22); }
     }
 }
 ```
 
 Parenthesized match selectors such as `match (value) { ... }` remain
-valid. Wrap an outer record literal selector in parentheses, as in
+valid, and arms may still write `case Some(found) { ... }` if preferred.
+Wrap an outer record literal selector in parentheses, as in
 `match (Point { x: 1 }.kind) { ... }`.
 
 A call written `receiver.name(args...)` (or `receiver.module::name(args...)`
