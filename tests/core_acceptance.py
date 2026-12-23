@@ -462,6 +462,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 b"str=text nul=[ab]\n"
                 b"field=9 idx=30\n"
                 b"expr=54 call=42\n"
+                b"cond=1\n"
                 b"esc:\n\t\"\\A{}\n\n"
                 b"text only\n"
                 b"ABorder:1:3:3\n"
