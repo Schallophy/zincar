@@ -670,7 +670,12 @@ unsafe fn zc_gallery_render_now() i64 {
     if (ctx.last_w != ctx.window.last_w || ctx.last_h != ctx.window.last_h) {
         ctx.last_w = ctx.window.last_w;
         ctx.last_h = ctx.window.last_h;
-        gui_core::invalidate(ctx.ui);
+        if (ctx.window.fit_mode != 0) {
+            gui_core::invalidate(ctx.ui);
+        } else {
+            gui_core::resize(ctx.ui, ctx.last_w, ctx.last_h);
+            gui_gpu::resize(ctx.gs, ctx.last_w, ctx.last_h);
+        }
     }
     let redraw = host_frame(ctx.ui, ctx.text, ctx.hist, ctx.window);
     if (redraw <= 0) {
@@ -1055,21 +1060,6 @@ fn near_color(got: i64, want: i64, tol: i64) i64 {
 }
 
 unsafe fn run_selftest() i32 {
-    var fit_wide: [4]i64 = [0, 0, 0, 0];
-    if (zc_fit_stage(800, 600, 640, 360, view_mut(fit_wide)) != 0 ||
-        fit_wide[0] != 0 || fit_wide[1] != 75 ||
-        fit_wide[2] != 800 || fit_wide[3] != 450) {
-        say("FAIL: aspect-fit stage (wide window)");
-        return 21;
-    }
-    var fit_tall: [4]i64 = [0, 0, 0, 0];
-    if (zc_fit_stage(960, 720, 640, 360, view_mut(fit_tall)) != 0 ||
-        fit_tall[0] != 0 || fit_tall[1] != 90 ||
-        fit_tall[2] != 960 || fit_tall[3] != 540) {
-        say("FAIL: aspect-fit stage (tall window)");
-        return 21;
-    }
-    say("PASS: Metal aspect-fit stage keeps gallery aspect ratio");
     report_i64("selftest: phys_footprint before setup = ", phys_footprint());
     var app: *HostState = 0;
     unsafe { app = alloc(sizeof(HostState)); }
@@ -1659,11 +1649,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
             design_h.trunc_i32(), "Zinui Gallery");
     }
     if (window == 0) { report_error(app); return 13; }
-    unsafe {
-        window.fit_mode = 1;
-        window.fit_w = design_w;
-        window.fit_h = design_h;
-    }
+    unsafe { zc_inv_set_content_min_size(window.window, design_w, design_h); }
     let vw = design_w;
     let vh = design_h;
     if (vw < 1 || vh < 1 || vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
@@ -1783,6 +1769,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
             }
         }
     }
+    unsafe { zc_gallery_ctx_bits = 0; }
     unsafe { zc_metal_buffer_destroy(buffer); }
     unsafe { zc_metal_texture_destroy(atlas_tex); }
     unsafe { zc_metal_pipeline_destroy(pipe_sdf); }
@@ -2614,6 +2601,19 @@ unsafe fn zc_inv_drawable_size(layer: ObjCRef, out: []mut i64) {
 
 unsafe fn zc_inv_set_drawable_size(layer: ObjCRef, w: i64, h: i64) {
     let inv = zc_inv_new(layer, "setDrawableSize:");
+    if inv == 0 { return; }
+    var s: *RawSlot = 0;
+    s = alloc(sizeof(RawSlot));
+    if s == 0 { return; }
+    zc_slot_clear(s);
+    zc_slot_put_u64(s, 0, zc_f64_bits_i64(w));
+    zc_slot_put_u64(s, 8, zc_f64_bits_i64(h));
+    zc_inv_arg(inv, 2, s);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_inv_set_content_min_size(window: ObjCRef, w: i64, h: i64) {
+    let inv = zc_inv_new(window, "setContentMinSize:");
     if inv == 0 { return; }
     var s: *RawSlot = 0;
     s = alloc(sizeof(RawSlot));
@@ -3994,7 +3994,7 @@ export "C" fn zc_cb_window_did_resize(self: ObjCRef, cmd: ObjCRef,
                 zc_push_event(hs, gui_metal_plan::EV_RESIZE,
                     bounds[0], bounds[1], 0, 0);
             }
-            if (hs.fit_mode != 0) { zc_gallery_render_now(); }
+            if (zc_gallery_ctx_bits != 0) { zc_gallery_render_now(); }
         }
     }
 }
