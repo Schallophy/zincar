@@ -84,6 +84,15 @@ fn require_unsafe(g, line, what) {
     }
     return 0;
 }
+fn require_unsafe_str_index(g, line) {
+    if (get64(g + 224) != 0 && get64(g + 232) == 0) {
+        g_pre(g, line);
+        zcr_eprint("raw pointer subscript requires an unsafe context");
+        if (get64(g + 288)) { g_done(" (not available in generic functions)"); }
+        g_done(" (put inside unsafe { ... } or declare unsafe fn; for checked string bytes use str_view(text) with a scoped readonly u8[] parameter)");
+    }
+    return 0;
+}
 fn n_kind(n)    { return get64(n + 0); }
 fn n_line(n)    { return get64(n + 8); }
 fn n_name(n)    { return get64(n + 16); }
@@ -5567,7 +5576,10 @@ fn gen_bounds_check_v(g, idx, lenv, line) {
 }
 // p[i]: the address = base + i * width. The width comes from the pointer/array type of base.
 fn checked_index_width(g, c, line) {
-    if (tc_is_arr(c) == 0 && !c_cft(c)) { require_unsafe(g, line, "raw pointer subscript"); }
+    if (tc_is_arr(c) == 0 && !c_cft(c)) {
+        if (tc_is_string(c) != 0) { require_unsafe_str_index(g, line); }
+        else { require_unsafe(g, line, "raw pointer subscript"); }
+    }
     let w = g_tc_elem_width(g, c, line);
     if (w == 0) { g_fail(g, line, "unsupported element type for indexing"); }
     return w;
@@ -6727,7 +6739,7 @@ fn record_decl(g, tc, line) {
         g_fail(g, line, "a record value requires 1..32 bytes of scalar fields");
     }
     if (!(n_blob(decl) >> 32)) {
-        g_fail(g, line, "record values only support integer, bool or float fields or closed records");
+        g_fail(g, line, "record values only support integer, bool or closed record fields (float fields are hosted-only); use a *Struct pointer for str, view, pointer, float or larger fields");
     }
     return decl;
 }
