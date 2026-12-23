@@ -56,6 +56,7 @@ extern "C" fn objc_registerClassPair(cls: ObjCRef) void;
 extern "C" fn class_addMethod(cls: ObjCRef, sel: ObjCRef,
                               imp: extern "C" fn() void, types: str) i8;
 extern "C" fn class_addProtocol(cls: ObjCRef, proto: ObjCRef) i8;
+extern "C" fn class_getMethodImplementation(cls: ObjCRef, sel: ObjCRef) extern "C" fn() void;
 extern "C" fn objc_retain(value: ObjCRef) ObjCRef;
 extern "C" fn objc_autorelease(value: ObjCRef) ObjCRef;
 extern "C" fn objc_release(value: ObjCRef) void;
@@ -3296,14 +3297,42 @@ export "C" fn zc_cb_window_did_resize(self: ObjCRef, cmd: ObjCRef,
         if bounds[0] != hs.last_w || bounds[1] != hs.last_h {
             hs.last_w = bounds[0];
             hs.last_h = bounds[1];
-            if (zc_gallery_ctx_bits != 0) {
-                // Live gallery resize renders directly in the callback; do
-                // not queue stale resize events behind the tracking loop.
-                if bounds[0] > 0 && bounds[1] > 0 { zc_gallery_render_now(); }
-            } else if bounds[0] > 0 && bounds[1] > 0 {
+            if (zc_gallery_ctx_bits == 0 && bounds[0] > 0 && bounds[1] > 0) {
                 zc_push_event(hs, gui_metal_plan::EV_RESIZE,
                     bounds[0], bounds[1], 0, 0);
             }
+        }
+        if (zc_gallery_ctx_bits != 0 && bounds[0] > 0 && bounds[1] > 0) {
+            // Retry a skipped drawable; a successful setFrameSize render is
+            // already done and this quickly returns redraw == 0.
+            zc_gallery_render_now();
+        }
+    }
+}
+
+// Render in the view's frame-size update (before AppKit commits the resize
+// transaction) so the drawable matches new layer bounds in the same commit.
+export "C" fn zc_cb_view_set_frame_size(self: ObjCRef, cmd: ObjCRef,
+                                        size: ZcSize) void {
+    unsafe {
+        let imp = class_getMethodImplementation(zc_cls("NSView"),
+            zc_sel("setFrameSize:"));
+        if imp != 0 {
+            let f: extern "C" fn(ObjCRef, ObjCRef, ZcSize) void =
+                c_fncast(imp, extern "C" fn(ObjCRef, ObjCRef, ZcSize) void);
+            f(self, cmd, size);
+        }
+        let hs = zc_get_host_state();
+        if hs == 0 || hs.view == 0 { return; }
+        if (zc_gallery_ctx_bits == 0) { return; }
+        let w = zc_f64_round_i64(size.width);
+        let h = zc_f64_round_i64(size.height);
+        if (w < 1 || h < 1) { return; }
+        if (w != hs.last_w || h != hs.last_h) {
+            hs.last_w = w;
+            hs.last_h = h;
+            zc_msg_update_drawable_size(hs);
+            zc_gallery_render_now();
         }
     }
 }
@@ -3486,6 +3515,9 @@ unsafe fn zc_install_view_methods(cls: ObjCRef) {
         c_fncast(&zc_cb_view_accepts_first, extern "C" fn() void), "c@:");
     class_addMethod(cls, zc_sel("makeBackingLayer"),
         c_fncast(&zc_cb_view_make_layer, extern "C" fn() void), "@@:");
+    class_addMethod(cls, zc_sel("setFrameSize:"),
+        c_fncast(&zc_cb_view_set_frame_size, extern "C" fn() void),
+        "v@:{CGSize=dd}");
     class_addMethod(cls, zc_sel("mouseMoved:"),
         c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
     class_addMethod(cls, zc_sel("mouseDragged:"),
