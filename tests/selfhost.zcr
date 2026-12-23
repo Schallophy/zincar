@@ -438,6 +438,21 @@ fn main(hp, sp) i64 {
     var nc = 0;
     var bn = 0;
 
+    // Distinct equal-hash names (Az and BY), repeated references, and enough
+    // additional names to grow the parser's index. Preserve the text order.
+    tst_path(file, scratch, "name-index.ir");
+    let names = alloc(8192);
+    var nn = tst_append(names, 0, "fn Az():\n  ret 20\n\nfn BY():\n  ret 2\n\n");
+    for (var k = 0; k < 96; k = k + 1) {
+        nn = tst_append(names, nn, "fn name");
+        nn = tst_append_dec(names, nn, k);
+        nn = tst_append(names, nn, "():\n  ret 0\n\n");
+    }
+    nn = tst_append(names, nn, "fn main():\n  t0 = call Az()\n  t1 = call BY()\n  t2 = call Az()\n  t3 = t0 + t1\n  t4 = t3 + t2\n  ret t4\n");
+    if (tst_write_n(file, names, nn, env) == 0) {
+        sh_round(st, ir, file, "IR name collisions and growth: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    } else { tst_bad(st, "cannot write the IR name index fixture"); }
+
     tst_path(file, "examples", "buf.ir");
     bn = sh_round(st, ir, file, "buf.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
     if (bn >= 0) {

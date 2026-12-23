@@ -118,18 +118,8 @@ fn halloc(h, n) {
 fn sdata(r) { return r + 16; }
 fn slen(r)  { return get64(r + 8); }
 
-// Linear dedup. There are only a few dozen to a few hundred names; at this scale a hash table brings only bugs.
-// Dedup is not an optimization, it is semantics: label identity is decided by "the same string pointer".
-fn str_new(h, s, n) {
-    var p = strs(h);
-    while (p != 0) {
-        if (slen(p) == n) {
-            if (zcr_strncmp(sdata(p), s, n) == 0) {
-                return p;
-            }
-        }
-        p = get64(p);
-    }
+// The linked string records retain insertion order and pointer identity.
+fn str_append(h, s, n) {
     let r = halloc(h, 16 + n + 8);
     put64(r, 0);
     put64(r + 8, n);
@@ -141,6 +131,84 @@ fn str_new(h, s, n) {
         put64(strs_tail(h), r);
     }
     set_strs_tail(h, r);
+    return r;
+}
+
+fn str_new(h, s, n) {
+    var p = strs(h);
+    while (p != 0) {
+        if (slen(p) == n && zcr_strncmp(sdata(p), s, n) == 0) {
+            return p;
+        }
+        p = get64(p);
+    }
+    return str_append(h, s, n);
+}
+
+// Text IR parsing uses a phase-local index; ordinary source lowering keeps
+// its original pool semantics, including temporary generic transactions.
+// The index stores only pointers to existing canonical arena records.
+fn ir_name_hash(p, n, cap) {
+    var hash = 5381;
+    for (var i = 0; i < n; i = i + 1) { hash = hash * 33 + get8(p + i); }
+    return hash & (cap - 1);
+}
+
+fn ir_name_index_release(h, index) {
+    let table = get64(index);
+    let cap = get64(index + 8);
+    if (table != 0 && sys_mem_free(table, cap * 8) != 0) {
+        fail(h, "cannot release IR name index");
+    }
+    zcr_memset(index, 0, 24);
+    return 0;
+}
+
+fn ir_name_index_resize(h, index, cap) {
+    if (cap <= 0 || cap > 1152921504606846975) {
+        ir_name_index_release(h, index);
+        return 0;
+    }
+    let table = sys_mem_alloc(cap * 8);
+    if (table <= 0) {
+        ir_name_index_release(h, index);
+        return 0; // Linear lookup remains correct if allocation fails.
+    }
+    zcr_memset(table, 0, cap * 8);
+    var count = 0;
+    var r = strs(h);
+    while (r != 0) {
+        var slot = ir_name_hash(sdata(r), slen(r), cap);
+        while (get64(table + slot * 8) != 0) { slot = (slot + 1) & (cap - 1); }
+        put64(table + slot * 8, r);
+        count = count + 1;
+        r = get64(r);
+    }
+    ir_name_index_release(h, index);
+    put64(index, table);
+    put64(index + 8, cap);
+    put64(index + 16, count);
+    return 1;
+}
+
+fn ir_name_intern(h, index, s, n) {
+    let cap = get64(index + 8);
+    if (cap == 0) { return str_new(h, s, n); }
+    let table = get64(index);
+    var slot = ir_name_hash(s, n, cap);
+    while (get64(table + slot * 8) != 0) {
+        let r = get64(table + slot * 8);
+        if (slen(r) == n && zcr_strncmp(sdata(r), s, n) == 0) { return r; }
+        slot = (slot + 1) & (cap - 1);
+    }
+    let r = str_append(h, s, n);
+    if (get64(index + 16) + 1 >= cap / 2) {
+        // Rebuild from the linked pool, including the newly appended record.
+        ir_name_index_resize(h, index, cap * 2);
+    } else {
+        put64(table + slot * 8, r);
+        put64(index + 16, get64(index + 16) + 1);
+    }
     return r;
 }
 
@@ -533,11 +601,11 @@ fn tk_eq(t, k, lit, ln) {
 fn need_end(t, k) { return itk_kind(t, k); }
 
 // name token → the record in the string pool (identity)
-fn str_tok(h, t, k) {
+fn str_tok(h, index, t, k) {
     if (itk_kind(t, k) != 2) {
         return 0;
     }
-    return str_new(h, tk_s(t, k), tk_e(t, k) - tk_s(t, k));
+    return ir_name_intern(h, index, tk_s(t, k), tk_e(t, k) - tk_s(t, k));
 }
 
 // tN / pN test: 0 is neither, 1 = tN, 2 = pN; tk_num supplies the number
@@ -608,8 +676,8 @@ fn need_int(h, t, k, msg) {
     return tk_num(t, k);
 }
 
-fn need_name(h, t, k, msg) {
-    let r = str_tok(h, t, k);
+fn need_name(h, index, t, k, msg) {
+    let r = str_tok(h, index, t, k);
     if (r == 0) {
         fail(h, msg);
     }
@@ -829,14 +897,14 @@ fn args_store(h, x) {
     return ap;
 }
 
-fn ir_parse_fn(h, t, ntok) {
+fn ir_parse_fn(h, index, t, ntok) {
     if (ntok < 4) {
         fail(h, "Malformed function header");
     }
     if (itk_kind(t, 1) != 2) {
         fail(h, "Function name must be an identifier");
     }
-    let name = str_new(h, tk_s(t, 1), tk_e(t, 1) - tk_s(t, 1));
+    let name = ir_name_intern(h, index, tk_s(t, 1), tk_e(t, 1) - tk_s(t, 1));
     if (fn_find(h, name) != 0) {
         fail(h, "Duplicate function definition");
     }
@@ -879,7 +947,7 @@ fn ir_parse_fn(h, t, ntok) {
     return f;
 }
 
-fn parse_data(h, s, n) {
+fn parse_data(h, index, s, n) {
     let t = toks(h);
     let ntok = ir_lex(h, s, n);
     if (ntok != 3) {
@@ -891,7 +959,7 @@ fn parse_data(h, s, n) {
     if (get8(tk_s(t, 1)) != 46) {
         fail(h, "Data symbols must start with .");
     }
-    let name = str_new(h, tk_s(t, 1), tk_e(t, 1) - tk_s(t, 1));
+    let name = ir_name_intern(h, index, tk_s(t, 1), tk_e(t, 1) - tk_s(t, 1));
     if (data_find(h, name) != 0) {
         fail(h, "Data symbol redefinition");
     }
@@ -904,22 +972,22 @@ fn parse_data(h, s, n) {
 // the leading token of every IR line already fixes the shape, and classifying beats trying candidates one by one with less ambiguity.
 //
 // Build the record first, then fill in the fields: an error exits, so a half-finished record is never printed and needs no cleanup.
-fn parse_inst(h, f, t, ntok) {
+fn parse_inst(h, index, f, t, ntok) {
     let base = 0;                        // points at the slot area once the record is built
 
     if (tk_eq(t, 0, "br", 2)) {
         let x = inst_new(h, f, 8);
         need_val(h, t, 1, x + 32, 0, "The condition of br must be an operand");
         if (!tk_is(t, 2, 44)) { fail(h, "br format: br cond, label, label"); }
-        put64(x + 16, need_name(h, t, 3, "br missing label"));
+        put64(x + 16, need_name(h, index, t, 3, "br missing label"));
         if (!tk_is(t, 4, 44)) { fail(h, "br format: br cond, label, label"); }
-        put64(x + 24, need_name(h, t, 5, "br missing label"));
+        put64(x + 24, need_name(h, index, t, 5, "br missing label"));
         if (need_end(t, 6) != 0) { fail(h, "Extra content after br"); }
         return 0;
     }
     if (tk_eq(t, 0, "jmp", 3)) {
         let x = inst_new(h, f, 7);
-        put64(x + 16, need_name(h, t, 1, "jmp missing label"));
+        put64(x + 16, need_name(h, index, t, 1, "jmp missing label"));
         if (need_end(t, 2) != 0) { fail(h, "Extra content follows jmp"); }
         return 0;
     }
@@ -959,7 +1027,7 @@ fn parse_inst(h, f, t, ntok) {
         var kind = 9;
         if (tk_eq(t, 0, "syscall", 7)) { kind = 13; }
         let x = inst_new(h, f, kind);
-        put64(x + 16, need_name(h, t, 1, "call is missing a function name"));
+        put64(x + 16, need_name(h, index, t, 1, "call is missing a function name"));
         if (!tk_is(t, 2, 40)) { fail(h, "call missing ("); }
         let r = parse_args(h, t, 3);
         if (need_end(t, r & 4294967295) != 0) { fail(h, "extra content after call"); }
@@ -974,7 +1042,7 @@ fn parse_inst(h, f, t, ntok) {
             if (tk_eq(t, 2, "syscall", 7)) { kind = 13; }
             let x = inst_new(h, f, kind);
             put64(x + 8, dst);
-            put64(x + 16, need_name(h, t, 3, "call is missing a function name"));
+            put64(x + 16, need_name(h, index, t, 3, "call is missing a function name"));
             if (!tk_is(t, 4, 40)) { fail(h, "call missing ("); }
             let r = parse_args(h, t, 5);
             if (need_end(t, r & 4294967295) != 0) { fail(h, "extra content after call"); }
@@ -992,7 +1060,7 @@ fn parse_inst(h, f, t, ntok) {
         if (tk_eq(t, 2, "global", 6)) {
             let x = inst_new(h, f, 12);
             put64(x + 8, dst);
-            put64(x + 16, need_name(h, t, 3, "global missing data symbol"));
+            put64(x + 16, need_name(h, index, t, 3, "global missing data symbol"));
             if (need_end(t, 4) != 0) { fail(h, "extra content after global"); }
             return 0;
         }
@@ -1048,7 +1116,7 @@ fn parse_inst(h, f, t, ntok) {
 }
 
 // One line. Returns the current function (an fn line creates a new one, other lines reuse it).
-fn parse_line(h, s, n, cur) {
+fn parse_line(h, index, s, n, cur) {
     if (n <= 0) {
         return cur;
     }
@@ -1060,7 +1128,7 @@ fn parse_line(h, s, n, cur) {
     // and the compiler has to handle exactly this kind of "#include" text.
     if (n - q >= 5) {
         if (zcr_strncmp(s + q, "data ", 5) == 0) {
-            parse_data(h, s + q, n - q);
+            parse_data(h, index, s + q, n - q);
             return cur;
         }
     }
@@ -1084,17 +1152,17 @@ fn parse_line(h, s, n, cur) {
     let t = toks(h);
     let ntok = ir_lex(h, s, e);
     if (tk_eq(t, 0, "fn", 2)) {
-        return ir_parse_fn(h, t, ntok);
+        return ir_parse_fn(h, index, t, ntok);
     }
     if (cur == 0) {
         fail(h, "instruction appears outside of any function");
     }
     if (ntok == 2 && itk_kind(t, 0) == 2 && tk_is(t, 1, 58)) {
         let x = inst_new(h, cur, 6);
-        put64(x + 16, str_tok(h, t, 0));
+        put64(x + 16, str_tok(h, index, t, 0));
         return cur;
     }
-    parse_inst(h, cur, t, ntok);
+    parse_inst(h, index, cur, t, ntok);
     return cur;
 }
 
@@ -1110,19 +1178,28 @@ fn find_nl(s, i, n) {
 }
 
 fn ir_parse(h, s, n) {
+    let index = alloc(24);
+    zcr_memset(index, 0, 24);
+    var count = 0;
+    var r = strs(h);
+    while (r != 0) { count = count + 1; r = get64(r); }
+    var cap = 64;
+    while (cap / 2 <= count) { cap = cap * 2; }
+    ir_name_index_resize(h, index, cap);
     var i = 0;
     var ln = 1;
     var cur = 0;
     while (i <= n) {
         let e = find_nl(s, i, n);
         set_line(h, ln);
-        cur = parse_line(h, s + i, e - i, cur);
+        cur = parse_line(h, index, s + i, e - i, cur);
         i = e + 1;
         ln = ln + 1;
     }
     if (fns(h) == 0) {
         fail(h, "The file contains no functions");
     }
+    ir_name_index_release(h, index);
 }
 
 // ---------------------------------------------------------------- validation
