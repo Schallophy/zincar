@@ -233,6 +233,10 @@ fn tc_numeric_mismatch(dst, src) i64 {
 }
 fn tc_literal_fits(dst, e) i64 {
     if (dst < 1 || dst > 9) { return 0; }
+    if (n_kind(e) == AST_CONDITIONAL) {
+        if (tc_literal_fits(dst, n_kid(e, 1)) == 0) { return 0; }
+        return tc_literal_fits(dst, n_kid(e, 2));
+    }
     let cell = alloc(8);
     if (tc_lit(e, cell) == 0) { return 0; }
     return tc_range_ok(dst, get64(cell));
@@ -252,7 +256,81 @@ fn tc_expr_is_bool(e) i64 {
         let op = op_of(n_name(e), n_namelen(e));
         if (op >= 11 && op <= 16) { return 1; }
     }
+    if (k == AST_CONDITIONAL) {
+        if (tc_expr_is_bool(n_kid(e, 1)) == 0) { return 0; }
+        return tc_expr_is_bool(n_kid(e, 2));
+    }
     return 0;
+}
+// Conditional expressions lower single-word results and view pairs in their
+// typed positions. Reject aggregate and float result types explicitly.
+fn tc_conditional_reject(g, line, tc) i64 {
+    if (fp_any(tc) != 0) {
+        g_fail(g, line, "conditional expression does not support f32 or f64 results (use if/else with a typed binding)");
+    }
+    if (c_handle(tc) || c_out_handle(tc) || c_cft(tc)) {
+        g_fail(g, line, "conditional expression cannot produce C handle or array-field results (supported: integer/bool scalars, str, pointers and views)");
+    }
+    if (is_enum(tc) || enum_instance(tc)) {
+        g_fail(g, line, "conditional expression cannot produce enum values (use if/else; supported result types: integer/bool scalars, str, pointers and views)");
+    }
+    if (is_record(tc) || c_agg_value(g, tc)) {
+        g_fail(g, line, "conditional expression cannot produce record values (use if/else; supported result types: integer/bool scalars, str, pointers and views)");
+    }
+    if (tc_arr_len(tc) != 0) {
+        g_fail(g, line, "conditional expression cannot produce fixed array values (use if/else; supported result types: integer/bool scalars, str, pointers and views)");
+    }
+    return 0;
+}
+fn tc_conditional_result_checked(g, line, tc) i64 {
+    if (tc == 0) { return 0; }
+    tc_conditional_reject(g, line, tc);
+    if (tc_is_slice(tc) != 0) { return tc; }
+    if (tc_is_string(tc) != 0) { return tc; }
+    if (tc_depth(tc) >= 1) { return tc; }
+    if (!is_named(tc) && tc_is_arr(tc) == 0 && tc_base(tc) >= 1 && tc_base(tc) <= 9) { return tc; }
+    g_fail(g, line, "conditional expression cannot produce this result type (supported: integer/bool scalars, str, pointers and views)");
+    return 0;
+}
+fn tc_conditional_unify(g, e) i64 {
+    let line = n_line(e);
+    let t = n_kid(e, 1);
+    let f = n_kid(e, 2);
+    let tt = expr_type(g, t);
+    let tf = expr_type(g, f);
+    if (is_null_lit(t) && is_null_lit(f)) {
+        return tc_conditional_result_checked(g, line, 4);
+    }
+    if (is_null_lit(t)) {
+        if (tf == 0) { return 0; }
+        if (tc_depth(tf) >= 1 || tc_is_string(tf) != 0 || tc_is_slice(tf) != 0 || (tf >= 1 && tf <= 9)) {
+            return tc_conditional_result_checked(g, line, tf);
+        }
+        tc_conditional_reject(g, line, tf);
+        g_fail(g, line, "conditional expression cannot combine null with this result type (use if/else; supported: integer/bool scalars, str, pointers and views)");
+        return 0;
+    }
+    if (is_null_lit(f)) {
+        if (tt == 0) { return 0; }
+        if (tc_depth(tt) >= 1 || tc_is_string(tt) != 0 || tc_is_slice(tt) != 0 || (tt >= 1 && tt <= 9)) {
+            return tc_conditional_result_checked(g, line, tt);
+        }
+        tc_conditional_reject(g, line, tt);
+        g_fail(g, line, "conditional expression cannot combine null with this result type (use if/else; supported: integer/bool scalars, str, pointers and views)");
+        return 0;
+    }
+    if (tt == 0) { return tc_conditional_result_checked(g, line, tf); }
+    if (tf == 0) { return tc_conditional_result_checked(g, line, tt); }
+    if (tt != tf) {
+        g_pre(g, line);
+        zcr_eprint("conditional expression branches have different types: ");
+        g_type(tt);
+        zcr_eprint(" and ");
+        g_type(tf);
+        g_done(" (both branches must have the same static type)");
+        return 0;
+    }
+    return tc_conditional_result_checked(g, line, tt);
 }
 // 0 = okay, 1 = string/raw mismatch (unsafe escape), 2 = lossy numeric (always rejected).
 fn tc_value_incompatible(dst, src, e) i64 {
@@ -311,6 +389,10 @@ fn tc_range_ok(c, v) i64 {
 // deliberate truncation path in every mode.
 fn tc_check_lit(g, line, dst, e) i64 {
     if (tc_is_int(dst) == 0) { return 0; }
+    if (n_kind(e) == AST_CONDITIONAL) {
+        tc_check_lit(g, line, dst, n_kid(e, 1));
+        return tc_check_lit(g, line, dst, n_kid(e, 2));
+    }
     let cell = alloc(8);
     if (tc_lit(e, cell) == 0) { return 0; }
     let v = get64(cell);
@@ -1373,6 +1455,7 @@ fn c_agg_value_root(g, e) {
 // annotation each decide for themselves. Covers literals, variables, binary/unary, calls, subscripts and members.
 fn expr_type(g, e) {
     let k = n_kind(e);
+    if (k == AST_CONDITIONAL) { return tc_conditional_unify(g, e); }
     if (k == AST_RECORD_VALUE) { return n_extra(e); }
     if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
     if (k == 13) { if (lit_flavor(e) >= 2) { return lit_flavor(e) - 1; } return 4; }
@@ -3199,6 +3282,10 @@ const PROVEN_STATIC_TEXT = 4;
 fn str_view_proven(g, e) {
 let k = n_kind(e);
 if (k == 14 || is_null_lit(e)) { return 1; }
+if (k == AST_CONDITIONAL) {
+if (str_view_proven(g, n_kid(e, 1)) == 0) { return 0; }
+return str_view_proven(g, n_kid(e, 2));
+}
 if (k == 15) {
 let b = find_var_raw(g, n_name(e), n_namelen(e));
 return b && get64(b + 40) == STR_TYPE && (frame_raw(g, b) & 7) == PROVEN_STATIC_TEXT;
@@ -3237,6 +3324,10 @@ fn view_return_ok(g, e) i64 {
 if (!e) { return 1; }
 let k = n_kind(e);
 if (k == 14 || is_null_lit(e)) { return 1; }
+if (k == AST_CONDITIONAL) {
+if (view_return_ok(g, n_kid(e, 1)) == 0) { return 0; }
+return view_return_ok(g, n_kid(e, 2));
+}
 if (k == 15) {
 let b = find_var(g, n_name(e), n_namelen(e));
 return b && view_origin(g, b);
@@ -3261,6 +3352,10 @@ let b = find_var(g, n_name(e), n_namelen(e));
 if (b == 0) { return 0; }
 return frame_content(g, b) != 0;
 }
+if (k == AST_CONDITIONAL) {
+if (expr_content_any(g, n_kid(e, 1)) != 0) { return 1; }
+return expr_content_any(g, n_kid(e, 2));
+}
 if (k == 24 || k == 26 || k == 28) {
 return expr_content_any(g, n_kid(e, 0));
 }
@@ -3278,6 +3373,10 @@ return 0;
 fn expr_frame_any(g, e) i64 {
 if (e == 0) { return 0; }
 let k = n_kind(e);
+if (k == AST_CONDITIONAL) {
+if (expr_frame_any(g, n_kid(e, 1)) != 0) { return 1; }
+return expr_frame_any(g, n_kid(e, 2));
+}
 if (k == 18 || k == 39) {
 let name = n_name(e);
 let len = n_namelen(e);
@@ -3329,6 +3428,10 @@ let k = n_kind(e);
 if (k == 15 || k == 20) {
 let b = find_var(g, n_name(e), n_namelen(e));
 return b != 0 && mark_content_var(g, b);
+}
+if (k == AST_CONDITIONAL) {
+if (mark_content_root(g, n_kid(e, 1)) != 0) { return 1; }
+return mark_content_root(g, n_kid(e, 2));
 }
 if (k == 18 || k == 24 || k == 26 || k == 28) { return mark_content_root(g, n_kid(e, 0)); }
 return 0;
@@ -4133,6 +4236,33 @@ fn gen_slice_operand(g, e, line, wantw) {
 }
 fn gen_read_slice(g, e, line, wantw) {
     let k = n_kind(e);
+    if (k == AST_CONDITIONAL) {
+        let ct = expr_type(g, e);
+        if (tc_is_slice(ct) == 0) {
+            g_fail(g, line, "conditional expression does not produce a view");
+        }
+        if (tc_elem_width(ct) != wantw) {
+            g_fail(g, line, "conditional view element width does not match target");
+        }
+        let cond = as_temp(g, gen_expr(g, n_kid(e, 0)));
+        let yes = new_lab(g);
+        let no = new_lab(g);
+        let end = new_lab(g);
+        let p = new_tmp(g);
+        let l = new_tmp(g);
+        emit_br(g, cond, yes, no);
+        emit_label(g, yes);
+        let a = gen_read_slice(g, n_kid(e, 1), line, wantw);
+        emit_copy(g, p, as_temp(g, vp_a(a)));
+        emit_copy(g, l, as_temp(g, vp_b(a)));
+        emit_jump(g, end);
+        emit_label(g, no);
+        let b = gen_read_slice(g, n_kid(e, 2), line, wantw);
+        emit_copy(g, p, as_temp(g, vp_a(b)));
+        emit_copy(g, l, as_temp(g, vp_b(b)));
+        emit_label(g, end);
+        return vpair(g, 1, p, 1, l);
+    }
     if (k == 15) {                          // variable/parameter
         let b = lookup(g, n_name(e), n_namelen(e), line);
         reject_active_borrow(g, b, line);
@@ -4297,6 +4427,11 @@ fn gen_len(g, e, line) {
         emit_const(g, t, n_extra(a));
         return vnew(g, 1, t);
     }
+    if (n_kind(a) == AST_CONDITIONAL && tc_is_slice(expr_type(g, a)) != 0) {
+        let c = expr_type(g, a);
+        let pr = gen_slice_operand(g, a, line, tc_elem_width(c));
+        return as_temp(g, vp_b(pr));
+    }
     if (tc_is_string(expr_type(g, a))) {    // len(str value) → runtime strlen
         let v = as_temp(g, gen_expr(g, a));
         return gen_strlen_of(g, v);
@@ -4355,6 +4490,16 @@ fn gen_ptr(g, e, line) {
         g_fail(g, line, "cannot extract a writable pointer from read-only array or view");
     }
     let k = n_kind(a);
+    if (k == AST_CONDITIONAL) {
+        if (tc_is_slice(at) != 0) {
+            let pr = gen_slice_operand(g, a, line, tc_elem_width(at));
+            return as_temp(g, vp_a(pr));
+        }
+        if (tc_is_string(at) != 0 || tc_depth(at) >= 1) {
+            return as_temp(g, gen_expr(g, a));
+        }
+        g_fail(g, line, "ptr argument must be a slice, [N]T, string, or alloc(N)");
+    }
     if (k == 15) {
         let b = lookup(g, n_name(a), n_namelen(a), line);
         let c = get64(b + 40);
@@ -4738,6 +4883,9 @@ fn gen_fp_load(g, e, w) {
 }
 fn gen_fp(g, e) {
     let line = n_line(e);
+    if (n_kind(e) == AST_CONDITIONAL) {
+        g_fail(g, line, "conditional expression does not support f32 or f64 results (use if/else with a typed binding)");
+    }
     fp_enable(g, line);
     let k = n_kind(e);
     if (k == AST_FLOAT) {
@@ -4768,6 +4916,9 @@ fn gen_fp(g, e) {
 }
 fn gen_fp32(g, e) {
     let line = n_line(e);
+    if (n_kind(e) == AST_CONDITIONAL) {
+        g_fail(g, line, "conditional expression does not support f32 or f64 results (use if/else with a typed binding)");
+    }
     fp32_enable(g, line);
     let k = n_kind(e);
     if (k == AST_FLOAT) {
@@ -4925,6 +5076,7 @@ fn fstr_sink_newline(kind) i64 {
 }
 fn fstr_expr_type(g, e) i64 {
     if (n_kind(e) == 13 && lit_is_bool(e) != 0) { return 9; }
+    if (n_kind(e) == AST_CONDITIONAL && tc_expr_is_bool(e) != 0) { return 9; }
     return expr_type(g, e);
 }
 fn fstr_kind(tc) i64 {
@@ -5478,6 +5630,15 @@ fn gen_panic(g, e, line) i64 {
 fn gen_range_base(g, e, line, wantw) {
     let k = n_kind(e);
     let c = expr_type(g, e);
+    if (k == AST_CONDITIONAL) {
+        if (tc_is_slice(c) == 0) {
+            g_fail(g, line, "Expected an array or slice as the range base");
+        }
+        if (tc_elem_width(c) != wantw) {
+            g_fail(g, line, "The element width of the region slice does not match the target");
+        }
+        return gen_read_slice(g, e, line, wantw);
+    }
     if (k == 15 && tc_arr_len(c) != 0 && tc_elem_width(c) == wantw) {
         let v = gen_read_slice(g, e, line, wantw);
         let t = as_temp(g, vp_b(v));
@@ -5801,8 +5962,29 @@ fn gen_order(g, e, op) {
     let y = order_operand(g, gen_expr(g, n_kid(e, 1)), biased);
     return own_bin(g, op, x, y);
 }
+fn gen_conditional(g, e) i64 {
+    let line = n_line(e);
+    let ty = tc_conditional_unify(g, e);
+    if (tc_is_slice(ty) != 0) {
+        g_fail(g, line, "conditional view value cannot be used as a single value (bind it to T[] first)");
+    }
+    let cond = as_temp(g, gen_expr(g, n_kid(e, 0)));
+    let t = new_tmp(g);
+    let yes = new_lab(g);
+    let no = new_lab(g);
+    let end = new_lab(g);
+    emit_br(g, cond, yes, no);
+    emit_label(g, yes);
+    emit_copy(g, t, as_temp(g, gen_expr(g, n_kid(e, 1))));
+    emit_jump(g, end);
+    emit_label(g, no);
+    emit_copy(g, t, as_temp(g, gen_expr(g, n_kid(e, 2))));
+    emit_label(g, end);
+    return vnew(g, 1, t);
+}
 fn gen_expr(g, e) {
 	let k = n_kind(e);
+	if (k == AST_CONDITIONAL) { return gen_conditional(g, e); }
 	if (k == AST_FSTRING) { return fstr_value_fail(g, n_line(e)); }
 	if (k == AST_BORROW_MUT) {
 		g_fail(g, n_line(e), "mutable borrow is only valid as a direct argument to a mut parameter");

@@ -444,7 +444,7 @@ fn sf_mut_value_cases(st, z1, env, tflag, scratch) i64 {
         "struct Box { x:i64 } fn h(mut b:mut Box) i64 { return b.x; } fn main() i64 { return 42; }\n", 0);
     sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_implicit_type", "requires an explicit integer scalar type",
         "fn h(mut n) i64 { return n; } fn main() i64 { return 42; }\n", 0);
-    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_record", "requires an explicit integer scalar type",
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_record", "To borrow a record, write 'b: mut Box' and pass 'mut b' at the call site",
         "struct Box { x:i64 } fn h(mut b:Box) i64 { return b.x; } fn main() i64 { return 42; }\n", 0);
     sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_slice", "requires an explicit integer scalar type",
         "fn h(mut b:readonly u8[]) i64 { return 42; } fn main() i64 { return 42; }\n", 0);
@@ -593,6 +593,10 @@ fn main(hp, sp) i64 {
         "fn lit() readonly u8[] { return \"abc\"; }\nfn main() i64 { let r = lit(); return len(r); }\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice_call_return", 4,
         "fn inner(s: readonly u8[]) readonly u8[] { return s; }\nfn outer(s: readonly u8[]) readonly u8[] { return inner(s); }\nfn main() i64 { let r = outer(\"abcd\"); return len(r); }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_conditional_views", 42,
+        "fn pick(a: readonly u8[], b: readonly u8[], flag: bool) readonly u8[] { return a if flag else b; }\nfn main() i64 { let x: [3]u8 = [1, 2, 40]; let y: [3]u8 = [3, 4, 5]; let v = pick(x, y, true); let n: i64 = v[2] if true else 0; return n + 2; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "conditional_view_escape", "points into this function's own alloc",
+        "fn leak(flag: bool) readonly u8[] {\n    var a: [4]u8 = [];\n    let s = a[0..len(a)];\n    return s if flag else \"x\";\n}\nfn main() i64 { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "unsafe_local_view_return", "points into this function's own alloc",
         "unsafe fn raw() readonly u8[] { let a: [4]u8 = []; return a; }\nfn main() { return 0; }\n");
     // Return a tagged value through another call. The tag is the third

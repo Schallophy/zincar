@@ -20,6 +20,11 @@ only and are not half-implemented.
   (`translate/zcr/README.md` item 1); it lets source/diagnostic builders use
   `text_append(out, f"...")`/`bytes_append(out, f"...")` instead of
   `out_add`/`buf_add_i64` hand-rolled formatting.
+- **Conditional expressions.** `true_value if condition else false_value`
+  selects one typed scalar/`str`/pointer/view result, evaluates the condition
+  once, and executes only the taken branch (`spec/v0.md` §3.30). Record, enum,
+  fixed-array and float results are explicit diagnostics; runtime conditionals
+  are not constant expressions or array bounds.
 - **Length-carrying byte views.** `lib/bytes.zcr` adds checked, allocation-free
   helpers over `scoped readonly u8[]`: equality, lexical compare, prefix/suffix tests,
   byte and substring scans, trim offsets, C/Zincar-style quoted rendering and
