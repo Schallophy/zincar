@@ -426,6 +426,12 @@ class FetchTests(unittest.TestCase):
                 self.prepare(run=run, jobs=job_listing(producer_job(run, **change)))
         with self.assertRaises(ValueError):
             self.prepare(run=run, jobs=job_listing(producer_job(run, run_attempt=2)))
+        # A matrix that fails after routing is no longer eligible; force a
+        # real cold fallback. A different pinned attempt is still a mismatch.
+        with self.assertRaisesRegex(TRIAL["Unavailable"], "completed unsuccessfully"):
+            self.prepare(run=run_doc(conclusion="failure"))
+        with self.assertRaises(ValueError):
+            self.prepare(run=run_doc(conclusion="failure", run_attempt=2))
 
     def test_prepare_verifies_metadata_archive_manifest_and_recipe(self):
         pin, out = self.prepare()

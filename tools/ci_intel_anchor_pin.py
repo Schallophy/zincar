@@ -147,11 +147,6 @@ def validate_run(run, base, pin=None, *, allow_incomplete=False):
         raise ValueError("trusted predecessor run is not on main")
     if run.get("event") != "push":
         raise ValueError("trusted predecessor run is not a main push")
-    complete = run.get("status") == "completed" and run.get("conclusion") == "success"
-    incomplete = (allow_incomplete and run.get("status") in ("queued", "in_progress")
-                  and run.get("conclusion") is None)
-    if not (complete or incomplete):
-        raise ValueError("trusted predecessor run did not complete successfully")
     if run.get("path") != WORKFLOW_PATH:
         raise ValueError("trusted predecessor run used the wrong workflow")
     if not all(positive_int(run.get(key)) for key in ("id", "workflow_id", "run_attempt")):
@@ -163,6 +158,18 @@ def validate_run(run, base, pin=None, *, allow_incomplete=False):
             raise ValueError("trusted predecessor run or attempt mismatch")
         if pin["revision"] != base:
             raise ValueError("trusted predecessor pin revision is not the PR base")
+    complete = run.get("status") == "completed" and run.get("conclusion") == "success"
+    incomplete = (allow_incomplete and run.get("status") in ("queued", "in_progress")
+                  and run.get("conclusion") is None)
+    if not (complete or incomplete):
+        # A previously discovered target can become ineligible when another
+        # lane fails or the exact attempt is cancelled. Only a structurally
+        # valid pinned run may fall back; identity contradictions still fail.
+        if (allow_incomplete and pin is not None and run.get("status") == "completed"
+                and run.get("conclusion") in ("failure", "cancelled", "timed_out",
+                                              "action_required", "startup_failure", "stale")):
+            raise Unavailable("trusted producer matrix completed unsuccessfully")
+        raise ValueError("trusted predecessor run did not complete successfully")
     return run
 
 
