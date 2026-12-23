@@ -392,16 +392,14 @@ with the gap instead of faking a build:
 
 - **Intel macOS (`macos-x86_64`):** ordinary compilation, source installation
   and the installed Intel Mach-O JIT runner (`tools/jit_macos_intel.c`) exist,
-  and `bin/zincar`/`zincar-as` build native Intel tools. What is missing for
-  the standalone driver begins with hosted C ABI support for `macos-x86_64`.
-  Hosted source emission now supports Intel Mach-O in both backends, with
-  the bidirectional C host/object tests in `tests/c_abi_macos.py` selected
-  by the native macOS architecture (Rosetta only smoke). Remaining work
-  includes a host C target branch with x86-64 SysV
-  stack switching and in-memory Mach-O mapping/commit (reusing the Intel JIT
-  runner's validated layout, with W^X protections and no temporary file), and
-  native Intel CI execution of the clean-environment acceptance. The
-  packaging script already rejects `Darwin/x86_64` with this message.
+  and `bin/zincar`/`zincar-as` build native Intel tools. Hosted source emission
+  supports Intel Mach-O in both backends. The source installer builds an
+  independent native AOT driver for `build` and `check`, and the existing
+  clean-environment AOT acceptance runs on native Intel. The public launcher
+  continues to use the existing installed JIT runner for `run`; standalone
+  Intel `run`, the run cache, and the full single-binary release package are
+  not claimed. The packaging script continues to reject `Darwin/x86_64`
+  until the complete standalone CLI and its genuine native acceptance are ready.
 - **Linux AArch64 (`linux-aarch64`):** cross-emitted AArch64 ELFs, the
   cross-installed compiler/assembler/JIT package and installed JIT checks are
   supported, but native source bootstrap is not. `compiler/main_core.zcr`

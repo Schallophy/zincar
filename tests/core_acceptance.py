@@ -295,18 +295,18 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
     mkexe_bytes = None
     if source_installed and (native_fixture_driver or target == "macos-x86_64") and not windows:
         launcher = runpy.run_path(str(root / "bin/zincar"))
-        if target in ("linux-x86_64", "macos-aarch64"):
+        if target in launcher["NATIVE_TARGETS"]:
             validate_native = launcher["validate_native_driver"]
             path, state, detail = validate_native(root, root / ".build", target)
             if state == "ok":
                 native_driver = Path(path)
-                print("CORE native fixture entry: validated installed single binary", flush=True)
+                print("CORE native fixture entry: validated installed native build driver", flush=True)
             elif state != "absent":
                 raise AssertionError(f"installed native driver {state}: {detail}")
-        # Intel macOS uses the same installed compiler/assembler and mkexe as
-        # the public wrapper. Validate once per isolated shard, not on every
-        # ordinary language fixture. The public CLI and LLVM cases still use
-        # the original wrapper, and representative native outputs are compared.
+        # Without an installed native driver, use the same verified compiler,
+        # assembler and mkexe as the public wrapper. Validate once per isolated
+        # shard. The public CLI and LLVM cases still use the original wrapper,
+        # and representative native outputs are compared.
         dispatch_disabled = (os.environ if env is None else env).get("ZINCAR_NO_NATIVE_DISPATCH") == "1"
         if (native_driver is None or dispatch_disabled) and not (root / "bootstrap.lock").exists():
             pair = (Path(compiler).resolve(),

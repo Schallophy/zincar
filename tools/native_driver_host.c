@@ -12,11 +12,9 @@
  *   the freestanding image in a child with MAP_JIT, commit the pages RX and
  *   enter the script's _start with its argv.
  *
- * Supported host targets are Linux x86-64 and macOS arm64; Windows x64 uses
- * tools/native_driver_host_windows.c. Other hosts fail at build time; Intel
- * macOS and Linux AArch64 need the hosted C ABI work described in
- * docs/native-distribution-plan.md, and AOT cross-output stays available
- * through the source launcher.
+ * Intel macOS supports standalone AOT build/check/fmt, retaining the separate
+ * installed script runner. Windows x64 uses tools/native_driver_host_windows.c.
+ * Other hosts fail at build time; see docs/native-distribution-plan.md.
  */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -50,18 +48,24 @@
 #define ND_HOST_TARGET "linux-x86_64"
 #define ND_MAP_ANON MAP_ANONYMOUS
 #include <sys/syscall.h>
-#elif defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+#elif defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__) || defined(__x86_64__))
 #define ND_MACOS 1
+#if defined(__x86_64__)
+#define ND_MACOS_INTEL 1
+#define ND_TARGET_STR "--target=macos-x86_64"
+#define ND_HOST_TARGET "macos-x86_64"
+#else
 #define ND_TARGET_STR "--target=macos-aarch64"
-#define ND_EMIT_STR "--emit=asm"
 #define ND_HOST_TARGET "macos-aarch64"
+#endif
+#define ND_EMIT_STR "--emit=asm"
 #define ND_MAP_ANON MAP_ANON
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
 #else
-#error "tools/native_driver_host.c supports only Linux x86-64 and macOS arm64; see docs/native-distribution-plan.md for Windows x64 and the Intel macOS/Linux AArch64 hosted C ABI gaps"
+#error "tools/native_driver_host.c supports Linux x86-64 and macOS; see docs/native-distribution-plan.md for other targets"
 #endif
 
 static void nd_reset_child_signals(void) {
@@ -92,12 +96,17 @@ extern char **environ;
 extern int64_t nd_call_on_stack(void *top, int64_t (*fn)(int64_t, int64_t, int64_t),
                                 int64_t a, int64_t b, int64_t c);
 
-#ifdef ND_LINUX
+#if defined(ND_LINUX) || defined(ND_MACOS_INTEL)
 __asm__(
     ".text\n"
+#ifdef ND_MACOS_INTEL
+    ".globl _nd_call_on_stack\n"
+    "_nd_call_on_stack:\n"
+#else
     ".globl nd_call_on_stack\n"
     ".type nd_call_on_stack,@function\n"
     "nd_call_on_stack:\n"
+#endif
     "  push %rbp\n"
     "  mov %rsp, %rbp\n"
     "  mov %rdi, %rsp\n"
@@ -109,8 +118,11 @@ __asm__(
     "  mov %rbp, %rsp\n"
     "  pop %rbp\n"
     "  ret\n"
+#ifdef ND_LINUX
     ".size nd_call_on_stack,.-nd_call_on_stack\n"
-    ".section .note.GNU-stack,\"\",@progbits\n");
+    ".section .note.GNU-stack,\"\",@progbits\n"
+#endif
+);
 #else
 __asm__(
     ".text\n"
@@ -167,7 +179,9 @@ static int nd_usage(int success) {
     fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--opt] [--safe|--raw]\n");
     fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--opt]\n");
     fprintf(out, "       zincar fmt [--check|--write] [PATH...]\n");
+#ifndef ND_MACOS_INTEL
     fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
+#endif
     fprintf(out, "       --module-source PATH        register an explicit local module source\n");
     fprintf(out, "       --stack=NMiB|compiler|auto   native stack reserve\n");
     fprintf(out, "       --stack-guard                bound user program stack use\n");
@@ -480,6 +494,9 @@ static int nd_run_assembler(const unsigned char *asm_data, size_t asm_len,
     return 0;
 }
 
+/* Intel macOS uses this host for AOT build/check/fmt only. Its installed JIT
+ * remains on the existing separate runner pending standalone run acceptance. */
+#ifndef ND_MACOS_INTEL
 /* ---------------------------------------------------------------- image execution */
 
 static char *nd_getcwd(void) {
@@ -1722,6 +1739,8 @@ static int nd_run_command(int argc, char **argv) {
     return rc;
 }
 
+#endif
+
 /* ---------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
@@ -1729,7 +1748,11 @@ int main(int argc, char **argv) {
         return nd_usage(1);
     }
     if (argc >= 2 && strcmp(argv[1], "run") == 0) {
+#ifdef ND_MACOS_INTEL
+        return nd_bad("standalone Intel macOS run is not implemented; use the installed zincar launcher");
+#else
         return nd_run_command(argc, argv);
+#endif
     }
     const int fmt = argc >= 2 && strcmp(argv[1], "fmt") == 0;
     if (fmt) {
