@@ -59,6 +59,7 @@ include "diag.zcr";
 // f-string literal chunk token. The token's value is 1 when an expression
 // placeholder follows and 0 for the final chunk; blob/blen hold decoded bytes.
 const TK_FSTR = 7;
+const TK_FLOAT = 8;
 
 const LIT_SUF_I8 = 1;
 const LIT_SUF_I16 = 2;
@@ -353,6 +354,41 @@ fn lx_num_finish(h, l0, c0, st, v0, ov, flags0, suf) i64 {
     return 0;
 }
 
+fn lx_float_suffix(h, l0, c0) {
+    if (!lx_alpha(lx_cur(h))) { return 0; }
+    let s0 = h_i(h);
+    while (lx_alnum(lx_cur(h))) { lx_bump(h); }
+    let sn = h_i(h) - s0;
+    let sp = h_src(h) + s0;
+    if (sn == 1 && get8(sp) == 102) { return 1; }
+    if (sn == 3 && zcr_strncmp(sp, "f32", 3) == 0) { return 1; }
+    if (sn == 3 && zcr_strncmp(sp, "f64", 3) == 0) { return 2; }
+    lx_fail(h, l0, c0, "Invalid float literal suffix: ", sp, sn);
+    return 0;
+}
+fn lx_try_float(h, l0, c0, st) {
+    var isf = 0;
+    if (lx_cur(h) == 46 && lx_dig(lx_at(h, 1))) {
+        isf = 1;
+        lx_bump(h);
+        while (lx_dig(lx_cur(h))) { lx_bump(h); }
+    }
+    if (lx_cur(h) == 101 || lx_cur(h) == 69) {
+        let n1 = lx_at(h, 1);
+        let n2 = lx_at(h, 2);
+        if (lx_dig(n1) || ((n1 == 43 || n1 == 45) && lx_dig(n2))) {
+            isf = 1;
+            lx_bump(h);
+            if (lx_cur(h) == 43 || lx_cur(h) == 45) { lx_bump(h); }
+            while (lx_dig(lx_cur(h))) { lx_bump(h); }
+        }
+    }
+    if (isf == 0) { return 0; }
+    let fsuf = lx_float_suffix(h, l0, c0);
+    let x = lx_new(h, TK_FLOAT, l0, c0, h_src(h) + st, h_i(h) - st);
+    put64(x + 48, fsuf);
+    return 1;
+}
 fn lx_num(h) {
     let l0 = h_line(h);
     let c0 = h_col(h);
@@ -395,6 +431,9 @@ fn lx_num(h) {
         }
     }
 
+    if ((flags & LIT_FLAG_HEX) == 0 && lx_try_float(h, l0, c0, st) != 0) {
+        return 0;
+    }
     let suf = lx_num_suffix(h, l0, c0);
     return lx_num_finish(h, l0, c0, st, v, ov, flags, suf);
 }

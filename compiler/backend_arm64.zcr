@@ -2469,11 +2469,11 @@ fn am_c_width(tc) {
 	return c_bits(tc) / 8;
 }
 
-fn am_c_locs(d, table, words) {
+fn am_c_locs_n(d, table, words, count) {
 	var gp = 0;
 	var fp = 0;
 	var stack = 0;
-	for (var i = 0; i < get64(d + 16); i = i + 1) {
+	for (var i = 0; i < count; i = i + 1) {
 		let tc = c_param(d, i);
 		var loc = 16;
 		if (!words && c_float(tc)) {
@@ -2488,6 +2488,9 @@ fn am_c_locs(d, table, words) {
 		put64(table + i * 8, loc);
 	}
 	return stack;
+}
+fn am_c_locs(d, table, words) {
+	return am_c_locs_n(d, table, words, get64(d + 16));
 }
 
 fn am_c_mem(g, width, base, off, load) {
@@ -2537,6 +2540,17 @@ fn am_c_word_locs(n, table) {
 	return 0;
 }
 
+fn am_c_var_locs(d, after, fixed, n) {
+	var stack = am_c_locs_n(d, after, 0, fixed);
+	var i = fixed;
+	while (i < n) {
+		stack = (stack + 7) / 8 * 8;
+		put64(after + i * 8, 16 + stack);
+		stack = stack + 8;
+		i = i + 1;
+	}
+	return stack;
+}
 fn am_c_icall_shims(g, first) {
 	let before = alloc(8 * IR_ARGS_MAX);
 	let after = alloc(8 * IR_ARGS_MAX);
@@ -2551,8 +2565,15 @@ fn am_c_icall_shims(g, first) {
 		let name = get64(d + 8);
 		let n = get64(d + 16);
 		let nword = n + 1;
+		let fixed = c_var_fixed(d);
 		am_c_word_locs(nword, before);
-		let stash = align16(am_c_locs(d, after, 0));
+		var stack_bytes = 0;
+		if (c_variadic(d) && get64(get64(g) + 136) == TGT_ARM) {
+			stack_bytes = am_c_var_locs(d, after, fixed, n);
+		} else {
+			stack_bytes = am_c_locs(d, after, 0);
+		}
+		let stash = align16(stack_bytes);
 		bo_sym(g, name); bo(g, ":\n");
 		aml(g, "stp x29, x30, [sp, #-16]!");
 		aml(g, "mov x29, sp");
@@ -2566,10 +2587,15 @@ fn am_c_icall_shims(g, first) {
 		for (var i = 0; i < n; i = i + 1) {
 			let loc = get64(after + i * 8);
 			let tc = c_param(d, i);
-			am_c_mem(g, 8, "sp", stash + (i + 1) * 8, 1);
-			if (loc < 8) { am_c_extend(g, tc, loc, 9); }
-			else if (loc < 16) { am_c_fmove(g, tc, loc - 8, 1, 9); }
-			else { am_c_mem(g, am_c_width(tc), "sp", loc - 16, 0); }
+			if (c_variadic(d) && get64(get64(g) + 136) == TGT_ARM && i >= fixed) {
+				am_c_mem(g, 8, "sp", stash + (i + 1) * 8, 1);
+				am_c_mem(g, 8, "sp", loc - 16, 0);
+			} else {
+				am_c_mem(g, 8, "sp", stash + (i + 1) * 8, 1);
+				if (loc < 8) { am_c_extend(g, tc, loc, 9); }
+				else if (loc < 16) { am_c_fmove(g, tc, loc - 8, 1, 9); }
+				else { am_c_mem(g, am_c_width(tc), "sp", loc - 16, 0); }
+			}
 		}
 		am_c_mem(g, 8, "sp", stash, 1);
 		aml(g, "mov x16, x9");
