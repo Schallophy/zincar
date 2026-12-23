@@ -195,10 +195,11 @@ descriptors with `sizeof`/`alignof`/`offsetof` and pointer-field access,
 `mut cbytes` buffers, `out` handle slots, `cstrs` string-pointer arrays and
 `extern "C" fn(...)` function pointers with `export "C"` callbacks cover the
 GUI/GPU binding surface; named-module `extern "C"`/`export "C"` declarations
-keep their exact C symbol names. By-value C aggregates and C enums, general
-scalar pointer-to-pointer arrays, typed dynamic-loader casts, variadics/
-Objective-C and hosted ordinary float arithmetic remain documented future
-extensions in the same specification.
+keep their exact C symbol names. By-value C aggregates (including array
+fields), C enums, packed/aligned layouts, hosted float values/pointers and
+direct variadic calls are supported as documented in the same specification;
+general scalar pointer-to-pointer arrays, variadic exports/function-pointer
+types and Objective-C remain future extensions.
 
 ### Experimental standalone startup arguments
 
