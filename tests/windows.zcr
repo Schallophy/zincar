@@ -95,6 +95,13 @@ fn main(hp, sp) i64 {
         tst_out("usage: windows.zcr <tools> <scratch> <target> <PATH> <python>\n");
         return 2;
     }
+    var role = ptr("all");
+    if (argc > 6) { role = zcr_argv(sp, 6); }
+    let all = zcr_strcmp(role, "all") == 0;
+    let hello = zcr_strcmp(role, "hello") == 0;
+    let abi = zcr_strcmp(role, "abi") == 0;
+    let cross = zcr_strcmp(role, "cross") == 0;
+    if (all == 0 && hello == 0 && abi == 0 && cross == 0) { return 2; }
     let tools = zcr_argv(sp, 1);
     let scratch = zcr_argv(sp, 2);
     let path = zcr_argv(sp, 4);
@@ -128,6 +135,7 @@ fn main(hp, sp) i64 {
     let outb = alloc(CAP);
     let av = alloc(12 * 8);
 
+    if (all != 0 || hello != 0) {
     tst_out("[1/6] backend: hello.zcr -> Windows .cas\n");
     put64(av + 0, z1);
     put64(av + 8, "examples/hello.zcr");
@@ -214,6 +222,9 @@ fn main(hp, sp) i64 {
         tst_indent(outb, pn);
     }
 
+    }
+
+    if (all != 0 || abi != 0) {
     tst_out("[4/6] Win64 ABI: six arguments use four registers + two stack slots\n");
     let src = "fn add6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) i64 {\n    return a + b + c + d + e + f;\n}\nfn main() i64 {\n    return add6(1, 2, 3, 4, 5, 6);\n}\n";
     var abi_ok = 0;
@@ -264,6 +275,9 @@ fn main(hp, sp) i64 {
         wz_bad(st, "Win64 argument layout is not the expected shape");
     }
 
+    }
+
+    if (all != 0 || cross != 0) {
     tst_out("[5/6] cross-build the Windows compiler, assembler and native probe\n");
     if (wz_cross(z1, zas, py, env, "compiler/main.zcr", cas, exe, tflag, "--stack=compiler", 402653184)) {
         wz_ok(st, "Windows compiler PE");
@@ -279,6 +293,9 @@ fn main(hp, sp) i64 {
         wz_ok(st, "no-argument entry and Win64 directory cursor imports");
     } else { wz_bad(st, "Windows directory probe cross build"); }
 
+    }
+
+    if (all != 0 || abi != 0) {
     tst_out("[6/6] unsupported POSIX operations fail before assembly emission\n");
     var rejected = 0;
     if (tst_write_str(srcp, "fn main() { return sys_fork(); }\n", env) == 0) {
@@ -293,6 +310,8 @@ fn main(hp, sp) i64 {
     }
     if (rejected) { wz_ok(st, "fork rejected; no partial assembly"); }
     else { wz_bad(st, "missing fork diagnostic or partial assembly"); }
+
+    }
 
     return tst_summary(st, "windows");
 }

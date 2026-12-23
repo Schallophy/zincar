@@ -492,6 +492,14 @@ fn main(hp, sp) i64 {
         tst_out("usage: safe.zcr <tools> <scratch> <target> <PATH> <python>\n");
         return 2;
     }
+    var role = ptr("all");
+    if (argc > 6) { role = zcr_argv(sp, 6); }
+    let all = zcr_strcmp(role, "all") == 0;
+    let positive = zcr_strcmp(role, "positive") == 0;
+    let language = zcr_strcmp(role, "language-rejections") == 0;
+    let safety = zcr_strcmp(role, "unsafe-rejections") == 0;
+    let compound = zcr_strcmp(role, "compound") == 0;
+    if (all == 0 && positive == 0 && language == 0 && safety == 0 && compound == 0) { return 2; }
     let tools = zcr_argv(sp, 1);
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
@@ -512,12 +520,14 @@ fn main(hp, sp) i64 {
 
     tst_out("[1/4] Toolchain\n");
     if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
-        tst_ok(st, "zincar1 / zincar-as ready");
+        if (all != 0 || positive != 0) { tst_ok(st, "zincar1 / zincar-as ready"); }
     } else {
         tst_bad(st, "Tool build failed");
         return tst_summary(st, "safe");
     }
 
+    let reject_alloc_source = "fn main() i64 { let s: []u8 = alloc(4); return 0; }\n";
+    if (all != 0 || positive != 0) {
     // --- [2/4] safe programs compile and run ---------------------------------
     tst_out("[2/4] safe program: compile and run\n");
 
@@ -623,6 +633,9 @@ fn main(hp, sp) i64 {
         }
     }
 
+    }
+
+    if (all != 0 || language != 0) {
     // --- [3/4] rejections ----------------------------------------------------
     tst_out("[3/4] raw operations that safe mode must reject\n");
 
@@ -713,8 +726,11 @@ fn main(hp, sp) i64 {
     sf_reject(st, z1, env, tflag, scratch, "slice_call_signed", "cannot view",
         "fn identity(s: []i32) []i32 { return s; }\nfn main() i64 { let a: [2]i32 = [3, 4]; let x: []u32 = identity(a); return x[0]; }\n");
 
+    }
+
+    if (all != 0 || safety != 0) {
     sf_reject(st, z1, env, tflag, scratch, "reject_alloc", "alloc requires an unsafe context",
-        "fn main() i64 { let s: []u8 = alloc(4); return 0; }\n");
+        reject_alloc_source);
     sf_reject(st, z1, env, tflag, scratch, "reject_ptr", "raw pointer subscript",
         "fn main() i64 { let s: []u8 = \"x\"; return ptr(s)[0]; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_get", "raw built-in",
@@ -815,14 +831,24 @@ fn main(hp, sp) i64 {
         }
     }
 
-    sf_compound_cases(st, z1, zas, env, tflag, scratch);
+    }
 
+    if (all != 0 || compound != 0) {
+        sf_compound_cases(st, z1, zas, env, tflag, scratch);
+    }
+
+    if (all != 0 || positive != 0) {
     // --- [4/4] default mode stays raw ---------------------------------------
     tst_out("[4/4] Default mode remains raw; pure safe examples can be compiled\n");
 
     {
         let ra = alloc(1024);
         sf_path(ra, scratch, "reject_alloc", ".zcr");
+        // In the positive shard, independently stage the exact rejected source.
+        if (all == 0 && tst_write_str(ra, reject_alloc_source, env) != 0) {
+            tst_bad(st, "cannot write the raw allocation fixture");
+            return tst_summary(st, "safe");
+        }
         sf_compile(st, z1, env, tflag, scratch, ra, 0, 0,
             "Without --safe, alloc can still be compiled as usual (opt-in)",
             "default mode incorrectly blocked alloc");
@@ -878,6 +904,7 @@ fn main(hp, sp) i64 {
         "use std.result\nfn make() result::Result<Text,i64> { return result::Result<Text,i64>.Err(7); }\nfn main() i64 { while let Ok(x) = make() { break; } return 0; }\n", wlib);
     sf_mut_value_cases(st, z1, env, tflag, scratch);
     sf_mut_value_abi(st, z1, env, tflag);
+    }
 
     return tst_summary(st, "safe");
 }
