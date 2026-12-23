@@ -13,8 +13,7 @@
 //
 // The runner starts this suite in a temporary source copy with an empty cache.
 //
-// bin/zincar is Python; the cases that need another working directory go through a small
-// chdir helper because Zincar has no chdir.
+// The cases that need another working directory change it only in the child process.
 
 include "lib/suite.zcr";
 
@@ -23,7 +22,7 @@ const ER_CAP = 65536;
 
 // Run argv with stdout and stderr on separate pipes. Returns (code << 32) | stdout
 // length; the stderr length lands in stats+0.
-fn bz_run_once(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
+fn bz_run_once(av, dir, env, obuf, ocap, ebuf, ecap, stats) i64 {
     put64(stats, 0);
     let ofds = alloc(8);
     let efds = alloc(8);
@@ -41,6 +40,7 @@ fn bz_run_once(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
         sys_dup2(ewfd, 2);
         sys_close(owfd);
         sys_close(ewfd);
+        if (dir != 0 && sys_chdir(dir) != 0) { sys_exit(126); }
         sys_execve(get64(av), av, env);
         sys_exit(127);
     }
@@ -73,15 +73,19 @@ fn bz_run_once(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
     return (code << 32) | total;
 }
 
-fn bz_run(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
+fn bz_run_at(av, dir, env, obuf, ocap, ebuf, ecap, stats) i64 {
     var attempt = 0;
     var r = 0;
     while (attempt < 3) {
-        r = bz_run_once(av, env, obuf, ocap, ebuf, ecap, stats);
+        r = bz_run_once(av, dir, env, obuf, ocap, ebuf, ecap, stats);
         if (tst_signaled(tst_code(r)) == 0) { return r; }
         attempt = attempt + 1;
     }
     return r;
+}
+
+fn bz_run(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
+    return bz_run_at(av, 0, env, obuf, ocap, ebuf, ecap, stats);
 }
 
 // "FAIL msg: <first line of stderr>"
@@ -111,29 +115,11 @@ fn bz_mkdir_p(path) i64 {
     return sys_mkdir(path, 511);
 }
 
-fn bz_atoi(p, n) i64 {
-    var v = 0;
-    var i = 0;
-    while (i < n) {
-        let c = get8(p + i);
-        if (c < 48 || c > 57) { break; }
-        v = v * 10 + (c - 48);
-        i = i + 1;
-    }
-    return v;
-}
-
-// Modification time of path, or -1.
-fn bz_mtime(py, script, path, env) i64 {
-    let av = alloc(4 * 8);
-    put64(av + 0, py);
-    put64(av + 8, script);
-    put64(av + 16, path);
-    put64(av + 24, 0);
-    let buf = alloc(128);
-    let r = tst_capture(av, env, buf, 127);
-    if (tst_code(r) != 0) { return 0 - 1; }
-    return bz_atoi(buf, tst_trim_nl(buf, tst_len(r)));
+// Modification time of path in whole seconds, or -1.
+fn bz_mtime(path) i64 {
+    let info = alloc(32);
+    if (sys_stat(path, info) != 0) { return 0 - 1; }
+    return get64(info + 16);
 }
 
 // True when the NUL-terminated word occupies a whole line of buf[0..n).
@@ -310,30 +296,15 @@ fn main(hp, sp) i64 {
         tst_cat(cas, ".build/zincar-as.aarch64", "");
     }
 
-    let runinpy = alloc(1024);
-    tst_path(runinpy, scratch, "runin.py");
-    let mtimepy = alloc(1024);
-    tst_path(mtimepy, scratch, "mtime.py");
-    if (tst_write_str(runinpy, "import os, sys\nd = sys.argv[1]\ncmd = sys.argv[2]\nif not os.path.isabs(cmd):\n    cmd = os.path.abspath(cmd)\nos.chdir(d)\nos.execv(cmd, [cmd] + sys.argv[3:])\n", env) != 0 ||
-        tst_write_str(mtimepy, "import os, sys\nprint(int(os.path.getmtime(sys.argv[1])))\n", env) != 0) {
-        tst_bad(st, "cannot write the helpers");
-        return tst_summary(st, "build");
-    }
-
-    // The repository root, for the cases that change directory.
-    let root = alloc(1024);
-    let av = alloc(12 * 8);
-    put64(av + 0, py);
-    put64(av + 8, "-c");
-    put64(av + 16, "import os; print(os.getcwd())");
-    put64(av + 24, 0);
-    let rr = tst_capture(av, env, root, 1023);
-    if (tst_code(rr) != 0) {
+    // Resolve the launcher before changing the child working directory.
+    let root = alloc(4096);
+    if (sys_getcwd(root, 4096) != 0) {
         tst_bad(st, "cannot determine the repository root");
         return tst_summary(st, "build");
     }
-    let rn = tst_trim_nl(root, tst_len(rr));
-    put8(root + rn, 0);
+    let absbuild = alloc(8192);
+    tst_cat(absbuild, root, "/bin/zincar");
+    let av = alloc(12 * 8);
 
     let obuf = alloc(CAP);
     let obuf2 = alloc(CAP);
@@ -351,7 +322,7 @@ fn main(hp, sp) i64 {
     if (historical != 0 && (prepared != 0 || cold_only != 0)) { return 2; }
     var prepared_mtime = 0 - 1;
     if (prepared != 0) {
-        prepared_mtime = bz_mtime(py, mtimepy, c1, env);
+        prepared_mtime = bz_mtime(c1);
         if (prepared_mtime < 0) {
             tst_bad(st, "prepared compiler is absent");
             return tst_summary(st, "build");
@@ -415,7 +386,7 @@ fn main(hp, sp) i64 {
     tst_cat(projbad, proj, "/src/bad.zcr");
     let projbin = alloc(1024);
     tst_cat(projbin, proj, "/main");
-    let roothello = alloc(1024);
+    let roothello = alloc(8192);
     var ep = tst_append(roothello, 0, root);
     ep = tst_append(roothello, ep, "/examples/hello.zcr");
     put8(roothello + ep, 0);
@@ -430,7 +401,7 @@ fn main(hp, sp) i64 {
     var en = get64(stats);
     if (tst_code(r) == 0) {
         if (prepared != 0) {
-            if (bz_mtime(py, mtimepy, c1, env) == prepared_mtime) {
+            if (bz_mtime(c1) == prepared_mtime) {
                 tst_ok(st, "Prepared build reused the verified current compiler");
             } else {
                 tst_bad(st, "Prepared build unexpectedly rebuilt the compiler");
@@ -496,7 +467,7 @@ fn main(hp, sp) i64 {
 
     if (cold_only != 0) { return tst_summary(st, "build cold"); }
 
-    var before = bz_mtime(py, mtimepy, c1, env);
+    var before = bz_mtime(c1);
     put64(av + 0, build);
     put64(av + 8, "examples/hello.zcr");
     put64(av + 16, "-o");
@@ -504,10 +475,10 @@ fn main(hp, sp) i64 {
     put64(av + 32, "--raw");
     put64(av + 40, 0);
     r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    var after = bz_mtime(py, mtimepy, c1, env);
+    var after = bz_mtime(c1);
     let m1b = tst_read(h1, obuf, CAP - 1);
     let m3 = tst_read(h3, obuf2, CAP - 1);
-    if (before == after && m3 == m1b && m3 == h1n && tst_eq(obuf, m1b, obuf2, m3) != 0) {
+    if (before >= 0 && before == after && m3 == m1b && m3 == h1n && tst_eq(obuf, m1b, obuf2, m3) != 0) {
         tst_ok(st, "Second run did not rebuild zincar1; artifact unchanged");
     } else {
         tst_bad(st, "Cache behavior anomaly: zincar1 was rebuilt or the artifact changed");
@@ -548,7 +519,7 @@ fn main(hp, sp) i64 {
     put64(av + 32, "--raw");
     put64(av + 40, 0);
     r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    after = bz_mtime(py, mtimepy, c1, env);
+    after = bz_mtime(c1);
     if (tst_code(r) == 0 && after > before) {
         tst_ok(st, "Rebuilt zincar1 after modifying source");
     } else {
@@ -623,14 +594,11 @@ fn main(hp, sp) i64 {
     }
 
     sys_mkdir(cwd, 511);
-    put64(av + 0, py);
-    put64(av + 8, runinpy);
-    put64(av + 16, cwd);
-    put64(av + 24, build);
-    put64(av + 32, roothello);
-    put64(av + 40, "--raw");
-    put64(av + 48, 0);
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    put64(av + 0, absbuild);
+    put64(av + 8, roothello);
+    put64(av + 16, "--raw");
+    put64(av + 24, 0);
+    r = bz_run_at(av, cwd, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     let cwdbin = alloc(1024);
     tst_cat(cwdbin, cwd, "/hello");
     if (tst_code(r) == 0 && sys_access(cwdbin, 1) == 0) {
@@ -676,15 +644,15 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot copy the hello fixture");
         return tst_summary(st, "build");
     }
-    before = bz_mtime(py, mtimepy, self, env);
+    before = bz_mtime(self);
     put64(av + 0, build);
     put64(av + 8, self);
     put64(av + 16, "-o");
     put64(av + 24, self);
     put64(av + 32, 0);
     r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    after = bz_mtime(py, mtimepy, self, env);
-    if (tst_code(r) == 2 && before == after) {
+    after = bz_mtime(self);
+    if (tst_code(r) == 2 && before >= 0 && before == after) {
         tst_ok(st, "-o points to the source file: rejected (exit 2), source file not overwritten");
     } else {
         tst_bad(st, "-o overwriting the source file was not blocked");
@@ -715,21 +683,18 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "build");
     }
 
-    put64(av + 0, py);
-    put64(av + 8, runinpy);
-    put64(av + 16, proj);
-    put64(av + 24, build);
-    put64(av + 32, "check");
-    put64(av + 40, 0);
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    put64(av + 0, absbuild);
+    put64(av + 8, "check");
+    put64(av + 16, 0);
+    r = bz_run_at(av, proj, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     if (tst_code(r) == 0) {
         tst_ok(st, "zincar check: manifest entry, exit 0");
     } else {
         bz_baddiag(st, "zincar check (manifest) failed", ebuf, get64(stats));
     }
 
-    put64(av + 32, "build");
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    put64(av + 8, "build");
+    r = bz_run_at(av, proj, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     if (tst_code(r) == 0 && sys_access(projbin, 1) == 0) {
         put64(av + 0, projbin);
         put64(av + 8, 0);
@@ -742,14 +707,11 @@ fn main(hp, sp) i64 {
         bz_baddiag(st, "zincar build (manifest) failed", ebuf, get64(stats));
     }
 
-    put64(av + 0, py);
-    put64(av + 8, runinpy);
-    put64(av + 16, proj);
-    put64(av + 24, build);
-    put64(av + 32, "run");
-    put64(av + 40, "--native");
-    put64(av + 48, 0);
-    if (tst_run_quiet(av, env) == 42) {
+    put64(av + 0, absbuild);
+    put64(av + 8, "run");
+    put64(av + 16, "--native");
+    put64(av + 24, 0);
+    if (tst_code(bz_run_at(av, proj, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats)) == 42) {
         tst_ok(st, "zincar run --native: pass through the program exit code");
     } else {
         tst_bad(st, "zincar run --native did not pass through exit code 42");
@@ -761,14 +723,14 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot write the run argument fixture");
         return tst_summary(st, "build");
     }
-    put64(av + 40, "--native");
-    put64(av + 48, "--raw");
-    put64(av + 56, "--");
-    put64(av + 64, "a b");
-    put64(av + 72, "");
-    put64(av + 80, "--bootstrap=self");
-    put64(av + 88, 0);
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    put64(av + 16, "--native");
+    put64(av + 24, "--raw");
+    put64(av + 32, "--");
+    put64(av + 40, "a b");
+    put64(av + 48, "");
+    put64(av + 56, "--bootstrap=self");
+    put64(av + 64, 0);
+    r = bz_run_at(av, proj, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     let runstamp = alloc(1024);
     tst_cat(runstamp, ".build/run/main", ".mkexe");
     if (tst_code(r) == 37 && tst_len(r) == 0 && sys_access(runstamp, 0) == 0) {
@@ -786,7 +748,7 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot break the run fixture after a successful build");
         return tst_summary(st, "build");
     }
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    r = bz_run_at(av, proj, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     if (tst_code(r) == 1 && tst_find(ebuf, get64(stats), "syntax error") >= 0) {
         tst_ok(st, "native run reports compilation failure without executing the previous image");
     } else {
@@ -797,14 +759,11 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot write the bad manifest source");
         return tst_summary(st, "build");
     }
-    put64(av + 0, py);
-    put64(av + 8, runinpy);
-    put64(av + 16, proj);
-    put64(av + 24, build);
-    put64(av + 32, "check");
-    put64(av + 40, "src/bad.zcr");
-    put64(av + 48, 0);
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    put64(av + 0, absbuild);
+    put64(av + 8, "check");
+    put64(av + 16, "src/bad.zcr");
+    put64(av + 24, 0);
+    r = bz_run_at(av, proj, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     en = get64(stats);
     if (tst_code(r) == 1 && tst_find(ebuf, en, "syntax error") >= 0) {
         tst_ok(st, "zincar check: invalid source exits 1, no diagnostics lost");
