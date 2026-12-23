@@ -1,286 +1,347 @@
 // Checked local files. The private slot holds an opened descriptor
 // or a negative errno, never a source-language integer value.
-fn gen_file_init(g,s,call,op,rt){
-let line=n_line(s);
-owner_outer(g,line);
-if(!get64(g+224)){g_fail(g,line,"file owners require --safe");}
-if(n_kids(call)!=owner_arity(op)||(n_extra(s)&&!rt)||n_blob(s)){
-g_fail(g,line,"declare a file owner using let and a file_open initializer");
-}
-let h=get64(g+DEFER_HEAD);
-if(h&&get64(h+24)>=0){g_fail(g,line,"declare file owners before registering defer");}
-let slot=record_slot(g,8);
-// Compiler-only status bits: borrowed (4), writable (2), consumed (1).
-let ptr=owner_state(g,VT(slot),VN(slot),b2(op==10,0,2));
-gen_file_open(g,ptr,call,op);
-if(rt){file_prop_check(g,rt,owner_load(g,ptr,0),line);}
-declare(g,n_name(s),n_namelen(s),0,0,0,0,OWN_FILE_TAG,ptr);
-owner_register(g,ptr,get64(g+DEFER_HEAD),-2,line);
-return 0;
+fn gen_file_init(g, s, call, op, rt) {
+    let line = n_line(s);
+    owner_outer(g, line);
+    if (!get64(g + 224)) {
+        g_fail(g, line, "file owners require --safe");
+    }
+    if (n_kids(call) != owner_arity(op) || (n_extra(s) && !rt) || n_blob(s)) {
+        g_fail(g, line, "declare a file owner using let and a file_open initializer");
+    }
+    let h = get64(g + DEFER_HEAD);
+    if (h && get64(h + 24) >= 0) {
+        g_fail(g, line, "declare file owners before registering defer");
+    }
+    let slot = record_slot(g, 8);
+    // Compiler-only status bits: borrowed (4), writable (2), consumed (1).
+    let ptr = owner_state(g, VT(slot), VN(slot), b2(op == 10, 0, 2));
+    gen_file_open(g, ptr, call, op);
+    if (rt) {
+        file_prop_check(g, rt, owner_load(g, ptr, 0), line);
+    }
+    declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_FILE_TAG, ptr);
+    owner_register(g, ptr, get64(g + DEFER_HEAD), -2, line);
+    return 0;
 }
 
 // In a checked binding, a File builtin returns its exact negative errno
 // through the same cleanup edge as Result propagation, not a temporary enum.
-fn file_prop_check(g,rt,value,line){
-let good=new_lab(g);
-sc_guard(g,value,14,owner_zero(g),good);
-prop_fail(g,rt,2,value,line);
-emit_label(g,good);
-return 0;
+fn file_prop_check(g, rt, value, line) {
+    let good = new_lab(g);
+    sc_guard(g, value, 14, owner_zero(g), good);
+    prop_fail(g, rt, 2, value, line);
+    emit_label(g, good);
+    return 0;
 }
 
-fn gen_file_try(g,s,e,op,rt){
-let line=n_line(s);
-if(!enum_instance(rt)||enum_carrier(g,rt)!=2||enum_type_argument(rt,1)!=4){
-g_fail(g,line,"File ? requires a standard Result with i64 error");
-}
-defer_check_return(g,0,rt,line);
-if(op==10||op==14||op==15){return gen_file_init(g,s,e,op,rt);}
-if(n_blob(s)&&resolve_bound(g,n_blob(s))!=4){
-g_fail(g,line,"File ? binding annotation must be i64");
-}
-var value=0;
-if(op==18){value=gen_file_release(g,e,1);}
-else{value=gen_file_call(g,e,op);}
-file_prop_check(g,rt,value,line);
-own_set(g,VN(value));
-declare(g,n_name(s),n_namelen(s),VT(value),VN(value),n_extra(s),4,0,0);
-return 0;
-}
-
-fn gen_file_open(g,ptr,call,op){
-let path=n_kid(call,0);
-if(expr_type(g,path)!=15){g_fail(g,n_line(path),"file_open expects a str path");}
-let value=gen_expr(g,path);
-var mode=owner_zero(g);
-if(op!=10){mode=owner_integer(g,n_kid(call,1),"file creation mode must be integer");}
-let done=new_lab(g);
-owner_store(g,ptr,0,vnew(g,0,-22));
-sc_guard(g,value,15,owner_zero(g),done);
-var sym="open";
-var n=4;
-if(op!=10){
-sc_guard(g,mode,11,owner_zero(g),done);
-sc_guard(g,mode,13,vnew(g,0,511),done);
-sym=b2(op==14,"create","open_append");
-n=b2(op==14,6,11);
-}
-owner_store(g,ptr,0,owner_sys(g,sym,n,value,mode));
-emit_jump(g,done);
-emit_label(g,done);
-return 0;
+fn gen_file_try(g, s, e, op, rt) {
+    let line = n_line(s);
+    if (!enum_instance(rt) || enum_carrier(g, rt) != 2 || enum_type_argument(rt, 1) != 4) {
+        g_fail(g, line, "File ? requires a standard Result with i64 error");
+    }
+    defer_check_return(g, 0, rt, line);
+    if (op == 10 || op == 14 || op == 15) {
+        return gen_file_init(g, s, e, op, rt);
+    }
+    if (n_blob(s) && resolve_bound(g, n_blob(s)) != 4) {
+        g_fail(g, line, "File ? binding annotation must be i64");
+    }
+    var value = 0;
+    if (op == 18) {
+        value = gen_file_release(g, e, 1);
+    } else {
+        value = gen_file_call(g, e, op);
+    }
+    file_prop_check(g, rt, value, line);
+    own_set(g, VN(value));
+    declare(g, n_name(s), n_namelen(s), VT(value), VN(value), n_extra(s), 4, 0, 0);
+    return 0;
 }
 
-fn file_binding(g,e){
-let line=n_line(e);
-if(n_kind(e)!=15){g_fail(g,line,"expected a named local file owner");}
-let b=find_var_raw(g,n_name(e),n_namelen(e));
-if(!b||get64(b+48)!=OWN_FILE_TAG){g_fail(g,line,"expected a named local file owner");}
-reject_active_borrow(g,b,line);
-if(get64(get64(b+56)+16)&1){g_fail(g,line,"file owner cannot be used after close");}
-return b;
+fn gen_file_open(g, ptr, call, op) {
+    let path = n_kid(call, 0);
+    if (expr_type(g, path) != 15) {
+        g_fail(g, n_line(path), "file_open expects a str path");
+    }
+    let value = gen_expr(g, path);
+    var mode = owner_zero(g);
+    if (op != 10) {
+        mode = owner_integer(g, n_kid(call, 1), "file creation mode must be integer");
+    }
+    let done = new_lab(g);
+    owner_store(g, ptr, 0, vnew(g, 0, -22));
+    sc_guard(g, value, 15, owner_zero(g), done);
+    var sym = "open";
+    var n = 4;
+    if (op != 10) {
+        sc_guard(g, mode, 11, owner_zero(g), done);
+        sc_guard(g, mode, 13, vnew(g, 0, 511), done);
+        sym = b2(op == 14, "create", "open_append");
+        n = b2(op == 14, 6, 11);
+    }
+    owner_store(g, ptr, 0, owner_sys(g, sym, n, value, mode));
+    emit_jump(g, done);
+    emit_label(g, done);
+    return 0;
+}
+
+fn file_binding(g, e) {
+    let line = n_line(e);
+    if (n_kind(e) != 15) {
+        g_fail(g, line, "expected a named local file owner");
+    }
+    let b = find_var_raw(g, n_name(e), n_namelen(e));
+    if (!b || get64(b + 48) != OWN_FILE_TAG) {
+        g_fail(g, line, "expected a named local file owner");
+    }
+    reject_active_borrow(g, b, line);
+    if (get64(get64(b + 56) + 16) & 1) {
+        g_fail(g, line, "file owner cannot be used after close");
+    }
+    return b;
 }
 
 // Keep the caller's descriptor slot private. A parameter has no cleanup
 // registration, and forwards the same slot when it is reborrowed.
-fn declare_file_borrow(g,pn,i){
-let flags=b2(n_blob(pn)==PARAM_FILE_WRITE,6,4);
-let state=owner_state(g,2,i,flags);
-return declare(g,n_name(pn),n_namelen(pn),0,0,-1,0,OWN_FILE_TAG,state);
+fn declare_file_borrow(g, pn, i) {
+    let flags = b2(n_blob(pn) == PARAM_FILE_WRITE, 6, 4);
+    let state = owner_state(g, 2, i, flags);
+    return declare(g, n_name(pn), n_namelen(pn), 0, 0, -1, 0, OWN_FILE_TAG, state);
 }
 
-fn gen_file_borrow_arg(g,a,kind,line){
-if(n_kind(a)!=AST_BORROW_MUT||!get64(g+224)||get64(g+232)){
-g_fail(g,line,"file borrow requires mut owner in checked safe code");
-}
-let b=file_binding(g,n_child(a));
-let state=get64(b+56);
-if(((get64(state+16)&2)!=0)!=(kind==PARAM_FILE_WRITE)){
-g_fail(g,line,"file borrow access mode mismatch");
-}
-borrow_push(g,b,line,0);
-return as_temp(g,owner_addr(g,state));
+fn gen_file_borrow_arg(g, a, kind, line) {
+    if (n_kind(a) != AST_BORROW_MUT || !get64(g + 224) || get64(g + 232)) {
+        g_fail(g, line, "file borrow requires mut owner in checked safe code");
+    }
+    let b = file_binding(g, n_child(a));
+    let state = get64(b + 56);
+    if (((get64(state + 16) & 2) != 0) != (kind == PARAM_FILE_WRITE)) {
+        g_fail(g, line, "file borrow access mode mismatch");
+    }
+    borrow_push(g, b, line, 0);
+    return as_temp(g, owner_addr(g, state));
 }
 
 // The hidden ABI slot carries only the descriptor snapshot. Its source
 // loan is checked like a File argument; it conveys no ownership to close.
-fn gen_input_arg(g,a,line){
-if(!get64(g+224)||get64(g+232)){
-g_fail(g,line,"scoped Input requires a checked safe call");
-}
-if(n_kind(a)==18&&name_is(n_name(a),n_namelen(a),"stdin_input",11)&&!n_kids(a)){
-return as_temp(g,owner_zero(g));
-}
-if(n_kind(a)!=AST_BORROW_MUT||n_kind(n_child(a))!=15){
-g_fail(g,line,"scoped Input requires mut readable file, mut input, or stdin_input()");
-}
-let source=n_child(a);
-let b=find_var_raw(g,n_name(source),n_namelen(source));
-if(b&&get64(b+48)==OWN_INPUT_TAG){
-borrow_push(g,b,line,0);
-return as_temp(g,owner_addr(g,get64(b+56)));
-}
-let file=file_binding(g,source);
-let state=get64(file+56);
-if(get64(state+16)&2){g_fail(g,line,"scoped Input requires a readable file");}
-borrow_push(g,file,line,0);
-return as_temp(g,owner_load(g,state,0));
-}
-
-fn file_dispose(g,ptr,checked){
-let fd=owner_load(g,ptr,0);
-let live=new_lab(g);
-let done=new_lab(g);
-var result=0;
-if(checked){result=new_tmp(g);emit_copy(g,result,fd);}
-emit_br(g,own_bin(g,11,fd,owner_zero(g)),done,live);
-emit_label(g,live);
-owner_store(g,ptr,0,vnew(g,0,-9));
-let closed=owner_sys(g,"close",5,fd,0);
-if(checked){emit_copy(g,result,closed);}
-emit_jump(g,done);
-emit_label(g,done);
-if(checked){return vnew(g,1,result);}
-return 0;
+fn gen_input_arg(g, a, line) {
+    if (!get64(g + 224) || get64(g + 232)) {
+        g_fail(g, line, "scoped Input requires a checked safe call");
+    }
+    if (n_kind(a) == 18 && name_is(n_name(a), n_namelen(a), "stdin_input", 11) && !n_kids(a)) {
+        return as_temp(g, owner_zero(g));
+    }
+    if (n_kind(a) != AST_BORROW_MUT || n_kind(n_child(a)) != 15) {
+        g_fail(g, line, "scoped Input requires mut readable file, mut input, or stdin_input()");
+    }
+    let source = n_child(a);
+    let b = find_var_raw(g, n_name(source), n_namelen(source));
+    if (b && get64(b + 48) == OWN_INPUT_TAG) {
+        borrow_push(g, b, line, 0);
+        return as_temp(g, owner_addr(g, get64(b + 56)));
+    }
+    let file = file_binding(g, source);
+    let state = get64(file + 56);
+    if (get64(state + 16) & 2) {
+        g_fail(g, line, "scoped Input requires a readable file");
+    }
+    borrow_push(g, file, line, 0);
+    return as_temp(g, owner_load(g, state, 0));
 }
 
-fn gen_file_release(g,e,checked){
-let line=n_line(e);
-owner_outer(g,line);
-if(n_kids(e)!=1){g_fail(g,line,"file_close expects one file owner");}
-let ptr=get64(file_binding(g,n_kid(e,0))+56);
-if(get64(ptr+16)&4){g_fail(g,line,"cannot close a borrowed file");}
-let result=file_dispose(g,ptr,checked);
-put64(ptr+16,get64(ptr+16)|1);
-return result;
+fn file_dispose(g, ptr, checked) {
+    let fd = owner_load(g, ptr, 0);
+    let live = new_lab(g);
+    let done = new_lab(g);
+    var result = 0;
+    if (checked) {
+        result = new_tmp(g);
+        emit_copy(g, result, fd);
+    }
+    emit_br(g, own_bin(g, 11, fd, owner_zero(g)), done, live);
+    emit_label(g, live);
+    owner_store(g, ptr, 0, vnew(g, 0, -9));
+    let closed = owner_sys(g, "close", 5, fd, 0);
+    if (checked) {
+        emit_copy(g, result, closed);
+    }
+    emit_jump(g, done);
+    emit_label(g, done);
+    if (checked) {
+        return vnew(g, 1, result);
+    }
+    return 0;
 }
 
-fn gen_file_call(g,e,op){
-let line=n_line(e);
-if(op==10||op==14||op==15){g_fail(g,line,"declare a file owner using let and a file_open initializer");}
-if(op==18){g_fail(g,line,"bind checked close with let status = file_close_checked(file)");}
-if(op==13){g_fail(g,line,"file_close must be a direct statement");}
-if(n_kids(e)!=owner_arity(op)){g_fail(g,line,"file operation argument count mismatch");}
-let source=n_kid(e,0);
-let input=op==OWN_INPUT_READ;
-var b=0;
-if(input){
-if(get64(g+232)||n_kind(source)!=15){
-g_fail(g,line,"input_read requires a named scoped Input in checked safe code");
-}
-b=find_var_raw(g,n_name(source),n_namelen(source));
-if(!b||get64(b+48)!=OWN_INPUT_TAG){
-g_fail(g,line,"input_read requires a named scoped Input in checked safe code");
-}
-reject_active_borrow(g,b,line);
-}else{b=file_binding(g,source);}
-let ptr=get64(b+56);
-let writing=op==16||op==17;
-if(op==12&&(get64(ptr+16)&2)){g_fail(g,line,"file_read requires a readable file owner");}
-if(writing&&!(get64(ptr+16)&2)){g_fail(g,line,"file_write requires a writable file owner");}
-var fd=0;
-if(input){fd=owner_addr(g,ptr);}
-else{fd=owner_load(g,ptr,0);}
-let reading=op==12||input;
-var view=0;
-if(reading||writing){
-let mark=borrow_mark(g);
-borrow_push(g,b,line,0);
-let arg=n_kid(e,1);
-if(writing){view=file_write_view(g,arg);}
-else{view=owner_slice(g,arg,9);}
-if(writing){
-let value=gen_file_write(g,fd,view,op==17);
-borrow_pop(g,mark);
-return value;
-}
-borrow_pop(g,mark);
-}
-// Argument evaluation stays ahead of every result path. Keep the syscall
-// operands local to the nonempty, live branch rather than across it.
-let dst=new_tmp(g);
-let ok=new_lab(g);
-let done=new_lab(g);
-emit_binop(g,dst,1,fd,owner_zero(g));
-emit_br(g,own_bin(g,11,fd,owner_zero(g)),done,ok);
-emit_label(g,ok);
-emit_const(g,dst,0);
-if(reading){
-let read=new_lab(g);
-emit_br(g,as_temp(g,vp_b(view)),read,done);
-emit_label(g,read);
-let args=vbump(g,24);
-put64(args,as_temp(g,fd));
-put64(args+8,vp_a(view));
-put64(args+16,vp_b(view));
-emit_syscall(g,dst,str_new(GH(g),"read",4),args,3);
-}
-emit_jump(g,done);
-emit_label(g,done);
-return vnew(g,1,dst);
+fn gen_file_release(g, e, checked) {
+    let line = n_line(e);
+    owner_outer(g, line);
+    if (n_kids(e) != 1) {
+        g_fail(g, line, "file_close expects one file owner");
+    }
+    let ptr = get64(file_binding(g, n_kid(e, 0)) + 56);
+    if (get64(ptr + 16) & 4) {
+        g_fail(g, line, "cannot close a borrowed file");
+    }
+    let result = file_dispose(g, ptr, checked);
+    put64(ptr + 16, get64(ptr + 16) | 1);
+    return result;
 }
 
-fn file_write_view(g,arg){
-if(is_bytes_view(arg)){return gen_owned_bytes_view(g,arg);}
-if(is_argv_view(arg)){return gen_argv_view(g,arg);}
-let ty=expr_type(g,arg);
-if((!tc_is_slice(ty)&&!tc_is_arr(ty))||(ty&15)!=5){
-g_fail(g,n_line(arg),"file_write requires a byte view or byte array");
+fn gen_file_call(g, e, op) {
+    let line = n_line(e);
+    if (op == 10 || op == 14 || op == 15) {
+        g_fail(g, line, "declare a file owner using let and a file_open initializer");
+    }
+    if (op == 18) {
+        g_fail(g, line, "bind checked close with let status = file_close_checked(file)");
+    }
+    if (op == 13) {
+        g_fail(g, line, "file_close must be a direct statement");
+    }
+    if (n_kids(e) != owner_arity(op)) {
+        g_fail(g, line, "file operation argument count mismatch");
+    }
+    let source = n_kid(e, 0);
+    let input = op == OWN_INPUT_READ;
+    var b = 0;
+    if (input) {
+        if (get64(g + 232) || n_kind(source) != 15) {
+            g_fail(g, line, "input_read requires a named scoped Input in checked safe code");
+        }
+        b = find_var_raw(g, n_name(source), n_namelen(source));
+        if (!b || get64(b + 48) != OWN_INPUT_TAG) {
+            g_fail(g, line, "input_read requires a named scoped Input in checked safe code");
+        }
+        reject_active_borrow(g, b, line);
+    } else {
+        b = file_binding(g, source);
+    }
+    let ptr = get64(b + 56);
+    let writing = op == 16 || op == 17;
+    if (op == 12 && (get64(ptr + 16) & 2)) {
+        g_fail(g, line, "file_read requires a readable file owner");
+    }
+    if (writing && !(get64(ptr + 16) & 2)) {
+        g_fail(g, line, "file_write requires a writable file owner");
+    }
+    var fd = 0;
+    if (input) {
+        fd = owner_addr(g, ptr);
+    } else {
+        fd = owner_load(g, ptr, 0);
+    }
+    let reading = op == 12 || input;
+    var view = 0;
+    if (reading || writing) {
+        let mark = borrow_mark(g);
+        borrow_push(g, b, line, 0);
+        let arg = n_kid(e, 1);
+        if (writing) {
+            view = file_write_view(g, arg);
+        } else {
+            view = owner_slice(g, arg, 9);
+        }
+        if (writing) {
+            let value = gen_file_write(g, fd, view, op == 17);
+            borrow_pop(g, mark);
+            return value;
+        }
+        borrow_pop(g, mark);
+    }
+    // Argument evaluation stays ahead of every result path. Keep the syscall
+    // operands local to the nonempty, live branch rather than across it.
+    let dst = new_tmp(g);
+    let ok = new_lab(g);
+    let done = new_lab(g);
+    emit_binop(g, dst, 1, fd, owner_zero(g));
+    emit_br(g, own_bin(g, 11, fd, owner_zero(g)), done, ok);
+    emit_label(g, ok);
+    emit_const(g, dst, 0);
+    if (reading) {
+        let read = new_lab(g);
+        emit_br(g, as_temp(g, vp_b(view)), read, done);
+        emit_label(g, read);
+        let args = vbump(g, 24);
+        put64(args, as_temp(g, fd));
+        put64(args + 8, vp_a(view));
+        put64(args + 16, vp_b(view));
+        emit_syscall(g, dst, str_new(GH(g), "read", 4), args, 3);
+    }
+    emit_jump(g, done);
+    emit_label(g, done);
+    return vnew(g, 1, dst);
 }
-return gen_slice_checked(g,arg,n_line(arg),261,1);
+
+fn file_write_view(g, arg) {
+    if (is_bytes_view(arg)) {
+        return gen_owned_bytes_view(g, arg);
+    }
+    if (is_argv_view(arg)) {
+        return gen_argv_view(g, arg);
+    }
+    let ty = expr_type(g, arg);
+    if ((!tc_is_slice(ty) && !tc_is_arr(ty)) || (ty & 15) != 5) {
+        g_fail(g, n_line(arg), "file_write requires a byte view or byte array");
+    }
+    return gen_slice_checked(g, arg, n_line(arg), 261, 1);
 }
 
 // Limit each transfer to a count known to fit even signed 32-bit host
 // adapters; this never limits the total size of a write-all.
-fn file_write_args(g,fd,view,progress){
-let count=new_tmp(g);
-let req=vnew(g,1,count);
-emit_binop(g,count,2,vp_b(view),progress);
-let enough=new_lab(g);
-let max=vnew(g,0,1073741824);
-sc_guard(g,req,12,max,enough);
-emit_copy(g,count,max);
-emit_jump(g,enough);
-emit_label(g,enough);
-let a=vbump(g,24);
-put64(a,as_temp(g,fd));
-put64(a+8,as_temp(g,own_bin(g,1,vp_a(view),progress)));
-put64(a+16,req);
-return a;
+fn file_write_args(g, fd, view, progress) {
+    let count = new_tmp(g);
+    let req = vnew(g, 1, count);
+    emit_binop(g, count, 2, vp_b(view), progress);
+    let enough = new_lab(g);
+    let max = vnew(g, 0, 1073741824);
+    sc_guard(g, req, 12, max, enough);
+    emit_copy(g, count, max);
+    emit_jump(g, enough);
+    emit_label(g, enough);
+    let a = vbump(g, 24);
+    put64(a, as_temp(g, fd));
+    put64(a + 8, as_temp(g, own_bin(g, 1, vp_a(view), progress)));
+    put64(a + 16, req);
+    return a;
 }
 
-fn file_write_retry(g,a,progress,loop,done){
-let n=vnew(g,1,new_tmp(g));
-emit_syscall(g,VN(n),str_new(GH(g),"write",5),a,3);
-sc_guard(g,n,15,vnew(g,0,-4),loop);
-let failed=new_lab(g);
-sc_guard(g,n,11,owner_zero(g),failed);
-let stalled=new_lab(g);
-sc_guard(g,n,15,owner_zero(g),stalled);
-sc_guard(g,n,13,get64(a+16),stalled);
-emit_binop(g,VN(progress),1,progress,n);
-emit_jump(g,loop);
-emit_label(g,failed);
-emit_copy(g,VN(progress),n);
-emit_jump(g,done);
-emit_label(g,stalled);
-emit_const(g,VN(progress),-5);
-return 0;
+fn file_write_retry(g, a, progress, loop, done) {
+    let n = vnew(g, 1, new_tmp(g));
+    emit_syscall(g, VN(n), str_new(GH(g), "write", 5), a, 3);
+    sc_guard(g, n, 15, vnew(g, 0, -4), loop);
+    let failed = new_lab(g);
+    sc_guard(g, n, 11, owner_zero(g), failed);
+    let stalled = new_lab(g);
+    sc_guard(g, n, 15, owner_zero(g), stalled);
+    sc_guard(g, n, 13, get64(a + 16), stalled);
+    emit_binop(g, VN(progress), 1, progress, n);
+    emit_jump(g, loop);
+    emit_label(g, failed);
+    emit_copy(g, VN(progress), n);
+    emit_jump(g, done);
+    emit_label(g, stalled);
+    emit_const(g, VN(progress), -5);
+    return 0;
 }
 
-fn gen_file_write(g,fd,view,all){
-let progress=vnew(g,1,new_tmp(g));
-let done=new_lab(g);
-emit_copy(g,VN(progress),fd);
-sc_guard(g,fd,11,owner_zero(g),done);
-emit_const(g,VN(progress),0);
-let loop=new_lab(g);
-emit_label(g,loop);
-sc_guard(g,progress,15,vp_b(view),done);
-let a=file_write_args(g,fd,view,progress);
-if(all){file_write_retry(g,a,progress,loop,done);}
-else{emit_syscall(g,VN(progress),str_new(GH(g),"write",5),a,3);}
-emit_jump(g,done);
-emit_label(g,done);
-return progress;
+fn gen_file_write(g, fd, view, all) {
+    let progress = vnew(g, 1, new_tmp(g));
+    let done = new_lab(g);
+    emit_copy(g, VN(progress), fd);
+    sc_guard(g, fd, 11, owner_zero(g), done);
+    emit_const(g, VN(progress), 0);
+    let loop = new_lab(g);
+    emit_label(g, loop);
+    sc_guard(g, progress, 15, vp_b(view), done);
+    let a = file_write_args(g, fd, view, progress);
+    if (all) {
+        file_write_retry(g, a, progress, loop, done);
+    } else {
+        emit_syscall(g, VN(progress), str_new(GH(g), "write", 5), a, 3);
+    }
+    emit_jump(g, done);
+    emit_label(g, done);
+    return progress;
 }

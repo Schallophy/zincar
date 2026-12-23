@@ -7,12 +7,11 @@ and order. It does not intentionally rewrite expressions or add or remove
 semicolons. As new syntax is introduced, parser and behavioral regression
 tests are needed to catch whitespace-sensitive changes.
 
-The formatter does **not** claim that every source file in this repository is
-formatted yet. In particular, earlier compiler-source compactions squeezed
-whitespace out of files such as `compiler/owned_file.zcr` and
-`compiler/propagate.zcr`. Reformatting those compiler sources is a separate
-follow-up change after active compiler work merges; this change only adds the
-tool, tests and documentation.
+The previously whitespace-compressed compiler sources (`parser`,
+`backend_arm64`, `owned_bytes`, `generics`, `owned_file` and `propagate`)
+have been reformatted with this tool. The formatter does **not** claim that
+every source file in this repository is formatted yet; other files are
+normalized incrementally rather than in one unrelated bulk diff.
 
 ## Build and run
 
