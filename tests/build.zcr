@@ -266,10 +266,14 @@ fn main(hp, sp) i64 {
     let py = zcr_argv(sp, 5);
     var cold_only = 0;
     var prepared = 0;
+    var invalidate_only = 0;
+    var cli_only = 0;
     if (argc > 6) {
         let role = zcr_argv(sp, 6);
         if (zcr_strcmp(role, "cold-only") == 0) { cold_only = 1; }
         else if (zcr_strcmp(role, "warm-and-invalidate") == 0) { prepared = 1; }
+        else if (zcr_strcmp(role, "warm-invalidate-only") == 0) { prepared = 1; invalidate_only = 1; }
+        else if (zcr_strcmp(role, "warm-cli-only") == 0) { prepared = 1; cli_only = 1; }
         else { return 2; }
     }
     let st = alloc(16);
@@ -399,7 +403,13 @@ fn main(hp, sp) i64 {
     put64(av + 40, 0);
     var r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     var en = get64(stats);
-    if (tst_code(r) == 0) {
+    if (cli_only != 0) {
+        if (tst_code(r) != 0 || bz_mtime(c1) != prepared_mtime ||
+            bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) == 0) {
+            bz_baddiag(st, "CLI lane setup failed", ebuf, en);
+            return tst_summary(st, "build CLI");
+        }
+    } else if (tst_code(r) == 0) {
         if (prepared != 0) {
             if (bz_mtime(c1) == prepared_mtime) {
                 tst_ok(st, "Prepared build reused the verified current compiler");
@@ -414,9 +424,9 @@ fn main(hp, sp) i64 {
     } else {
         bz_baddiag(st, "initial build failed", ebuf, en);
     }
-    if (bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
+    if (cli_only == 0 && bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
         tst_ok(st, "the native fallback build creates no temporary files beside the output");
-    } else {
+    } else if (cli_only == 0) {
         tst_bad(st, "the native fallback build left a temporary file");
     }
     let h1n = tst_read(h1, obuf, CAP - 1);
@@ -425,125 +435,131 @@ fn main(hp, sp) i64 {
         return 1;
     }
 
-    tst_out("[2/8] Equal: output byte-identical to zincar1 | zincar-as\n");
-    put64(av + 0, c1);
-    put64(av + 8, "examples/hello.zcr");
-    put64(av + 16, tflag);
-    put64(av + 24, 0);
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    let cok = tst_code(r);
-    if (cok == 0 && tst_write_n(hcas, obuf, tst_len(r), env) == 0) {
-        put64(av + 0, cas);
-        put64(av + 8, hcas);
-        r = bz_run(av, env, obuf2, CAP - 1, ebuf, ER_CAP - 1, stats);
-        if (tst_code(r) == 0 && tst_write_n(h2, obuf2, tst_len(r), env) == 0) {
-            let m1 = tst_read(h1, obuf, CAP - 1);
-            let m2 = tst_read(h2, obuf2, CAP - 1);
-            if (m1 == m2 && m2 == h1n && tst_eq(obuf, m1, obuf2, m2) != 0) {
-                tst_out("  PASS same byte count (");
-                tst_putn(h1n);
-                tst_out(" bytes)\n");
-                put64(st, get64(st) + 1);
+    var before = 0;
+    var after = 0;
+    if (cli_only == 0) {
+        tst_out("[2/8] Equal: output byte-identical to zincar1 | zincar-as\n");
+        put64(av + 0, c1);
+        put64(av + 8, "examples/hello.zcr");
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        let cok = tst_code(r);
+        if (cok == 0 && tst_write_n(hcas, obuf, tst_len(r), env) == 0) {
+            put64(av + 0, cas);
+            put64(av + 8, hcas);
+            r = bz_run(av, env, obuf2, CAP - 1, ebuf, ER_CAP - 1, stats);
+            if (tst_code(r) == 0 && tst_write_n(h2, obuf2, tst_len(r), env) == 0) {
+                let m1 = tst_read(h1, obuf, CAP - 1);
+                let m2 = tst_read(h2, obuf2, CAP - 1);
+                if (m1 == m2 && m2 == h1n && tst_eq(obuf, m1, obuf2, m2) != 0) {
+                    tst_out("  PASS same byte count (");
+                    tst_putn(h1n);
+                    tst_out(" bytes)\n");
+                    put64(st, get64(st) + 1);
+                } else {
+                    tst_bad(st, "Artifacts differ: the wrapper changed the bytes");
+                }
             } else {
-                tst_bad(st, "Artifacts differ: the wrapper changed the bytes");
+                tst_bad(st, "Two-stage build failed");
             }
         } else {
             tst_bad(st, "Two-stage build failed");
         }
-    } else {
-        tst_bad(st, "Two-stage build failed");
-    }
 
-    tst_out("[3/8] The artifact runs\n");
-    put64(av + 0, h1);
-    put64(av + 8, 0);
-    r = tst_capture(av, env, obuf, CAP - 1);
-    let on = tst_len(r);
-    if (tst_code(r) == 0 && tst_eq(obuf, tst_first_line(obuf, on), "hello, zincar", 13) != 0) {
-        tst_ok(st, "hello first line of output correct");
-    } else {
-        tst_bad(st, "Incorrect output");
-    }
-
-    if (cold_only != 0) { return tst_summary(st, "build cold"); }
-
-    var before = bz_mtime(c1);
-    put64(av + 0, build);
-    put64(av + 8, "examples/hello.zcr");
-    put64(av + 16, "-o");
-    put64(av + 24, h3);
-    put64(av + 32, "--raw");
-    put64(av + 40, 0);
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    var after = bz_mtime(c1);
-    let m1b = tst_read(h1, obuf, CAP - 1);
-    let m3 = tst_read(h3, obuf2, CAP - 1);
-    if (before >= 0 && before == after && m3 == m1b && m3 == h1n && tst_eq(obuf, m1b, obuf2, m3) != 0) {
-        tst_ok(st, "Second run did not rebuild zincar1; artifact unchanged");
-    } else {
-        tst_bad(st, "Cache behavior anomaly: zincar1 was rebuilt or the artifact changed");
-    }
-    if (bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
-        tst_ok(st, "an up-to-date fallback build creates no temporary files");
-    } else {
-        tst_bad(st, "an up-to-date fallback build left a temporary file");
-    }
-
-    tst_out("[5/8] Invalid: rebuild required when compiler source changes\n");
-    put64(av + 0, "/bin/sleep");
-    put64(av + 8, "1");
-    put64(av + 16, 0);
-    tst_run_quiet(av, env);
-    put64(av + 0, "/usr/bin/touch");
-    put64(av + 8, "compiler/lex.zcr");
-    put64(av + 16, 0);
-    tst_run_quiet(av, env);
-    if (historical == 0) {
-        // The native receipt hashes source bytes, not modification times.
-        // Change actual bytes without changing the program's behavior.
-        let lex_n = tst_read("compiler/lex.zcr", obuf2, CAP - 2);
-        if (lex_n <= 0 || lex_n >= CAP - 2) {
-            tst_bad(st, "cannot read compiler source for content invalidation");
+        tst_out("[3/8] The artifact runs\n");
+        put64(av + 0, h1);
+        put64(av + 8, 0);
+        r = tst_capture(av, env, obuf, CAP - 1);
+        let on = tst_len(r);
+        if (tst_code(r) == 0 && tst_eq(obuf, tst_first_line(obuf, on), "hello, zincar", 13) != 0) {
+            tst_ok(st, "hello first line of output correct");
         } else {
-            put8(obuf2 + lex_n, 10);
-            if (tst_write_n("compiler/lex.zcr", obuf2, lex_n + 1, env) != 0) {
-                tst_bad(st, "cannot edit compiler source for content invalidation");
+            tst_bad(st, "Incorrect output");
+        }
+
+        if (cold_only != 0) { return tst_summary(st, "build cold"); }
+
+        before = bz_mtime(c1);
+        put64(av + 0, build);
+        put64(av + 8, "examples/hello.zcr");
+        put64(av + 16, "-o");
+        put64(av + 24, h3);
+        put64(av + 32, "--raw");
+        put64(av + 40, 0);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        after = bz_mtime(c1);
+        let m1b = tst_read(h1, obuf, CAP - 1);
+        let m3 = tst_read(h3, obuf2, CAP - 1);
+        if (before >= 0 && before == after && m3 == m1b && m3 == h1n && tst_eq(obuf, m1b, obuf2, m3) != 0) {
+            tst_ok(st, "Second run did not rebuild zincar1; artifact unchanged");
+        } else {
+            tst_bad(st, "Cache behavior anomaly: zincar1 was rebuilt or the artifact changed");
+        }
+        if (bz_find_empty(scratch, "*.mkexe.*", env, obuf, CAP - 1) != 0) {
+            tst_ok(st, "an up-to-date fallback build creates no temporary files");
+        } else {
+            tst_bad(st, "an up-to-date fallback build left a temporary file");
+        }
+
+        tst_out("[5/8] Invalid: rebuild required when compiler source changes\n");
+        put64(av + 0, "/bin/sleep");
+        put64(av + 8, "1");
+        put64(av + 16, 0);
+        tst_run_quiet(av, env);
+        put64(av + 0, "/usr/bin/touch");
+        put64(av + 8, "compiler/lex.zcr");
+        put64(av + 16, 0);
+        tst_run_quiet(av, env);
+        if (historical == 0) {
+            // The native receipt hashes source bytes, not modification times.
+            // Change actual bytes without changing the program's behavior.
+            let lex_n = tst_read("compiler/lex.zcr", obuf2, CAP - 2);
+            if (lex_n <= 0 || lex_n >= CAP - 2) {
+                tst_bad(st, "cannot read compiler source for content invalidation");
+            } else {
+                put8(obuf2 + lex_n, 10);
+                if (tst_write_n("compiler/lex.zcr", obuf2, lex_n + 1, env) != 0) {
+                    tst_bad(st, "cannot edit compiler source for content invalidation");
+                }
             }
         }
-    }
-    before = after;
-    put64(av + 0, build);
-    put64(av + 8, "examples/hello.zcr");
-    put64(av + 16, "-o");
-    put64(av + 24, h4);
-    put64(av + 32, "--raw");
-    put64(av + 40, 0);
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    after = bz_mtime(c1);
-    if (tst_code(r) == 0 && after > before) {
-        tst_ok(st, "Rebuilt zincar1 after modifying source");
-    } else {
-        tst_bad(st, "source is newer but zincar1 was not rebuilt");
-    }
-    // A no-op compiler text edit is eligible for the verified checkout
-    // predecessor route. Do not let a hidden cold fallback silently turn
-    // every daily build regression back into a second source-root replay.
-    // The independent cold-only lane still verifies a genuinely empty root.
-    if (historical == 0) {
-        if (tst_code(r) == 0 &&
-            tst_find(ebuf, get64(stats), "verified predecessor rebuilt current three-generation fixed points") >= 0 &&
-            tst_find(ebuf, get64(stats), "Zincar native bootstrap") < 0) {
-            tst_ok(st, "Ordinary compiler edit used verified refresh without cold replay");
+        before = after;
+        put64(av + 0, build);
+        put64(av + 8, "examples/hello.zcr");
+        put64(av + 16, "-o");
+        put64(av + 24, h4);
+        put64(av + 32, "--raw");
+        put64(av + 40, 0);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        after = bz_mtime(c1);
+        if (tst_code(r) == 0 && after > before) {
+            tst_ok(st, "Rebuilt zincar1 after modifying source");
         } else {
-            bz_baddiag(st, "Ordinary compiler edit did not use verified refresh", ebuf, get64(stats));
+            tst_bad(st, "source is newer but zincar1 was not rebuilt");
         }
-    }
-    let m1c = tst_read(h1, obuf, CAP - 1);
-    let m4 = tst_read(h4, obuf2, CAP - 1);
-    if (m4 == m1c && m4 == h1n && tst_eq(obuf, m1c, obuf2, m4) != 0) {
-        tst_ok(st, "The rebuilt artifact is still byte-for-byte identical (compilation is deterministic)");
-    } else {
-        tst_bad(st, "artifact changed after rebuild");
+        // A no-op compiler text edit is eligible for the verified checkout
+        // predecessor route. Do not let a hidden cold fallback silently turn
+        // every daily build regression back into a second source-root replay.
+        // The independent cold-only lane still verifies a genuinely empty root.
+        if (historical == 0) {
+            if (tst_code(r) == 0 &&
+                tst_find(ebuf, get64(stats), "verified predecessor rebuilt current three-generation fixed points") >= 0 &&
+                tst_find(ebuf, get64(stats), "Zincar native bootstrap") < 0) {
+                tst_ok(st, "Ordinary compiler edit used verified refresh without cold replay");
+            } else {
+                bz_baddiag(st, "Ordinary compiler edit did not use verified refresh", ebuf, get64(stats));
+            }
+        }
+        let m1c = tst_read(h1, obuf, CAP - 1);
+        let m4 = tst_read(h4, obuf2, CAP - 1);
+        if (m4 == m1c && m4 == h1n && tst_eq(obuf, m1c, obuf2, m4) != 0) {
+            tst_ok(st, "The rebuilt artifact is still byte-for-byte identical (compilation is deterministic)");
+        } else {
+            tst_bad(st, "artifact changed after rebuild");
+        }
+
+        if (invalidate_only != 0) { return tst_summary(st, "build invalidation"); }
     }
 
     tst_out("[6/8] Exit and error codes\n");

@@ -99,12 +99,14 @@ without the independent cold-root replay) and the clean installed
 CLI/JIT/core acceptance concurrently in bounded lanes. One worker is
 reserved for the predominantly serial installed lane; the remaining workers
 execute the strict suite. For an authenticated native predecessor, the build
-fixture executes all 40 prepared and invalidation assertions; the four
+fixture executes all 40 prepared and invalidation assertions concurrently in
+independent verified checkouts (9 invalidation and 31 CLI assertions), then
+compares their build artifacts byte-for-byte. The four
 empty-checkout cold assertions and cold/warm output comparison are explicitly
 reported as not run. The protected main predecessor producer exercises the
 real cold CLI fixture as its second independent source-root reconstruction,
 compares the two compiler and assembler images and retains the live gates.
-Default, trust and cold suites still execute both fixture roles and compare
+Default, trust and cold suites still execute all three fixture roles and compare
 their outputs. The full POSIX suite already includes the native
 single-binary AOT proof, so no separate repeat is needed. Native test fixtures
 write directly using create/write/close, retaining fresh inode and error
