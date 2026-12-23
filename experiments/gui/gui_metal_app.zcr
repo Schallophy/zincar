@@ -62,6 +62,12 @@ extern "C" unsafe fn objc_autoreleasePoolPush() ObjCPool;
 extern "C" fn objc_autoreleasePoolPop(pool: ObjCPool) void;
 extern "C" fn MTLCreateSystemDefaultDevice() ObjCRef;
 
+extern "C" struct ZcRange { location: u64; length: u64 }
+extern "C" struct ZcPoint { x: f64; y: f64 }
+extern "C" struct ZcSize { width: f64; height: f64 }
+extern "C" struct ZcRect { origin: ZcPoint; size: ZcSize }
+extern "C" fn NSRectFromString(s: ObjCRef) ZcRect;
+
 extern "C" union RawSlot {
     h: ObjCRef;
     p8: *u8;
@@ -78,7 +84,6 @@ extern "C" struct HostState {
     view: ObjCRef,
     layer: ObjCRef,
     delegate: ObjCRef,
-    template_text: ObjCRef,
     closed: i64,
     last_w: i64,
     last_h: i64,
@@ -1362,7 +1367,7 @@ unsafe fn run_selftest() i32 {
     }
     say("PASS: Metal clipboard commands (Cmd+A/C/X/V) and shared undo/redo");
 
-    // IME composition through the dynamic NSTextInputClient forwarding path:
+    // IME composition through direct struct-by-value NSTextInputClient IMPs:
     // preedit stays out of node text; commit records history.
     let ni = "ni";
     unsafe { zc_metal_test_ime(window, 0, ni, 2, 2); }
@@ -1396,7 +1401,11 @@ unsafe fn run_selftest() i32 {
         say("FAIL: IME cancel did not discard preedit");
         return 148;
     }
-    say("PASS: Metal IME preedit/commit/cancel via NSTextInputClient forwarding");
+    if (zc_metal_test_first_rect(window) == 0) {
+        say("FAIL: direct firstRectForCharacterRange IMP");
+        return 149;
+    }
+    say("PASS: Metal IME preedit/commit/cancel and firstRect via direct NSTextInputClient IMPs");
 
     // Resize the real window: AppKit resizes the view, the drawable follows
     // the Retina scale, and gui_core reflows percentage-width nodes.
@@ -1983,7 +1992,6 @@ unsafe fn zc_state_init(hs: *HostState) {
     hs.view = 0;
     hs.layer = 0;
     hs.delegate = 0;
-    hs.template_text = 0;
     hs.closed = 0;
     hs.last_w = 0;
     hs.last_h = 0;
@@ -2654,16 +2662,12 @@ unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
         zc_send1_void_bool(layer, "setFramebufferOnly:", 1);
         zc_send1_void_u64(layer, "setMaximumDrawableCount:", 2);
         let delegate = zc_send0(zc_send0(delegate_cls, "alloc"), "init");
-        let template = zc_inv_rect_id(
-            zc_send0(zc_cls("NSTextView"), "alloc"), "initWithFrame:",
-            0, 0, 1, 1);
         zc_send1_void_bool(window, "setAcceptsMouseMovedEvents:", 1);
         zc_send1_void_id(window, "makeFirstResponder:", view);
         hs.window = window;
         hs.view = view;
         hs.layer = layer;
         hs.delegate = delegate;
-        hs.template_text = template;
         hs.closed = 0;
         hs.last_w = width.trunc_i64();
         hs.last_h = height.trunc_i64();
@@ -2686,7 +2690,6 @@ unsafe fn zc_metal_window_destroy(hs: *HostState) {
             zc_send1_void_id(hs.window, "setDelegate:", 0);
             zc_send0_void(hs.window, "close");
         }
-        if hs.template_text != 0 { objc_release(hs.template_text); hs.template_text = 0; }
         if hs.delegate != 0 { objc_release(hs.delegate); hs.delegate = 0; }
         if hs.layer != 0 { objc_release(hs.layer); hs.layer = 0; }
         if hs.window != 0 { objc_release(hs.window); hs.window = 0; }
@@ -3616,6 +3619,42 @@ unsafe fn zc_metal_test_ime(hs: *HostState, kind: i32, text: str,
     objc_autoreleasePoolPop(pool);
 }
 
+unsafe fn zc_metal_test_first_rect(hs: *HostState) i64 {
+    if hs == 0 || hs.view == 0 { return 0; }
+    let pool = objc_autoreleasePoolPush();
+    let inv = zc_inv_new(hs.view,
+        "firstRectForCharacterRange:actualRange:");
+    if inv == 0 {
+        objc_autoreleasePoolPop(pool);
+        return 0;
+    }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 {
+        objc_autoreleasePoolPop(pool);
+        return 0;
+    }
+    zc_slot_range(s0, 0, 0);
+    zc_slot_clear(s1);
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 {
+        objc_autoreleasePoolPop(pool);
+        return 0;
+    }
+    zc_inv_ret(inv, ret);
+    let w = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 16));
+    let h = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 24));
+    objc_autoreleasePoolPop(pool);
+    if w >= 1 && h >= 1 { return 1; }
+    return 0;
+}
+
 // Placeholder allocator helper replaced by zc_nsstring_utf8 at definition time.
 unsafe fn zc_ns_utf8_copy_alloc(text: str) ObjCRef {
     return zc_nsstring_utf8(text);
@@ -3655,19 +3694,6 @@ unsafe fn zc_send1_bool_obj(obj: ObjCRef, name: str, arg: ObjCRef) i64 {
     return v.trunc_i64();
 }
 
-unsafe fn zc_inv_get_arg(inv: ObjCRef, idx: i64, slot: *RawSlot) {
-    let f: extern "C" fn(ObjCRef, ObjCRef, *RawSlot, i64) void =
-        c_fncast(&objc_msgSend,
-            extern "C" fn(ObjCRef, ObjCRef, *RawSlot, i64) void);
-    f(inv, zc_sel("getArgument:atIndex:"), slot, idx);
-}
-
-unsafe fn zc_inv_set_ret(inv: ObjCRef, slot: *RawSlot) {
-    let f: extern "C" fn(ObjCRef, ObjCRef, *RawSlot) void =
-        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, *RawSlot) void);
-    f(inv, zc_sel("setReturnValue:"), slot);
-}
-
 unsafe fn zc_slot_copy(dst: *RawSlot, src: *RawSlot, n: i64) {
     var i = 0;
     while (i < n && i < 64) {
@@ -3676,139 +3702,36 @@ unsafe fn zc_slot_copy(dst: *RawSlot, src: *RawSlot, n: i64) {
     }
 }
 
-unsafe fn zc_inv_get_arg_range(inv: ObjCRef, idx: i64, out: []mut i64) {
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_inv_get_arg(inv, idx, s);
-    out[0] = zc_slot_get_u64(s, 0).trunc_i64();
-    out[1] = zc_slot_get_u64(s, 8).trunc_i64();
-}
-
-unsafe fn zc_arg_string(inv: ObjCRef, idx: i64, out: []mut u8) i64 {
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return 0; }
-    zc_slot_clear(s);
-    zc_inv_get_arg(inv, idx, s);
-    var obj = s.h;
-    if obj == 0 { return 0; }
-    if zc_send1_bool_obj(obj, "isKindOfClass:",
-            zc_cls("NSAttributedString")) != 0 {
-        obj = zc_send0(obj, "string");
-        if obj == 0 { return 0; }
-    }
-    return zc_ns_utf8_copy(obj, out);
-}
-
 unsafe fn zc_inv_convert_rect_screen(view: ObjCRef, x: i64, y: i64,
                                      w: i64, h: i64, out: *RawSlot) {
-    let inv = zc_inv_new(view, "convertRectToScreen:");
+    let inv = zc_inv_new(view, "convertRect:toView:");
     if inv == 0 { return; }
     var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
     s0 = alloc(sizeof(RawSlot));
-    if s0 == 0 { return; }
+    s1 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 { return; }
     zc_slot_rect(s0, x, y, w, h);
+    zc_slot_clear(s1);
+    s1.h = 0;
     zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
     zc_send0_void(inv, "invoke");
+    var winrect: *RawSlot = 0;
+    winrect = alloc(sizeof(RawSlot));
+    if winrect == 0 { return; }
+    zc_inv_ret(inv, winrect);
+    let win = zc_send0(view, "window");
+    if win == 0 { return; }
+    let inv2 = zc_inv_new(win, "convertRectToScreen:");
+    if inv2 == 0 { return; }
+    zc_inv_arg(inv2, 2, winrect);
+    zc_send0_void(inv2, "invoke");
     var ret: *RawSlot = 0;
     ret = alloc(sizeof(RawSlot));
     if ret == 0 { return; }
-    zc_inv_ret(inv, ret);
+    zc_inv_ret(inv2, ret);
     zc_slot_copy(out, ret, 32);
-}
-
-unsafe fn zc_view_protocol_selector(sel: ObjCRef) i64 {
-    if sel == zc_sel("insertText:replacementRange:") { return 1; }
-    if sel == zc_sel("setMarkedText:selectedRange:replacementRange:") { return 1; }
-    if sel == zc_sel("unmarkText") { return 1; }
-    if sel == zc_sel("hasMarkedText") { return 1; }
-    if sel == zc_sel("markedRange") { return 1; }
-    if sel == zc_sel("selectedRange") { return 1; }
-    if sel == zc_sel("validAttributesForMarkedText") { return 1; }
-    if sel == zc_sel("attributedSubstringForProposedRange:actualRange:") { return 1; }
-    if sel == zc_sel("characterIndexForPoint:") { return 1; }
-    if sel == zc_sel("firstRectForCharacterRange:actualRange:") { return 1; }
-    if sel == zc_sel("doCommandBySelector:") { return 1; }
-    return 0;
-}
-
-unsafe fn zc_view_set_return_bool(inv: ObjCRef, value: i64) {
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, (value & 1).trunc_u64());
-    zc_inv_set_ret(inv, s);
-}
-
-unsafe fn zc_view_set_return_u64(inv: ObjCRef, value: u64) {
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, value);
-    zc_inv_set_ret(inv, s);
-}
-
-unsafe fn zc_view_set_return_range(inv: ObjCRef, loc: i64, len: i64) {
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, loc.trunc_u64());
-    zc_slot_put_u64(s, 8, len.trunc_u64());
-    zc_inv_set_ret(inv, s);
-}
-
-unsafe fn zc_view_store_marked_text(hs: *HostState, inv: ObjCRef,
-                                    selected: []mut i64) {
-    var buf: [64]u8 = [];
-    let n = zc_arg_string(inv, 2, view_mut(buf));
-    if n <= 0 || n > 64 { return; }
-    var sel_loc = selected[0];
-    var sel_len = selected[1];
-    let utf8_len = n;
-    if sel_loc < 0 { sel_loc = 0; }
-    var units = 0;
-    var pos = 0;
-    while (pos < utf8_len && units < sel_loc) {
-        let b = buf[pos].trunc_i64();
-        var adv = 1;
-        var u = 1;
-        if (b >= 128 && (b & 224) == 192) { adv = 2; }
-        else if (b >= 224 && (b & 240) == 224) { adv = 3; }
-        else if (b >= 240 && (b & 248) == 240) { adv = 4; u = 2; }
-        pos = pos + adv;
-        units = units + u;
-    }
-    var caret = pos;
-    if hs.marked_len == 0 { hs.marked_start = hs.input_caret; }
-    hs.marked_len = utf8_len;
-    hs.marked_caret = caret;
-    var i = 0;
-    while (i < utf8_len) {
-        hs.marked_text[i] = buf[i];
-        i = i + 1;
-    }
-    hs.marked_units_len = 0;
-    var p = 0;
-    while (p < utf8_len) {
-        let b = buf[p].trunc_i64();
-        var adv = 1;
-        var u = 1;
-        if (b >= 128 && (b & 224) == 192) { adv = 2; }
-        else if (b >= 224 && (b & 240) == 224) { adv = 3; }
-        else if (b >= 240 && (b & 248) == 240) { adv = 4; u = 2; }
-        p = p + adv;
-        hs.marked_units_len = hs.marked_units_len + u;
-    }
-    if sel_len < 0 { sel_len = 0; }
-    hs.marked_sel_loc = units;
-    hs.marked_sel_len = sel_len;
-    var slice: []u8 = buf[0..utf8_len];
-    zc_push_text_event(hs, gui_metal_plan::EV_IME_PREEDIT, caret, slice);
 }
 
 unsafe fn zc_view_clear_marked(hs: *HostState) {
@@ -3840,99 +3763,6 @@ unsafe fn zc_view_handle_command(hs: *HostState, selector: ObjCRef) {
     }
 }
 
-unsafe fn zc_view_forward_invocation(hs: *HostState, self: ObjCRef,
-                                     inv: ObjCRef) {
-    if hs == 0 || inv == 0 { return; }
-    let sel = zc_send0(inv, "selector");
-    if sel == zc_sel("insertText:replacementRange:") {
-        var buf: [64]u8 = [];
-        let n = zc_arg_string(inv, 2, view_mut(buf));
-        if n > 0 && n <= 64 {
-            let slice: []u8 = buf[0..n];
-            zc_push_text_event(hs, gui_metal_plan::EV_IME_COMMIT, 0, slice);
-        } else {
-            zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0);
-        }
-        zc_view_clear_marked(hs);
-    } else if sel == zc_sel("setMarkedText:selectedRange:replacementRange:") {
-        var selected: [2]i64 = [0, 0];
-        zc_inv_get_arg_range(inv, 3, view_mut(selected));
-        zc_view_store_marked_text(hs, inv, view_mut(selected));
-    } else if sel == zc_sel("unmarkText") {
-        if hs.marked_len > 0 { zc_view_commit_marked(hs); }
-        else { zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0); }
-    } else if sel == zc_sel("hasMarkedText") {
-        var marked_flag = 0;
-        if hs.marked_len > 0 { marked_flag = 1; }
-        zc_view_set_return_bool(inv, marked_flag);
-    } else if sel == zc_sel("markedRange") {
-        if hs.marked_len > 0 {
-            zc_view_set_return_range(inv, hs.marked_start, hs.marked_units_len);
-        } else {
-            zc_view_set_return_range(inv, 9223372036854775807, 0);
-        }
-    } else if sel == zc_sel("selectedRange") {
-        if hs.marked_len > 0 {
-            zc_view_set_return_range(inv, hs.marked_start + hs.marked_sel_loc,
-                hs.marked_sel_len);
-        } else {
-            zc_view_set_return_range(inv, hs.input_caret, 0);
-        }
-    } else if sel == zc_sel("validAttributesForMarkedText") {
-        var s: *RawSlot = 0;
-        s = alloc(sizeof(RawSlot));
-        if s != 0 {
-            zc_slot_clear(s);
-            s.h = zc_send0(zc_cls("NSArray"), "array");
-            zc_inv_set_ret(inv, s);
-        }
-    } else if sel == zc_sel("attributedSubstringForProposedRange:actualRange:") {
-        var s: *RawSlot = 0;
-        s = alloc(sizeof(RawSlot));
-        if s != 0 {
-            zc_slot_clear(s);
-            let empty = zc_nsstring_utf8("");
-            let attr_alloc = zc_send0(zc_cls("NSAttributedString"), "alloc");
-            let result = zc_send1_id(attr_alloc, "initWithString:", empty);
-            s.h = objc_autorelease(result);
-            zc_inv_set_ret(inv, s);
-        }
-    } else if sel == zc_sel("characterIndexForPoint:") {
-        zc_view_set_return_u64(inv, hs.input_caret.trunc_u64());
-    } else if sel == zc_sel("firstRectForCharacterRange:actualRange:") {
-        var range: [2]i64 = [0, 0];
-        zc_inv_get_arg_range(inv, 2, view_mut(range));
-        var argslot: *RawSlot = 0;
-        argslot = alloc(sizeof(RawSlot));
-        if argslot != 0 {
-            zc_slot_clear(argslot);
-            zc_inv_get_arg(inv, 3, argslot);
-            if argslot.h != 0 {
-                var loc = range[0];
-                if loc == 9223372036854775807 { loc = hs.input_caret; }
-                zc_slot_put_u64(argslot.pslot, 0, loc.trunc_u64());
-                zc_slot_put_u64(argslot.pslot, 8, range[1].trunc_u64());
-            }
-        }
-        var ret: *RawSlot = 0;
-        ret = alloc(sizeof(RawSlot));
-        if ret != 0 {
-            zc_slot_clear(ret);
-            zc_inv_convert_rect_screen(self, hs.input_x, hs.input_y,
-                hs.input_w, hs.input_h, ret);
-            zc_inv_set_ret(inv, ret);
-        }
-    } else if sel == zc_sel("doCommandBySelector:") {
-        var s: *RawSlot = 0;
-        s = alloc(sizeof(RawSlot));
-        if s != 0 {
-            zc_slot_clear(s);
-            zc_inv_get_arg(inv, 2, s);
-            zc_view_handle_command(hs, s.h);
-        }
-    }
-}
-
 export "C" fn zc_cb_view_is_flipped(self: ObjCRef, cmd: ObjCRef) i8 {
     return 1;
 }
@@ -3943,42 +3773,6 @@ export "C" fn zc_cb_view_accepts_first(self: ObjCRef, cmd: ObjCRef) i8 {
 
 export "C" fn zc_cb_view_make_layer(self: ObjCRef, cmd: ObjCRef) ObjCRef {
     unsafe { return zc_send0(zc_cls("CAMetalLayer"), "layer"); }
-}
-
-export "C" fn zc_cb_view_forward(self: ObjCRef, cmd: ObjCRef, inv: ObjCRef) void {
-    unsafe {
-        let hs = zc_get_host_state();
-        zc_view_forward_invocation(hs, self, inv);
-    }
-}
-
-export "C" fn zc_cb_view_signature(self: ObjCRef, cmd: ObjCRef,
-                                   sel_arg: ObjCRef) ObjCRef {
-    unsafe {
-        let hs = zc_get_host_state();
-        if zc_view_protocol_selector(sel_arg) != 0 && hs != 0 && hs.template_text != 0 {
-            return zc_send1_id(hs.template_text, "methodSignatureForSelector:", sel_arg);
-        }
-        let super_cls = class_getSuperclass(object_getClass(self));
-        let imp = class_getMethodImplementation(super_cls,
-            zc_sel("methodSignatureForSelector:"));
-        if imp != 0 {
-            let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef) ObjCRef =
-                c_fncast(imp, extern "C" fn(ObjCRef, ObjCRef, ObjCRef) ObjCRef);
-            return f(self, cmd, sel_arg);
-        }
-        return 0;
-    }
-}
-
-export "C" fn zc_cb_view_responds(self: ObjCRef, cmd: ObjCRef,
-                                  sel_arg: ObjCRef) i8 {
-    unsafe {
-        if zc_view_protocol_selector(sel_arg) != 0 { return 1; }
-        let m = class_getInstanceMethod(object_getClass(self), sel_arg);
-        if m != 0 { return 1; }
-        return 0;
-    }
 }
 
 export "C" fn zc_cb_window_will_close(self: ObjCRef, cmd: ObjCRef,
@@ -4020,6 +3814,229 @@ export "C" fn zc_cb_view_do_command(self: ObjCRef, cmd: ObjCRef,
     }
 }
 
+unsafe fn zc_cb_input_bytes(value: ObjCRef, out: []mut u8) i64 {
+    if value == 0 { return 0; }
+    var obj = value;
+    if zc_send1_bool_obj(obj, "isKindOfClass:",
+            zc_cls("NSAttributedString")) != 0 {
+        obj = zc_send0(obj, "string");
+        if obj == 0 { return 0; }
+    }
+    return zc_ns_utf8_copy(obj, out);
+}
+
+export "C" fn zc_cb_view_insert_text(self: ObjCRef, cmd: ObjCRef,
+                                     value: ObjCRef,
+                                     replacement: ZcRange) void {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs == 0 { return; }
+        var buf: [64]u8 = [];
+        let n = zc_cb_input_bytes(value, view_mut(buf));
+        if n > 0 && n <= 64 {
+            let slice: []u8 = buf[0..n];
+            zc_push_text_event(hs, gui_metal_plan::EV_IME_COMMIT, 0, slice);
+        } else {
+            zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0);
+        }
+        zc_view_clear_marked(hs);
+    }
+}
+
+export "C" fn zc_cb_view_set_marked(self: ObjCRef, cmd: ObjCRef,
+                                    value: ObjCRef, selected: ZcRange,
+                                    replacement: ZcRange) void {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs == 0 { return; }
+        var buf: [64]u8 = [];
+        let n = zc_cb_input_bytes(value, view_mut(buf));
+        if n <= 0 || n > 64 { return; }
+        var sel_loc = selected.location.trunc_i64();
+        var sel_len = selected.length.trunc_i64();
+        if sel_loc < 0 { sel_loc = 0; }
+        if sel_len < 0 { sel_len = 0; }
+        var units = 0;
+        var pos = 0;
+        while (pos < n && units < sel_loc) {
+            let b = buf[pos].trunc_i64();
+            var adv = 1;
+            var u = 1;
+            if (b >= 128 && (b & 224) == 192) { adv = 2; }
+            else if (b >= 224 && (b & 240) == 224) { adv = 3; }
+            else if (b >= 240 && (b & 248) == 240) { adv = 4; u = 2; }
+            pos = pos + adv;
+            units = units + u;
+        }
+        if hs.marked_len == 0 { hs.marked_start = hs.input_caret; }
+        hs.marked_len = n;
+        hs.marked_caret = pos;
+        var i = 0;
+        while (i < n) {
+            hs.marked_text[i] = buf[i];
+            i = i + 1;
+        }
+        hs.marked_units_len = 0;
+        var p = 0;
+        while (p < n) {
+            let b = buf[p].trunc_i64();
+            var adv = 1;
+            var u = 1;
+            if (b >= 128 && (b & 224) == 192) { adv = 2; }
+            else if (b >= 224 && (b & 240) == 224) { adv = 3; }
+            else if (b >= 240 && (b & 248) == 240) { adv = 4; u = 2; }
+            p = p + adv;
+            hs.marked_units_len = hs.marked_units_len + u;
+        }
+        hs.marked_sel_loc = units;
+        hs.marked_sel_len = sel_len;
+        let slice: []u8 = buf[0..n];
+        zc_push_text_event(hs, gui_metal_plan::EV_IME_PREEDIT, pos, slice);
+    }
+}
+
+export "C" fn zc_cb_view_unmark_text(self: ObjCRef, cmd: ObjCRef) void {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs == 0 { return; }
+        if hs.marked_len > 0 { zc_view_commit_marked(hs); }
+        else { zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0); }
+    }
+}
+
+export "C" fn zc_cb_view_has_marked(self: ObjCRef, cmd: ObjCRef) i8 {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs != 0 && hs.marked_len > 0 { return 1; }
+        return 0;
+    }
+}
+
+export "C" fn zc_cb_view_marked_range(self: ObjCRef, cmd: ObjCRef) ZcRange {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs != 0 && hs.marked_len > 0 {
+            return ZcRange { location: hs.marked_start.trunc_u64(),
+                             length: hs.marked_units_len.trunc_u64() };
+        }
+        return ZcRange { location: 9223372036854775807, length: 0 };
+    }
+}
+
+export "C" fn zc_cb_view_selected_range(self: ObjCRef, cmd: ObjCRef) ZcRange {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs == 0 { return ZcRange { location: 0, length: 0 }; }
+        if hs.marked_len > 0 {
+            return ZcRange {
+                location: (hs.marked_start + hs.marked_sel_loc).trunc_u64(),
+                length: hs.marked_sel_len.trunc_u64()
+            };
+        }
+        return ZcRange { location: hs.input_caret.trunc_u64(), length: 0 };
+    }
+}
+
+export "C" fn zc_cb_view_valid_attributes(self: ObjCRef, cmd: ObjCRef) ObjCRef {
+    unsafe { return zc_send0(zc_cls("NSArray"), "array"); }
+}
+
+export "C" unsafe fn zc_cb_view_attributed_substring(
+        self: ObjCRef, cmd: ObjCRef, range: ZcRange,
+        actual: *ZcRange) ObjCRef {
+    if actual != 0 {
+        actual.location = range.location;
+        actual.length = range.length;
+    }
+    return objc_autorelease(zc_send_alloc_init("NSAttributedString"));
+}
+
+export "C" fn zc_cb_view_character_index(self: ObjCRef, cmd: ObjCRef,
+                                         point: ZcPoint) u64 {
+    unsafe {
+        let hs = zc_get_host_state();
+        if hs == 0 { return 0; }
+        return hs.input_caret.trunc_u64();
+    }
+}
+
+unsafe fn zc_append_i64(out: []mut u8, pos: i64, value: i64) i64 {
+    var v = value;
+    var p = pos;
+    if v < 0 && p < len(out) {
+        out[p] = 45;
+        p = p + 1;
+        v = 0 - v;
+    }
+    var tmp: [24]u8 = [];
+    var n = 0;
+    if v == 0 {
+        tmp[0] = 48;
+        n = 1;
+    } else {
+        while (v > 0 && n < 24) {
+            tmp[n] = (48 + (v % 10)).trunc_u8();
+            v = v / 10;
+            n = n + 1;
+        }
+    }
+    while (n > 0 && p < len(out)) {
+        n = n - 1;
+        out[p] = tmp[n];
+        p = p + 1;
+    }
+    return p;
+}
+
+unsafe fn zc_rect_from_ints(x: i64, y: i64, w: i64, h: i64) ZcRect {
+    var buf: [128]u8 = [];
+    var p = 0;
+    if p < len(buf) { buf[p] = 123; p = p + 1; }
+    if p < len(buf) { buf[p] = 123; p = p + 1; }
+    p = zc_append_i64(view_mut(buf), p, x);
+    if p < len(buf) { buf[p] = 44; p = p + 1; }
+    p = zc_append_i64(view_mut(buf), p, y);
+    if p < len(buf) { buf[p] = 125; p = p + 1; }
+    if p < len(buf) { buf[p] = 44; p = p + 1; }
+    if p < len(buf) { buf[p] = 123; p = p + 1; }
+    p = zc_append_i64(view_mut(buf), p, w);
+    if p < len(buf) { buf[p] = 44; p = p + 1; }
+    p = zc_append_i64(view_mut(buf), p, h);
+    if p < len(buf) { buf[p] = 125; p = p + 1; }
+    if p < len(buf) { buf[p] = 125; p = p + 1; }
+    let ns = zc_nsstring_bytes(buf[0..p]);
+    if ns == 0 { return NSRectFromString(zc_nsstring_utf8("{{0,0},{0,0}}")); }
+    let rect = NSRectFromString(ns);
+    objc_release(ns);
+    return rect;
+}
+
+export "C" unsafe fn zc_cb_view_first_rect(
+        self: ObjCRef, cmd: ObjCRef, range: ZcRange,
+        actual: *ZcRange) ZcRect {
+    if actual != 0 {
+        actual.location = range.location;
+        actual.length = range.length;
+    }
+    let hs = zc_get_host_state();
+    if hs == 0 {
+        return NSRectFromString(zc_nsstring_utf8("{{0,0},{0,0}}"));
+    }
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 {
+        return NSRectFromString(zc_nsstring_utf8("{{0,0},{0,0}}"));
+    }
+    zc_slot_clear(ret);
+    zc_inv_convert_rect_screen(hs.view, hs.input_x, hs.input_y, hs.input_w,
+        hs.input_h, ret);
+    let x = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
+    let y = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+    let w = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 16));
+    let h = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 24));
+    return zc_rect_from_ints(x, y, w, h);
+}
+
 unsafe fn zc_install_view_methods(cls: ObjCRef) {
     class_addMethod(cls, zc_sel("isFlipped"),
         c_fncast(&zc_cb_view_is_flipped, extern "C" fn() void), "c@:");
@@ -4047,14 +4064,35 @@ unsafe fn zc_install_view_methods(cls: ObjCRef) {
         c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
     class_addMethod(cls, zc_sel("keyUp:"),
         c_fncast(&zc_cb_view_responder, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("forwardInvocation:"),
-        c_fncast(&zc_cb_view_forward, extern "C" fn() void), "v@:@");
-    class_addMethod(cls, zc_sel("methodSignatureForSelector:"),
-        c_fncast(&zc_cb_view_signature, extern "C" fn() void), "@@::");
-    class_addMethod(cls, zc_sel("respondsToSelector:"),
-        c_fncast(&zc_cb_view_responds, extern "C" fn() void), "c@::");
     class_addMethod(cls, zc_sel("doCommandBySelector:"),
         c_fncast(&zc_cb_view_do_command, extern "C" fn() void), "v@::");
+    class_addMethod(cls, zc_sel("insertText:replacementRange:"),
+        c_fncast(&zc_cb_view_insert_text, extern "C" fn() void),
+        "v@:@{_NSRange=QQ}");
+    class_addMethod(cls, zc_sel("setMarkedText:selectedRange:replacementRange:"),
+        c_fncast(&zc_cb_view_set_marked, extern "C" fn() void),
+        "v@:@{_NSRange=QQ}{_NSRange=QQ}");
+    class_addMethod(cls, zc_sel("unmarkText"),
+        c_fncast(&zc_cb_view_unmark_text, extern "C" fn() void), "v@:");
+    class_addMethod(cls, zc_sel("hasMarkedText"),
+        c_fncast(&zc_cb_view_has_marked, extern "C" fn() void), "c@:");
+    class_addMethod(cls, zc_sel("markedRange"),
+        c_fncast(&zc_cb_view_marked_range, extern "C" fn() void),
+        "{_NSRange=QQ}@:");
+    class_addMethod(cls, zc_sel("selectedRange"),
+        c_fncast(&zc_cb_view_selected_range, extern "C" fn() void),
+        "{_NSRange=QQ}@:");
+    class_addMethod(cls, zc_sel("validAttributesForMarkedText"),
+        c_fncast(&zc_cb_view_valid_attributes, extern "C" fn() void), "@@:");
+    class_addMethod(cls, zc_sel("attributedSubstringForProposedRange:actualRange:"),
+        c_fncast(&zc_cb_view_attributed_substring, extern "C" fn() void),
+        "@@:{_NSRange=QQ}^{_NSRange=QQ}");
+    class_addMethod(cls, zc_sel("characterIndexForPoint:"),
+        c_fncast(&zc_cb_view_character_index, extern "C" fn() void),
+        "Q@:{CGPoint=dd}");
+    class_addMethod(cls, zc_sel("firstRectForCharacterRange:actualRange:"),
+        c_fncast(&zc_cb_view_first_rect, extern "C" fn() void),
+        "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}");
     let proto = objc_getProtocol("NSTextInputClient");
     if proto != 0 { class_addProtocol(cls, proto); }
 }
@@ -4093,7 +4131,7 @@ export "C" fn zc_cb_view_responder(self: ObjCRef, cmd: ObjCRef, event: ObjCRef) 
             var wpt: [2]i64 = [0, 0];
             zc_inv_event_point(event, view_mut(wpt));
             var vpt: [2]i64 = [0, 0];
-            zc_inv_convert_point(self, wpt[0], wpt[1], view_mut(vpt));
+            zc_inv_convert_point(hs.view, wpt[0], wpt[1], view_mut(vpt));
             hs.cursor_x = vpt[0];
             hs.cursor_y = vpt[1];
             if cmd == zc_sel("mouseMoved:") || cmd == zc_sel("mouseDragged:") ||
