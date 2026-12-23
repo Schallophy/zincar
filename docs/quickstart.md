@@ -152,6 +152,20 @@ view[0] = 66;                    // bytes[0] is now 66
 let ro: readonly u8[] = bytes;   // read-only view
 ```
 
+Conditional expressions select one branch with `true_value if condition else
+false_value`. The condition is evaluated once, only the selected branch runs,
+and both branches have the same static result type (integer/`bool` scalars,
+`str`, pointers, or `T[]`/`readonly T[]` views):
+
+```zincar
+let label = "negative" if value < 0 else "nonnegative";
+let limit: i64 = high if flag else low;
+```
+
+Parenthesize a conditional used as a condition or in a nested condition:
+`if (a if ready else b) { ... }`. Records, enums, aggregates and float results
+are rejected; use an ordinary `if`/`else` with a typed binding for those.
+
 A `str` value is a NUL-terminated address; direct `str` indexing is a raw
 pointer operation in `--safe` mode. Use `str_view(...)` for checked byte
 access, as described below. Struct fields like `str`, pointers, and views

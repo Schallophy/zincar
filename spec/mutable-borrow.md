@@ -28,6 +28,10 @@ fn main() i64 {
 - A parameter type is written `name: mut RecordType`. It is accepted only on an
   ordinary safe, non-generic, non-`main` Zincar function. It is rejected on
   `unsafe fn`, generic functions, `main`, C ABI declarations and non-record types.
+  This spelling is distinct from `mut name: Scalar`, which declares a mutable
+  value parameter (a local integer scalar copy). Writing `mut name: Record` is
+  rejected, not treated as a borrow; the diagnostic explains the distinction and
+  suggests `name: mut Record` with `mut name` at the call site.
 - A borrow is written explicitly at the call site as `mut owner` or `mut owner.field`. It is valid
   only as a direct argument for a parameter declared with `mut`. `let b = mut x;`,
   `return mut x;` and other expression positions are rejected at compile time.

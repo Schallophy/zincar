@@ -35,6 +35,7 @@ const AST_C_ENUM = 64;
 const AST_C_ENUM_CONST = 65;
 const AST_FLOAT = 66;
 const AST_C_BITFIELD = 67;
+const AST_CONDITIONAL = 68;
 const C_FNTYPE_MAX = 64;
 // C aggregate declaration node flags live in the upper half of the struct
 // node's blob word; the low 32 bits remain the struct-table id.
@@ -1602,7 +1603,34 @@ fn parse_bin(p, minp, bare_cond) {
 	}
 	return node;
 }
-fn parse_expr(p) { return parse_bin(p, 1, 0); }
+fn parse_expr(p) {
+	let value = parse_bin(p, 1, 0);
+	// A line-start `if` starts the next statement, not a conditional expression.
+	if (!at_kw(p, "if") || tk_line(tk(p, 0)) != tk_line(tk(p, -1))) { return value; }
+	let kw = adv(p);
+	let cond = parse_bin(p, 1, 0);
+	if (at_kw(p, "if")) {
+		let at = tk(p, 0);
+		perr_begin(p, tk_line(at), tk_col(at));
+		w("conditional expression condition cannot contain another unparenthesized conditional; parenthesize it");
+		perr_end();
+	}
+	if (!at_kw(p, "else")) {
+		let at = tk(p, 0);
+		perr_begin(p, tk_line(at), tk_col(at));
+		w("conditional expression requires 'else' after its condition");
+		w_tok(p);
+		perr_end();
+	}
+	adv(p);
+	let other = parse_expr(p);
+	let n = nd_new(p, AST_CONDITIONAL);
+	put64(n + 8, tk_line(kw));
+	nd_child(n, cond);
+	nd_child(n, value);
+	nd_child(n, other);
+	return n;
+}
 // A type name can also be a local. Require the complete constructor shape.
 fn enum_constructor_ahead(p) {
 	if (!at_op(p, "<") || tk_kind(tk(p, 1)) != 3) { return 0; }
@@ -1649,7 +1677,7 @@ fn parse_record_value(p, t, tc) {
 	while (1) {
 		let field = named_node(p, AST_RECORD_FIELD, need_ident(p, "(record field)"));
 		need_op(p, ":", "(record field value)");
-		nd_child(field, parse_bin(p, 1, 0));
+		nd_child(field, parse_expr(p));
 		nd_child(value, field);
 		if (!eat_op(p, ",") || at_op(p, "}")) { break; }
 	}
@@ -1691,7 +1719,7 @@ fn parse_fstring(p, start) {
 			w("f-string placeholder must contain an expression");
 			perr_end();
 		}
-		let expr = parse_bin(p, 1, 0);
+		let expr = parse_expr(p);
 		let at = tk(p, 0);
 		if (tk_kind(at) == 5 && tk_is_text(at, ":")) {
 			perr_begin(p, tk_line(at), tk_col(at));
@@ -2071,7 +2099,7 @@ fn parse_primary(p, bare_cond) {
 		}
 		adv(p);
 		need_op(p, "(", "(C function-pointer cast arguments)");
-		let target_expr = parse_bin(p, 1, 0);
+		let target_expr = parse_expr(p);
 		need_op(p, ",", "(C function-pointer cast type)");
 		let target_type = parse_type(p);
 		if (!c_fnptr(target_type)) {
@@ -2091,7 +2119,7 @@ fn parse_primary(p, bare_cond) {
 		}
 		adv(p);
 		need_op(p, "(", "(C pointer cast arguments)");
-		let target_expr = parse_bin(p, 1, 0);
+		let target_expr = parse_expr(p);
 		need_op(p, ",", "(C pointer cast type)");
 		let target_type = parse_type(p);
 		need_op(p, ")", "(end of c_ptrcast)");
@@ -2130,7 +2158,7 @@ fn parse_primary(p, bare_cond) {
 			nd_set_name(call, tk_ptr(name), tk_len(name));
 			if (!at_op(p, ")")) {
 				while (1) {
-					nd_child(call, parse_bin(p, 1, 0));
+					nd_child(call, parse_expr(p));
 					if (eat_op(p, ",") == 0 || at_op(p, ")")) {
 						break;
 					}
@@ -2174,14 +2202,14 @@ fn parse_primary(p, bare_cond) {
 				w("array initializer not closed (missing ])");
 				perr_end();
 			}
-			nd_child(init, parse_bin(p, 1, 0));
+			nd_child(init, parse_expr(p));
 			if (eat_op(p, ",") == 0) { break; }
 		}
 		need_op(p, "]", "(end of array initializer)");
 		base = init;
 	} else if (at_op(p, "(")) {                    // parentheses: no node is built, it passes through
 		adv(p);
-		base = parse_bin(p, 1, 0);                    // one layer of parse_expr less
+		base = parse_expr(p);
 		need_op(p, ")", "(parenthesized expression)");
 	} else {
 		perr_begin(p, tk_line(t), tk_col(t));
@@ -2208,7 +2236,7 @@ fn parse_primary(p, bare_cond) {
 				adv(p);
 				if (!at_op(p, ")")) {
 					while (1) {
-						nd_child(m, parse_bin(p, 1, 0));
+						nd_child(m, parse_expr(p));
 						if (eat_op(p, ",") == 0 || at_op(p, ")")) {
 							break;
 						}
@@ -2902,6 +2930,19 @@ fn parse_mutable_value(p, fnode) {
 	if (tk_is_text(at, "mut")) { param_error(p, at, "mutable value parameter cannot also be a mutable borrow"); }
 	let tc = type_base(p, at);
 	if (tk_kind(at) != 3 || tc < 1 || tc > 8) {
+		if (tk_kind(at) == 3 && is_record(tc)) {
+			perr_begin(p, tk_line(at), tk_col(at));
+			w("'mut name: Type' declares a mutable value parameter (a local copy, integer scalar only); record type '");
+			wn(tk_ptr(at), tk_len(at));
+			w("' is not allowed there. To borrow a record, write '");
+			wn(tk_ptr(t), tk_len(t));
+			w(": mut ");
+			wn(tk_ptr(at), tk_len(at));
+			w("' and pass 'mut ");
+			wn(tk_ptr(t), tk_len(t));
+			w("' at the call site");
+			perr_end();
+		}
 		param_error(p, at, "mutable value parameter requires an explicit integer scalar type");
 	}
 	adv(p);
@@ -3603,6 +3644,8 @@ fn ast_dump(p, n, nl) {
 	} else if (k == AST_C_BITFIELD) {
 		ob(p, "c-bitfield ");
 		onum(p, get64(n + 48));
+	} else if (k == AST_CONDITIONAL) {
+		ob(p, "conditional");
 	} else if (k == 35) {
 		ob(p, "array-init");
 	} else if (k == 38) {

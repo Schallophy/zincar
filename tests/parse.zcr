@@ -156,6 +156,7 @@ fn ps_node_head_ok(p, n, pos) i64 {
     if (ps_head_ok(p, n, pos, "arm") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "bind") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "record") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "conditional") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "record-field") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "i8") != 0) { return 1; }
     if (ps_head_ok(p, n, pos, "i16") != 0) { return 1; }
@@ -756,6 +757,10 @@ fn main(hp, sp) i64 {
     tst_write_str(f, "const MASK: u64 = 0xFFFFFFFFFFFFFFFFu64; const MIN = -9223372036854775808i64;\nfn f() { let a = 0x80i8; let b = 1u32; let c = -0xFFi8; let d = 0x7Fi8; }\n", env);
     ps_ast(st, ast, f, "edge-intlit.zcr", "(const MASK: u64\n(int -1 u64))\x1e(const MIN\n(int -9223372036854775808 i64))\x1e(let a\n(int -128 i8))\x1e(let b\n(int 1 u32))\x1e(let c\n(int 1 i8))\x1e(let d\n(int 127 i8))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
+    tst_path(f, edge, "conditional.zcr");
+    tst_write_str(f, "fn f(a, b, c, x, y) {\n    let r = 1 if x else 2 if y else 3\n    let p = a + b if x || y else c * 2\n    let q = (a if x else b) + c\n    let s = f\"{1 if x else 2}\"\n}\n", env);
+    ps_ast(st, ast, f, "edge-conditional.zcr", "(let r\n(conditional\n(var-ref x)\n(int 1)\n(conditional\n(var-ref y)\n(int 2)\n(int 3))))\x1e(let p\n(conditional\n(bin ||\n(var-ref x)\n(var-ref y))\n(bin +\n(var-ref a)\n(var-ref b))\n(bin *\n(var-ref c)\n(int 2))))\x1e(let q\n(bin +\n(conditional\n(var-ref x)\n(var-ref a)\n(var-ref b))\n(var-ref c)))\x1e(let s\n(fstr\n(conditional\n(var-ref x)\n(int 1)\n(int 2))))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
     tst_out("[4/6] Inputs that should be rejected: inline normalized diagnostics\n");
     let b = alloc(1024);
 
@@ -950,6 +955,18 @@ fn main(hp, sp) i64 {
     tst_path(b, edge, "method-lvalue.zcr");
     tst_write_str(b, "fn f() { x.g() = 1; }\n", env);
     ps_reject(st, ast, b, "method call is not an assignable lvalue", "1:16|syntax error|method call is not an assignable lvalue", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "cond-no-else.zcr");
+    tst_write_str(b, "fn f(x) { let y = 1 if x; }\n", env);
+    ps_reject(st, ast, b, "conditional missing else", "1:25|syntax error|conditional expression requires 'else' after its condition, actually read ';'", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "cond-nested-condition.zcr");
+    tst_write_str(b, "fn f(x, y) { let z = 1 if x if y else 2 else 3; }\n", env);
+    ps_reject(st, ast, b, "conditional condition needs parentheses", "1:29|syntax error|conditional expression condition cannot contain another unparenthesized conditional; parenthesize it", scratch, env, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "mut-record-prefix.zcr");
+    tst_write_str(b, "struct Box { x:i64 } fn h(mut b:Box) i64 { return b.x; }\n", env);
+    ps_reject(st, ast, b, "mutable value parameter record repair", "1:33|syntax error|'mut name: Type' declares a mutable value parameter (a local copy, integer scalar only); record type 'Box' is not allowed there. To borrow a record, write 'b: mut Box' and pass 'mut b' at the call site", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "lex1.zcr");
     tst_write_str(b, "fn f() { let s = \"abc", env);
