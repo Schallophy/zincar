@@ -560,6 +560,20 @@ unsafe fn host_frame(ui: []mut i64, text: []mut u8, hist: []mut i64,
     return result;
 }
 
+unsafe fn zc_gallery_resize_begin() {
+    if (zc_gallery_ctx_bits == 0) { return; }
+    let ctx: *GalleryRuntime = c_ptrcast(zc_gallery_ctx_bits, *GalleryRuntime);
+    if ctx != 0 && ctx.ui != 0 { gui_core::resize_begin(ctx.ui); }
+}
+
+unsafe fn zc_gallery_resize_end() {
+    if (zc_gallery_ctx_bits == 0) { return; }
+    let ctx: *GalleryRuntime = c_ptrcast(zc_gallery_ctx_bits, *GalleryRuntime);
+    if ctx != 0 && ctx.ui != 0 && ctx.window != 0 {
+        gui_core::resize_end(ctx.ui, ctx.window.last_w, ctx.window.last_h);
+    }
+}
+
 // Synchronous redraw used by the live-resize delegate callback. The normal
 // frame loop blocks inside AppKit's resize tracking loop, so the callback
 // updates the layout extent and presents a new drawable itself.
@@ -573,7 +587,7 @@ unsafe fn zc_gallery_render_now() i64 {
     if (ctx.last_w != ctx.window.last_w || ctx.last_h != ctx.window.last_h) {
         ctx.last_w = ctx.window.last_w;
         ctx.last_h = ctx.window.last_h;
-        gui_core::resize(ctx.ui, ctx.last_w, ctx.last_h);
+        gui_core::resize_event(ctx.ui, ctx.last_w, ctx.last_h);
         gui_gpu::resize(ctx.gs, ctx.last_w, ctx.last_h);
     }
     let redraw = host_frame(ctx.ui, ctx.text, ctx.hist, ctx.window);
@@ -3284,6 +3298,7 @@ export "C" fn zc_cb_window_will_start_live_resize(self: ObjCRef, cmd: ObjCRef,
         // while live-resizing; normal frames stay asynchronous so the first
         // frame appears immediately without an event-loop transaction flush.
         zc_send1_void_bool(hs.layer, "setPresentsWithTransaction:", 1);
+        zc_gallery_resize_begin();
     }
 }
 
@@ -3293,6 +3308,7 @@ export "C" fn zc_cb_window_did_end_live_resize(self: ObjCRef, cmd: ObjCRef,
         let hs = zc_get_host_state();
         if hs == 0 || hs.layer == 0 { return; }
         zc_send1_void_bool(hs.layer, "setPresentsWithTransaction:", 0);
+        zc_gallery_resize_end();
         if (zc_gallery_ctx_bits != 0) { zc_gallery_render_now(); }
     }
 }

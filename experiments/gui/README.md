@@ -55,7 +55,7 @@ about 59.6-63.4 MB footprint / 86.6-91.6 MB max RSS across runs.
 | `gui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`) and entry-point names. |
 | `gui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, direct typed `objc_msgSend` struct/float calls, Metal objects, encoder/present, readback), shared gallery scene via `gui_gallery`, inline self-test and frame loop. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
-| `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
+| `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (473 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/gui_editing.zcr` | shared editing/polish companion suite registered as `gui_editing` (154 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor and GPU compatibility; no golden files). |
 | `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
@@ -214,11 +214,12 @@ query `hot`, `active`, `focus` and `clicked`.
 ## Input queue, focus and deterministic frames
 
 Events are fixed 8-word records in a ring buffer inside the arena. Typed
-helpers push them (`pointer_move`, `pointer_down`, `pointer_up`,
-`pointer_wheel`, `key_event`, `text_event`, `resize_event`); `event_push` takes
-raw fields. A full ring returns `ERR_FULL`, increments `dropped_events` and
-leaves existing events intact. Pushing does not modify UI state; the next
-`frame(ui, text)` drains the queue in FIFO order.
+input helpers push them (`pointer_move`, `pointer_down`, `pointer_up`,
+`pointer_wheel`, `key_event`, `text_event`); `event_push` takes raw fields. A
+full ring returns `ERR_FULL`, increments `dropped_events` and leaves existing
+events intact. Pushing does not modify UI state; the next `frame(ui, text)`
+drains the queue in FIFO order. Window resize uses the coalesced target/lifecycle
+API below instead of consuming ring slots.
 
 Event semantics (primary button is `BUTTON_LEFT = 0`):
 
@@ -263,8 +264,15 @@ Event semantics (primary button is `BUTTON_LEFT = 0`):
   editable node's caret, replacing any selection while the 64-byte slot has
   room. A full slot rejects the edit without dirtying; readonly/disabled fields
   ignore events without dirtying.
-- `resize_event(width, height)`: updates the viewport, relayouts, clamps scroll
-  offsets and damages the full new viewport.
+- `resize_begin()`, `resize_event(width, height)`, `resize_end(width, height)`:
+  coalesced viewport lifecycle. `resize_event` overwrites one pending target
+  (latest wins, no event-ring slot), `resize_begin` marks an interactive resize
+  active, and `resize_end` submits the authoritative final size and clears the
+  active flag. `resize(width, height)` applies an immediate atomic viewport
+  change and discards any pending target. At the next frame the pending target
+  updates the viewport, relayouts, clamps scroll offsets and damages the full
+  new viewport; a stale legacy `EV_RESIZE` in the ring cannot override an
+  explicit pending target. See "Resize contract" below.
 
 Hit testing walks the tree front-to-back (last child subtree first, then the
 node itself), skips hidden and disabled subtrees, intersects clip rectangles
@@ -546,6 +554,45 @@ pass byte buffers; the core never calls the OS.
   as `text_event`; add clipboard/IME callbacks and use `cursor_at` with
   `glfwSetCursor` (cursor objects not yet implemented in the GL host).
 
+## Resize contract (all backends)
+
+The platform-neutral resize state machine lives in `gui_core`; platform hosts
+only translate OS events and synchronize their presentation surface:
+
+- **Single source of truth:** `resize_begin(ui)`, `resize_event(ui, w, h)`,
+  `resize_end(ui, w, h)`, `resize(ui, w, h)`, `resize_active(ui)` and
+  `resize_pending(ui)` own the logical viewport. `resize_event` stores one
+  pending target, so a burst of window callbacks cannot fill the event ring or
+  replay an old size after a newer one. `frame_ext` applies the latest target
+  before layout/hit-testing and again after queued events; a stale queued
+  legacy `EV_RESIZE` is ignored when an explicit pending target exists.
+- **No global scaling:** resize changes container allocation only. Controls
+  keep their logical sizes; fixed nodes/headers stay at the same top-left
+  position while auto/flex containers absorb extra space. DPI/backing scale is
+  a separate logical-to-device-pixel mapping, never a window-resize behavior.
+  Headless `tests/gui.zcr` locks these invariants (latest-wins coalescing,
+  begin/end lifecycle, stale-event immunity, fixed anchors vs auto growth).
+- **Backend responsibilities (platform-specific, not in core):**
+  - macOS AppKit/Metal: render during `setFrameSize:`/`windowDidResize:`;
+    enable `presentsWithTransaction` during live resize and restore async
+    presentation afterwards so the first frame still appears immediately;
+    keep old drawables anchored without global stretching; map pointer/IME
+    rects in logical points.
+  - Linux GLFW/OpenGL: coalesce framebuffer-size callbacks into
+    `resize_event`, update `glViewport`/scissor from the same logical size, and
+    redraw from the callback or next frame; never replay old callback sizes.
+  - Windows/Win32/D3D: handle `WM_ENTERSIZEMOVE`/`WM_SIZE`/`WM_EXITSIZEMOVE`
+    with the same `resize_begin`/`resize_event`/`resize_end` contract and
+    resize the swap chain to the final client size.
+  - Web/wasm: drive `resize_event` from `ResizeObserver`/canvas changes with
+    latest-wins coalescing, CSS/DOM layout fixed sizes, and DPR separate from
+    resize.
+- **Changing a backend:** if a host needs a new resize/presentation workaround,
+  first express the invariant in `gui_core` + a headless test when it is
+  platform-neutral; keep only OS/GPU commit mechanics in the host, and update
+  this section and `AGENTS.md` with the contract. Run the headless GUI suites
+  and the real backend script.
+
 ## Draw-list format
 
 `gui_draw::CMD_WORDS = 8`: word 0 is the opcode and words 1..7 are arguments.
@@ -614,7 +661,8 @@ the core library.
    hover/active/focus overlays, invalidation, clear color and command overflow;
 3. hit testing through clips, overflow, hidden subtrees and overlapping
    parents/children; Tab/Shift+Tab/Escape, pointer click/cancel, Enter/Space,
-   wheel snapshot, resize, state clearing on hide and event ring capacity;
+   wheel snapshot, coalesced/lifecycle resize and stale-event immunity, fixed
+   anchors vs auto growth, state clearing on hide and event ring capacity;
 4. UTF-8 text input, backspace over multi-byte scalars, Space behavior,
    replacement, 64-byte slot limits and text-arena exhaustion;
 5. rasterizer pixels for clear, half-open rects, offsets, clips, alpha blend,

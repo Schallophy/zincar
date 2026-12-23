@@ -21,3 +21,13 @@
 
 - Use English for source comments, documentation, commit messages, PRs, and default diagnostics. Put translations of user-facing messages in the project's internationalization layer, not inline in compiler code or mixed into English docs.
 - Non-English text used explicitly as Unicode test data is not translated UI. Keep it limited to fixtures or examples demonstrating the exact text behavior; do not replace it with ASCII if that would remove coverage.
+
+## Zinui / GUI layout and resize
+
+Applies to `experiments/gui/` and any GUI host or backend:
+
+- Layout and resize state belong to `gui_core`, not individual hosts. Never scale the whole UI, controls, or fonts to fit a window, and never add host-side layout/reflow. Controls keep logical sizes; only explicit auto/flex containers absorb extra space.
+- Use `gui_core::resize_begin`, `resize_event`, and `resize_end` for window resize. `resize_event` is coalesced/latest-wins and must not consume event-ring slots or be replaced with a queue of stale `EV_RESIZE` records. Hosts must submit the latest logical viewport and honor the final `resize_end` size.
+- Keep OS/GPU presentation mechanics in the platform host (for example AppKit `setFrameSize:`/live-resize transaction synchronization, GLFW framebuffer callbacks, Win32 `WM_SIZE`/`WM_ENTERSIZEMOVE`, Web `ResizeObserver`/DPR). Keep DPI/backing scale separate from logical resize.
+- When a resize or presentation workaround reveals a reusable invariant, add it to `gui_core` (or the shared GUI contract) and cover it with a headless test in `tests/gui.zcr` or the relevant backend suite; update `experiments/gui/README.md` and keep platform-specific code documented. Do not leave divergent behavior only in one host without documenting and testing it.
+- Before shipping GUI changes, run `./bin/zincar test -j 4 --strict --trust gui gui_widgets gui_editing gpu metal` and the relevant real backend script (`experiments/gui/run_metal_macos.sh`, `run_gl_linux.sh`).
