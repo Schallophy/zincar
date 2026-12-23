@@ -5,6 +5,7 @@ from trusted base configuration, not from the producer's artifact directory or
 PR-controlled metadata. No archive is unpacked.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
@@ -248,7 +249,7 @@ def worker(work, mode, target):
 
 
 def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=None,
-                 function_pair=None, *, native_manifest=None):
+                 function_pair=None, *, native_manifest=None, identical_sources=False):
     compiler, assembler = frozen
     start = perf_counter()
     tag = "--target=" + target
@@ -256,9 +257,16 @@ def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=No
     test.mkdir(parents=True)
     label = (tools.anchor_label() if native_manifest is None else
              "native-predecessor:" + sha(native_manifest.read_bytes()))
-    if tools.build_test_tools(str(compiler), str(assembler), label) != 0:
-        raise ValueError("could not reconstruct PR compiler and assembler")
     compiler1, assembler1 = test / "zincar1", test / "zincar-as"
+    if identical_sources:
+        if native_manifest is None:
+            raise ValueError("identical-source reuse requires a native manifest")
+        shutil.copy2(compiler, compiler1)
+        shutil.copy2(assembler, assembler1)
+        tools.set_live_main_origin(str(compiler1), label, tools.live_main_args())
+        tools.set_live_main_origin(str(assembler1), label, tools.live_as_args())
+    elif tools.build_test_tools(str(compiler), str(assembler), label) != 0:
+        raise ValueError("could not reconstruct PR compiler and assembler")
 
     def run(argv, status=0):
         p = subprocess.run(argv, cwd=work, capture_output=True, timeout=120)
@@ -277,12 +285,23 @@ def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=No
 
     policy = runpy.run_path(str(work / "tools/tool_policy.py"))
     main_flags = [policy["COMPILER_STACK"], *policy["live_main_module_args"]()]
-    compiler2, compiler3 = test / "zincar2", test / "zincar3"
-    a, second = compile_file(compiler1, "compiler/main.zcr", compiler2, main_flags)
-    b, third = compile_file(compiler2, "compiler/main.zcr", compiler3, main_flags)
-    if not second or second != third or second != compiler1.read_bytes() or a != b:
-        raise ValueError("current-tool generations do not converge")
-    if native_manifest is not None:
+    if identical_sources:
+        # The authenticated upstream producer already proved the exact inputs
+        # from independent roots. Rebuild only the unpublished backend tool;
+        # the optimized tools, application probes, fresh base compiler byte
+        # comparison and live policy gates still run below.
+        compiler3 = compiler1
+        backend = test / "zincar-be"
+        compile_file(compiler1, "compiler/asmprint.zcr", backend, main_flags)
+        tools.set_live_main_origin(str(backend), label, tools.live_main_args())
+        print("FAST TRUST: exact native source inventory unchanged; reusing independently verified compiler and assembler", flush=True)
+    else:
+        compiler2, compiler3 = test / "zincar2", test / "zincar3"
+        a, second = compile_file(compiler1, "compiler/main.zcr", compiler2, main_flags)
+        b, third = compile_file(compiler2, "compiler/main.zcr", compiler3, main_flags)
+        if not second or second != third or second != compiler1.read_bytes() or a != b:
+            raise ValueError("current-tool generations do not converge")
+    if native_manifest is not None and not identical_sources:
         _, assembler2 = compile_file(compiler1, "compiler/as.zcr", test / "as2",
                                      [policy["COMPILER_STACK"], *policy["live_as_module_args"]()])
         _, assembler3 = compile_file(compiler3, "compiler/as.zcr", test / "as3",
@@ -295,7 +314,9 @@ def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=No
         probe = test / "probe"
         compile_file(compiler3, source, probe)
         run([probe], status=want)
-    print(f"Fast current reconstruction and convergence: {perf_counter() - start:.3f} s", flush=True)
+    phase = ("Fast identical-source probes and backend build" if identical_sources
+             else "Fast current reconstruction and convergence")
+    print(f"{phase}: {perf_counter() - start:.3f} s", flush=True)
 
     if native_manifest is not None:
         start = perf_counter()
@@ -331,14 +352,47 @@ def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=No
         token = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
         token["verify"](work, target, token_previous, *token_pair)
         token["verify_functions"](work, target, token_pair[0], *function_pair)
-    for gate in GATES:
-        subprocess.run([*PY, "tools/" + gate, target, compiler3, assembler1],
-                       cwd=work, check=True)
+    if native_manifest is not None:
+        native_posix_gates(work, target, compiler3, assembler1)
+    else:
+        for gate in GATES:
+            subprocess.run([*PY, "tools/" + gate, target, compiler3, assembler1],
+                           cwd=work, check=True)
     if (work / ".build/anchor").exists():
         raise ValueError("unexpected historical anchor replay during fast verification")
     print(f"Fast native policy gates: {perf_counter() - start:.3f} s", flush=True)
-    print("FAST TRUST PASS: current three-generation convergence and native gates; no anchor replay", flush=True)
+    if identical_sources:
+        print("FAST TRUST PASS: identical-source predecessor, current base compiler parity and native gates; no anchor replay", flush=True)
+    else:
+        print("FAST TRUST PASS: current three-generation convergence and native gates; no anchor replay", flush=True)
     return compiler3, assembler1
+
+
+def native_posix_gates(work, target, compiler, assembler):
+    """Run independent fixture directories against an immutable prepared pair."""
+    receipt = work / ".build" / f"native-checkout.{target}.sha256"
+    check = ["sh", "tools/checkout-bootstrap-cache.sh", "check"]
+    subprocess.run(check, cwd=work, check=True)
+    before = (receipt.read_bytes(), Path(compiler).read_bytes(), Path(assembler).read_bytes())
+
+    def gate_output(gate):
+        return subprocess.run([*PY, "tools/" + gate, target, compiler, assembler],
+                              cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    # The gates create distinct mkdtemp source/build paths. Their public
+    # launcher calls consume the checked receipt and cannot legitimately
+    # reconstruct current tools. Each subprocess must actually exit zero.
+    workers = min(len(GATES), os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(gate_output, GATES))
+    for gate, result in zip(GATES, results):
+        print(f"--- native policy gate {gate} (exit {result.returncode}) ---", flush=True)
+        print(result.stdout.decode("utf-8", "replace"), end="", flush=True)
+    for result in results:
+        result.check_returncode()
+    if before != (receipt.read_bytes(), Path(compiler).read_bytes(), Path(assembler).read_bytes()):
+        raise ValueError("native policy gates changed the verified tools or receipt")
+    subprocess.run(check, cwd=work, check=True)
 
 
 @contextmanager

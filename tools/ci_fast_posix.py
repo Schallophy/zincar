@@ -127,7 +127,13 @@ def native_baseline_inputs(args, target):
                     subprocess.run(["sh", "tools/bootstrap.sh", "--manifest-only"],
                                    stdout=output, cwd=work, check=True)
                 tools = runpy.run_path(str(work / "bin/zincar"))["Tools"](target, "native-auto")
-                current = FROZEN["verify_posix"](work, target, tools, pair, native_manifest=manifest)
+                # Never allow candidate changes to the native source inventory
+                # generator or policy to assert an identical input set.
+                same_recipe = all((work / name).read_bytes() == (ROOT / name).read_bytes()
+                                  for name in ("tools/bootstrap.sh", "tools/tool_policy.py", "bin/zincar"))
+                identical = same_recipe and manifest.read_bytes() == verified["source.manifest"]
+                current = FROZEN["verify_posix"](work, target, tools, pair, native_manifest=manifest,
+                                                identical_sources=identical)
                 result = read_prepared(work / ".build", target, native=True)
                 for name, path in zip(("test/zincar1", "test/zincar-as"), current):
                     if result[name] != path.read_bytes():
