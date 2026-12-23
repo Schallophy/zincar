@@ -50,6 +50,12 @@ fn main() i64 {
             if @Lvalue != n@R { return 6; }
         }
     }
+    match @Lchoice@R {
+        None() { return 8; }
+        Some(other) {
+            if @Lother != n@R { return 9; }
+        }
+    }
     switch @Ln@R {
         case 42 { }
         default { return 7; }
@@ -105,6 +111,8 @@ def exercise(compiler, root, target, work, *, build, relative_output, env=None):
         ("match (E.A()) { case A() {} case B(x) {} }", None),
         ("match E.A() { case A() {} case B(x) {} }", None),
         ("match E.A() { case A() {} }", b"missing match arm B"),
+        ("match E.A() { A() {} B(x) {} }", None),
+        ("match E.A() { A() {} case B(x) {} }", None),
         ("match () { case A() {} }", b"Expected expression"),
         ("match (E.A() { case A() {} }", b"Expected ')'(match)"),
         ("match { case A() {} }", b"Expected expression"),
