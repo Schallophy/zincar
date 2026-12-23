@@ -1,4 +1,4 @@
-// gui_core — portable retained-tree UI core for Zincar (headless UI core).
+// zinui_core — portable retained-tree UI core for Zincar (headless UI core).
 //
 // Everything lives in caller-owned storage:
 //
@@ -8,14 +8,14 @@
 // No OS, GPU, clock or allocator calls are made here. Every frame is a
 // deterministic function of the arena, the text bytes and queued input
 // events. The core is written in checked-safe Zincar; the only raw operations
-// in the GUI experiment are none at all.
+// in the Zinui experiment are none at all.
 //
-// See experiments/gui/README.md for the architecture, layout rules, event
-// semantics and the draw-list command table in gui_draw.
-module gui_core;
+// See experiments/zinui/README.md for the architecture, layout rules, event
+// semantics and the draw-list command table in zinui_draw.
+module zinui_core;
 
-use gui_draw
-use gui_font
+use zinui_draw
+use zinui_font
 
 pub const VERSION = 1;
 pub const MAGIC = 0x5A475549;
@@ -277,7 +277,7 @@ fn hdr_ok(ui: []mut i64) i64 {
     let ev_off = ui[self::H_EV_OFF];
     if (node_off != self::HDR_WORDS) { return 0; }
     if (cmd_off != node_off + node_cap * self::NODE_WORDS) { return 0; }
-    if (ev_off != cmd_off + cmd_cap * gui_draw::CMD_WORDS) { return 0; }
+    if (ev_off != cmd_off + cmd_cap * zinui_draw::CMD_WORDS) { return 0; }
     let total = ev_off + ev_cap * self::EVENT_WORDS;
     if (ui[self::H_WORDS] != total) { return 0; }
     if (total > len(ui)) { return 0; }
@@ -415,7 +415,7 @@ pub fn arena_words(nodes: i64, cmds: i64, events: i64) i64 {
     if (nodes < 1 || cmds < 1 || events < 1) { return -1; }
     if (nodes > 1000000 || cmds > 1000000 || events > 1000000) { return -1; }
     return self::HDR_WORDS + nodes * self::NODE_WORDS +
-        cmds * gui_draw::CMD_WORDS + events * self::EVENT_WORDS;
+        cmds * zinui_draw::CMD_WORDS + events * self::EVENT_WORDS;
 }
 
 // Initialize an arena. Returns the used subrange of mem, or an empty slice
@@ -434,7 +434,7 @@ pub fn init(mem: []mut i64, text: []mut u8, width: i64, height: i64,
     }
     let node_off = self::HDR_WORDS;
     let cmd_off = node_off + nodes * self::NODE_WORDS;
-    let ev_off = cmd_off + cmds * gui_draw::CMD_WORDS;
+    let ev_off = cmd_off + cmds * zinui_draw::CMD_WORDS;
     mem[self::H_MAGIC] = self::MAGIC;
     mem[self::H_VERSION] = self::VERSION;
     mem[self::H_WORDS] = need;
@@ -709,7 +709,7 @@ pub fn node_set_image(ui: []mut i64, id: i64, tex_off: i64, tex_w: i64,
     if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
     if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
     if (tex_off < 0) { return self::ERR_ARG; }
-    let dims = gui_draw::pack_image_dims(tex_w, tex_h);
+    let dims = zinui_draw::pack_image_dims(tex_w, tex_h);
     if (dims == 0) { return self::ERR_ARG; }
     let base = self::node_base(ui, id);
     let flags = ui[base + self::N_FLAGS] | self::FLAG_IMAGE;
@@ -1509,7 +1509,7 @@ fn wrapped_line_count(ui: []mut i64, text: []mut u8, id: i64) i64 {
     if ((flags & self::FLAG_WRAP) == 0 || (flags & self::FLAG_EDITABLE) != 0) {
         return self::newline_count(ui, text, id) + 1;
     }
-    let max_cols = ui[base + self::N_CW] / gui_font::ADVANCE;
+    let max_cols = ui[base + self::N_CW] / zinui_font::ADVANCE;
     let cols = self::max_i64_local(max_cols, 1);
     var count = 1;
     var start = 0;
@@ -2470,7 +2470,7 @@ fn slider_nudge(ui: []mut i64, id: i64, delta: i64) i64 {
 fn editable_pointer(ui: []mut i64, text: []mut u8, id: i64,
                     x: i64, y: i64) i64 {
     let base = self::node_base(ui, id);
-    let adv = gui_font::ADVANCE;
+    let adv = zinui_font::ADVANCE;
     let flags = ui[base + self::N_FLAGS];
     let n = ui[base + self::N_TEXT_LEN];
     if ((flags & self::FLAG_MULTILINE) != 0) {
@@ -2969,7 +2969,7 @@ fn editable_scroll_clamp(ui: []mut i64, text: []mut u8, id: i64) {
     let caret = self::clamp_i64(ui[base + self::N_CARET], 0, tlen);
     if ((flags & self::FLAG_MULTILINE) != 0) {
         let lines = self::newline_count(ui, text, id) + 1;
-        let last_gap = self::LINE_HEIGHT - gui_font::GLYPH_HEIGHT;
+        let last_gap = self::LINE_HEIGHT - zinui_font::GLYPH_HEIGHT;
         var total_h = lines * self::LINE_HEIGHT - last_gap;
         if (total_h < 0) { total_h = 0; }
         var maxs = 0;
@@ -2978,7 +2978,7 @@ fn editable_scroll_clamp(ui: []mut i64, text: []mut u8, id: i64) {
         if (ch > 0) {
             let line = self::lines_before(ui, text, id, caret);
             let ct = line * self::LINE_HEIGHT;
-            let cb = ct + gui_font::GLYPH_HEIGHT;
+            let cb = ct + zinui_font::GLYPH_HEIGHT;
             if (ct < scroll) { scroll = ct; }
             if (cb > scroll + ch) { scroll = cb - ch; }
         }
@@ -2989,7 +2989,7 @@ fn editable_scroll_clamp(ui: []mut i64, text: []mut u8, id: i64) {
             (flags & (self::FLAG_DISABLED | self::FLAG_READONLY)) == 0) {
             bytes = self::sat_add(bytes, ui[self::H_IME_LEN]);
         }
-        let total_w = self::sat_mul_pos(bytes, gui_font::ADVANCE);
+        let total_w = self::sat_mul_pos(bytes, zinui_font::ADVANCE);
         var maxs = 0;
         if (total_w > cw) { maxs = total_w - cw + 1; }
         scroll = self::clamp_i64(scroll, 0, maxs);
@@ -2999,7 +2999,7 @@ fn editable_scroll_clamp(ui: []mut i64, text: []mut u8, id: i64) {
                 (flags & (self::FLAG_DISABLED | self::FLAG_READONLY)) == 0) {
                 vis = self::sat_add(vis, self::ime_preedit_caret(ui));
             }
-            let cpx = self::sat_mul_pos(vis, gui_font::ADVANCE);
+            let cpx = self::sat_mul_pos(vis, zinui_font::ADVANCE);
             if (cpx < scroll) { scroll = cpx; }
             if (cpx > scroll + cw - 1) { scroll = cpx - cw + 1; }
         }
@@ -3050,7 +3050,7 @@ fn emit(ui: []mut i64, op: i64, p1: i64, p2: i64, p3: i64, p4: i64,
         ui[self::H_ERR] = self::ERR_FULL;
         return 0;
     }
-    let base = ui[self::H_CMD_OFF] + count * gui_draw::CMD_WORDS;
+    let base = ui[self::H_CMD_OFF] + count * zinui_draw::CMD_WORDS;
     ui[base] = op;
     ui[base + 1] = p1;
     ui[base + 2] = p2;
@@ -3102,9 +3102,9 @@ fn draw_label_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
     let center = (flags & self::FLAG_ALIGN_CENTER) != 0;
     let right = (flags & self::FLAG_ALIGN_RIGHT) != 0;
     let wrap = (flags & self::FLAG_WRAP) != 0;
-    let adv = gui_font::ADVANCE;
+    let adv = zinui_font::ADVANCE;
     if (wrap) {
-        self::emit(ui, gui_draw::OP_CLIP_PUSH, tx0, ty0, cw0, ch0, 0, 0, 0);
+        self::emit(ui, zinui_draw::OP_CLIP_PUSH, tx0, ty0, cw0, ch0, 0, 0, 0);
         var cols = aw / adv;
         if (cols < 1) { cols = 1; }
         var y = ty0;
@@ -3122,7 +3122,7 @@ fn draw_label_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
                 if (center) { lx = self::sat_add(ax, (aw - wpx) / 2); }
                 else if (right) { lx = self::sat_add(ax, aw - wpx); }
                 if (lx < tx0) { lx = tx0; }
-                self::emit(ui, gui_draw::OP_TEXT, lx, y, fg, toff + line, n, 1, 0);
+                self::emit(ui, zinui_draw::OP_TEXT, lx, y, fg, toff + line, n, 1, 0);
                 y = self::sat_add(y, self::LINE_HEIGHT);
                 line = le;
                 while (line < end && text[toff + line] == 32) { line = line + 1; }
@@ -3131,7 +3131,7 @@ fn draw_label_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
             start = end + 1;
             y = self::sat_add(y, self::LINE_HEIGHT);
         }
-        self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+        self::emit(ui, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
         return;
     }
     var tx = ax;
@@ -3141,15 +3141,15 @@ fn draw_label_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
         else { tx = self::sat_add(ax, aw - wpx); }
         if (tx < tx0) { tx = tx0; }
     }
-    self::emit(ui, gui_draw::OP_TEXT, tx, ty0, fg, toff, tlen, 1, 0);
+    self::emit(ui, zinui_draw::OP_TEXT, tx, ty0, fg, toff, tlen, 1, 0);
 }
 
 fn draw_editable_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
                       tx0: i64, ty0: i64, cw0: i64, ch0: i64, fg: i64,
                       tlen: i64, flags: i64) {
-    self::emit(ui, gui_draw::OP_CLIP_PUSH, tx0, ty0, cw0, ch0, 0, 0, 0);
-    let adv = gui_font::ADVANCE;
-    let gh = gui_font::GLYPH_HEIGHT;
+    self::emit(ui, zinui_draw::OP_CLIP_PUSH, tx0, ty0, cw0, ch0, 0, 0, 0);
+    let adv = zinui_font::ADVANCE;
+    let gh = zinui_font::GLYPH_HEIGHT;
     let anchor = self::clamp_i64(ui[base + self::N_ANCHOR], 0, tlen);
     let caret = self::clamp_i64(ui[base + self::N_CARET], 0, tlen);
     var sel_lo = anchor;
@@ -3180,30 +3180,30 @@ fn draw_editable_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
             let sx = self::sat_sub(
                 self::sat_add(tx0, self::sat_mul_pos(sel_lo, adv)), scroll);
             let sw = self::sat_mul_pos(sel_hi - sel_lo, adv);
-            self::emit(ui, gui_draw::OP_RECT, sx, ty0, sw, gh,
+            self::emit(ui, zinui_draw::OP_RECT, sx, ty0, sw, gh,
                        self::COLOR_SELECTION, 0, 0);
         }
         if (pre_act) {
             var base_x = self::sat_sub(tx0, scroll);
             if (caret > 0 && toff >= 0) {
-                self::emit(ui, gui_draw::OP_TEXT, base_x, ty0, fg, toff,
+                self::emit(ui, zinui_draw::OP_TEXT, base_x, ty0, fg, toff,
                            caret, 1, 0);
             }
             let px = self::sat_add(base_x, self::sat_mul_pos(caret, adv));
             if (plen > 0 && poff >= 0) {
-                self::emit(ui, gui_draw::OP_TEXT, px, ty0, self::COLOR_PREEDIT,
+                self::emit(ui, zinui_draw::OP_TEXT, px, ty0, self::COLOR_PREEDIT,
                            poff, plen, 1, 0);
-                self::emit(ui, gui_draw::OP_RECT, px, ty0 + gh,
+                self::emit(ui, zinui_draw::OP_RECT, px, ty0 + gh,
                            self::sat_mul_pos(plen, adv), 1,
                            self::COLOR_PREEDIT_UNDERLINE, 0, 0);
             }
             if (caret < tlen && toff >= 0) {
                 let sx = self::sat_add(px, self::sat_mul_pos(plen, adv));
-                self::emit(ui, gui_draw::OP_TEXT, sx, ty0, fg, toff + caret,
+                self::emit(ui, zinui_draw::OP_TEXT, sx, ty0, fg, toff + caret,
                            tlen - caret, 1, 0);
             }
         } else if (tlen > 0 && toff >= 0) {
-            self::emit(ui, gui_draw::OP_TEXT, self::sat_sub(tx0, scroll), ty0,
+            self::emit(ui, zinui_draw::OP_TEXT, self::sat_sub(tx0, scroll), ty0,
                        fg, toff, tlen, 1, 0);
         }
         if (!disabled && focused) {
@@ -3211,10 +3211,10 @@ fn draw_editable_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
             if (pre_act) { vis = self::sat_add(vis, pcaret); }
             let caret_x = self::sat_sub(
                 self::sat_add(tx0, self::sat_mul_pos(vis, adv)), scroll);
-            self::emit(ui, gui_draw::OP_RECT, caret_x, ty0, 1, gh,
+            self::emit(ui, zinui_draw::OP_RECT, caret_x, ty0, 1, gh,
                        self::COLOR_CARET, 0, 0);
         }
-        self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+        self::emit(ui, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
         return;
     }
     let total_lines = self::newline_count(ui, text, id) + 1;
@@ -3234,31 +3234,31 @@ fn draw_editable_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
             if (ov_hi > ov_lo) {
                 let sx = self::sat_add(tx0, self::sat_mul_pos(ov_lo - start, adv));
                 let sw = self::sat_mul_pos(ov_hi - ov_lo, adv);
-                self::emit(ui, gui_draw::OP_RECT, sx, y, sw, gh,
+                self::emit(ui, zinui_draw::OP_RECT, sx, y, sw, gh,
                            self::COLOR_SELECTION, 0, 0);
             }
         }
         if (line == caret_line && pre_act) {
             if (caret > start && toff >= 0) {
-                self::emit(ui, gui_draw::OP_TEXT, tx0, y, fg, toff + start,
+                self::emit(ui, zinui_draw::OP_TEXT, tx0, y, fg, toff + start,
                            caret - start, 1, 0);
             }
             let px = self::sat_add(tx0,
                 self::sat_mul_pos(caret - start, adv));
             if (plen > 0 && poff >= 0) {
-                self::emit(ui, gui_draw::OP_TEXT, px, y, self::COLOR_PREEDIT,
+                self::emit(ui, zinui_draw::OP_TEXT, px, y, self::COLOR_PREEDIT,
                            poff, plen, 1, 0);
-                self::emit(ui, gui_draw::OP_RECT, px, y + gh,
+                self::emit(ui, zinui_draw::OP_RECT, px, y + gh,
                            self::sat_mul_pos(plen, adv), 1,
                            self::COLOR_PREEDIT_UNDERLINE, 0, 0);
             }
             if (end > caret && toff >= 0) {
                 let sx = self::sat_add(px, self::sat_mul_pos(plen, adv));
-                self::emit(ui, gui_draw::OP_TEXT, sx, y, fg, toff + caret,
+                self::emit(ui, zinui_draw::OP_TEXT, sx, y, fg, toff + caret,
                            end - caret, 1, 0);
             }
         } else if (end > start && toff >= 0) {
-            self::emit(ui, gui_draw::OP_TEXT, tx0, y, fg, toff + start,
+            self::emit(ui, zinui_draw::OP_TEXT, tx0, y, fg, toff + start,
                        end - start, 1, 0);
         }
         if (end >= tlen) { break; }
@@ -3272,10 +3272,10 @@ fn draw_editable_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
         let cx = self::sat_add(tx0, self::sat_mul_pos(col, adv));
         let cy = self::sat_sub(
             self::sat_add(ty0, caret_line * self::LINE_HEIGHT), scroll);
-        self::emit(ui, gui_draw::OP_RECT, cx, cy, 1, gh,
+        self::emit(ui, zinui_draw::OP_RECT, cx, cy, 1, gh,
                    self::COLOR_CARET, 0, 0);
     }
-    self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+    self::emit(ui, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
 }
 
 fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
@@ -3292,12 +3292,12 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
     let disabled = (flags & self::FLAG_DISABLED) != 0;
     let layer = (flags & self::FLAG_LAYER) != 0;
     if (layer) {
-        self::emit(ui, gui_draw::OP_LAYER_PUSH, id, 0, 0, bw, bh, opacity, 0);
+        self::emit(ui, zinui_draw::OP_LAYER_PUSH, id, 0, 0, bw, bh, opacity, 0);
     }
     if (bw > 0 && bh > 0) {
         let bg = ui[base + self::N_BG];
         if ((bg & 255) != 0) {
-            self::emit_box(ui, gui_draw::OP_RECT, gui_draw::OP_ROUNDED_RECT,
+            self::emit_box(ui, zinui_draw::OP_RECT, zinui_draw::OP_ROUNDED_RECT,
                            0, 0, bw, bh, radius, bg);
         }
         if ((flags & self::FLAG_INTERACTIVE) != 0 && !disabled) {
@@ -3308,14 +3308,14 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
                 overlay = self::COLOR_HOVER;
             }
             if (overlay != 0) {
-                self::emit_box(ui, gui_draw::OP_RECT, gui_draw::OP_ROUNDED_RECT,
+                self::emit_box(ui, zinui_draw::OP_RECT, zinui_draw::OP_ROUNDED_RECT,
                                0, 0, bw, bh, radius, overlay);
             }
         }
         let border = ui[base + self::N_BORDER];
         let border_w = ui[base + self::N_BORDER_W];
         if (border_w > 0 && (border & 255) != 0) {
-            self::emit(ui, gui_draw::OP_BORDER, 0, 0, bw, bh, radius, border_w, border);
+            self::emit(ui, zinui_draw::OP_BORDER, 0, 0, bw, bh, radius, border_w, border);
         }
         let tx0 = ui[base + self::N_CX] - bx;
         let ty0 = ui[base + self::N_CY] - by;
@@ -3324,7 +3324,7 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
         let fg = ui[base + self::N_FG];
         let tlen = ui[base + self::N_TEXT_LEN];
         if ((flags & self::FLAG_IMAGE) != 0 && cw0 > 0 && ch0 > 0) {
-            self::emit(ui, gui_draw::OP_IMAGE, tx0, ty0, cw0, ch0,
+            self::emit(ui, zinui_draw::OP_IMAGE, tx0, ty0, cw0, ch0,
                        ui[base + self::N_SCROLL], ui[base + self::N_CARET],
                        ui[base + self::N_ANCHOR]);
         }
@@ -3338,7 +3338,7 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
                 if (max > 0 && value > 0) {
                     let fill_w = self::sat_mul_pos(cw0, value) / max;
                     if (fill_w > 0) {
-                        self::emit(ui, gui_draw::OP_RECT, tx0, ty0, fill_w, ch0,
+                        self::emit(ui, zinui_draw::OP_RECT, tx0, ty0, fill_w, ch0,
                                    self::COLOR_ACCENT, 0, 0);
                     }
                 }
@@ -3351,7 +3351,7 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
                         var th = 3;
                         if (th > ch0) { th = ch0; }
                         if (th > 0) {
-                            self::emit(ui, gui_draw::OP_RECT, tx,
+                            self::emit(ui, zinui_draw::OP_RECT, tx,
                                        ty0 + ch0 - th, 1, th,
                                        self::COLOR_TICK, 0, 0);
                         }
@@ -3366,7 +3366,7 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
                         thumb_x = self::sat_add(tx0,
                             self::sat_mul_pos(cw0 - thumb_w, value) / max);
                     }
-                    self::emit(ui, gui_draw::OP_RECT, thumb_x, ty0, thumb_w, ch0,
+                    self::emit(ui, zinui_draw::OP_RECT, thumb_x, ty0, thumb_w, ch0,
                                self::COLOR_FG, 0, 0);
                 }
             }
@@ -3377,19 +3377,19 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
             if (ind < 0) { ind = 0; }
             if (ind > 0) {
                 let iy = self::sat_add(ty0, (ch0 - ind) / 2);
-                self::emit(ui, gui_draw::OP_BORDER, tx0, iy, ind, ind, 2, 1,
+                self::emit(ui, zinui_draw::OP_BORDER, tx0, iy, ind, ind, 2, 1,
                            self::COLOR_CONTROL_BORDER);
                 if (ui[base + self::N_VALUE] != 0) {
                     if ((flags & self::FLAG_CHECKMARK) != 0 && ind >= 10) {
                         let ck = self::COLOR_ACCENT;
-                        self::emit(ui, gui_draw::OP_RECT, tx0 + 2, iy + 5, 2, 2, ck, 0, 0);
-                        self::emit(ui, gui_draw::OP_RECT, tx0 + 4, iy + 7, 2, 2, ck, 0, 0);
-                        self::emit(ui, gui_draw::OP_RECT, tx0 + 6, iy + 5, 2, 2, ck, 0, 0);
-                        self::emit(ui, gui_draw::OP_RECT, tx0 + 8, iy + 3, 2, 2, ck, 0, 0);
+                        self::emit(ui, zinui_draw::OP_RECT, tx0 + 2, iy + 5, 2, 2, ck, 0, 0);
+                        self::emit(ui, zinui_draw::OP_RECT, tx0 + 4, iy + 7, 2, 2, ck, 0, 0);
+                        self::emit(ui, zinui_draw::OP_RECT, tx0 + 6, iy + 5, 2, 2, ck, 0, 0);
+                        self::emit(ui, zinui_draw::OP_RECT, tx0 + 8, iy + 3, 2, 2, ck, 0, 0);
                     } else {
                         let inner = ind - 6;
                         if (inner > 0) {
-                            self::emit(ui, gui_draw::OP_RECT, tx0 + 3, iy + 3,
+                            self::emit(ui, zinui_draw::OP_RECT, tx0 + 3, iy + 3,
                                        inner, inner, self::COLOR_ACCENT, 0, 0);
                         }
                     }
@@ -3404,7 +3404,7 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
                                   fg, tlen, flags);
         }
         if (id == ui[self::H_FOCUS] && !disabled) {
-            self::emit(ui, gui_draw::OP_BORDER, 0, 0, bw, bh, radius, 2, self::COLOR_FOCUS);
+            self::emit(ui, zinui_draw::OP_BORDER, 0, 0, bw, bh, radius, 2, self::COLOR_FOCUS);
         }
     }
     if (kind == self::KIND_ROW || kind == self::KIND_COLUMN) {
@@ -3414,43 +3414,43 @@ fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
         let cw = ui[base + self::N_CW];
         let ch = ui[base + self::N_CH];
         if (clip) {
-            self::emit(ui, gui_draw::OP_CLIP_PUSH, cx - bx, cy - by, cw, ch, 0, 0, 0);
+            self::emit(ui, zinui_draw::OP_CLIP_PUSH, cx - bx, cy - by, cw, ch, 0, 0, 0);
         }
         var child = ui[base + self::N_FIRST];
         while (child >= 0) {
             let cb = self::node_base(ui, child);
             if ((ui[cb + self::N_FLAGS] & self::FLAG_HIDDEN) == 0) {
-                self::emit(ui, gui_draw::OP_OFFSET_PUSH,
+                self::emit(ui, zinui_draw::OP_OFFSET_PUSH,
                            ui[cb + self::N_BX] - bx, ui[cb + self::N_BY] - by,
                            0, 0, 0, 0, 0);
                 self::draw_node(ui, text, child);
-                self::emit(ui, gui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
+                self::emit(ui, zinui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
             }
             child = ui[cb + self::N_NEXT];
         }
         if (clip) {
-            self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+            self::emit(ui, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
         }
         if (self::scrollbar_ok_node(ui, id)) {
             let tr = self::scrollbar_track_node(ui, id);
             let th = self::scrollbar_thumb_node(ui, id);
-            self::emit(ui, gui_draw::OP_RECT,
+            self::emit(ui, zinui_draw::OP_RECT,
                        self::sat_sub(tr.x, bx), self::sat_sub(tr.y, by),
                        tr.w, tr.h,
                        self::COLOR_SCROLLBAR_TRACK, 0, 0);
             var rad = 2;
             if (rad * 2 > th.w || rad * 2 > th.h) { rad = 0; }
-            self::emit_box(ui, gui_draw::OP_RECT, gui_draw::OP_ROUNDED_RECT,
+            self::emit_box(ui, zinui_draw::OP_RECT, zinui_draw::OP_ROUNDED_RECT,
                            self::sat_sub(th.x, bx), self::sat_sub(th.y, by),
                            th.w, th.h, rad, self::COLOR_SCROLLBAR_THUMB);
         }
     }
     if (disabled && bw > 0 && bh > 0) {
-        self::emit_box(ui, gui_draw::OP_RECT, gui_draw::OP_ROUNDED_RECT,
+        self::emit_box(ui, zinui_draw::OP_RECT, zinui_draw::OP_ROUNDED_RECT,
                        0, 0, bw, bh, radius, self::COLOR_DISABLED);
     }
     if (layer) {
-        self::emit(ui, gui_draw::OP_LAYER_POP, id, 0, 0, 0, 0, 0, 0);
+        self::emit(ui, zinui_draw::OP_LAYER_POP, id, 0, 0, 0, 0, 0, 0);
     }
 }
 
@@ -3495,7 +3495,7 @@ pub fn frame_ext(ui: []mut i64, text: []mut u8, hist: []mut i64) i64 {
     }
     self::relayout(ui, text);
     ui[self::H_CMD_COUNT] = 0;
-    self::emit(ui, gui_draw::OP_CLEAR, ui[self::H_CLEAR], 0, 0, 0, 0, 0, 0);
+    self::emit(ui, zinui_draw::OP_CLEAR, ui[self::H_CLEAR], 0, 0, 0, 0, 0, 0);
     if (ui[self::H_ERR] == 0) { self::draw_node(ui, text, 0); }
     if (ui[self::H_ERR] != 0) {
         self::frame_finish_damage(ui);
@@ -3700,19 +3700,19 @@ pub fn text_selection_end(ui: []mut i64, id: i64) i64 {
 }
 
 // Deterministic pixel width of the node's current UTF-8 bytes using the
-// gui_font ASCII byte advance (6 pixels per byte).
+// zinui_font ASCII byte advance (6 pixels per byte).
 pub fn text_measure(ui: []mut i64, id: i64) i64 {
     if (self::hdr_ok(ui) == 0) { return 0; }
     if (self::valid_node(ui, id) == 0) { return 0; }
     let base = self::node_base(ui, id);
     let n = ui[base + self::N_TEXT_LEN];
     if (n <= 0) { return 0; }
-    return self::sat_mul_pos(n, gui_font::ADVANCE);
+    return self::sat_mul_pos(n, zinui_font::ADVANCE);
 }
 
 // Caret pixel offset relative to the content origin (single line / logical).
 pub fn text_caret_x(ui: []mut i64, id: i64) i64 {
-    return self::sat_mul_pos(self::text_caret(ui, id), gui_font::ADVANCE);
+    return self::sat_mul_pos(self::text_caret(ui, id), zinui_font::ADVANCE);
 }
 
 // Current editable scroll offset on the active axis (horizontal for a
@@ -3735,7 +3735,7 @@ pub fn text_line_count(ui: []mut i64, text: []mut u8, id: i64) i64 {
 pub fn text_layout_height(ui: []mut i64, text: []mut u8, id: i64) i64 {
     let lines = self::text_line_count(ui, text, id);
     if (lines <= 0) { return 0; }
-    return lines * self::LINE_HEIGHT - (self::LINE_HEIGHT - gui_font::GLYPH_HEIGHT);
+    return lines * self::LINE_HEIGHT - (self::LINE_HEIGHT - zinui_font::GLYPH_HEIGHT);
 }
 
 pub fn text_caret_line(ui: []mut i64, text: []mut u8, id: i64) i64 {
@@ -3758,7 +3758,7 @@ pub fn text_caret_pos_x(ui: []mut i64, text: []mut u8, id: i64) i64 {
         let ls = self::line_start(ui, text, id, c);
         col = c - ls;
     }
-    return self::sat_mul_pos(col, gui_font::ADVANCE);
+    return self::sat_mul_pos(col, zinui_font::ADVANCE);
 }
 
 pub fn text_caret_pos_y(ui: []mut i64, text: []mut u8, id: i64) i64 {
@@ -3990,7 +3990,7 @@ pub fn draw_cmds(ui: []mut i64) []i64 {
     let off = ui[self::H_CMD_OFF];
     let count = ui[self::H_CMD_COUNT];
     let ro: []i64 = ui;
-    return ro[off..off + count * gui_draw::CMD_WORDS];
+    return ro[off..off + count * zinui_draw::CMD_WORDS];
 }
 
 pub fn viewport_w(ui: []mut i64) i64 {

@@ -43,7 +43,7 @@ CHECKED = (
     ("borrow-fields", FIXTURES / "borrow-fields.zcr", False),
     ("methods", FIXTURES / "methods.zcr", False),
     ("owned-bytes", FIXTURES / "owned-bytes.zcr", False),
-    ("gui-headless", Path("experiments/gui/smoke.zcr"), False),
+    ("zinui-headless", Path("experiments/zinui/smoke.zcr"), False),
 )
 DECIMAL = FIXTURES / "decimal.zcr"
 F64_FORMAT = FIXTURES / "f64/format.zcr"
@@ -111,10 +111,10 @@ SOURCE_MODULES = {
         "experiments/real-project/jsonparse.zcr", "experiments/real-project/jsonchars.zcr"),
     "vendor/xxhash/tests/portable.zcr": ("vendor/xxhash/src/xxhash.zcr",),
     "vendor/fastlz/tests/portable.zcr": ("vendor/fastlz/src/fastlz.zcr",),
-    "experiments/gui/smoke.zcr": (
-        "experiments/gui/gui_draw.zcr", "experiments/gui/gui_font.zcr",
-        "experiments/gui/gui_core.zcr", "experiments/gui/gui_sw.zcr",
-        "experiments/gui/gui_gpu.zcr"),
+    "experiments/zinui/smoke.zcr": (
+        "experiments/zinui/zinui_draw.zcr", "experiments/zinui/zinui_font.zcr",
+        "experiments/zinui/zinui_core.zcr", "experiments/zinui/zinui_sw.zcr",
+        "experiments/zinui/zinui_gpu.zcr"),
 }
 
 
@@ -144,9 +144,9 @@ def windows_sources():
             FIXTURES / "byte-snapshot-range.zcr",
             Path("vendor/xxhash/src/xxhash.zcr"), Path("vendor/xxhash/tests/portable.zcr"),
             Path("vendor/fastlz/src/fastlz.zcr"), Path("vendor/fastlz/tests/portable.zcr"),
-            Path("experiments/gui/gui_draw.zcr"), Path("experiments/gui/gui_font.zcr"),
-            Path("experiments/gui/gui_core.zcr"), Path("experiments/gui/gui_sw.zcr"),
-            Path("experiments/gui/gui_gpu.zcr"))
+            Path("experiments/zinui/zinui_draw.zcr"), Path("experiments/zinui/zinui_font.zcr"),
+            Path("experiments/zinui/zinui_core.zcr"), Path("experiments/zinui/zinui_sw.zcr"),
+            Path("experiments/zinui/zinui_gpu.zcr"))
 
 
 def checkout_output(root, output):

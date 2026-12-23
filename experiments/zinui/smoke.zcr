@@ -1,0 +1,144 @@
+// smoke.zcr — silent checked-safe Zinui headless smoke fixture (exit 42 on success).
+//
+// Built by tests/core_acceptance.py on Linux, macOS and Windows to prove the
+// portable core, input handling, layout, draw list and software renderer work
+// without a window, GPU, display or OS-specific calls.
+use zinui_draw
+use zinui_core
+use zinui_sw
+use zinui_gpu
+
+fn main() i64 {
+    let need = zinui_core::arena_words(8, 48, 8);
+    if (need != 768) { return 1; }
+    var mem: [900]i64 = [];
+    var i = 0;
+    while (i < 900) {
+        mem[i] = -555;
+        i = i + 1;
+    }
+    var text: [128]u8 = [];
+    let ui = zinui_core::init(view_mut(mem), view_mut(text), 80, 48, 8, 48, 8);
+    if (len(ui) != need) { return 2; }
+
+    let clear = zinui_draw::rgba(12, 16, 20, 255);
+    let panel_bg = zinui_draw::rgba(30, 60, 90, 255);
+    let ink = zinui_draw::rgba(240, 240, 240, 255);
+    zinui_core::set_clear(ui, clear);
+    zinui_core::node_set_pad_gap(ui, 0, 4, 3);
+    let panel = zinui_core::node_add(ui, 0, zinui_core::KIND_COLUMN, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_AUTO, 0);
+    if (panel != 1) { return 3; }
+    zinui_core::node_set_pad_gap(ui, panel, 3, 2);
+    zinui_core::node_set_style(ui, panel, panel_bg, ink, ink, 1, 2);
+    zinui_core::node_set_flags(ui, panel, zinui_core::FLAG_CLIP | zinui_core::FLAG_LAYER);
+    zinui_core::node_set_opacity(ui, panel, 200);
+    let button = zinui_core::node_add(ui, panel, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 36, zinui_core::SIZE_FIXED, 16);
+    if (button != 2) { return 4; }
+    zinui_core::node_set_flags(ui, button, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE);
+    zinui_core::node_set_style(ui, button, zinui_draw::rgba(120, 40, 40, 255), ink, ink, 1, 2);
+    if (zinui_core::node_set_text(ui, view_mut(text), button, "Go") != 0) { return 5; }
+    if (zinui_core::frame(ui, view_mut(text)) != 1) { return 6; }
+
+    let pr = zinui_core::node_rect(ui, panel);
+    if (pr.x != 4 || pr.y != 4 || pr.w != 72 || pr.h != 40) { return 7; }
+    let br = zinui_core::node_rect(ui, button);
+    if (br.x != 7 || br.y != 7 || br.w != 36 || br.h != 16) { return 8; }
+
+    var fb: [80 * 48 * 4]u8 = [];
+    var fb2: [80 * 48 * 4]u8 = [];
+    if (zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 80, 48) != 0) { return 9; }
+    if (zinui_sw::pixel(view_mut(fb), 80, 48, 50, 30) != zinui_draw::rgba(26, 50, 74, 255)) { return 10; }
+    if (zinui_sw::pixel(view_mut(fb), 80, 48, 0, 0) != clear) { return 11; }
+
+    var gpu_mem: [512]i64 = [];
+    var gpu_inst: [64 * 48]u8 = [];
+    var gpu_atlas: [6144]u8 = [];
+    let gs = zinui_gpu::init(view_mut(gpu_mem), view_mut(gpu_inst), 80, 48, 16);
+    if (len(gs) == 0) { return 23; }
+    if (zinui_gpu::build_atlas(view_mut(gpu_atlas)) != 0) { return 24; }
+    if (gpu_atlas[10] != 255 || gpu_atlas[0] != 0) { return 25; }
+    let dmg0 = zinui_core::last_damage(ui);
+    if (zinui_gpu::encode(gs, view_mut(gpu_inst), zinui_core::draw_cmds(ui), view_mut(text),
+                        dmg0.x, dmg0.y, dmg0.w, dmg0.h) != 0) { return 26; }
+    if (zinui_gpu::batch_count(gs) < 2 || zinui_gpu::instance_count(gs) < 2) { return 27; }
+    if (zinui_gpu::has_clear(gs) != 1 || zinui_gpu::clear_color(gs) != clear) { return 28; }
+    if (zinui_gpu::damage_flags(gs) != zinui_gpu::DAMAGE_FULL) { return 29; }
+
+    zinui_core::pointer_move(ui, 12, 10);
+    zinui_core::pointer_down(ui, 12, 10, 0);
+    zinui_core::pointer_up(ui, 12, 10, 0);
+    if (zinui_core::frame(ui, view_mut(text)) != 1) { return 12; }
+    if (zinui_core::clicked(ui) != button || zinui_core::focus(ui) != button) { return 13; }
+    if (zinui_core::frame(ui, view_mut(text)) != 0) { return 14; }
+    if (zinui_core::clicked(ui) != -1) { return 15; }
+
+    if (zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 80, 48) != 0) { return 16; }
+    if (zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb2), 80, 48) != 0) { return 16; }
+    let fa: []u8 = fb;
+    let fb_b: []u8 = fb2;
+    var j = 0;
+    while (j < len(fa)) {
+        if (fa[j] != fb_b[j]) { return 17; }
+        j = j + 1;
+    }
+    if (zinui_draw::fnv1a64(fa) != zinui_draw::fnv1a64(fb_b)) { return 18; }
+
+    zinui_core::resize_event(ui, 96, 56);
+    if (zinui_core::frame(ui, view_mut(text)) != 1) { return 19; }
+    let pr2 = zinui_core::node_rect(ui, panel);
+    if (pr2.w != 88 || pr2.h != 48) { return 20; }
+    if (zinui_gpu::resize(gs, 96, 56) != 0) { return 30; }
+    let dmg1 = zinui_core::last_damage(ui);
+    if (zinui_gpu::encode(gs, view_mut(gpu_inst), zinui_core::draw_cmds(ui), view_mut(text),
+                        dmg1.x, dmg1.y, dmg1.w, dmg1.h) != 0) { return 31; }
+    if (zinui_gpu::viewport_w(gs) != 96 || zinui_gpu::viewport_h(gs) != 56) { return 32; }
+    if (zinui_gpu::damage_flags(gs) != zinui_gpu::DAMAGE_FULL) { return 33; }
+    if (mem[need] != -555 || mem[899] != -555) { return 21; }
+    if (zinui_core::text_used(ui) != zinui_core::TEXT_SLOT) { return 22; }
+
+    // Widget/interaction slice: scroll, editable input, toggle and slider.
+    var wmem: [1400]i64 = [];
+    var wtext: [128]u8 = [];
+    let wui = zinui_core::init(view_mut(wmem), view_mut(wtext), 120, 80, 12, 96, 8);
+    if (len(wui) == 0) { return 34; }
+    let sc = zinui_core::scroll_add(wui, 0, 1, 60, 30);
+    zinui_core::node_set_pad_gap(wui, sc, 0, 2);
+    let s1 = zinui_core::node_add(wui, sc, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 50, zinui_core::SIZE_FIXED, 12);
+    let s2 = zinui_core::node_add(wui, sc, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 50, zinui_core::SIZE_FIXED, 12);
+    let s3 = zinui_core::node_add(wui, sc, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 50, zinui_core::SIZE_FIXED, 12);
+    let tf = zinui_core::text_input_add(wui, 0, 80, 16);
+    let tg = zinui_core::toggle_add(wui, 0, 60, 16);
+    let sl = zinui_core::slider_add(wui, 0, 80, 12, 10);
+    if (sc <= 0 || tf <= 0 || tg <= 0 || sl <= 0) { return 35; }
+    if (zinui_core::node_set_text(wui, view_mut(wtext), tf, "ab") != 0) { return 36; }
+    if (zinui_core::frame(wui, view_mut(wtext)) != 1) { return 37; }
+    if (zinui_core::scroll_max(wui, sc) != 10) { return 38; }
+    zinui_core::pointer_wheel(wui, 10, 10, 0, 5);
+    if (zinui_core::frame(wui, view_mut(wtext)) != 1) { return 39; }
+    if (zinui_core::node_scroll(wui, sc) != 5 || zinui_core::wheel_scroll_target(wui) != sc) { return 40; }
+    let s2r = zinui_core::node_rect(wui, s2);
+    if (s2r.y != 9) { return 41; }
+    zinui_core::pointer_down(wui, 10, 38, 0);
+    zinui_core::pointer_up(wui, 10, 38, 0);
+    if (zinui_core::frame(wui, view_mut(wtext)) != 1) { return 42; }
+    if (zinui_core::focus(wui) != tf || zinui_core::text_caret(wui, tf) != 1) { return 43; }
+    zinui_core::text_event(wui, 90);
+    if (zinui_core::frame(wui, view_mut(wtext)) != 1) { return 44; }
+    let wt = zinui_core::node_text(wui, view_mut(wtext), tf);
+    if (len(wt) != 3 || wt[0] != 97 || wt[1] != 90 || wt[2] != 98) { return 45; }
+    if (zinui_core::text_caret(wui, tf) != 2 || zinui_core::text_measure(wui, tf) != 18) { return 46; }
+    zinui_core::pointer_down(wui, 10, 54, 0);
+    zinui_core::pointer_up(wui, 10, 54, 0);
+    if (zinui_core::frame(wui, view_mut(wtext)) != 1) { return 47; }
+    if (zinui_core::node_value(wui, tg) != 1) { return 48; }
+    zinui_core::pointer_down(wui, 40, 68, 0);
+    zinui_core::pointer_up(wui, 40, 68, 0);
+    if (zinui_core::frame(wui, view_mut(wtext)) != 1) { return 49; }
+    if (zinui_core::node_value(wui, sl) != 5) { return 50; }
+    if (zinui_gpu::resize(gs, 120, 80) != 0) { return 51; }
+    let wdmg = zinui_core::last_damage(wui);
+    if (zinui_gpu::encode(gs, view_mut(gpu_inst), zinui_core::draw_cmds(wui),
+                        view_mut(wtext), wdmg.x, wdmg.y, wdmg.w, wdmg.h) != 0) { return 52; }
+    if (zinui_gpu::batch_count(gs) < 2 || zinui_gpu::instance_count(gs) < 8) { return 53; }
+    return 42;
+}

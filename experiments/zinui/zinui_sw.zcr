@@ -1,4 +1,4 @@
-// gui_sw — deterministic pure-Zincar software renderer for gui_draw command lists.
+// zinui_sw — deterministic pure-Zincar software renderer for zinui_draw command lists.
 //
 // The caller owns the framebuffer: a []mut u8 of at least width * height * 4
 // bytes in RGBA8888 order. Rendering is integer-only and single-threaded:
@@ -10,10 +10,10 @@
 // Stack limits: 32 nested clip/offset scopes and 16 nested layers. An
 // unbalanced or truncated command list fails with a negative status instead
 // of corrupting state.
-module gui_sw;
+module zinui_sw;
 
-use gui_draw
-use gui_font
+use zinui_draw
+use zinui_font
 
 pub const OK = 0;
 pub const ERR_INVALID = -1;
@@ -191,10 +191,10 @@ fn draw_text(fb: []mut u8, width: i64, text: []u8, x: i64, y: i64,
     while (i < length) {
         let code: i64 = text[offset + i];
         var col = 0;
-        while (col < gui_font::GLYPH_WIDTH) {
-            let bits = gui_font::glyph_col(code, col);
+        while (col < zinui_font::GLYPH_WIDTH) {
+            let bits = zinui_font::glyph_col(code, col);
             var row = 0;
-            while (row < gui_font::GLYPH_HEIGHT) {
+            while (row < zinui_font::GLYPH_HEIGHT) {
                 if (((bits >> row) & 1) != 0) {
                     self::fill_rect(fb, width, pen_x + col * scale, y + row * scale,
                                     scale, scale, color, cx0, cy0, cx1, cy1, alpha_mul);
@@ -203,7 +203,7 @@ fn draw_text(fb: []mut u8, width: i64, text: []u8, x: i64, y: i64,
             }
             col = col + 1;
         }
-        pen_x = pen_x + gui_font::ADVANCE * scale;
+        pen_x = pen_x + zinui_font::ADVANCE * scale;
         i = i + 1;
     }
 }
@@ -214,8 +214,8 @@ fn draw_text(fb: []mut u8, width: i64, text: []u8, x: i64, y: i64,
 fn draw_image(fb: []mut u8, width: i64, tex: []u8, x: i64, y: i64,
               dst_w: i64, dst_h: i64, tex_off: i64, dims: i64, tint: i64,
               cx0: i64, cy0: i64, cx1: i64, cy1: i64, alpha_mul: i64) i64 {
-    let tw = gui_draw::image_src_w(dims);
-    let th = gui_draw::image_src_h(dims);
+    let tw = zinui_draw::image_src_w(dims);
+    let th = zinui_draw::image_src_h(dims);
     if (tw <= 0 || th <= 0 || tex_off < 0) { return self::ERR_RANGE; }
     let bytes = tw * th * 4;
     if (tex_off > len(tex) || bytes > len(tex) - tex_off) {
@@ -291,7 +291,7 @@ pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
         return self::ERR_RANGE;
     }
     if (len(fb) < width * height * 4) { return self::ERR_INVALID; }
-    if (len(cmds) % gui_draw::CMD_WORDS != 0) { return self::ERR_INVALID; }
+    if (len(cmds) % zinui_draw::CMD_WORDS != 0) { return self::ERR_INVALID; }
 
     var clip_stack: [128]i64 = [];
     var off_stack: [64]i64 = [];
@@ -309,29 +309,29 @@ pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
     var alpha_mul = 255;
     var layer_depth = 0;
 
-    let count = len(cmds) / gui_draw::CMD_WORDS;
+    let count = len(cmds) / zinui_draw::CMD_WORDS;
     var i = 0;
     while (i < count) {
-        let b = i * gui_draw::CMD_WORDS;
+        let b = i * zinui_draw::CMD_WORDS;
         let op = cmds[b];
-        if (op == gui_draw::OP_CLEAR) {
+        if (op == zinui_draw::OP_CLEAR) {
             self::clear_fb(fb, width, height, cmds[b + 1]);
-        } else if (op == gui_draw::OP_RECT) {
+        } else if (op == zinui_draw::OP_RECT) {
             let x = cmds[b + 1] + ox;
             let y = cmds[b + 2] + oy;
             self::fill_rect(fb, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
                             cx0, cy0, cx1, cy1, alpha_mul);
-        } else if (op == gui_draw::OP_ROUNDED_RECT) {
+        } else if (op == zinui_draw::OP_ROUNDED_RECT) {
             let x = cmds[b + 1] + ox;
             let y = cmds[b + 2] + oy;
             self::fill_rounded(fb, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
                                cmds[b + 6], cx0, cy0, cx1, cy1, alpha_mul);
-        } else if (op == gui_draw::OP_BORDER) {
+        } else if (op == zinui_draw::OP_BORDER) {
             let x = cmds[b + 1] + ox;
             let y = cmds[b + 2] + oy;
             self::fill_border(fb, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
                               cmds[b + 6], cmds[b + 7], cx0, cy0, cx1, cy1, alpha_mul);
-        } else if (op == gui_draw::OP_CLIP_PUSH) {
+        } else if (op == zinui_draw::OP_CLIP_PUSH) {
             if (clip_depth >= self::MAX_STACK) { return self::ERR_DEPTH; }
             let sx = cmds[b + 1] + ox;
             let sy = cmds[b + 2] + oy;
@@ -357,7 +357,7 @@ pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
             cy0 = ny0;
             cx1 = nx1;
             cy1 = ny1;
-        } else if (op == gui_draw::OP_CLIP_POP) {
+        } else if (op == zinui_draw::OP_CLIP_POP) {
             if (clip_depth == 0) { return self::ERR_STACK; }
             clip_depth = clip_depth - 1;
             let sb = clip_depth * 4;
@@ -365,7 +365,7 @@ pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
             cy0 = clip_stack[sb + 1];
             cx1 = clip_stack[sb + 2];
             cy1 = clip_stack[sb + 3];
-        } else if (op == gui_draw::OP_OFFSET_PUSH) {
+        } else if (op == zinui_draw::OP_OFFSET_PUSH) {
             if (off_depth >= self::MAX_STACK) { return self::ERR_DEPTH; }
             let sb = off_depth * 2;
             off_stack[sb] = ox;
@@ -373,13 +373,13 @@ pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
             off_depth = off_depth + 1;
             ox = ox + cmds[b + 1];
             oy = oy + cmds[b + 2];
-        } else if (op == gui_draw::OP_OFFSET_POP) {
+        } else if (op == zinui_draw::OP_OFFSET_POP) {
             if (off_depth == 0) { return self::ERR_STACK; }
             off_depth = off_depth - 1;
             let sb = off_depth * 2;
             ox = off_stack[sb];
             oy = off_stack[sb + 1];
-        } else if (op == gui_draw::OP_LAYER_PUSH) {
+        } else if (op == zinui_draw::OP_LAYER_PUSH) {
             if (layer_depth >= self::MAX_LAYERS) { return self::ERR_DEPTH; }
             let opacity = cmds[b + 6];
             if (opacity < 0 || opacity > 255) { return self::ERR_RANGE; }
@@ -409,7 +409,7 @@ pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
             cx1 = nx1;
             cy1 = ny1;
             alpha_mul = (alpha_mul * opacity) / 255;
-        } else if (op == gui_draw::OP_LAYER_POP) {
+        } else if (op == zinui_draw::OP_LAYER_POP) {
             if (layer_depth == 0) { return self::ERR_STACK; }
             layer_depth = layer_depth - 1;
             let sb = layer_depth * 4;
@@ -418,7 +418,7 @@ pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
             cx1 = layer_clip[sb + 2];
             cy1 = layer_clip[sb + 3];
             alpha_mul = layer_alpha[layer_depth];
-        } else if (op == gui_draw::OP_TEXT) {
+        } else if (op == zinui_draw::OP_TEXT) {
             let tx = cmds[b + 1] + ox;
             let ty = cmds[b + 2] + oy;
             let color = cmds[b + 3];
@@ -431,7 +431,7 @@ pub fn render_ex(cmds: []i64, text: []u8, tex: []u8, fb: []mut u8,
             }
             self::draw_text(fb, width, text, tx, ty, color, off, tlen, scale,
                             cx0, cy0, cx1, cy1, alpha_mul);
-        } else if (op == gui_draw::OP_IMAGE) {
+        } else if (op == zinui_draw::OP_IMAGE) {
             let ix = cmds[b + 1] + ox;
             let iy = cmds[b + 2] + oy;
             let rc = self::draw_image(fb, width, tex, ix, iy, cmds[b + 3],

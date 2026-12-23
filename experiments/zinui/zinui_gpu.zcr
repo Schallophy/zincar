@@ -1,6 +1,6 @@
-// gui_gpu — backend-neutral GPU instance encoder for gui_draw command lists.
+// zinui_gpu — backend-neutral GPU instance encoder for zinui_draw command lists.
 //
-// This module consumes the same flat 8-word draw list as gui_sw plus the
+// This module consumes the same flat 8-word draw list as zinui_sw plus the
 // caller's text arena and converts it into GPU-oriented, scissor-aware batch
 // records and fixed-stride instance bytes. It is written in checked-safe
 // Zincar with no OS, window, GPU or allocator calls:
@@ -13,8 +13,8 @@
 // instance attributes and the shader converts them to floats. OFFSET_PUSH/POP
 // is folded into absolute instance coordinates; CLIP_PUSH/POP and
 // LAYER_PUSH/POP update the active scissor/opacity; layer opacity multiplies
-// into per-instance opacity exactly like gui_sw. A CLEAR command is recorded
-// once in the header (draw lists from gui_core always begin with CLEAR).
+// into per-instance opacity exactly like zinui_sw. A CLEAR command is recorded
+// once in the header (draw lists from zinui_core always begin with CLEAR).
 //
 // Instance layout (48 bytes, 12 little-endian i32 words):
 //
@@ -45,13 +45,13 @@
 // only culled geometry) never create empty batches.
 //
 // The glyph atlas is a deterministic 128x48 single-channel R8 image:
-// 16 columns x 6 rows of 8x8 cells, each holding one 5x7 gui_font glyph in
+// 16 columns x 6 rows of 8x8 cells, each holding one 5x7 zinui_font glyph in
 // its top-left corner. The caller owns the 6144-byte atlas buffer and uploads
-// it as a texture; gui_gpu::build_atlas fills it from gui_font.
-module gui_gpu;
+// it as a texture; zinui_gpu::build_atlas fills it from zinui_font.
+module zinui_gpu;
 
-use gui_draw
-use gui_font
+use zinui_draw
+use zinui_font
 
 pub const VERSION = 1;
 pub const MAGIC = 0x5A475550;
@@ -290,7 +290,7 @@ pub fn resize(state: []mut i64, width: i64, height: i64) i64 {
     return 0;
 }
 
-// Fill the deterministic R8 glyph atlas from gui_font. Unused cell padding is
+// Fill the deterministic R8 glyph atlas from zinui_font. Unused cell padding is
 // zero. Returns 0 on success or ERR_INVALID when out is too small.
 pub fn build_atlas(out: []mut u8) i64 {
     if (len(out) < self::ATLAS_BYTES) { return self::ERR_INVALID; }
@@ -301,15 +301,15 @@ pub fn build_atlas(out: []mut u8) i64 {
     }
     let on: u8 = 255;
     var g = 0;
-    while (g < gui_font::COUNT) {
-        let code = g + gui_font::FIRST;
+    while (g < zinui_font::COUNT) {
+        let code = g + zinui_font::FIRST;
         let cx = (g % self::ATLAS_COLS) * self::ATLAS_CELL;
         let cy = (g / self::ATLAS_COLS) * self::ATLAS_CELL;
         var col = 0;
-        while (col < gui_font::GLYPH_WIDTH) {
-            let bits = gui_font::glyph_col(code, col);
+        while (col < zinui_font::GLYPH_WIDTH) {
+            let bits = zinui_font::glyph_col(code, col);
             var row = 0;
-            while (row < gui_font::GLYPH_HEIGHT) {
+            while (row < zinui_font::GLYPH_HEIGHT) {
                 if (((bits >> row) & 1) != 0) {
                     out[(cy + row) * self::ATLAS_W + cx + col] = on;
                 }
@@ -523,7 +523,7 @@ fn emit_sdf(state: []mut i64, inst: []mut u8, x: i64, y: i64, w: i64, h: i64,
                                r, t, color, alpha, shape, 0, 0);
 }
 
-// Decode one text run into glyph quad instances. Pen advance matches gui_sw
+// Decode one text run into glyph quad instances. Pen advance matches zinui_sw
 // (6 * scale pixels per byte); fully clipped glyphs are skipped but still
 // advance the pen. Bytes outside printable ASCII map to the '?' cell.
 fn emit_text(state: []mut i64, inst: []mut u8, text: []u8,
@@ -535,16 +535,16 @@ fn emit_text(state: []mut i64, inst: []mut u8, text: []u8,
     let cy0 = state[self::H_CUR_Y0];
     let cx1 = state[self::H_CUR_X1];
     let cy1 = state[self::H_CUR_Y1];
-    let gw = gui_font::GLYPH_WIDTH * scale;
-    let gh = gui_font::GLYPH_HEIGHT * scale;
-    let advance = gui_font::ADVANCE * scale;
+    let gw = zinui_font::GLYPH_WIDTH * scale;
+    let gh = zinui_font::GLYPH_HEIGHT * scale;
+    let advance = zinui_font::ADVANCE * scale;
     var pen = tx;
     var i = 0;
     while (i < tlen) {
         let code: i64 = text[off + i];
         var gidx = 31;
-        if (code >= gui_font::FIRST && code <= gui_font::LAST) {
-            gidx = code - gui_font::FIRST;
+        if (code >= zinui_font::FIRST && code <= zinui_font::LAST) {
+            gidx = code - zinui_font::FIRST;
         }
         if (cx1 > cx0 && cy1 > cy0) {
             let x1 = self::sat_add(pen, gw);
@@ -620,8 +620,8 @@ fn emit_image(state: []mut i64, inst: []mut u8, tex: []u8, x: i64, y: i64,
               w: i64, h: i64, tex_off: i64, dims: i64, tint: i64) i64 {
     if (state[self::H_ERROR] != 0) { return 0; }
     if (w <= 0 || h <= 0) { return 0; }
-    let tw = gui_draw::image_src_w(dims);
-    let th = gui_draw::image_src_h(dims);
+    let tw = zinui_draw::image_src_w(dims);
+    let th = zinui_draw::image_src_h(dims);
     if (tw <= 0 || th <= 0 || tex_off < 0) { return self::fail(state, self::ERR_RANGE); }
     let bytes = tw * th * 4;
     if (tex_off > len(tex) || bytes > len(tex) - tex_off) {
@@ -642,7 +642,7 @@ fn emit_image(state: []mut i64, inst: []mut u8, tex: []u8, x: i64, y: i64,
 }
 
 // Encode one draw-list frame. damage_* is the conservative damaged rectangle
-// from gui_core::last_damage() (or the full viewport). Returns OK (0) or a
+// from zinui_core::last_damage() (or the full viewport). Returns OK (0) or a
 // negative error; errors stop the scan and are stored in state.
 pub fn encode(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
               damage_x: i64, damage_y: i64, damage_w: i64, damage_h: i64) i64 {
@@ -659,7 +659,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
         state[self::H_ERROR] = self::ERR_INVALID;
         return self::ERR_INVALID;
     }
-    if (len(cmds) % gui_draw::CMD_WORDS != 0) {
+    if (len(cmds) % zinui_draw::CMD_WORDS != 0) {
         state[self::H_ERROR] = self::ERR_INVALID;
         return self::ERR_INVALID;
     }
@@ -689,13 +689,13 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
     var layer_alpha: [16]i64 = [];
     var layer_ids: [16]i64 = [];
 
-    let count = len(cmds) / gui_draw::CMD_WORDS;
+    let count = len(cmds) / zinui_draw::CMD_WORDS;
     var i = 0;
     while (i < count) {
-        let b = i * gui_draw::CMD_WORDS;
+        let b = i * zinui_draw::CMD_WORDS;
         let op = cmds[b];
         state[self::H_CMD_INDEX] = i;
-        if (op == gui_draw::OP_CLEAR) {
+        if (op == zinui_draw::OP_CLEAR) {
             if (state[self::H_BATCH_COUNT] != 0 || state[self::H_INST_COUNT] != 0) {
                 self::fail(state, self::ERR_SEQUENCE);
                 i = count;
@@ -703,17 +703,17 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
             }
             state[self::H_CLEAR] = cmds[b + 1] & 4294967295;
             state[self::H_HAS_CLEAR] = 1;
-        } else if (op == gui_draw::OP_RECT || op == gui_draw::OP_ROUNDED_RECT ||
-                   op == gui_draw::OP_BORDER) {
+        } else if (op == zinui_draw::OP_RECT || op == zinui_draw::OP_ROUNDED_RECT ||
+                   op == zinui_draw::OP_BORDER) {
             let x = self::sat_add(cmds[b + 1], state[self::H_OFF_X]);
             let y = self::sat_add(cmds[b + 2], state[self::H_OFF_Y]);
             let w = cmds[b + 3];
             let h = cmds[b + 4];
-            if (op == gui_draw::OP_RECT) {
+            if (op == zinui_draw::OP_RECT) {
                 let rc = self::emit_sdf(state, inst, x, y, w, h, 0, 0,
                                         cmds[b + 5], self::SHAPE_RECT);
                 if (rc < 0) { break; }
-            } else if (op == gui_draw::OP_ROUNDED_RECT) {
+            } else if (op == zinui_draw::OP_ROUNDED_RECT) {
                 let rc = self::emit_sdf(state, inst, x, y, w, h, cmds[b + 5], 0,
                                         cmds[b + 6], self::SHAPE_ROUNDED);
                 if (rc < 0) { break; }
@@ -722,7 +722,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
                                         cmds[b + 6], cmds[b + 7], self::SHAPE_BORDER);
                 if (rc < 0) { break; }
             }
-        } else if (op == gui_draw::OP_CLIP_PUSH) {
+        } else if (op == zinui_draw::OP_CLIP_PUSH) {
             let depth = state[self::H_CLIP_DEPTH];
             if (depth >= self::MAX_STACK) { self::fail(state, self::ERR_DEPTH); break; }
             let sb = depth * 4;
@@ -732,7 +732,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
             clip_stack[sb + 3] = state[self::H_CUR_Y1];
             state[self::H_CLIP_DEPTH] = depth + 1;
             self::intersect_clip(state, cmds[b + 1], cmds[b + 2], cmds[b + 3], cmds[b + 4]);
-        } else if (op == gui_draw::OP_CLIP_POP) {
+        } else if (op == zinui_draw::OP_CLIP_POP) {
             let depth = state[self::H_CLIP_DEPTH];
             if (depth == 0) { self::fail(state, self::ERR_STACK); break; }
             let nd = depth - 1;
@@ -742,7 +742,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
             state[self::H_CUR_Y0] = clip_stack[sb + 1];
             state[self::H_CUR_X1] = clip_stack[sb + 2];
             state[self::H_CUR_Y1] = clip_stack[sb + 3];
-        } else if (op == gui_draw::OP_OFFSET_PUSH) {
+        } else if (op == zinui_draw::OP_OFFSET_PUSH) {
             let depth = state[self::H_OFF_DEPTH];
             if (depth >= self::MAX_STACK) { self::fail(state, self::ERR_DEPTH); break; }
             let sb = depth * 2;
@@ -751,7 +751,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
             state[self::H_OFF_DEPTH] = depth + 1;
             state[self::H_OFF_X] = self::sat_add(state[self::H_OFF_X], cmds[b + 1]);
             state[self::H_OFF_Y] = self::sat_add(state[self::H_OFF_Y], cmds[b + 2]);
-        } else if (op == gui_draw::OP_OFFSET_POP) {
+        } else if (op == zinui_draw::OP_OFFSET_POP) {
             let depth = state[self::H_OFF_DEPTH];
             if (depth == 0) { self::fail(state, self::ERR_STACK); break; }
             let nd = depth - 1;
@@ -759,7 +759,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
             let sb = nd * 2;
             state[self::H_OFF_X] = off_stack[sb];
             state[self::H_OFF_Y] = off_stack[sb + 1];
-        } else if (op == gui_draw::OP_LAYER_PUSH) {
+        } else if (op == zinui_draw::OP_LAYER_PUSH) {
             let depth = state[self::H_LAYER_DEPTH];
             if (depth >= self::MAX_LAYERS) { self::fail(state, self::ERR_DEPTH); break; }
             let opacity = cmds[b + 6];
@@ -775,7 +775,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
             state[self::H_LAYER_ID] = cmds[b + 1];
             state[self::H_ALPHA] = (state[self::H_ALPHA] * opacity) / 255;
             self::intersect_clip(state, cmds[b + 2], cmds[b + 3], cmds[b + 4], cmds[b + 5]);
-        } else if (op == gui_draw::OP_LAYER_POP) {
+        } else if (op == zinui_draw::OP_LAYER_POP) {
             let depth = state[self::H_LAYER_DEPTH];
             if (depth == 0) { self::fail(state, self::ERR_STACK); break; }
             let nd = depth - 1;
@@ -787,7 +787,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
             state[self::H_CUR_Y1] = layer_clip[sb + 3];
             state[self::H_ALPHA] = layer_alpha[nd];
             state[self::H_LAYER_ID] = layer_ids[nd];
-        } else if (op == gui_draw::OP_TEXT) {
+        } else if (op == zinui_draw::OP_TEXT) {
             let x = self::sat_add(cmds[b + 1], state[self::H_OFF_X]);
             let y = self::sat_add(cmds[b + 2], state[self::H_OFF_Y]);
             let color = cmds[b + 3];
@@ -804,7 +804,7 @@ pub fn encode_tex(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
             }
             let rc = self::emit_text(state, inst, text, x, y, color, off, tlen, scale);
             if (rc < 0) { break; }
-        } else if (op == gui_draw::OP_IMAGE) {
+        } else if (op == zinui_draw::OP_IMAGE) {
             let x = self::sat_add(cmds[b + 1], state[self::H_OFF_X]);
             let y = self::sat_add(cmds[b + 2], state[self::H_OFF_Y]);
             let rc = self::emit_image(state, inst, tex, x, y, cmds[b + 3],
