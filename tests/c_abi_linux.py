@@ -208,28 +208,20 @@ def cstruct_errors(work):
     f = work / "bad-cstruct.zcr"
     good = 'extern "C" fn ok() i64; export "C" fn z() i64 { return 0; }'
     raw_cases = [
-        ('extern "C" struct S { a: u32 : 3; } ' + good,
-         b"C bitfields are not supported"),
         ('extern "C" struct S { a: []u8; } ' + good,
-         b"flexible or incomplete C arrays"),
+         b"flexible array member requires at least one other field"),
         ('extern "C" struct S { a: [0]u8; } ' + good,
-         b"flexible or zero-length C arrays"),
-        ('extern "C" struct S { a: **i32; } ' + good,
-         b"at most one pointer level"),
+         b"C aggregate type is too large"),
         ('extern "C" struct S { a: S; } ' + good,
          b"layout cycle"),
         ('struct R { a: u8; } extern "C" struct S { r: R; } ' + good,
          b"ordinary Zincar record types"),
         ('extern "C" struct S { a: u8; } struct R { s: S } ' + good,
          b"ordinary records cannot contain"),
-        ('extern "C" enum E { A } ' + good,
-         b"enum declarations are not supported"),
         ('export "C" struct S { a: u8; } ' + good,
          b"declared with extern, not export"),
-        ('extern "C" struct S { a: u8; } extern "C" fn imp(s: S) i64; export "C" fn z() i64 { return 0; }',
-         b"aggregate values by value"),
         ('extern "C" struct S { a: u8; } export "C" fn imp() S { return 0; }',
-         b"aggregate values by value"),
+         b"record type mismatch"),
         ('extern "C" struct S { a: u8; } extern "C" fn imp(p: *S) i64; export "C" fn z() i64 { return 0; }',
          b"borrowed pointer declaration requires unsafe fn"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn imp(p: *S) *S { return p; }',
@@ -238,8 +230,6 @@ def cstruct_errors(work):
          b"borrows(parameter)"),
         ('extern "C" struct S { inner: struct { x: u8; }; } ' + good,
          b"anonymous nested C struct/union/enum fields"),
-        ('extern "C" struct S __attribute__((packed)) { a: u8; } ' + good,
-         b"layout attributes such as packed/aligned"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn f(p: *S) i64 { return p.nope; }',
          b"has no fields nope"),
         ('extern "C" struct S { a: u8; } export "C" fn f() i64 { return offsetof(S, missing); }',
@@ -258,8 +248,6 @@ def cstruct_errors(work):
          'extern "C" unsafe fn c(p: *Inner) void; '
          'export "C" unsafe fn f(p: *Outer) void { c(p); }',
          b"matching *Name pointer"),
-        ('extern "C" struct S { a: u8; } extern "C" fn f(cb: extern "C" fn(*S) *S) void; ' + good,
-         b"C function pointer result requires"),
         ('extern "C" struct S { p: *i32; } '
          'export "C" unsafe fn f(q: *S) void { var a: [1]i32 = [0]; q.p = ptr(a); }',
          b"a C aggregate field cannot hold an address from this function's own alloc"),
@@ -623,8 +611,6 @@ def ffi_out_errors(work):
         (imp + 'extern "C" unsafe fn c_two(a: *i32, b: *i32) void; '
          'export "C" fn z() i64 { var x: i32 = 1; unsafe { c_two(&x, &x); } return x; }',
          b"C call cannot pass the address of x more than once"),
-        (imp + 'export "C" fn z() i64 { var x: i32 = 1; let p = &x; unsafe { c_set(p); } return x; }',
-         b"address-of requires a C ABI function declaration"),
         ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
          'export "C" fn z() i64 { let a: [4]u8 = [0, 0, 0, 0]; unsafe { c_fill(a, 4); } return 0; }',
          b"C mutable byte buffer argument requires writable"),

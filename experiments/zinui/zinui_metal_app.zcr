@@ -186,6 +186,7 @@ struct GalleryRuntime {
     atlas: ObjCRef,
     buffer: ObjCRef,
     capacity: i64,
+    tex: []u8,
     last_w: i64,
     last_h: i64,
     rendering: i64
@@ -630,14 +631,13 @@ unsafe fn zinui_gallery_render_now() i64 {
     let cur_w = zinui_gpu::viewport_w(ctx.gs);
     let cur_h = zinui_gpu::viewport_h(ctx.gs);
     let dmg = zinui_core::last_damage(ctx.ui);
-    rc = zinui_gpu::encode(ctx.gs, ctx.inst, zinui_core::draw_cmds(ctx.ui),
-        ctx.text, dmg.x, dmg.y, dmg.w, dmg.h);
+    rc = zinui_gpu::encode_tex(ctx.gs, ctx.inst, zinui_core::draw_cmds(ctx.ui),
+        ctx.text, ctx.tex, dmg.x, dmg.y, dmg.w, dmg.h);
     if (rc == 0) {
         let gfc = MetalFrameCtx { device: ctx.device, queue: ctx.queue,
             pipe_sdf: ctx.pipe_sdf, pipe_glyph: ctx.pipe_glyph };
-        let no_tex: []u8 = 0;
         let rr = metal_render(gfc, ctx.pipe_image, ctx.atlas, ctx.buffer, ctx.capacity,
-            ctx.window, 0, ctx.gs, ctx.inst, no_tex, cur_w, cur_h, 0);
+            ctx.window, 0, ctx.gs, ctx.inst, ctx.tex, cur_w, cur_h, 0);
         if (rr == METAL_SKIP) { zinui_core::invalidate(ctx.ui); }
         else if (rr != METAL_OK) { rc = rr; }
     }
@@ -1717,6 +1717,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     gctx.atlas = atlas_tex;
     gctx.buffer = buffer;
     gctx.capacity = capacity;
+    gctx.tex = image_view;
     gctx.last_w = window.last_w;
     gctx.last_h = window.last_h;
     gctx.rendering = 0;
