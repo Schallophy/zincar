@@ -450,6 +450,10 @@ class WorkflowRouting(unittest.TestCase):
             **os.environ,
             "PATH": str(self.bin_dir) + os.pathsep + os.environ.get("PATH", ""),
             "GH_TOKEN": "fixture",
+            # A synthetic PR must not inherit the real outer push event.
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_REPOSITORY_ID": "1500105818",
             "GITHUB_REPOSITORY": "Schallophy/zincar",
             "PR_NUMBER": str(number),
