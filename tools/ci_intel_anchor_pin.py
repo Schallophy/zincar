@@ -497,20 +497,24 @@ def scope_main(args):
         return 0
     if not paths:
         return 0
+    targets = (args.target,) if args.target in TARGETS else TARGETS
     if any(ROUTE["cold_path"](path) for path in paths):
         # The cold proof is already mandatory; skip unnecessary API/downloads.
         pins, notes = {}, {target: "bootstrap-critical PR: full cold proof selected"
-                           for target in TARGETS}
+                           for target in targets}
     else:
-        pins, notes = discover(args.base)
+        if args.target in TARGETS:
+            pins, notes = discover(args.base, targets=(args.target,))
+        else:
+            pins, notes = discover(args.base)
     values = {}
-    for target in TARGETS:
+    for target in targets:
         key = OUTPUT_KEYS[target]
         values[f"pred_{key}"] = (json.dumps(pins[target], sort_keys=True, separators=(",", ":"))
                                  if target in pins else "")
         values[f"pred_note_{key}"] = safe_output(notes.get(target, "trusted predecessor unavailable"))
     write_outputs(args.actions_output, values)
-    for target in TARGETS:
+    for target in targets:
         key = OUTPUT_KEYS[target]
         state = "ready" if target in pins else "cold fallback"
         print(f"Trusted predecessor {target}: {state}: {values[f'pred_note_{key}']}", file=sys.stderr)
