@@ -31,6 +31,7 @@ int32_t c_packed_take(Packed p) { return p.a + p.b + p.c; }
 Packed c_packed_make(void) { Packed p = { 2, 30, 400 }; return p; }
 int64_t c_aligned_take(Aligned a) { return a.a + a.b; }
 Aligned c_aligned_make(void) { Aligned a = { 5, 600 }; return a; }
+int32_t c_aligned_address(const void *p) { return ((uintptr_t)p & 15u) == 0; }
 double c_vec_sum(Vec v) { return v.x + v.y + (double)v.f; }
 Vec c_vec_make(double x) { Vec v = { x, x + 1.0, 2.5f }; return v; }
 double c_scale_fp(double *p, float *q) { return *p + (double)*q; }
@@ -68,6 +69,7 @@ extern int32_t z_packed_take(Packed);
 extern int32_t z_packed_call(Packed);
 extern Aligned z_aligned_make(uint8_t, int64_t);
 extern int64_t z_aligned_call(Aligned);
+extern int32_t z_aligned_address(void);
 extern double z_float_math(double, double);
 extern float z_float_f32(float);
 extern double z_float_vec(Vec);
@@ -205,6 +207,7 @@ int main(void) {
     Aligned al = z_aligned_make(4, 500);
     if (al.a != 4 || al.b != 500) return 12;
     if (z_aligned_call(al) != (504 + 605)) return 13;
+    if (z_aligned_address() != 1) return 64;
     if (z_float_math(1.0, 2.0) != 7.625) return 14;
     if (z_float_f32(2.0f) != 5.5f) return 15;
     Vec v = { 1.5, 2.5, 3.5f };
