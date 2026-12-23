@@ -5,9 +5,9 @@
 // layout, draw-list translation, instance/batch encoding, clip/opacity/damage
 // decisions, shader sources, pipeline selection, event translation and the
 // frame loop live here and in the gui_* modules. The AppKit/Metal host also
-// lives in this Zincar translation unit: it calls the Objective-C runtime,
-// NSInvocation and Metal through the hosted C ABI, with no C or Objective-C
-// host source compiled or linked.
+// lives in this Zincar translation unit: it calls the Objective-C runtime
+// and Metal directly through the hosted C ABI (by-value C aggregates and
+// hosted floats), with no C or Objective-C host source compiled or linked.
 //
 // Build and run on macOS arm64 (see experiments/gui/run_metal_macos.sh):
 //
@@ -53,10 +53,6 @@ extern "C" fn objc_registerClassPair(cls: ObjCRef) void;
 extern "C" fn class_addMethod(cls: ObjCRef, sel: ObjCRef,
                               imp: extern "C" fn() void, types: str) i8;
 extern "C" fn class_addProtocol(cls: ObjCRef, proto: ObjCRef) i8;
-extern "C" fn class_getInstanceMethod(cls: ObjCRef, sel: ObjCRef) cbytes;
-extern "C" fn class_getMethodImplementation(cls: ObjCRef, sel: ObjCRef) extern "C" fn() void;
-extern "C" fn class_getSuperclass(cls: ObjCRef) ObjCRef;
-extern "C" fn object_getClass(obj: ObjCRef) ObjCRef;
 extern "C" fn objc_retain(value: ObjCRef) ObjCRef;
 extern "C" fn objc_autorelease(value: ObjCRef) ObjCRef;
 extern "C" fn objc_release(value: ObjCRef) void;
@@ -68,16 +64,14 @@ extern "C" struct ZcRange { location: u64; length: u64 }
 extern "C" struct ZcPoint { x: f64; y: f64 }
 extern "C" struct ZcSize { width: f64; height: f64 }
 extern "C" struct ZcRect { origin: ZcPoint; size: ZcSize }
-extern "C" fn NSRectFromString(s: ObjCRef) ZcRect;
-
-extern "C" union RawSlot {
-    h: ObjCRef;
-    p8: *u8;
-    pi32: *i32;
-    pslot: *RawSlot;
-    u: u64;
-    i: i64;
-    raw: [64]u8
+extern "C" struct ZcViewport {
+    origin_x: f64; origin_y: f64; width: f64; height: f64; znear: f64; zfar: f64
+}
+extern "C" struct ZcScissor { x: u64; y: u64; width: u64; height: u64 }
+extern "C" struct ZcClearColor { red: f64; green: f64; blue: f64; alpha: f64 }
+extern "C" struct ZcRegion {
+    origin_x: u64; origin_y: u64; origin_z: u64,
+    width: u64; height: u64; depth: u64
 }
 
 extern "C" struct HostState {
@@ -89,9 +83,6 @@ extern "C" struct HostState {
     closed: i64,
     last_w: i64,
     last_h: i64,
-    fit_mode: i64,
-    fit_w: i64,
-    fit_h: i64,
     ev_head: i64,
     ev_tail: i64,
     ev_count: i64,
@@ -136,87 +127,8 @@ extern "C" struct HostFrame {
     logical_h: i64,
     tex_w: i64,
     tex_h: i64,
-    stage_x: i64,
-    stage_y: i64,
-    stage_w: i64,
-    stage_h: i64,
     presented: i64,
     offscreen: i64
-}
-
-// Fit a design canvas into a window while preserving its aspect ratio.
-// Returns the centered stage rectangle in out = [x, y, w, h].
-fn zc_fit_stage(w: i64, h: i64, dw: i64, dh: i64, out: []mut i64) i64 {
-    if (w < 1 || h < 1 || dw < 1 || dh < 1 || len(out) < 4) { return -1; }
-    var sw = 0;
-    var sh = 0;
-    if (w * dh <= h * dw) {
-        sw = w;
-        sh = (w * dh + dw / 2) / dw;
-    } else {
-        sh = h;
-        sw = (h * dw + dh / 2) / dh;
-    }
-    if (sw < 1) { sw = 1; }
-    if (sh < 1) { sh = 1; }
-    if (sw > w) { sw = w; }
-    if (sh > h) { sh = h; }
-    out[0] = (w - sw) / 2;
-    out[1] = (h - sh) / 2;
-    out[2] = sw;
-    out[3] = sh;
-    return 0;
-}
-
-unsafe fn zc_fit_unmap_point(hs: *HostState, x: i64, y: i64, out: []mut i64) i64 {
-    if (hs == 0 || len(out) < 2) { return -1; }
-    if (hs.fit_mode == 0) {
-        out[0] = x;
-        out[1] = y;
-        return 0;
-    }
-    var st: [4]i64 = [0, 0, 0, 0];
-    if (zc_fit_stage(hs.last_w, hs.last_h, hs.fit_w, hs.fit_h,
-                     view_mut(st)) != 0) {
-        out[0] = x;
-        out[1] = y;
-        return -1;
-    }
-    out[0] = ((x - st[0]) * hs.fit_w + st[2] / 2) / st[2];
-    out[1] = ((y - st[1]) * hs.fit_h + st[3] / 2) / st[3];
-    return 0;
-}
-
-unsafe fn zc_fit_map_rect(hs: *HostState, x: i64, y: i64, w: i64, h: i64,
-                          out: []mut i64) i64 {
-    if (hs == 0 || len(out) < 4) { return -1; }
-    if (hs.fit_mode == 0) {
-        out[0] = x;
-        out[1] = y;
-        out[2] = w;
-        out[3] = h;
-        return 0;
-    }
-    var st: [4]i64 = [0, 0, 0, 0];
-    if (zc_fit_stage(hs.last_w, hs.last_h, hs.fit_w, hs.fit_h,
-                     view_mut(st)) != 0) {
-        out[0] = x;
-        out[1] = y;
-        out[2] = w;
-        out[3] = h;
-        return -1;
-    }
-    let x0 = st[0] + (x * st[2] + hs.fit_w / 2) / hs.fit_w;
-    let y0 = st[1] + (y * st[3] + hs.fit_h / 2) / hs.fit_h;
-    let x1 = st[0] + ((x + w) * st[2] + hs.fit_w / 2) / hs.fit_w;
-    let y1 = st[1] + ((y + h) * st[3] + hs.fit_h / 2) / hs.fit_h;
-    out[0] = x0;
-    out[1] = y0;
-    out[2] = x1 - x0;
-    out[3] = y1 - y0;
-    if (w > 0 && out[2] < 1) { out[2] = 1; }
-    if (h > 0 && out[3] < 1) { out[3] = 1; }
-    return 0;
 }
 
 extern "C" fn getenv(name: str) cstr;
@@ -630,22 +542,9 @@ unsafe fn sync_text_input(ui: []mut i64, text: []mut u8, window: *HostState) i64
     if (content.h > 0 && y > content.y + content.h - 9) {
         y = content.y + content.h - 9;
     }
-    var ix = x;
-    var iy = y;
-    var iw: i64 = 1;
-    var ih: i64 = 9;
-    if (window.fit_mode != 0) {
-        var mr: [4]i64 = [0, 0, 0, 0];
-        unsafe { zc_fit_map_rect(window, x, y, 1, 9, view_mut(mr)); }
-        ix = mr[0];
-        iy = mr[1];
-        iw = mr[2];
-        ih = mr[3];
-    }
     unsafe {
         zc_metal_set_input_state(window, 1, caret16.trunc_i32(),
-            ix.trunc_i32(), iy.trunc_i32(), iw.trunc_i32(), ih.trunc_i32(),
-            value, len(value));
+            x.trunc_i32(), y.trunc_i32(), 1, 9, value, len(value));
     }
     return 0;
 }
@@ -659,7 +558,7 @@ unsafe fn host_frame(ui: []mut i64, text: []mut u8, hist: []mut i64,
 
 // Synchronous redraw used by the live-resize delegate callback. The normal
 // frame loop blocks inside AppKit's resize tracking loop, so the callback
-// must present a new aspect-fitted drawable itself.
+// updates the layout extent and presents a new drawable itself.
 unsafe fn zc_gallery_render_now() i64 {
     if (zc_gallery_ctx_bits == 0) { return 0; }
     let ctx: *GalleryRuntime = c_ptrcast(zc_gallery_ctx_bits, *GalleryRuntime);
@@ -670,12 +569,8 @@ unsafe fn zc_gallery_render_now() i64 {
     if (ctx.last_w != ctx.window.last_w || ctx.last_h != ctx.window.last_h) {
         ctx.last_w = ctx.window.last_w;
         ctx.last_h = ctx.window.last_h;
-        if (ctx.window.fit_mode != 0) {
-            gui_core::invalidate(ctx.ui);
-        } else {
-            gui_core::resize(ctx.ui, ctx.last_w, ctx.last_h);
-            gui_gpu::resize(ctx.gs, ctx.last_w, ctx.last_h);
-        }
+        gui_core::resize(ctx.ui, ctx.last_w, ctx.last_h);
+        gui_gpu::resize(ctx.gs, ctx.last_w, ctx.last_h);
     }
     let redraw = host_frame(ctx.ui, ctx.text, ctx.hist, ctx.window);
     if (redraw <= 0) {
@@ -743,26 +638,16 @@ unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
             let cv: i64 = c[0];
             let dv: i64 = d[0];
             if (kind == gui_metal_plan::EV_MOVE) {
-                var mx = av;
-                var my = bv;
-                var mp: [2]i64 = [0, 0];
-                unsafe { zc_fit_unmap_point(hs, av, bv, view_mut(mp)); }
-                if (hs.fit_mode != 0) { mx = mp[0]; my = mp[1]; }
-                mouse[0] = mx;
-                mouse[1] = my;
-                gui_core::pointer_move(ui, mx, my);
+                mouse[0] = av;
+                mouse[1] = bv;
+                gui_core::pointer_move(ui, av, bv);
             } else if (kind == gui_metal_plan::EV_BUTTON) {
-                var mx = cv;
-                var my = dv;
-                var mp: [2]i64 = [0, 0];
-                unsafe { zc_fit_unmap_point(hs, cv, dv, view_mut(mp)); }
-                if (hs.fit_mode != 0) { mx = mp[0]; my = mp[1]; }
-                mouse[0] = mx;
-                mouse[1] = my;
+                mouse[0] = cv;
+                mouse[1] = dv;
                 if (bv == 1) {
-                    gui_core::pointer_down(ui, mx, my, av);
+                    gui_core::pointer_down(ui, cv, dv, av);
                 } else if (bv == 0) {
-                    gui_core::pointer_up(ui, mx, my, av);
+                    gui_core::pointer_up(ui, cv, dv, av);
                 }
             } else if (kind == gui_metal_plan::EV_KEY) {
                 if ((cv & gui_metal_plan::MOD_CMD) != 0) {
@@ -817,12 +702,8 @@ unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
             } else if (kind == gui_metal_plan::EV_RESIZE) {
                 if (av > 0 && bv > 0 && av <= gui_gpu::MAX_VIEWPORT &&
                     bv <= gui_gpu::MAX_VIEWPORT) {
-                    if (hs.fit_mode != 0) {
-                        gui_core::invalidate(ui);
-                    } else {
-                        gui_core::resize_event(ui, av, bv);
-                        gui_gpu::resize(gs, av, bv);
-                    }
+                    gui_core::resize_event(ui, av, bv);
+                    gui_gpu::resize(gs, av, bv);
                     flags[1] = av;
                     flags[2] = bv;
                     flags[3] = 1;
@@ -1649,7 +1530,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
             design_h.trunc_i32(), "Zinui Gallery");
     }
     if (window == 0) { report_error(app); return 13; }
-    unsafe { zc_inv_set_content_min_size(window.window, design_w, design_h); }
+    unsafe { zc_msg_set_content_min_size(window.window, design_w, design_h); }
     let vw = design_w;
     let vh = design_h;
     if (vw < 1 || vh < 1 || vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
@@ -1805,127 +1686,24 @@ var zc_cursor_kind_global: i64 = 0;
 var zc_host_state_bits: i64 = 0;
 var zc_gallery_ctx_bits: i64 = 0;
 
-unsafe fn zc_bitlen_u64(v: u64) i64 {
-    if (v == 0) { return 0; }
-    var x = v;
-    var k = 0;
-    while (x > 1) {
-        x = x >> 1;
-        k = k + 1;
-    }
-    return k;
+fn zc_f64_rect(x: i64, y: i64, w: i64, h: i64) ZcRect {
+    return ZcRect {
+        origin: ZcPoint { x: f64_from_i64(x), y: f64_from_i64(y) },
+        size: ZcSize { width: f64_from_i64(w), height: f64_from_i64(h) }
+    };
 }
 
-// IEEE-754 binary64 bits for nonnegative n/d with truncating mantissa.
-unsafe fn zc_f64_bits_ratio(n: u64, d: u64) u64 {
-    if (n == 0 || d == 0) { return 0; }
-    let kn = zc_bitlen_u64(n);
-    let kd = zc_bitlen_u64(d);
-    var e = kn - kd;
-    if (e >= 0) {
-        if (n < (d << e.trunc_i32())) { e = e - 1; }
-    } else {
-        if ((n << (0 - e).trunc_i32()) < d) { e = e - 1; }
-    }
-    let shift = 52 - e;
-    var mant: u64 = 0;
-    if (shift >= 0 && shift < 64) {
-        mant = (n << shift.trunc_i32()) / d;
-    } else {
-        mant = 0;
-    }
-    let expbits: u64 = (e + 1023).trunc_u64();
-    let frac_mask: u64 = (1.trunc_u64() << 52) - 1;
-    return (expbits << 52) | (mant & frac_mask);
+fn zc_f64_point(x: i64, y: i64) ZcPoint {
+    return ZcPoint { x: f64_from_i64(x), y: f64_from_i64(y) };
 }
 
-unsafe fn zc_f64_bits_i64(n: i64) u64 {
-    if (n == 0) { return 0; }
-    if (n < 0) {
-        return (1.trunc_u64() << 63) | zc_f64_bits_ratio((0 - n).trunc_u64(), 1);
-    }
-    return zc_f64_bits_ratio(n.trunc_u64(), 1);
+fn zc_f64_size(w: i64, h: i64) ZcSize {
+    return ZcSize { width: f64_from_i64(w), height: f64_from_i64(h) };
 }
 
-unsafe fn zc_f64_bits_to_i64(bits: u64) i64 {
-    let sign = (bits >> 63) & 1;
-    let exp = ((bits >> 52) & 2047).trunc_i64();
-    let frac_mask: u64 = (1.trunc_u64() << 52) - 1;
-    let frac = bits & frac_mask;
-    if (exp == 0) { return 0; }
-    let mant = frac | (1.trunc_u64() << 52);
-    let shift = exp - 1023 - 52;
-    var mag: i64 = 0;
-    if (shift >= 0) {
-        if (shift > 20) {
-            mag = 900000000000000000;
-        } else {
-            mag = (mant << shift.trunc_i32()).trunc_i64();
-        }
-    } else {
-        let sh = 0 - shift;
-        if (sh >= 63) {
-            mag = 0;
-        } else {
-            let denom: u64 = 1.trunc_u64() << sh.trunc_i32();
-            let half: u64 = denom >> 1;
-            mag = ((mant + half) >> sh.trunc_i32()).trunc_i64();
-        }
-    }
-    if (sign != 0) { return 0 - mag; }
-    return mag;
-}
-
-unsafe fn zc_slot_clear(s: *RawSlot) i64 {
-    var i = 0;
-    while (i < 64) {
-        s.raw[i] = 0;
-        i = i + 1;
-    }
-    return 0;
-}
-
-unsafe fn zc_slot_put_u64(s: *RawSlot, off: i64, v: u64) i64 {
-    var i = 0;
-    while (i < 8) {
-        s.raw[off + i] = ((v >> (i * 8).trunc_i32()) & 255).trunc_u8();
-        i = i + 1;
-    }
-    return 0;
-}
-
-unsafe fn zc_slot_get_u64(s: *RawSlot, off: i64) u64 {
-    var v: u64 = 0;
-    var i = 0;
-    while (i < 8) {
-        let b: u64 = s.raw[off + i];
-        v = v | (b << (i * 8).trunc_i32());
-        i = i + 1;
-    }
-    return v;
-}
-
-unsafe fn zc_slot_rect(s: *RawSlot, x: i64, y: i64, w: i64, h: i64) i64 {
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, zc_f64_bits_i64(x));
-    zc_slot_put_u64(s, 8, zc_f64_bits_i64(y));
-    zc_slot_put_u64(s, 16, zc_f64_bits_i64(w));
-    zc_slot_put_u64(s, 24, zc_f64_bits_i64(h));
-    return 0;
-}
-
-unsafe fn zc_slot_point(s: *RawSlot, x: i64, y: i64) i64 {
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, zc_f64_bits_i64(x));
-    zc_slot_put_u64(s, 8, zc_f64_bits_i64(y));
-    return 0;
-}
-
-unsafe fn zc_slot_range(s: *RawSlot, loc: i64, len: i64) i64 {
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, loc.trunc_u64());
-    zc_slot_put_u64(s, 8, len.trunc_u64());
-    return 0;
+fn zc_f64_round_i64(v: f64) i64 {
+    if (v >= 0.0) { return i64_from_f64(v + 0.5); }
+    return i64_from_f64(v - 0.5);
 }
 
 unsafe fn zc_sel(name: str) ObjCRef {
@@ -2109,30 +1887,8 @@ unsafe fn zc_ns_utf8_copy(s: ObjCRef, out: []mut u8) i64 {
     return n;
 }
 
-unsafe fn zc_inv_new(target: ObjCRef, sel_name: str) ObjCRef {
-    let sel = zc_sel(sel_name);
-    let sig = zc_send1_id(target, "methodSignatureForSelector:", sel);
-    if (sig == 0) { return 0; }
-    let inv = zc_send1_id(zc_cls("NSInvocation"),
-        "invocationWithMethodSignature:", sig);
-    if (inv == 0) { return 0; }
-    zc_send1_void_id(inv, "setTarget:", target);
-    zc_send1_void_id(inv, "setSelector:", sel);
-    return inv;
-}
 
-unsafe fn zc_inv_arg(inv: ObjCRef, idx: i64, slot: *RawSlot) {
-    let f: extern "C" fn(ObjCRef, ObjCRef, *RawSlot, i64) void =
-        c_fncast(&objc_msgSend,
-            extern "C" fn(ObjCRef, ObjCRef, *RawSlot, i64) void);
-    f(inv, zc_sel("setArgument:atIndex:"), slot, idx);
-}
 
-unsafe fn zc_inv_ret(inv: ObjCRef, slot: *RawSlot) {
-    let f: extern "C" fn(ObjCRef, ObjCRef, *RawSlot) void =
-        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, *RawSlot) void);
-    f(inv, zc_sel("getReturnValue:"), slot);
-}
 
 unsafe fn zc_state_init(hs: *HostState) {
     hs.app = 0;
@@ -2143,9 +1899,6 @@ unsafe fn zc_state_init(hs: *HostState) {
     hs.closed = 0;
     hs.last_w = 0;
     hs.last_h = 0;
-    hs.fit_mode = 0;
-    hs.fit_w = 0;
-    hs.fit_h = 0;
     hs.ev_head = 0;
     hs.ev_tail = 0;
     hs.ev_count = 0;
@@ -2266,409 +2019,193 @@ unsafe fn zc_metal_test_inject(hs: *HostState, kind: i32, a: i32, b: i32,
         c.trunc_i64(), d.trunc_i64()); }
 }
 
-// NSInvocation wrappers for struct/double-valued framework calls.
+// Direct objc_msgSend wrappers for struct/float-valued framework calls.
 
-unsafe fn zc_inv_rect_id(target: ObjCRef, sel_name: str, x: i64, y: i64,
+unsafe fn zc_msg_rect_id(target: ObjCRef, sel_name: str, x: i64, y: i64,
                          w: i64, h: i64) ObjCRef {
-    let inv = zc_inv_new(target, sel_name);
-    if inv == 0 { return 0; }
-    var rect: *RawSlot = 0;
-    rect = alloc(sizeof(RawSlot));
-    if rect == 0 { return 0; }
-    zc_slot_rect(rect, x, y, w, h);
-    zc_inv_arg(inv, 2, rect);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcRect) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcRect) ObjCRef);
+    return f(target, zc_sel(sel_name), zc_f64_rect(x, y, w, h));
 }
 
-unsafe fn zc_inv_window_init(window_alloc: ObjCRef, w: i64, h: i64,
+unsafe fn zc_msg_window_init(window_alloc: ObjCRef, w: i64, h: i64,
                              style: u64, backing: u64) ObjCRef {
-    let inv = zc_inv_new(window_alloc,
-        "initWithContentRect:styleMask:backing:defer:");
-    if inv == 0 { return 0; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    var s2: *RawSlot = 0;
-    var s3: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    s2 = alloc(sizeof(RawSlot));
-    s3 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { return 0; }
-    zc_slot_rect(s0, 0, 0, w, h);
-    zc_slot_clear(s1);
-    zc_slot_put_u64(s1, 0, style);
-    zc_slot_clear(s2);
-    zc_slot_put_u64(s2, 0, backing);
-    zc_slot_clear(s3);
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_inv_arg(inv, 4, s2);
-    zc_inv_arg(inv, 5, s3);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcRect, u64, u64, i8) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcRect, u64, u64, i8) ObjCRef);
+    return f(window_alloc,
+        zc_sel("initWithContentRect:styleMask:backing:defer:"),
+        zc_f64_rect(0, 0, w, h), style, backing, 0);
 }
 
-unsafe fn zc_inv_set_clear_color(attachment: ObjCRef, rgba: i64) {
-    let inv = zc_inv_new(attachment, "setClearColor:");
-    if inv == 0 { return; }
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    let r: u64 = ((rgba >> 24) & 255).trunc_u64();
-    let g: u64 = ((rgba >> 16) & 255).trunc_u64();
-    let b: u64 = ((rgba >> 8) & 255).trunc_u64();
-    let a: u64 = (rgba & 255).trunc_u64();
-    zc_slot_put_u64(s, 0, zc_f64_bits_ratio(r, 255));
-    zc_slot_put_u64(s, 8, zc_f64_bits_ratio(g, 255));
-    zc_slot_put_u64(s, 16, zc_f64_bits_ratio(b, 255));
-    zc_slot_put_u64(s, 24, zc_f64_bits_ratio(a, 255));
-    zc_inv_arg(inv, 2, s);
-    zc_send0_void(inv, "invoke");
+unsafe fn zc_msg_set_clear_color(attachment: ObjCRef, rgba: i64) {
+    let color = ZcClearColor {
+        red: f64_from_i64((rgba >> 24) & 255) / 255.0,
+        green: f64_from_i64((rgba >> 16) & 255) / 255.0,
+        blue: f64_from_i64((rgba >> 8) & 255) / 255.0,
+        alpha: f64_from_i64(rgba & 255) / 255.0
+    };
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcClearColor) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcClearColor) void);
+    f(attachment, zc_sel("setClearColor:"), color);
 }
 
-unsafe fn zc_inv_set_viewport(encoder: ObjCRef, x: i64, y: i64,
+unsafe fn zc_msg_set_viewport(encoder: ObjCRef, x: i64, y: i64,
                               w: i64, h: i64) {
-    let inv = zc_inv_new(encoder, "setViewport:");
-    if inv == 0 { return; }
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, zc_f64_bits_i64(x));
-    zc_slot_put_u64(s, 8, zc_f64_bits_i64(y));
-    zc_slot_put_u64(s, 16, zc_f64_bits_i64(w));
-    zc_slot_put_u64(s, 24, zc_f64_bits_i64(h));
-    zc_slot_put_u64(s, 32, zc_f64_bits_i64(0));
-    zc_slot_put_u64(s, 40, zc_f64_bits_i64(1));
-    zc_inv_arg(inv, 2, s);
-    zc_send0_void(inv, "invoke");
+    let vp = ZcViewport {
+        origin_x: f64_from_i64(x), origin_y: f64_from_i64(y),
+        width: f64_from_i64(w), height: f64_from_i64(h),
+        znear: 0.0, zfar: 1.0
+    };
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcViewport) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcViewport) void);
+    f(encoder, zc_sel("setViewport:"), vp);
 }
 
-unsafe fn zc_inv_set_scissor(encoder: ObjCRef, x: i64, y: i64,
+unsafe fn zc_msg_set_scissor(encoder: ObjCRef, x: i64, y: i64,
                              w: i64, h: i64) {
-    let inv = zc_inv_new(encoder, "setScissorRect:");
-    if inv == 0 { return; }
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, x.trunc_u64());
-    zc_slot_put_u64(s, 8, y.trunc_u64());
-    zc_slot_put_u64(s, 16, w.trunc_u64());
-    zc_slot_put_u64(s, 24, h.trunc_u64());
-    zc_inv_arg(inv, 2, s);
-    zc_send0_void(inv, "invoke");
+    let sc = ZcScissor {
+        x: x.trunc_u64(), y: y.trunc_u64(),
+        width: w.trunc_u64(), height: h.trunc_u64()
+    };
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcScissor) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcScissor) void);
+    f(encoder, zc_sel("setScissorRect:"), sc);
 }
 
-unsafe fn zc_inv_bool_bool_error_id(target: ObjCRef, sel_name: str,
-                                    arg_id: ObjCRef) ObjCRef {
-    let inv = zc_inv_new(target, sel_name);
-    if inv == 0 { return 0; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 { return 0; }
-    zc_slot_clear(s0);
-    s0.h = arg_id;
-    zc_slot_clear(s1);
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
+
+unsafe fn zc_msg_library(dev: ObjCRef, source: ObjCRef) ObjCRef {
+    // options and NSError** are both nil; pointers share a GPR slot.
+    let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef, ObjCRef) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef, ObjCRef) ObjCRef);
+    return f(dev, zc_sel("newLibraryWithSource:options:error:"),
+        source, 0, 0);
 }
 
-unsafe fn zc_inv_library(dev: ObjCRef, source: ObjCRef) ObjCRef {
-    let inv = zc_inv_new(dev, "newLibraryWithSource:options:error:");
-    if inv == 0 { return 0; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    var s2: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    s2 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 || s2 == 0 { return 0; }
-    zc_slot_clear(s0);
-    s0.h = source;
-    zc_slot_clear(s1);
-    zc_slot_clear(s2);
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_inv_arg(inv, 4, s2);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
+unsafe fn zc_msg_pipeline(dev: ObjCRef, descriptor: ObjCRef) ObjCRef {
+    // NSError** is nil; pointers share a GPR slot.
+    let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef) ObjCRef);
+    return f(dev, zc_sel("newRenderPipelineStateWithDescriptor:error:"),
+        descriptor, 0);
 }
 
-unsafe fn zc_inv_pipeline(dev: ObjCRef, descriptor: ObjCRef) ObjCRef {
-    let inv = zc_inv_new(dev, "newRenderPipelineStateWithDescriptor:error:");
-    if inv == 0 { return 0; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 { return 0; }
-    zc_slot_clear(s0);
-    s0.h = descriptor;
-    zc_slot_clear(s1);
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
-}
-
-unsafe fn zc_inv_replace_region(texture: ObjCRef, x: i64, y: i64,
+unsafe fn zc_msg_replace_region(texture: ObjCRef, x: i64, y: i64,
                                 w: i64, h: i64, pixels: []mut u8) {
-    let inv = zc_inv_new(texture,
-        "replaceRegion:mipmapLevel:withBytes:bytesPerRow:");
-    if inv == 0 { return; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    var s2: *RawSlot = 0;
-    var s3: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    s2 = alloc(sizeof(RawSlot));
-    s3 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { return; }
-    zc_slot_clear(s0);
-    zc_slot_put_u64(s0, 0, x.trunc_u64());
-    zc_slot_put_u64(s0, 8, y.trunc_u64());
-    zc_slot_put_u64(s0, 16, 0);
-    zc_slot_put_u64(s0, 24, w.trunc_u64());
-    zc_slot_put_u64(s0, 32, h.trunc_u64());
-    zc_slot_put_u64(s0, 40, 1);
-    zc_slot_clear(s1);
-    zc_slot_put_u64(s1, 0, 0);
-    zc_slot_clear(s2);
-    s2.p8 = ptr(pixels);
-    zc_slot_clear(s3);
-    zc_slot_put_u64(s3, 0, w.trunc_u64());
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_inv_arg(inv, 4, s2);
-    zc_inv_arg(inv, 5, s3);
-    zc_send0_void(inv, "invoke");
+    let reg = ZcRegion {
+        origin_x: x.trunc_u64(), origin_y: y.trunc_u64(), origin_z: 0,
+        width: w.trunc_u64(), height: h.trunc_u64(), depth: 1
+    };
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcRegion, u64, cbytes, u64) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcRegion, u64, cbytes, u64) void);
+    f(texture, zc_sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+        reg, 0, pixels, w.trunc_u64());
 }
 
-unsafe fn zc_inv_get_bytes(texture: ObjCRef, out: []mut u8,
+unsafe fn zc_msg_get_bytes(texture: ObjCRef, out: []mut u8,
                            x: i64, y: i64) {
-    let inv = zc_inv_new(texture,
-        "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
-    if inv == 0 { return; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    var s2: *RawSlot = 0;
-    var s3: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    s2 = alloc(sizeof(RawSlot));
-    s3 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { return; }
-    zc_slot_clear(s0);
-    s0.p8 = ptr(out);
-    zc_slot_clear(s1);
-    zc_slot_put_u64(s1, 0, 4);
-    zc_slot_clear(s2);
-    zc_slot_put_u64(s2, 0, x.trunc_u64());
-    zc_slot_put_u64(s2, 8, y.trunc_u64());
-    zc_slot_put_u64(s2, 16, 0);
-    zc_slot_put_u64(s2, 24, 1);
-    zc_slot_put_u64(s2, 32, 1);
-    zc_slot_put_u64(s2, 40, 1);
-    zc_slot_clear(s3);
-    zc_slot_put_u64(s3, 0, 0);
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_inv_arg(inv, 4, s2);
-    zc_inv_arg(inv, 5, s3);
-    zc_send0_void(inv, "invoke");
+    let reg = ZcRegion {
+        origin_x: x.trunc_u64(), origin_y: y.trunc_u64(), origin_z: 0,
+        width: 1, height: 1, depth: 1
+    };
+    let f: extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, ZcRegion, u64) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, ZcRegion, u64) void);
+    f(texture, zc_sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+        out, 4, reg, 0);
 }
 
-unsafe fn zc_inv_convert_point(view: ObjCRef, x: i64, y: i64,
+unsafe fn zc_msg_convert_point(view: ObjCRef, x: i64, y: i64,
                                out: []mut i64) {
-    let inv = zc_inv_new(view, "convertPoint:fromView:");
-    if inv == 0 { return; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 { return; }
-    zc_slot_point(s0, x, y);
-    zc_slot_clear(s1);
-    s1.h = 0;
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return; }
-    zc_inv_ret(inv, ret);
-    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
-    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcPoint, ObjCRef) ZcPoint =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcPoint, ObjCRef) ZcPoint);
+    let p = f(view, zc_sel("convertPoint:fromView:"), zc_f64_point(x, y), 0);
+    out[0] = zc_f64_round_i64(p.x);
+    out[1] = zc_f64_round_i64(p.y);
 }
 
-unsafe fn zc_inv_view_to_window(view: ObjCRef, x: i64, y: i64,
+unsafe fn zc_msg_view_to_window(view: ObjCRef, x: i64, y: i64,
                                 out: []mut i64) {
-    let inv = zc_inv_new(view, "convertPoint:toView:");
-    if inv == 0 { return; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 { return; }
-    zc_slot_point(s0, x, y);
-    zc_slot_clear(s1);
-    s1.h = 0;
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return; }
-    zc_inv_ret(inv, ret);
-    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
-    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcPoint, ObjCRef) ZcPoint =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcPoint, ObjCRef) ZcPoint);
+    let p = f(view, zc_sel("convertPoint:toView:"), zc_f64_point(x, y), 0);
+    out[0] = zc_f64_round_i64(p.x);
+    out[1] = zc_f64_round_i64(p.y);
 }
 
-unsafe fn zc_inv_event_point(event: ObjCRef, out: []mut i64) {
-    let inv = zc_inv_new(event, "locationInWindow");
-    if inv == 0 { return; }
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return; }
-    zc_inv_ret(inv, ret);
-    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
-    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+unsafe fn zc_msg_event_point(event: ObjCRef, out: []mut i64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef) ZcPoint =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef) ZcPoint);
+    let p = f(event, zc_sel("locationInWindow"));
+    out[0] = zc_f64_round_i64(p.x);
+    out[1] = zc_f64_round_i64(p.y);
 }
 
-unsafe fn zc_inv_double_0(obj: ObjCRef, sel_name: str) i64 {
-    let inv = zc_inv_new(obj, sel_name);
-    if inv == 0 { return 0; }
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return 0; }
-    zc_inv_ret(inv, ret);
-    return zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
+unsafe fn zc_msg_double_0(obj: ObjCRef, sel_name: str) i64 {
+    let f: extern "C" fn(ObjCRef, ObjCRef) f64 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) f64);
+    return zc_f64_round_i64(f(obj, zc_sel(sel_name)));
 }
 
-unsafe fn zc_inv_bounds(view: ObjCRef, out: []mut i64) {
-    let inv = zc_inv_new(view, "bounds");
-    if inv == 0 { return; }
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return; }
-    zc_inv_ret(inv, ret);
-    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 16));
-    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 24));
+unsafe fn zc_msg_bounds(view: ObjCRef, out: []mut i64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef) ZcRect =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) ZcRect);
+    let r = f(view, zc_sel("bounds"));
+    out[0] = zc_f64_round_i64(r.size.width);
+    out[1] = zc_f64_round_i64(r.size.height);
 }
 
-unsafe fn zc_inv_drawable_size(layer: ObjCRef, out: []mut i64) {
-    let inv = zc_inv_new(layer, "drawableSize");
-    if inv == 0 { return; }
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return; }
-    zc_inv_ret(inv, ret);
-    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
-    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+unsafe fn zc_msg_drawable_size(layer: ObjCRef, out: []mut i64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef) ZcSize =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) ZcSize);
+    let sz = f(layer, zc_sel("drawableSize"));
+    out[0] = zc_f64_round_i64(sz.width);
+    out[1] = zc_f64_round_i64(sz.height);
 }
 
-unsafe fn zc_inv_set_drawable_size(layer: ObjCRef, w: i64, h: i64) {
-    let inv = zc_inv_new(layer, "setDrawableSize:");
-    if inv == 0 { return; }
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, zc_f64_bits_i64(w));
-    zc_slot_put_u64(s, 8, zc_f64_bits_i64(h));
-    zc_inv_arg(inv, 2, s);
-    zc_send0_void(inv, "invoke");
+unsafe fn zc_msg_set_drawable_size(layer: ObjCRef, w: i64, h: i64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcSize) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcSize) void);
+    f(layer, zc_sel("setDrawableSize:"), zc_f64_size(w, h));
 }
 
-unsafe fn zc_inv_set_content_min_size(window: ObjCRef, w: i64, h: i64) {
-    let inv = zc_inv_new(window, "setContentMinSize:");
-    if inv == 0 { return; }
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, zc_f64_bits_i64(w));
-    zc_slot_put_u64(s, 8, zc_f64_bits_i64(h));
-    zc_inv_arg(inv, 2, s);
-    zc_send0_void(inv, "invoke");
+unsafe fn zc_msg_set_content_min_size(window: ObjCRef, w: i64, h: i64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcSize) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcSize) void);
+    f(window, zc_sel("setContentMinSize:"), zc_f64_size(w, h));
 }
 
-unsafe fn zc_inv_set_contents_scale(layer: ObjCRef, num: i64, den: i64) {
-    let inv = zc_inv_new(layer, "setContentsScale:");
-    if inv == 0 { return; }
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return; }
-    zc_slot_clear(s);
-    zc_slot_put_u64(s, 0, zc_f64_bits_ratio(num.trunc_u64(), den.trunc_u64()));
-    zc_inv_arg(inv, 2, s);
-    zc_send0_void(inv, "invoke");
-}
 
-unsafe fn zc_inv_update_drawable_size(hs: *HostState) {
+unsafe fn zc_msg_update_drawable_size(hs: *HostState) {
     if hs.window == 0 || hs.view == 0 || hs.layer == 0 { return; }
     let pool = objc_autoreleasePoolPush();
     var bounds: [2]i64 = [0, 0];
-    zc_inv_bounds(hs.view, view_mut(bounds));
-    var scale_num = 2;
-    var scale_den = 1;
-    let scale_inv = zc_inv_new(hs.window, "backingScaleFactor");
-    if scale_inv != 0 {
-        zc_send0_void(scale_inv, "invoke");
-        var ret: *RawSlot = 0;
-        ret = alloc(sizeof(RawSlot));
-        if ret != 0 {
-            zc_inv_ret(scale_inv, ret);
-            let bits = zc_slot_get_u64(ret, 0);
-            let exp = ((bits >> 52) & 2047).trunc_i64();
-            if exp >= 1023 {
-                var val = 1;
-                if exp > 1023 {
-                    val = 1 << (exp - 1023).trunc_i32();
-                }
-                scale_num = val;
-                scale_den = 1;
-            }
-        }
-    }
-    zc_inv_set_contents_scale(hs.layer, scale_num, scale_den);
-    var dw = (bounds[0] * scale_num + scale_den / 2) / scale_den;
-    var dh = (bounds[1] * scale_num + scale_den / 2) / scale_den;
+    zc_msg_bounds(hs.view, view_mut(bounds));
+    let f: extern "C" fn(ObjCRef, ObjCRef) f64 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) f64);
+    var scale = f(hs.window, zc_sel("backingScaleFactor"));
+    if (scale <= 0.0) { scale = 1.0; }
+    let fcs: extern "C" fn(ObjCRef, ObjCRef, f64) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, f64) void);
+    fcs(hs.layer, zc_sel("setContentsScale:"), scale);
+    var dw = zc_f64_round_i64(f64_from_i64(bounds[0]) * scale);
+    var dh = zc_f64_round_i64(f64_from_i64(bounds[1]) * scale);
     if dw < 1 { dw = 1; }
     if dh < 1 { dh = 1; }
-    zc_inv_set_drawable_size(hs.layer, dw, dh);
+    zc_msg_set_drawable_size(hs.layer, dw, dh);
     objc_autoreleasePoolPop(pool);
 }
 
@@ -2683,56 +2220,23 @@ unsafe fn zc_date_future() ObjCRef {
 }
 
 unsafe fn zc_date_interval_ms(ms: i64) ObjCRef {
-    let inv = zc_inv_new(zc_cls("NSDate"), "dateWithTimeIntervalSinceNow:");
-    if inv == 0 { return 0; }
-    var s: *RawSlot = 0;
-    s = alloc(sizeof(RawSlot));
-    if s == 0 { return 0; }
-    zc_slot_clear(s);
     var clamped = ms;
     if clamped < 0 { clamped = 0; }
-    zc_slot_put_u64(s, 0, zc_f64_bits_ratio(clamped.trunc_u64(), 1000));
-    zc_inv_arg(inv, 2, s);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
+    let seconds: f64 = f64_from_i64(clamped) / 1000.0;
+    let f: extern "C" fn(ObjCRef, ObjCRef, f64) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, f64) ObjCRef);
+    return f(zc_cls("NSDate"),
+        zc_sel("dateWithTimeIntervalSinceNow:"), seconds);
 }
 
 unsafe fn zc_next_event_dequeue(app: ObjCRef, mask: u64, date: ObjCRef,
                                 mode: ObjCRef, flag: i64) ObjCRef {
-    let inv = zc_inv_new(app,
-        "nextEventMatchingMask:untilDate:inMode:dequeue:");
-    if inv == 0 { return 0; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    var s2: *RawSlot = 0;
-    var s3: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    s2 = alloc(sizeof(RawSlot));
-    s3 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { return 0; }
-    zc_slot_clear(s0);
-    zc_slot_put_u64(s0, 0, mask);
-    zc_slot_clear(s1);
-    s1.h = date;
-    zc_slot_clear(s2);
-    s2.h = mode;
-    zc_slot_clear(s3);
-    zc_slot_put_u64(s3, 0, (flag & 1).trunc_u64());
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_inv_arg(inv, 4, s2);
-    zc_inv_arg(inv, 5, s3);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64, ObjCRef, ObjCRef, i8) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, u64, ObjCRef, ObjCRef, i8) ObjCRef);
+    return f(app, zc_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+        mask, date, mode, (flag & 1).trunc_i8());
 }
 
 // Run-loop helpers, cursor, pauseboard and framework objects.
@@ -2793,7 +2297,7 @@ unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
             return 0;
         }
         let window_alloc = zc_send0(zc_cls("NSWindow"), "alloc");
-        let window = zc_inv_window_init(window_alloc, width.trunc_i64(),
+        let window = zc_msg_window_init(window_alloc, width.trunc_i64(),
             height.trunc_i64(), 15, 2);
         if window == 0 {
             zc_error_set(hs, "window_create: NSWindow failed");
@@ -2802,7 +2306,7 @@ unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
         }
         zc_send1_void_bool(window, "setReleasedWhenClosed:", 0);
         zc_send1_void_id(window, "setTitle:", zc_nsstring_utf8(title));
-        let view = zc_inv_rect_id(
+        let view = zc_msg_rect_id(
             zc_send0(view_cls, "alloc"), "initWithFrame:",
             0, 0, width.trunc_i64(), height.trunc_i64());
         if view == 0 {
@@ -2843,7 +2347,7 @@ unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
         zc_send1_void_id(window, "makeKeyAndOrderFront:", 0);
         zc_send1_void_bool(hs.app, "activateIgnoringOtherApps:", 1);
         zc_send0_void(window, "displayIfNeeded");
-        zc_inv_update_drawable_size(hs);
+        zc_msg_update_drawable_size(hs);
         objc_autoreleasePoolPop(pool);
         return hs;
     }
@@ -2870,7 +2374,7 @@ unsafe fn zc_metal_window_width(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.view == 0 { return 0; }
         var out: [2]i64 = [0, 0];
-        zc_inv_bounds(hs.view, view_mut(out));
+        zc_msg_bounds(hs.view, view_mut(out));
         return out[0].trunc_i32();
     }
 }
@@ -2879,7 +2383,7 @@ unsafe fn zc_metal_window_height(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.view == 0 { return 0; }
         var out: [2]i64 = [0, 0];
-        zc_inv_bounds(hs.view, view_mut(out));
+        zc_msg_bounds(hs.view, view_mut(out));
         return out[1].trunc_i32();
     }
 }
@@ -2888,7 +2392,7 @@ unsafe fn zc_metal_window_drawable_width(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.layer == 0 { return 0; }
         var out: [2]i64 = [0, 0];
-        zc_inv_drawable_size(hs.layer, view_mut(out));
+        zc_msg_drawable_size(hs.layer, view_mut(out));
         return out[0].trunc_i32();
     }
 }
@@ -2897,7 +2401,7 @@ unsafe fn zc_metal_window_drawable_height(hs: *HostState) i32 {
     unsafe {
         if hs == 0 || hs.layer == 0 { return 0; }
         var out: [2]i64 = [0, 0];
-        zc_inv_drawable_size(hs.layer, view_mut(out));
+        zc_msg_drawable_size(hs.layer, view_mut(out));
         return out[1].trunc_i32();
     }
 }
@@ -2975,15 +2479,11 @@ unsafe fn zc_metal_pasteboard_set(data: []u8, length: i64) {
     }
 }
 
-unsafe fn zc_inv_contents_ptr(buffer: ObjCRef) *u8 {
-    let inv = zc_inv_new(buffer, "contents");
-    if inv == 0 { return 0; }
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return 0; }
-    zc_inv_ret(inv, ret);
-    return ret.p8;
+unsafe fn zc_msg_contents_ptr(buffer: ObjCRef) *u8 {
+    let f: extern "C" fn(ObjCRef, ObjCRef) u64 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) u64);
+    let bits = f(buffer, zc_sel("contents"));
+    return c_ptrcast(bits, *u8);
 }
 
 unsafe fn zc_send2_id_2u64(obj: ObjCRef, name: str, a: u64, b: u64) ObjCRef {
@@ -3020,7 +2520,7 @@ unsafe fn zc_metal_library_create(device: ObjCRef, msl: str) ObjCRef {
         let pool = objc_autoreleasePoolPush();
         let source = zc_nsstring_utf8(msl);
         var library: ObjCRef = 0;
-        if source != 0 { library = zc_inv_library(device, source); }
+        if source != 0 { library = zc_msg_library(device, source); }
         objc_autoreleasePoolPop(pool);
         return library;
     }
@@ -3060,7 +2560,7 @@ unsafe fn zc_metal_pipeline_create(device: ObjCRef, library: ObjCRef,
             zc_send1_void_u64(attachment, "setSourceAlphaBlendFactor:", 1);
             zc_send1_void_u64(attachment, "setDestinationAlphaBlendFactor:", 5);
         }
-        let pipeline = zc_inv_pipeline(device, desc);
+        let pipeline = zc_msg_pipeline(device, desc);
         objc_release(desc);
         objc_release(vfn);
         objc_release(ffn);
@@ -3083,7 +2583,7 @@ unsafe fn zc_metal_texture_create_r8(device: ObjCRef, width: i32, height: i32,
         zc_send1_void_u64(desc, "setStorageMode:", 0);
         let texture = zc_send1_id(device, "newTextureWithDescriptor:", desc);
         if texture != 0 && len(pixels) > 0 {
-            zc_inv_replace_region(texture, 0, 0, width.trunc_i64(),
+            zc_msg_replace_region(texture, 0, 0, width.trunc_i64(),
                 height.trunc_i64(), pixels);
         }
         objc_autoreleasePoolPop(pool);
@@ -3113,7 +2613,7 @@ unsafe fn zc_metal_buffer_write(buffer: ObjCRef, offset: i64, data: []u8,
     if length == 0 { return 0; }
     if len(data) < length { return -1; }
     let pool = objc_autoreleasePoolPush();
-    let dst = zc_inv_contents_ptr(buffer);
+    let dst = zc_msg_contents_ptr(buffer);
     if dst == 0 {
         objc_autoreleasePoolPop(pool);
         return -1;
@@ -3152,34 +2652,20 @@ unsafe fn zc_metal_target_read_pixel(target: ObjCRef, x: i32, y: i32) u32 {
         if x.trunc_i64() >= w || y.trunc_i64() >= h { return 0; }
         let pool = objc_autoreleasePoolPush();
         var pixel: [4]u8 = [];
-        zc_inv_get_bytes(target, view_mut(pixel), x.trunc_i64(), y.trunc_i64());
+        zc_msg_get_bytes(target, view_mut(pixel), x.trunc_i64(), y.trunc_i64());
         objc_autoreleasePoolPop(pool);
         return ((pixel[2].trunc_u64() << 24) | (pixel[1].trunc_u64() << 16) |
                 (pixel[0].trunc_u64() << 8) | pixel[3].trunc_u64()).trunc_u32();
     }
 }
 
-unsafe fn zc_inv_set_vertex_bytes(encoder: ObjCRef, p: *i32,
+unsafe fn zc_msg_set_vertex_bytes(encoder: ObjCRef, p: []u8,
                                   length: i64, index: u64) {
-    let inv = zc_inv_new(encoder, "setVertexBytes:length:atIndex:");
-    if inv == 0 { return; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    var s2: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    s2 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 || s2 == 0 { return; }
-    zc_slot_clear(s0);
-    s0.pi32 = p;
-    zc_slot_clear(s1);
-    zc_slot_put_u64(s1, 0, length.trunc_u64());
-    zc_slot_clear(s2);
-    zc_slot_put_u64(s2, 0, index);
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_inv_arg(inv, 4, s2);
-    zc_send0_void(inv, "invoke");
+    let f: extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, u64) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, u64) void);
+    f(encoder, zc_sel("setVertexBytes:length:atIndex:"),
+        p, length.trunc_u64(), index);
 }
 
 unsafe fn zc_frame_clear(frame: *HostFrame) {
@@ -3191,10 +2677,6 @@ unsafe fn zc_frame_clear(frame: *HostFrame) {
     frame.logical_h = 0;
     frame.tex_w = 0;
     frame.tex_h = 0;
-    frame.stage_x = 0;
-    frame.stage_y = 0;
-    frame.stage_w = 0;
-    frame.stage_h = 0;
     frame.presented = 0;
     frame.offscreen = 0;
 }
@@ -3220,7 +2702,7 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
                 objc_autoreleasePoolPop(pool);
                 return 0;
             }
-            zc_inv_update_drawable_size(hs);
+            zc_msg_update_drawable_size(hs);
             let drawable = zc_send0(hs.layer, "nextDrawable");
             if drawable == 0 {
                 objc_autoreleasePoolPop(pool);
@@ -3233,21 +2715,6 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
         frame.logical_h = logical_h.trunc_i64();
         frame.tex_w = zc_send0_u64(texture, "width");
         frame.tex_h = zc_send0_u64(texture, "height");
-        var st: [4]i64 = [0, 0, frame.tex_w, frame.tex_h];
-        if (hs != 0 && hs.fit_mode != 0 && target == 0) {
-            if (zc_fit_stage(frame.tex_w, frame.tex_h,
-                             logical_w.trunc_i64(), logical_h.trunc_i64(),
-                             view_mut(st)) != 0) {
-                st[0] = 0;
-                st[1] = 0;
-                st[2] = frame.tex_w;
-                st[3] = frame.tex_h;
-            }
-        }
-        frame.stage_x = st[0];
-        frame.stage_y = st[1];
-        frame.stage_w = st[2];
-        frame.stage_h = st[3];
         let cmd = zc_send0(queue, "commandBuffer");
         if cmd == 0 {
             if frame.drawable != 0 { objc_release(frame.drawable); }
@@ -3267,7 +2734,7 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
         if clear_mode != 0 { load_action = 2; }
         zc_send1_void_u64(attachment, "setLoadAction:", load_action);
         zc_send1_void_u64(attachment, "setStoreAction:", 1);
-        zc_inv_set_clear_color(attachment, clear_rgba.trunc_i64());
+        zc_msg_set_clear_color(attachment, clear_rgba.trunc_i64());
         let encoder = zc_send1_id(frame.command_buffer,
             "renderCommandEncoderWithDescriptor:", pass);
         if encoder == 0 {
@@ -3279,12 +2746,21 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
             return 0;
         }
         frame.encoder = objc_retain(encoder);
-        zc_inv_set_viewport(frame.encoder, frame.stage_x, frame.stage_y,
-            frame.stage_w, frame.stage_h);
-        zc_inv_set_scissor(frame.encoder, frame.stage_x, frame.stage_y,
-            frame.stage_w, frame.stage_h);
-        var vs: [2]i32 = [logical_w, logical_h];
-        zc_inv_set_vertex_bytes(frame.encoder, ptr(vs), 8, 1);
+        zc_msg_set_viewport(frame.encoder, 0, 0, frame.tex_w, frame.tex_h);
+        zc_msg_set_scissor(frame.encoder, 0, 0, frame.tex_w, frame.tex_h);
+        let vwbits = logical_w.trunc_u32();
+        let vhbits = logical_h.trunc_u32();
+        var vs: [8]u8 = [];
+        vs[0] = (vwbits & 255).trunc_u8();
+        vs[1] = ((vwbits >> 8) & 255).trunc_u8();
+        vs[2] = ((vwbits >> 16) & 255).trunc_u8();
+        vs[3] = ((vwbits >> 24) & 255).trunc_u8();
+        vs[4] = (vhbits & 255).trunc_u8();
+        vs[5] = ((vhbits >> 8) & 255).trunc_u8();
+        vs[6] = ((vhbits >> 16) & 255).trunc_u8();
+        vs[7] = ((vhbits >> 24) & 255).trunc_u8();
+        let vs_ro: []u8 = vs;
+        zc_msg_set_vertex_bytes(frame.encoder, vs_ro, 8, 1);
         objc_autoreleasePoolPop(pool);
         return 1;
     }
@@ -3296,21 +2772,17 @@ unsafe fn zc_metal_frame_set_scissor(frame: *HostFrame, x: i32, y: i32,
     let lw = frame.logical_w;
     let lh = frame.logical_h;
     if lw < 1 || lh < 1 { return; }
-    let sx = frame.stage_x;
-    let sy = frame.stage_y;
-    let sw = frame.stage_w;
-    let sh = frame.stage_h;
-    var x0 = sx + (x.trunc_i64() * sw + lw / 2) / lw;
-    var y0 = sy + (y.trunc_i64() * sh + lh / 2) / lh;
-    var x1 = sx + ((x.trunc_i64() + width.trunc_i64()) * sw + lw / 2) / lw;
-    var y1 = sy + ((y.trunc_i64() + height.trunc_i64()) * sh + lh / 2) / lh;
-    if x0 < sx { x0 = sx; }
-    if y0 < sy { y0 = sy; }
-    if x1 > sx + sw { x1 = sx + sw; }
-    if y1 > sy + sh { y1 = sy + sh; }
+    var x0 = (x.trunc_i64() * frame.tex_w + lw / 2) / lw;
+    var y0 = (y.trunc_i64() * frame.tex_h + lh / 2) / lh;
+    var x1 = ((x.trunc_i64() + width.trunc_i64()) * frame.tex_w + lw / 2) / lw;
+    var y1 = ((y.trunc_i64() + height.trunc_i64()) * frame.tex_h + lh / 2) / lh;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > frame.tex_w { x1 = frame.tex_w; }
+    if y1 > frame.tex_h { y1 = frame.tex_h; }
     if x1 <= x0 || y1 <= y0 { return; }
     let pool = objc_autoreleasePoolPush();
-    zc_inv_set_scissor(frame.encoder, x0, y0, x1 - x0, y1 - y0);
+    zc_msg_set_scissor(frame.encoder, x0, y0, x1 - x0, y1 - y0);
     objc_autoreleasePoolPop(pool);
 }
 
@@ -3382,144 +2854,40 @@ unsafe fn zc_metal_frame_destroy(frame: *HostFrame) {
     }
 }
 
-unsafe fn zc_inv_double_bits_0(obj: ObjCRef, sel_name: str) u64 {
-    let inv = zc_inv_new(obj, sel_name);
-    if inv == 0 { return 0; }
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return 0; }
-    zc_inv_ret(inv, ret);
-    return zc_slot_get_u64(ret, 0);
+unsafe fn zc_msg_f64_0(obj: ObjCRef, sel_name: str) f64 {
+    let f: extern "C" fn(ObjCRef, ObjCRef) f64 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) f64);
+    return f(obj, zc_sel(sel_name));
 }
 
-unsafe fn zc_inv_mouse_event(kind: i64, wx: i64, wy: i64, flags: u64,
-                             tsbits: u64, win_num: i64, click_count: i64,
+unsafe fn zc_msg_mouse_event(kind: i64, wx: i64, wy: i64, flags: u64,
+                             ts: f64, win_num: i64, click_count: i64,
                              pressure_one: i64) ObjCRef {
-    let inv = zc_inv_new(zc_cls("NSEvent"),
-        "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:");
-    if inv == 0 { return 0; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    var s2: *RawSlot = 0;
-    var s3: *RawSlot = 0;
-    var s4: *RawSlot = 0;
-    var s5: *RawSlot = 0;
-    var s6: *RawSlot = 0;
-    var s7: *RawSlot = 0;
-    var s8: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    s2 = alloc(sizeof(RawSlot));
-    s3 = alloc(sizeof(RawSlot));
-    s4 = alloc(sizeof(RawSlot));
-    s5 = alloc(sizeof(RawSlot));
-    s6 = alloc(sizeof(RawSlot));
-    s7 = alloc(sizeof(RawSlot));
-    s8 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 ||
-       s5 == 0 || s6 == 0 || s7 == 0 || s8 == 0 { return 0; }
-    zc_slot_clear(s0);
-    zc_slot_put_u64(s0, 0, kind.trunc_u64());
-    zc_slot_point(s1, wx, wy);
-    zc_slot_clear(s2);
-    zc_slot_put_u64(s2, 0, flags);
-    zc_slot_clear(s3);
-    zc_slot_put_u64(s3, 0, tsbits);
-    zc_slot_clear(s4);
-    zc_slot_put_u64(s4, 0, win_num.trunc_u64());
-    zc_slot_clear(s5);
-    zc_slot_put_u64(s5, 0, 0);
-    zc_slot_clear(s6);
-    zc_slot_put_u64(s6, 0, 0);
-    zc_slot_clear(s7);
-    zc_slot_put_u64(s7, 0, click_count.trunc_u64());
-    zc_slot_clear(s8);
-    var pressure_bits: u64 = 0;
-    if pressure_one != 0 { pressure_bits = 1065353216; }
-    zc_slot_put_u64(s8, 0, pressure_bits);
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_inv_arg(inv, 4, s2);
-    zc_inv_arg(inv, 5, s3);
-    zc_inv_arg(inv, 6, s4);
-    zc_inv_arg(inv, 7, s5);
-    zc_inv_arg(inv, 8, s6);
-    zc_inv_arg(inv, 9, s7);
-    zc_inv_arg(inv, 10, s8);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
+    var pressure: f32 = 0.0f;
+    if pressure_one != 0 { pressure = 1.0f; }
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64, ZcPoint, u64, f64, i64,
+                         ObjCRef, i64, i64, f32) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, u64, ZcPoint, u64, f64, i64,
+                          ObjCRef, i64, i64, f32) ObjCRef);
+    return f(zc_cls("NSEvent"),
+        zc_sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+        kind.trunc_u64(), zc_f64_point(wx, wy), flags, ts, win_num, 0, 0,
+        click_count, pressure);
 }
 
-unsafe fn zc_inv_key_event(kind: i64, wx: i64, wy: i64, flags: u64,
-                           tsbits: u64, win_num: i64, chars: ObjCRef,
+unsafe fn zc_msg_key_event(kind: i64, wx: i64, wy: i64, flags: u64,
+                           ts: f64, win_num: i64, chars: ObjCRef,
                            keycode: i64) ObjCRef {
-    let inv = zc_inv_new(zc_cls("NSEvent"),
-        "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:");
-    if inv == 0 { return 0; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    var s2: *RawSlot = 0;
-    var s3: *RawSlot = 0;
-    var s4: *RawSlot = 0;
-    var s5: *RawSlot = 0;
-    var s6: *RawSlot = 0;
-    var s7: *RawSlot = 0;
-    var s8: *RawSlot = 0;
-    var s9: *RawSlot = 0;
-    var s10: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    s2 = alloc(sizeof(RawSlot));
-    s3 = alloc(sizeof(RawSlot));
-    s4 = alloc(sizeof(RawSlot));
-    s5 = alloc(sizeof(RawSlot));
-    s6 = alloc(sizeof(RawSlot));
-    s7 = alloc(sizeof(RawSlot));
-    s8 = alloc(sizeof(RawSlot));
-    s9 = alloc(sizeof(RawSlot));
-    s10 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 || s5 == 0 ||
-       s6 == 0 || s7 == 0 || s8 == 0 || s9 == 0 || s10 == 0 { return 0; }
-    zc_slot_clear(s0);
-    zc_slot_put_u64(s0, 0, kind.trunc_u64());
-    zc_slot_point(s1, wx, wy);
-    zc_slot_clear(s2);
-    zc_slot_put_u64(s2, 0, flags);
-    zc_slot_clear(s3);
-    zc_slot_put_u64(s3, 0, tsbits);
-    zc_slot_clear(s4);
-    zc_slot_put_u64(s4, 0, win_num.trunc_u64());
-    zc_slot_clear(s5);
-    zc_slot_put_u64(s5, 0, 0);
-    zc_slot_clear(s6);
-    s6.h = chars;
-    zc_slot_clear(s7);
-    s7.h = chars;
-    zc_slot_clear(s8);
-    zc_slot_put_u64(s8, 0, 0);
-    zc_slot_clear(s9);
-    zc_slot_put_u64(s9, 0, keycode.trunc_u64());
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_inv_arg(inv, 4, s2);
-    zc_inv_arg(inv, 5, s3);
-    zc_inv_arg(inv, 6, s4);
-    zc_inv_arg(inv, 7, s5);
-    zc_inv_arg(inv, 8, s6);
-    zc_inv_arg(inv, 9, s7);
-    zc_inv_arg(inv, 10, s8);
-    zc_inv_arg(inv, 11, s9);
-    zc_send0_void(inv, "invoke");
-    var out: *RawSlot = 0;
-    out = alloc(sizeof(RawSlot));
-    if out == 0 { return 0; }
-    zc_inv_ret(inv, out);
-    return out.h;
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64, ZcPoint, u64, f64, i64,
+                         ObjCRef, ObjCRef, ObjCRef, i8, u16) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, u64, ZcPoint, u64, f64, i64,
+                          ObjCRef, ObjCRef, ObjCRef, i8, u16) ObjCRef);
+    return f(zc_cls("NSEvent"),
+        zc_sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+        kind.trunc_u64(), zc_f64_point(wx, wy), flags, ts, win_num, 0,
+        chars, chars, 0, keycode.trunc_u16());
 }
 
 unsafe fn zc_event_mods(event: ObjCRef) i64 {
@@ -3580,20 +2948,20 @@ unsafe fn zc_metal_test_mouse(hs: *HostState, kind: i32, x: i32, y: i32) {
         if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
         let pool = objc_autoreleasePoolPush();
         var wpt: [2]i64 = [0, 0];
-        zc_inv_view_to_window(hs.view, x.trunc_i64(), y.trunc_i64(),
+        zc_msg_view_to_window(hs.view, x.trunc_i64(), y.trunc_i64(),
             view_mut(wpt));
         let info = zc_send0(zc_cls("NSProcessInfo"), "processInfo");
-        let ts = zc_inv_double_bits_0(info, "systemUptime");
+        let ts = zc_msg_f64_0(info, "systemUptime");
         let win_num = zc_send0_i64(hs.window, "windowNumber");
-        let move = zc_inv_mouse_event(5, wpt[0], wpt[1], 0, ts, win_num, 0, 0);
+        let move = zc_msg_mouse_event(5, wpt[0], wpt[1], 0, ts, win_num, 0, 0);
         zc_send1_void_id(hs.view, "mouseMoved:", move);
         if kind == 2 || kind == 3 {
             var down_t = 3;
             var up_t = 4;
             if kind == 2 { down_t = 1; up_t = 2; }
-            let down = zc_inv_mouse_event(down_t, wpt[0], wpt[1], 0,
+            let down = zc_msg_mouse_event(down_t, wpt[0], wpt[1], 0,
                 ts, win_num, 1, 1);
-            let up = zc_inv_mouse_event(up_t, wpt[0], wpt[1], 0,
+            let up = zc_msg_mouse_event(up_t, wpt[0], wpt[1], 0,
                 ts, win_num, 1, 0);
             if kind == 2 {
                 zc_send1_void_id(hs.view, "mouseDown:", down);
@@ -3641,9 +3009,9 @@ unsafe fn zc_metal_test_key(hs: *HostState, keycode: i32, codepoint: i32, mods: 
         if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
         let pool = objc_autoreleasePoolPush();
         var wpt: [2]i64 = [0, 0];
-        zc_inv_view_to_window(hs.view, 0, 0, view_mut(wpt));
+        zc_msg_view_to_window(hs.view, 0, 0, view_mut(wpt));
         let info = zc_send0(zc_cls("NSProcessInfo"), "processInfo");
-        let ts = zc_inv_double_bits_0(info, "systemUptime");
+        let ts = zc_msg_f64_0(info, "systemUptime");
         let win_num = zc_send0_i64(hs.window, "windowNumber");
         var chars: ObjCRef = 0;
         if codepoint >= 32 && codepoint < 0x10000 {
@@ -3658,9 +3026,9 @@ unsafe fn zc_metal_test_key(hs: *HostState, keycode: i32, codepoint: i32, mods: 
         if ((mods & 2) != 0) { flags = flags | (1.trunc_u64() << 18); }
         if ((mods & 4) != 0) { flags = flags | (1.trunc_u64() << 19); }
         if ((mods & 8) != 0) { flags = flags | (1.trunc_u64() << 20); }
-        let down = zc_inv_key_event(10, wpt[0], wpt[1], flags, ts,
+        let down = zc_msg_key_event(10, wpt[0], wpt[1], flags, ts,
             win_num, chars, keycode.trunc_i64());
-        let up = zc_inv_key_event(11, wpt[0], wpt[1], flags, ts,
+        let up = zc_msg_key_event(11, wpt[0], wpt[1], flags, ts,
             win_num, chars, keycode.trunc_i64());
         zc_send1_void_id(hs.view, "keyDown:", down);
         zc_send1_void_id(hs.view, "keyUp:", up);
@@ -3673,18 +3041,11 @@ unsafe fn zc_metal_test_resize(hs: *HostState, width: i32, height: i32) {
     unsafe {
         if hs == 0 || hs.window == 0 { return; }
         let pool = objc_autoreleasePoolPush();
-        let inv = zc_inv_new(hs.window, "setContentSize:");
-        if inv != 0 {
-            var s: *RawSlot = 0;
-            s = alloc(sizeof(RawSlot));
-            if s != 0 {
-                zc_slot_clear(s);
-                zc_slot_put_u64(s, 0, zc_f64_bits_i64(width.trunc_i64()));
-                zc_slot_put_u64(s, 8, zc_f64_bits_i64(height.trunc_i64()));
-                zc_inv_arg(inv, 2, s);
-                zc_send0_void(inv, "invoke");
-            }
-        }
+        let f: extern "C" fn(ObjCRef, ObjCRef, ZcSize) void =
+            c_fncast(&objc_msgSend,
+                extern "C" fn(ObjCRef, ObjCRef, ZcSize) void);
+        f(hs.window, zc_sel("setContentSize:"),
+            zc_f64_size(width.trunc_i64(), height.trunc_i64()));
         zc_send0_void(hs.window, "displayIfNeeded");
         objc_autoreleasePoolPop(pool);
     }
@@ -3758,54 +3119,26 @@ unsafe fn zc_metal_test_ime(hs: *HostState, kind: i32, text: str,
         string = zc_nsstring_utf8("");
     }
     if kind == 0 {
-        let inv = zc_inv_new(hs.view,
-            "setMarkedText:selectedRange:replacementRange:");
-        if inv != 0 {
-            var s0: *RawSlot = 0;
-            var s1: *RawSlot = 0;
-            var s2: *RawSlot = 0;
-            s0 = alloc(sizeof(RawSlot));
-            s1 = alloc(sizeof(RawSlot));
-            s2 = alloc(sizeof(RawSlot));
-            if s0 != 0 && s1 != 0 && s2 != 0 {
-                zc_slot_clear(s0);
-                s0.h = string;
-                zc_slot_range(s1, caret.trunc_i64(), 0);
-                zc_slot_range(s2, 0, 0);
-                zc_inv_arg(inv, 2, s0);
-                zc_inv_arg(inv, 3, s1);
-                zc_inv_arg(inv, 4, s2);
-                zc_send0_void(inv, "invoke");
-            }
-        }
+        let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ZcRange,
+                             ZcRange) void =
+            c_fncast(&objc_msgSend,
+                extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ZcRange,
+                              ZcRange) void);
+        f(hs.view, zc_sel("setMarkedText:selectedRange:replacementRange:"),
+            string, ZcRange { location: caret.trunc_u64(), length: 0 },
+            ZcRange { location: 0, length: 0 });
     } else if kind == 1 {
-        let inv = zc_inv_new(hs.view, "insertText:replacementRange:");
-        if inv != 0 {
-            var s0: *RawSlot = 0;
-            var s1: *RawSlot = 0;
-            s0 = alloc(sizeof(RawSlot));
-            s1 = alloc(sizeof(RawSlot));
-            if s0 != 0 && s1 != 0 {
-                zc_slot_clear(s0);
-                s0.h = string;
-                zc_slot_range(s1, 0, 0);
-                zc_inv_arg(inv, 2, s0);
-                zc_inv_arg(inv, 3, s1);
-                zc_send0_void(inv, "invoke");
-            }
-        }
+        let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ZcRange) void =
+            c_fncast(&objc_msgSend,
+                extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ZcRange) void);
+        f(hs.view, zc_sel("insertText:replacementRange:"), string,
+            ZcRange { location: 0, length: 0 });
     } else if kind == 2 {
-        let inv = zc_inv_new(hs.view, "doCommandBySelector:");
-        if inv != 0 {
-            var s0: *RawSlot = 0;
-            s0 = alloc(sizeof(RawSlot));
-            if s0 != 0 {
-                zc_slot_clear(s0);
-                s0.h = zc_sel("cancelOperation:");
-                zc_inv_arg(inv, 2, s0);
-                zc_send0_void(inv, "invoke");
-            }
-        }
+        let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef) void =
+            c_fncast(&objc_msgSend,
+                extern "C" fn(ObjCRef, ObjCRef, ObjCRef) void);
+        f(hs.view, zc_sel("doCommandBySelector:"),
+            zc_sel("cancelOperation:"));
     }
     if string != 0 { objc_release(string); }
     objc_autoreleasePoolPop(pool);
@@ -3813,37 +3146,12 @@ unsafe fn zc_metal_test_ime(hs: *HostState, kind: i32, text: str,
 
 unsafe fn zc_metal_test_first_rect(hs: *HostState) i64 {
     if hs == 0 || hs.view == 0 { return 0; }
-    let pool = objc_autoreleasePoolPush();
-    let inv = zc_inv_new(hs.view,
-        "firstRectForCharacterRange:actualRange:");
-    if inv == 0 {
-        objc_autoreleasePoolPop(pool);
-        return 0;
-    }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 {
-        objc_autoreleasePoolPop(pool);
-        return 0;
-    }
-    zc_slot_range(s0, 0, 0);
-    zc_slot_clear(s1);
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_send0_void(inv, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 {
-        objc_autoreleasePoolPop(pool);
-        return 0;
-    }
-    zc_inv_ret(inv, ret);
-    let w = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 16));
-    let h = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 24));
-    objc_autoreleasePoolPop(pool);
-    if w >= 1 && h >= 1 { return 1; }
+    let f: extern "C" fn(ObjCRef, ObjCRef, ZcRange, *ZcRange) ZcRect =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcRange, *ZcRange) ZcRect);
+    let r = f(hs.view, zc_sel("firstRectForCharacterRange:actualRange:"),
+        ZcRange { location: 0, length: 0 }, 0);
+    if (r.size.width >= 1.0 && r.size.height >= 1.0) { return 1; }
     return 0;
 }
 
@@ -3886,44 +3194,21 @@ unsafe fn zc_send1_bool_obj(obj: ObjCRef, name: str, arg: ObjCRef) i64 {
     return v.trunc_i64();
 }
 
-unsafe fn zc_slot_copy(dst: *RawSlot, src: *RawSlot, n: i64) {
-    var i = 0;
-    while (i < n && i < 64) {
-        dst.raw[i] = src.raw[i];
-        i = i + 1;
-    }
-}
 
-unsafe fn zc_inv_convert_rect_screen(view: ObjCRef, x: i64, y: i64,
-                                     w: i64, h: i64, out: *RawSlot) {
-    let inv = zc_inv_new(view, "convertRect:toView:");
-    if inv == 0 { return; }
-    var s0: *RawSlot = 0;
-    var s1: *RawSlot = 0;
-    s0 = alloc(sizeof(RawSlot));
-    s1 = alloc(sizeof(RawSlot));
-    if s0 == 0 || s1 == 0 { return; }
-    zc_slot_rect(s0, x, y, w, h);
-    zc_slot_clear(s1);
-    s1.h = 0;
-    zc_inv_arg(inv, 2, s0);
-    zc_inv_arg(inv, 3, s1);
-    zc_send0_void(inv, "invoke");
-    var winrect: *RawSlot = 0;
-    winrect = alloc(sizeof(RawSlot));
-    if winrect == 0 { return; }
-    zc_inv_ret(inv, winrect);
+unsafe fn zc_msg_convert_rect_screen(view: ObjCRef, x: i64, y: i64,
+                                     w: i64, h: i64) ZcRect {
+    let none = zc_f64_rect(0, 0, 0, 0);
+    let f1: extern "C" fn(ObjCRef, ObjCRef, ZcRect, ObjCRef) ZcRect =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcRect, ObjCRef) ZcRect);
+    let winrect = f1(view, zc_sel("convertRect:toView:"),
+        zc_f64_rect(x, y, w, h), 0);
     let win = zc_send0(view, "window");
-    if win == 0 { return; }
-    let inv2 = zc_inv_new(win, "convertRectToScreen:");
-    if inv2 == 0 { return; }
-    zc_inv_arg(inv2, 2, winrect);
-    zc_send0_void(inv2, "invoke");
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 { return; }
-    zc_inv_ret(inv2, ret);
-    zc_slot_copy(out, ret, 32);
+    if win == 0 { return none; }
+    let f2: extern "C" fn(ObjCRef, ObjCRef, ZcRect) ZcRect =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, ZcRect) ZcRect);
+    return f2(win, zc_sel("convertRectToScreen:"), winrect);
 }
 
 unsafe fn zc_view_clear_marked(hs: *HostState) {
@@ -3984,9 +3269,9 @@ export "C" fn zc_cb_window_did_resize(self: ObjCRef, cmd: ObjCRef,
     unsafe {
         let hs = zc_get_host_state();
         if hs == 0 || hs.view == 0 { return; }
-        zc_inv_update_drawable_size(hs);
+        zc_msg_update_drawable_size(hs);
         var bounds: [2]i64 = [0, 0];
-        zc_inv_bounds(hs.view, view_mut(bounds));
+        zc_msg_bounds(hs.view, view_mut(bounds));
         if bounds[0] != hs.last_w || bounds[1] != hs.last_h {
             hs.last_w = bounds[0];
             hs.last_h = bounds[1];
@@ -4153,56 +3438,7 @@ export "C" fn zc_cb_view_character_index(self: ObjCRef, cmd: ObjCRef,
     }
 }
 
-unsafe fn zc_append_i64(out: []mut u8, pos: i64, value: i64) i64 {
-    var v = value;
-    var p = pos;
-    if v < 0 && p < len(out) {
-        out[p] = 45;
-        p = p + 1;
-        v = 0 - v;
-    }
-    var tmp: [24]u8 = [];
-    var n = 0;
-    if v == 0 {
-        tmp[0] = 48;
-        n = 1;
-    } else {
-        while (v > 0 && n < 24) {
-            tmp[n] = (48 + (v % 10)).trunc_u8();
-            v = v / 10;
-            n = n + 1;
-        }
-    }
-    while (n > 0 && p < len(out)) {
-        n = n - 1;
-        out[p] = tmp[n];
-        p = p + 1;
-    }
-    return p;
-}
 
-unsafe fn zc_rect_from_ints(x: i64, y: i64, w: i64, h: i64) ZcRect {
-    var buf: [128]u8 = [];
-    var p = 0;
-    if p < len(buf) { buf[p] = 123; p = p + 1; }
-    if p < len(buf) { buf[p] = 123; p = p + 1; }
-    p = zc_append_i64(view_mut(buf), p, x);
-    if p < len(buf) { buf[p] = 44; p = p + 1; }
-    p = zc_append_i64(view_mut(buf), p, y);
-    if p < len(buf) { buf[p] = 125; p = p + 1; }
-    if p < len(buf) { buf[p] = 44; p = p + 1; }
-    if p < len(buf) { buf[p] = 123; p = p + 1; }
-    p = zc_append_i64(view_mut(buf), p, w);
-    if p < len(buf) { buf[p] = 44; p = p + 1; }
-    p = zc_append_i64(view_mut(buf), p, h);
-    if p < len(buf) { buf[p] = 125; p = p + 1; }
-    if p < len(buf) { buf[p] = 125; p = p + 1; }
-    let ns = zc_nsstring_bytes(buf[0..p]);
-    if ns == 0 { return NSRectFromString(zc_nsstring_utf8("{{0,0},{0,0}}")); }
-    let rect = NSRectFromString(ns);
-    objc_release(ns);
-    return rect;
-}
 
 export "C" unsafe fn zc_cb_view_first_rect(
         self: ObjCRef, cmd: ObjCRef, range: ZcRange,
@@ -4213,21 +3449,10 @@ export "C" unsafe fn zc_cb_view_first_rect(
     }
     let hs = zc_get_host_state();
     if hs == 0 {
-        return NSRectFromString(zc_nsstring_utf8("{{0,0},{0,0}}"));
+        return zc_f64_rect(0, 0, 0, 0);
     }
-    var ret: *RawSlot = 0;
-    ret = alloc(sizeof(RawSlot));
-    if ret == 0 {
-        return NSRectFromString(zc_nsstring_utf8("{{0,0},{0,0}}"));
-    }
-    zc_slot_clear(ret);
-    zc_inv_convert_rect_screen(hs.view, hs.input_x, hs.input_y, hs.input_w,
-        hs.input_h, ret);
-    let x = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
-    let y = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
-    let w = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 16));
-    let h = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 24));
-    return zc_rect_from_ints(x, y, w, h);
+    return zc_msg_convert_rect_screen(hs.view, hs.input_x, hs.input_y,
+        hs.input_w, hs.input_h);
 }
 
 unsafe fn zc_install_view_methods(cls: ObjCRef) {
@@ -4310,11 +3535,11 @@ export "C" fn zc_cb_view_responder(self: ObjCRef, cmd: ObjCRef, event: ObjCRef) 
             var dx = 0;
             var dy = 0;
             if zc_send0_bool(event, "hasPreciseScrollingDeltas") != 0 {
-                dx = zc_inv_double_0(event, "scrollingDeltaX");
-                dy = zc_inv_double_0(event, "scrollingDeltaY");
+                dx = zc_msg_double_0(event, "scrollingDeltaX");
+                dy = zc_msg_double_0(event, "scrollingDeltaY");
             } else {
-                dx = zc_inv_double_0(event, "deltaX");
-                dy = zc_inv_double_0(event, "deltaY");
+                dx = zc_msg_double_0(event, "deltaX");
+                dy = zc_msg_double_0(event, "deltaY");
             }
             if dx != 0 || dy != 0 {
                 zc_push_event(hs, gui_metal_plan::EV_SCROLL, dx, dy, 0, 0);
@@ -4322,9 +3547,9 @@ export "C" fn zc_cb_view_responder(self: ObjCRef, cmd: ObjCRef, event: ObjCRef) 
         } else {
             if hs.view == 0 { return; }
             var wpt: [2]i64 = [0, 0];
-            zc_inv_event_point(event, view_mut(wpt));
+            zc_msg_event_point(event, view_mut(wpt));
             var vpt: [2]i64 = [0, 0];
-            zc_inv_convert_point(hs.view, wpt[0], wpt[1], view_mut(vpt));
+            zc_msg_convert_point(hs.view, wpt[0], wpt[1], view_mut(vpt));
             hs.cursor_x = vpt[0];
             hs.cursor_y = vpt[1];
             if cmd == zc_sel("mouseMoved:") || cmd == zc_sel("mouseDragged:") ||

@@ -53,7 +53,7 @@ about 59.6-63.4 MB footprint / 86.6-91.6 MB max RSS across runs.
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
 | `gui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
 | `gui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`) and entry-point names. |
-| `gui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, NSInvocation struct helpers, Metal objects, encoder/present, readback), shared gallery scene via `gui_gallery`, inline self-test and frame loop. |
+| `gui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, direct typed `objc_msgSend` struct/float calls, Metal objects, encoder/present, readback), shared gallery scene via `gui_gallery`, inline self-test and frame loop. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
@@ -1079,9 +1079,9 @@ requires the GL library (`-lGL`).
 
 Status: **native macOS backend implemented and executed on macOS arm64 entirely in Zincar**.
 The AppKit/CAMetalLayer/Metal host lives in `gui_metal_app.zcr`: it imports Objective-C runtime
-C entry points, calls `objc_msgSend` through `c_fncast` typed function pointers, uses
-`NSInvocation` with raw struct slots for AppKit/Metal struct/double APIs and builds all state in
-Zincar. There is no C host source, no Objective-C source (`.m`), no `-fobjc-arc`, no GLFW and no
+C entry points, calls `objc_msgSend` through `c_fncast` typed function pointers using direct
+by-value C aggregates (`NSRect`/`NSPoint`/`NSSize`, `MTLViewport`/`MTLScissorRect`/
+`MTLClearColor`/`MTLRegion`) and hosted `f32`/`f64` values, and builds all state in Zincar. There is no C host source, no Objective-C source (`.m`), no `-fobjc-arc`, no GLFW and no
 OpenGL on this path (the binary links only Foundation, Cocoa, QuartzCore and Metal;
 `run_metal_macos.sh` checks that with `otool -L`). `gui_core`, `gui_gpu`, the 48-byte instance
 stream, batch table, atlas, shader/batch/scissor logic and event/host loop are pure Zincar and
@@ -1094,7 +1094,7 @@ portable; the Linux prototype files are untouched.
 | `gui_metal_plan.zcr` | Checked-safe planning: full vs partial clear mode, damage clear quad, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
 | `gui_metal_shaders.zcr` | MSL source: `vs_main` (six-vertex quad from `[[vertex_id]]`, 12-word instance load by `[[instance_id]]`, logical viewport uniform), `fs_sdf` (rounded-box SDF, smoothstep AA, border inset), `fs_glyph` (`texture2d<float, access::read>` R8 atlas). |
 | `gui_metal_app.zcr` | Pure-Zincar entry: FFI declarations, resource setup, `metal_render` (plan -> frame begin -> buffer upload -> clear quad -> per-batch scissor/pipeline/draw -> present), event translation, scenes, inline self-test and `hosted_entry`. |
-| `gui_metal_app.zcr` (host section) | Pure-Zincar runtime host: `NSApplication`/`NSWindow`, layer-backed `CAMetalLayer` view, Retina `drawableSize`, event pump/ring, NSInvocation struct helpers, Metal object creation, frame encoder/present and one-pixel target readback. |
+| `gui_metal_app.zcr` (host section) | Pure-Zincar runtime host: `NSApplication`/`NSWindow`, layer-backed `CAMetalLayer` view, Retina `drawableSize`, event pump/ring, direct typed `objc_msgSend` wrappers, Metal object creation, frame encoder/present and one-pixel target readback. |
 | `run_metal_macos.sh` | Build (clang + frameworks), no-OpenGL/GLFW link check, inline self-test, 3- and 60-frame smoke with `/usr/bin/time -l` memory output. |
 
 ### Build and run
@@ -1155,9 +1155,10 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
 - `NSApplication` (regular activation policy, Quit menu, `finishLaunching`), `NSWindow`
   (`releasedWhenClosed = NO`, resizable/titled/closable), layer-backed `CAMetalLayer` view
   (`BGRA8Unorm`, `framebufferOnly`, `maximumDrawableCount = 2`), Retina `contentsScale`/
-  `drawableSize` and `NSInvocation` helpers for struct/double-valued AppKit calls (`NSRect`,
+  `drawableSize` and direct typed `objc_msgSend` calls for by-value struct/float APIs (`NSRect`,
   `NSPoint`, `NSSize`, `NSRange`, `MTLViewport`, `MTLScissorRect`, `MTLClearColor`, `MTLRegion`,
-  `NSEvent` creation).
+  `NSEvent` creation) using Zincar's extern C aggregate and hosted float support. No
+  `NSInvocation`/`RawSlot` forwarding and no manual IEEE-754 bit construction remains.
 - Event-driven AppKit bridge: `objc_allocateClassPair`/`class_addMethod` create Zincar IMP
   subclasses of `NSView` (mouse/key/scroll responders, `isFlipped`, `acceptsFirstResponder`,
   `makeBackingLayer`) and `NSObject` (`NSWindowDelegate` `windowWillClose:`/`windowDidResize:`).
@@ -1185,8 +1186,8 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   `setVertexBytes` viewport uniform, instanced `drawPrimitives`, `presentDrawable`/
   `commit`/`waitUntilCompleted`, and `zc_metal_target_read_pixel` (`getBytes` of one pixel
   converted to 0xRRGGBBAA).
-- Test hooks (`zc_metal_test_*`) synthesize real `NSEvent` objects through `NSInvocation` and
-  deliver them through the same dynamic responder methods and direct `NSTextInputClient` IMPs
+- Test hooks (`zc_metal_test_*`) synthesize real `NSEvent` objects through direct typed
+  `objc_msgSend` calls and deliver them through the same dynamic responder methods and direct `NSTextInputClient` IMPs
   (deterministic even when the unbundled process is not frontmost), resize/close/miniaturize
   the real window, or inject one ring event for kinds AppKit cannot easily synthesize (scroll).
   `phys_footprint` diagnostics are currently 0 in the pure-Zincar host; memory is measured with
@@ -1307,7 +1308,7 @@ Building on the window/event path above:
   pixels. Live-resize flooding is not stress-tested.
 - Only macOS arm64 is built and linked (`emit-c-abi --c-entry` native support); macOS x86-64 has no
   hosted C ABI target and is not supported.
-- Verification synthesizes real NSEvent objects through `NSInvocation` and delivers them through
+- Verification synthesizes real NSEvent objects through direct typed `objc_msgSend` calls and delivers them through
   the same dynamic responder/protocol methods plus real window resize/close/miniaturize;
   production mode dequeues NSApplication events and calls `sendEvent:` (AppKit callbacks drive
   the view/delegate). This keeps tests deterministic when an unbundled process is not the
