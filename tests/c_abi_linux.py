@@ -255,6 +255,34 @@ def aggregates_linked(work, backend, opt):
           backend, "opt" if opt else "plain", "PASS")
 
 
+def extended_linked(work, backend, opt):
+    flags = ["--opt"] if opt else []
+    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "extended.zcr", "--safe",
+                         "--backend=" + backend, *flags])
+    if backend == "llvm":
+        for want in (b'@"z_enum"', b'@"c_var_sum"', b'call i64 (i32, ...)',
+                     b'byval(%zcr.cagg.'):
+            assert want in emitted, want
+    else:
+        for want in (b".globl z_enum", b".extern c_var_sum", b".Lzcr.cabi.icall."):
+            assert want in emitted, want
+    path = work / ("extended.s" if backend == "native" else "extended.ll")
+    obj = work / "extended.o"
+    path.write_bytes(emitted)
+    if backend == "native":
+        run(work, ["as", "--64", path, "-o", obj])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", obj])
+    for cc in (CC, CLANG):
+        exe = work / ("extended-" + backend + ("-opt" if opt else "-plain") +
+                      ("-clang" if cc == CLANG else "-cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   SRC / "extended.c", obj, "-o", exe])
+        run(work, [exe])
+    print("C enums, aggregate arrays, packed/aligned, hosted floats and variadics:",
+          backend, "opt" if opt else "plain", "PASS")
+
+
 def cstruct_errors(work):
     f = work / "bad-cstruct.zcr"
     good = 'extern "C" fn ok() i64; export "C" fn z() i64 { return 0; }'
@@ -273,8 +301,6 @@ def cstruct_errors(work):
          b"ordinary Zincar record types"),
         ('extern "C" struct S { a: u8; } struct R { s: S } ' + good,
          b"ordinary records cannot contain"),
-        ('extern "C" enum E { A } ' + good,
-         b"enum declarations are not supported"),
         ('export "C" struct S { a: u8; } ' + good,
          b"declared with extern, not export"),
         ('struct R { a: u8; } extern "C" fn imp(r: R) i64; export "C" fn z() i64 { return 0; }',
@@ -286,7 +312,7 @@ def cstruct_errors(work):
         ('extern "C" struct S { a: u8; } export "C" fn imp(s: S) i64 { s.a = 1; return 0; }',
          b"record field assignment requires a var binding"),
         ('extern "C" struct A { a: [2]u8; } export "C" fn imp() A { return A { a: 0 }; }',
-         b"C aggregate values with array fields cannot be constructed"),
+         b"C array fields require an array initializer"),
         ('extern "C" struct S { a: u8; } extern "C" fn imp(p: *S) i64; export "C" fn z() i64 { return 0; }',
          b"borrowed pointer declaration requires unsafe fn"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn imp(p: *S) *S { return p; }',
@@ -295,8 +321,8 @@ def cstruct_errors(work):
          b"borrows(parameter)"),
         ('extern "C" struct S { inner: struct { x: u8; }; } ' + good,
          b"anonymous nested C struct/union/enum fields"),
-        ('extern "C" struct S __attribute__((packed)) { a: u8; } ' + good,
-         b"layout attributes such as packed/aligned"),
+        ('extern "C" struct S { a: u8; } __attribute__((aligned(3))) ' + good,
+         b"power-of-two alignment"),
         ('extern "C" struct S { a: u8; } export "C" unsafe fn f(p: *S) i64 { return p.nope; }',
          b"has no fields nope"),
         ('extern "C" struct S { a: u8; } export "C" fn f() i64 { return offsetof(S, missing); }',
@@ -459,25 +485,29 @@ def native_float_symbol(work):
 def float_errors(work):
     bad = work / "bad-float.zcr"
     cases = [
-        ('export "C" fn z(x:f32) f32 { return 0; }', b"original parameter of the exact type"),
-        ('export "C" fn z(x:f32) f64 { return x; }', b"original parameter of the exact type"),
-        ('export "C" fn z(x:f32) i64 { return x + 1; }', b"cannot be used as an ordinary Zincar value"),
-        ('export "C" fn z(x:f32) i64 { let y = x; return 0; }', b"cannot be used as an ordinary Zincar value"),
-        ('export "C" fn z(x:f32) i64 { return x == x; }', b"cannot be used as an ordinary Zincar value"),
-        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) f32 { return c(x); }',
-         b"unsafe same-type C tail call"),
+        ('export "C" fn z(x:f32) f64 { return x; }', b"expected f64"),
+        ('export "C" fn z(x:f32) i64 { let y: i64 = x; return y; }',
+         b"C float cannot be used as an ordinary Zincar value"),
+        ('export "C" fn z(x:f64) f64 { let y: f32 = 1.0f; return x + y; }',
+         b"expected f64; use an explicit conversion"),
+        ('export "C" fn z(x:f64) f64 { return x + 1; }', b"expected f64"),
+        ('export "C" fn z(x:f32) f32 { return x + 1.0f64; }',
+         b"expected f32; use an explicit conversion"),
         ('extern "C" fn c(x:f32) f32; export "C" fn z(x:i64) f32 { unsafe { return c(x); } }',
-         b"original parameter of the exact type"),
-        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) i64 { unsafe { let y = c(x); } return 0; }',
-         b"requires direct C export return"),
+         b"expected f32"),
         ('fn ordinary(x:f128) i64 { return 0; } export "C" fn z() i64 { return 0; }', b"Unknown type"),
-        ('export "C" fn z(x:*f32) i64 { return 0; }', b"Unknown type"),
+        ('export "C" unsafe fn z(x:**f64) i64 { return 0; }', b"float pointers support one pointer level"),
+        ('export "C" fn z(x:*f64) i64 { return 0; }', b"borrowed pointer declaration requires unsafe fn"),
+        ('export "C" fn f(n: i32, ...) i32 { return 0; }', b"variadic C exports are not supported"),
+        ('extern "C" fn f(cb: extern "C" fn(i32, ...) i32) void; export "C" fn z() i64 { return 0; }',
+         b"variadic C function pointer types are not supported"),
     ]
     for source, message in cases:
         bad.write_text(source)
         for backend in ("native", "llvm"):
             run(work, [DRIVER, "emit-c-abi", bad, "--raw", "--backend=" + backend],
                 reject=True, message=message)
+    print("C float, float pointer and variadic misuse rejection: PASS")
 
 
 def module_flags(source_dir):
@@ -1022,6 +1052,9 @@ if __name__ == "__main__":
                 emitted = run(work, [DRIVER, "emit-c-abi", SRC / "aggregates.zcr", "--safe",
                                      "--backend=" + backend])
                 assert b"z_make_rect" in emitted and b"c_make_rect" in emitted, backend
+                emitted = run(work, [DRIVER, "emit-c-abi", SRC / "extended.zcr", "--safe",
+                                     "--backend=" + backend])
+                assert b"z_enum" in emitted and b"c_var_sum" in emitted, backend
             raise SystemExit(0)
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
                                   target_flag="--target=linux-x86_64")
@@ -1038,6 +1071,7 @@ if __name__ == "__main__":
                 fncast_linked(work, backend, opt)
                 cstruct_linked(work, backend, opt)
                 aggregates_linked(work, backend, opt)
+                extended_linked(work, backend, opt)
                 named_imports_linked(work, backend, opt)
                 ffi_modules_linked(work, backend, opt)
                 ffi_smoke_linked(work, backend, opt)

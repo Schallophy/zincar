@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):
             p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
-            assert p.returncode and not p.stdout and b"ordinary f64 requires standalone" in p.stderr, p
+            assert p.returncode == 0 and p.stdout and not p.stderr, (target, backend, p)
 
     # Ordinary binary32: native and LLVM, default/--opt, checked and raw modes.
     for backend in ("native", "llvm"):
@@ -228,7 +228,7 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
         ("struct S{x:f32} fn main() i64{return 0;}", b"f32 fields are not supported"),
         ("enum E { V(f32) } fn main() i64{return 0;}", b"f32 payloads are not supported"),
         ("fn main() i64{let a:[2]f32=[];return 0;}", b"Unknown type f32"),
-        ("fn main() i64{let p:*f32=0;return 0;}", b"Unknown type f32"),
+        ("fn main() i64{let p:*f32=0;return 0;}", b"C float pointers require emit-c-abi"),
         ("fn main() i64{let p:[]f32=0;return 0;}", b"Unknown type f32"),
         ("fn id<T>(x:T) T{return x;} fn main() i64{let x=id(f32_from_i64(1));return 0;}",
          b"requires a known scalar argument"),
@@ -275,5 +275,5 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):
             p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
-            assert p.returncode and not p.stdout and b"ordinary f32 requires standalone" in p.stderr, p
+            assert p.returncode == 0 and p.stdout and not p.stderr, (target, backend, p)
 print("Standalone f64/f32 type checks, runtime scalar loop and IEEE edge cases PASS")

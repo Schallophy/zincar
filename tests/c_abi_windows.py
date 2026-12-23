@@ -94,7 +94,7 @@ def verify(repo, fixtures, cmd, env):
         finally:
             unsafe.unlink()
         for name in ("windows_positions", "pointers", "fncast", "cstructs", "aggregates",
-                     "float_bridge", "ffi_smoke", "ffi_out"):
+                     "extended", "float_bridge", "ffi_smoke", "ffi_out"):
             for backend in ("native", "llvm"):
                 for opt in (False, True):
                     flags = ["--opt"] if opt else []

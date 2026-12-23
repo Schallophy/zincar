@@ -42,6 +42,7 @@ def check(work, clang, emit_only):
                 ("fncast", "_z_fncast_call", "_c_fn_symbol"),
                 ("cstructs", "_z_size_complex", "_c_fill_complex"),
                 ("aggregates", "_z_make_rect", "_c_make_rect"),
+                ("extended", "_z_enum", "_c_enum_take"),
                 ("float_bridge", "_z_split", "_c_split"),
                 ("darwin_packed", "_z_packed", "_c_packed"),
                 ("ffi_smoke", "_z_handle_identity", "_c_open"),

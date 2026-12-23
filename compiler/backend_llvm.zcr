@@ -3314,6 +3314,29 @@ fn ll_c_agg_export(g, h, d) {
     ll_c_agg_export_finish(g, h, rt, rtd, sret_c);
     return 0;
 }
+fn ll_c_vararg_fixed_types(g, h, d) {
+    let fixed = c_var_fixed(d);
+    var i = 0;
+    while (i < fixed) {
+        if (i) { bo(g, ", "); }
+        let tc = c_param(d, i);
+        if (c_float(tc)) { ll_c_ty(g, tc); }
+        else if (c_ptrlike(tc)) { bo(g, "ptr"); }
+        else { ll_c_ty(g, tc); }
+        i = i + 1;
+    }
+    return 0;
+}
+fn ll_c_call_head(g, h, d) {
+    if (c_variadic(d)) {
+        bo(g, " (");
+        ll_c_vararg_fixed_types(g, h, d);
+        bo(g, ", ...) %target(");
+    } else {
+        bo(g, " %target(");
+    }
+    return 0;
+}
 fn ll_c_agg_icall(g, h, d) {
     let plan = ll_c_plan(h, d);
     let nplan = ll_plan_n(plan);
@@ -3352,7 +3375,7 @@ fn ll_c_agg_icall(g, h, d) {
     }
     bo(g, "%cr = call ");
     ll_c_emit_ret_prefix(g, h, d, 1);
-    bo(g, " %target(");
+    ll_c_call_head(g, h, d);
     ll_c_emit_call_args(g, h, d, plan, 1);
     bo(g, ")\n");
     if (rtd) {
@@ -3495,7 +3518,14 @@ fn ll_c_icall_wrappers(g, h) {
         if (rt != C_VOID) { bo(g, "%r = "); }
         bo(g, "call ");
         if (rt != C_VOID && ll_target(h) == TGT_ARM) { ll_c_extend(g, rt); }
-        ll_c_ty(g, rt); bo(g, " %target(");
+        ll_c_ty(g, rt);
+        if (c_variadic(d)) {
+            bo(g, " (");
+            ll_c_vararg_fixed_types(g, h, d);
+            bo(g, ", ...) %target(");
+        } else {
+            bo(g, " %target(");
+        }
         for (var i = 0; i < arity; i = i + 1) {
             if (i) { bo(g, ", "); }
             let tc = c_param(d, i);

@@ -3074,6 +3074,11 @@ fn e_c_word_locs(h,n,table){
   }
   return 0;
 }
+fn e_c_nfp(after,n){
+  var c=0;
+  for(var k=0;k<n;k=k+1){let lk=get64(after+8*k);if(lk>=8&&lk<16){c=c+1;}}
+  return c;
+}
 fn e_c_icall_shims(g,first){
   var d=first;
   let plan=alloc(64*IR_ARGS_MAX);
@@ -3116,13 +3121,24 @@ fn e_c_icall_shims(g,first){
         bo_beg(g);bo(g,"mov ");bo(g,argreg(h,loc));bo(g,", rax");bo_end(g);
       }else if(loc<16){
         e_c_lane(g,tc,loc-8,1);
+        if(c_variadic(d)&&is_windows(h)&&c_float(tc)&&loc>=8&&loc<12){
+          bo_beg(g);bo(g,"mov ");bo(g,argreg(h,loc-8));bo(g,", rax");bo_end(g);
+        }
       }else{
         bo_beg(g);bo_num(g,"mov [rsp+",home+8*(loc-16));
         bo(g,tsel(tc==C_F32,"], eax","], rax"));bo_end(g);
       }
     }
-    bo_beg(g);bo(g,"mov rax, [rbp-8]");bo_end(g);
-    bo_beg(g);bo(g,"call rax");bo_end(g);
+    if(c_variadic(d)){
+      bo_beg(g);bo(g,"mov r11, [rbp-8]");bo_end(g);
+      if(!is_windows(h)){
+        bo_beg(g);bo(g,"mov eax, ");bon(g,e_c_nfp(after,n));bo_end(g);
+      }
+      bo_beg(g);bo(g,"call r11");bo_end(g);
+    }else{
+      bo_beg(g);bo(g,"mov rax, [rbp-8]");bo_end(g);
+      bo_beg(g);bo(g,"call rax");bo_end(g);
+    }
     if(c_float(c_ret(d))){e_c_lane(g,c_ret(d),0,0);}
     e_epi(g);
     if(home){bo(g,".seh_endproc\n");}

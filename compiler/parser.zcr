@@ -31,6 +31,9 @@ const AST_C_ALIGNOF = 60;
 const AST_C_OFFSETOF = 61;
 const AST_C_FNCAST = 62;
 const AST_C_PTRCAST = 63;
+const AST_C_ENUM = 64;
+const AST_C_ENUM_CONST = 65;
+const AST_FLOAT = 66;
 const C_FNTYPE_MAX = 64;
 // C aggregate declaration node flags live in the upper half of the struct
 // node's blob word; the low 32 bits remain the struct-table id.
@@ -39,6 +42,8 @@ const C_AGG_UNION = 1 << 37;
 const C_AGG_DONE = 1 << 38;
 const C_AGG_BUSY = 1 << 39;
 const C_AGG_ALIGN_SHIFT = 40;
+const C_AGG_PACKED = 1 << 48;
+const C_AGG_ALIGN_OVERRIDE_SHIFT = 49;
 const LIT_FLAVOR_MASK = 15;
 const LIT_PENDING_NODE = 1073741824;
 // ---------------------------------------------------------------------------
@@ -444,7 +449,7 @@ fn struct_add(p, ptr, len) {
 	return n;
 }
 // Struct-table kinds: 10 ordinary record, 11 enum, 12 opaque handle,
-// 13 extern "C" struct, 14 extern "C" union.
+// 13 extern "C" struct, 14 extern "C" union, 15 extern "C" enum.
 fn struct_kind_at(p, sid) {
 	if (sid < 0 || sid >= get64(p + 72)) { return 0; }
 	return get64(get64(p + 64) + sid * 32 + 24);
@@ -476,6 +481,7 @@ fn type_base(p, t) {
 		let kind = get64(get64(p + 64) + sid * 32 + 24);
 		if (kind == 12) { return 12 | ((sid + 1) << 12); }
 		if (kind == 13 || kind == 14) { return 10 | (sid << 8); }
+		if (kind == 15) { return 3; }
 		return kind | (sid << 8);
 	}
 	return 0;
@@ -549,7 +555,7 @@ fn cfn_param(d, i) {
 }
 fn cfn_param_ok(p, tc) {
 	return c_int(tc) || c_float(tc) || tc == 15 || c_opaque(tc) || c_cstr(tc) || c_cbytes(tc) ||
-		c_fnptr(tc) || c_agg_ptr_type(p, tc) || c_agg_type(p, tc);
+		c_fnptr(tc) || c_agg_ptr_type(p, tc) || c_agg_type(p, tc) || c_fptr(tc);
 }
 fn cfn_result_ok(p, tc) {
 	return c_int(tc) || c_float(tc) || tc == 15 || c_opaque(tc) || c_cstr(tc) || c_cbytes(tc) ||
@@ -566,6 +572,10 @@ fn parse_c_fnptr_type(p) {
 		adv(p);
 	} else if (!at_op(p, ")")) {
 		while (1) {
+			if (at_op(p, ".") && tk_kind(tk(p, 1)) == 5 && tk_is_text(tk(p, 1), ".") &&
+				tk_kind(tk(p, 2)) == 5 && tk_is_text(tk(p, 2), ".")) {
+				param_error(p, tk(p, 0), "variadic C function pointer types are not supported");
+			}
 			let pt = tk(p, 0);
 			let tc = c_signature_type(p, 0, AST_C_IMPORT);
 			if (!cfn_param_ok(p, tc)) {
@@ -823,6 +833,20 @@ fn parse_type(p) {
 	if (!depth && tk_is_text(t, "f64") && !type_base_here(p, t)) {
 		adv(p);
 		return LANG_F64;
+	}
+	if (depth == 1 && (tk_is_text(t, "f32") || tk_is_text(t, "f64")) && !type_base_here(p, t)) {
+		if (!get64(p + 152)) {
+			perr_begin(p, tk_line(t), tk_col(t));
+			w("C float pointers require emit-c-abi");
+			perr_end();
+		}
+		let is32 = tk_is_text(t, "f32");
+		adv(p);
+		if (is32) { return C_PTR_F32; }
+		return C_PTR_F64;
+	}
+	if (depth > 1 && (tk_is_text(t, "f32") || tk_is_text(t, "f64")) && !type_base_here(p, t)) {
+		param_error(p, t, "float pointers support one pointer level");
 	}
 	var b = type_base_here(p, t);
 	if (depth && b == TYPE_PARAM) {
@@ -1615,6 +1639,72 @@ fn parse_fstring(p, start) {
 	}
 	return node;
 }
+fn lx_p10(k) f64 {
+    var p: f64 = f64_from_i64(1);
+    let ten: f64 = f64_from_i64(10);
+    var i = 0;
+    while (i < k) {
+        p = p * ten;
+        i = i + 1;
+    }
+    return p;
+}
+fn lx_float_bits(t) i64 {
+    let src = tk_ptr(t);
+    let n = tk_len(t);
+    var i = 0;
+    var sig = 0;
+    var nd = 0;
+    var frac = 0;
+    var dot = 0;
+    var dropped = 0;
+    while (i < n) {
+        let b = get8(src + i);
+        if (b >= 48 && b <= 57) {
+            if (dot != 0) { frac = frac + 1; }
+            if (sig == 0 && b == 48) {
+            } else if (nd < 18) {
+                sig = sig * 10 + (b - 48);
+                nd = nd + 1;
+            } else {
+                dropped = dropped + 1;
+            }
+            i = i + 1;
+        } else if (b == 46) {
+            dot = 1;
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    var e = 0;
+    var eneg = 0;
+    if (i < n && (get8(src + i) == 101 || get8(src + i) == 69)) {
+        i = i + 1;
+        if (i < n && (get8(src + i) == 43 || get8(src + i) == 45)) {
+            if (get8(src + i) == 45) { eneg = 1; }
+            i = i + 1;
+        }
+        while (i < n && get8(src + i) >= 48 && get8(src + i) <= 57) {
+            if (e < 1000) { e = e * 10 + (get8(src + i) - 48); }
+            i = i + 1;
+        }
+        if (eneg != 0) { e = 0 - e; }
+    }
+    let q = e - frac + dropped;
+    var v: f64 = f64_from_i64(sig);
+    let p22: f64 = lx_p10(22);
+    if (q > 0) {
+        var k = q;
+        while (k >= 22) { v = v * p22; k = k - 22; }
+        if (k > 0) { v = v * lx_p10(k); }
+    } else if (q < 0) {
+        var k = 0 - q;
+        while (k >= 22) { v = v / p22; k = k - 22; }
+        if (k > 0) { v = v / lx_p10(k); }
+    }
+    return f64_to_bits(v).trunc_i64();
+}
 fn parse_primary(p, bare_cond) {
 	let t = tk(p, 0);
 	let k = tk_kind(t);
@@ -1629,6 +1719,18 @@ fn parse_primary(p, bare_cond) {
 		if (suf != 0) { fl = suf + 1; }
 		if ((tk_flags(t) & LIT_FLAG_MINUS) != 0) { fl = fl | LIT_PENDING_NODE; }
 		put64(n + 56, fl);
+		base = n;
+	} else if (k == TK_FLOAT) {
+		if (!get64(p + 152)) {
+			perr_begin(p, tk_line(t), tk_col(t));
+			w("float literals require emit-c-abi");
+			perr_end();
+		}
+		adv(p);
+		let n = nd_new(p, AST_FLOAT);
+		put64(n + 8, tk_line(t));
+		put64(n + 48, lx_float_bits(t));
+		put64(n + 56, tk_suffix(t));
 		base = n;
 	} else if (k == 2) {                           // string
 		adv(p);
@@ -1775,6 +1877,21 @@ fn parse_primary(p, bare_cond) {
 		put64(n + 48, v);
 		put64(n + 56, 1);                       // explicit bool provenance, for generic inference
 		base = n;
+	} else if (at_op(p, "[")) {
+		let lb = adv(p);
+		let init = nd_new(p, 35);
+		put64(init + 8, tk_line(lb));
+		while (!at_op(p, "]")) {
+			if (at_eof(p)) {
+				perr_begin(p, tk_line(lb), tk_col(lb));
+				w("array initializer not closed (missing ])");
+				perr_end();
+			}
+			nd_child(init, parse_bin(p, 1, 0));
+			if (eat_op(p, ",") == 0) { break; }
+		}
+		need_op(p, "]", "(end of array initializer)");
+		base = init;
 	} else if (at_op(p, "(")) {                    // parentheses: no node is built, it passes through
 		adv(p);
 		base = parse_bin(p, 1, 0);                    // one layer of parse_expr less
@@ -1941,7 +2058,11 @@ fn parse_c_field_type(p, owner) {
 	}
 	if (tk_is_text(t, "f32") || tk_is_text(t, "f64")) {
 		adv(p);
-		if (depth != 0) { param_error(p, t, "C float pointers are not supported"); }
+		if (depth > 1) { param_error(p, t, "C float pointers support one pointer level"); }
+		if (depth == 1) {
+			if (tk_is_text(t, "f32")) { return C_PTR_F32; }
+			return C_PTR_F64;
+		}
 		if (tk_is_text(t, "f32")) { return C_F32; }
 		return C_F64;
 	}
@@ -1992,26 +2113,76 @@ fn parse_c_field_type(p, owner) {
 	}
 	return b;
 }
+fn c_attr_add_power2(p, val, tok) {
+	if (val < 1 || val > 128 || (val & (val - 1)) != 0) {
+		param_error(p, tok, "C aligned attribute requires a power-of-two alignment up to 128");
+	}
+	return val;
+}
+// Parse one or more __attribute__((...)) groups. Flags: bit0 packed,
+// bits 1..8 aligned override (0 = natural alignment).
+fn parse_c_attrs(p, flags) {
+	var f = flags;
+	while (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "__attribute__")) {
+		adv(p);
+		need_op(p, "(", "(C attribute)");
+		need_op(p, "(", "(C attribute list)");
+		while (!at_op(p, ")")) {
+			let at = need_ident(p, "(C attribute name)");
+			if (tk_is_text(at, "packed") || tk_is_text(at, "__packed__")) {
+				f = f | 1;
+			} else if (tk_is_text(at, "aligned") || tk_is_text(at, "__aligned__")) {
+				need_op(p, "(", "(C aligned attribute)");
+				let nt = tk(p, 0);
+				if (tk_kind(nt) != 1 || tk_suffix(nt) != 0 || (tk_flags(nt) & LIT_FLAG_HEX) != 0) {
+					param_error(p, nt, "C aligned attribute requires a positive integer literal");
+				}
+				adv(p);
+				let al = c_attr_add_power2(p, tk_val(nt), nt);
+				need_op(p, ")", "(C aligned attribute)");
+				f = (f & 511) | (al << 1);
+			} else {
+				param_error(p, at, "unsupported C aggregate attribute (use packed or aligned(N))");
+			}
+			if (!eat_op(p, ",")) { break; }
+		}
+		need_op(p, ")", "(C attribute list)");
+		need_op(p, ")", "(C attribute)");
+	}
+	return f;
+}
+fn c_agg_blob(sid, is_union, attrs) {
+    var blob = sid | C_AGG_FLAG;
+    if (is_union != 0) { blob = blob | C_AGG_UNION; }
+    if ((attrs & 1) != 0) { blob = blob | C_AGG_PACKED; }
+    let aov = (attrs >> 1) & 255;
+    if (aov != 0) { blob = blob | (aov << C_AGG_ALIGN_OVERRIDE_SHIFT); }
+    return blob;
+}
+fn c_agg_attrs_of(blob) {
+	var f = 0;
+	if ((blob & C_AGG_PACKED) != 0) { f = f | 1; }
+	return f | (((blob >> C_AGG_ALIGN_OVERRIDE_SHIFT) & 255) << 1);
+}
 fn parse_c_aggregate(p, tag, kw, is_union) {
 	adv(p);                                   // struct / union
 	if (!tk_is_text(tag, "extern")) {
 		param_error(p, tag, "C aggregate types are declared with extern, not export");
 	}
+	let s = nd_new(p, 22);
+	put64(s + 8, tk_line(kw));
+	put64(s + 56, parse_c_attrs(p, 0));
 	let nt = need_ident(p, "(C aggregate name)");
 	let sid = struct_add(p, tk_ptr(nt), tk_len(nt));
 	put64(get64(p + 64) + sid * 32 + 16, sid | (((get64(nt + 48) & 3) == 1) << 10));
 	put64(get64(p + 64) + sid * 32 + 24, is_union + 13);
-	let s = nd_new(p, 22);
-	put64(s + 8, tk_line(kw));
 	nd_set_name(s, tk_ptr(nt), tk_len(nt));
-	var blob = sid | C_AGG_FLAG;
-	if (is_union) { blob = blob | C_AGG_UNION; }
-	put64(s + 56, blob);
+	put64(s + 56, c_agg_blob(sid, is_union, parse_c_attrs(p, get64(s + 56) & 511)));
 	let next = tk(p, 0);
 	if (at_op(p, ";")) {
 		param_error(p, next, "incomplete extern \"C\" aggregate declarations are not supported; define the fields");
 	}
-	if (!at_op(p, "{") && (tk_is_text(next, "__attribute__") || tk_is_text(next, "__declspec") ||
+	if (!at_op(p, "{") && (tk_is_text(next, "__declspec") ||
 		tk_is_text(next, "packed") || tk_is_text(next, "aligned"))) {
 		param_error(p, next, "C layout attributes such as packed/aligned/__declspec are not supported");
 	}
@@ -2063,12 +2234,55 @@ fn parse_c_aggregate(p, tag, kw, is_union) {
 	if (count == 0) {
 		param_error(p, nt, "C aggregate must contain at least one field");
 	}
+	put64(s + 56, c_agg_blob(sid, is_union, parse_c_attrs(p, c_agg_attrs_of(get64(s + 56)))));
+	eat_op(p, ";");
+	let after = tk(p, 0);
+	if (tk_is_text(after, "__declspec")) {
+		param_error(p, after, "C layout attribute __declspec is not supported");
+	}
+	return s;
+}
+fn parse_c_enum(p, tag) {
+	if (!tk_is_text(tag, "extern")) {
+		param_error(p, tag, "C enum types are declared with extern, not export");
+	}
+	adv(p);                                   // enum
+	let nt = need_ident(p, "(C enum name)");
+	let sid = struct_add(p, tk_ptr(nt), tk_len(nt));
+	put64(get64(p + 64) + sid * 32 + 24, 15);
+	need_op(p, "{", "(C enum constants)");
+	let n = nd_new(p, AST_C_ENUM);
+	put64(n + 8, tk_line(tag));
+	nd_set_name(n, tk_ptr(nt), tk_len(nt));
+	var count = 0;
+	while (!at_op(p, "}")) {
+		if (at_eof(p)) {
+			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
+			w("C enum constant list not closed (missing })");
+			perr_end();
+		}
+		let vt = need_ident(p, "(C enum constant)");
+		if (param_dup(get64(n + 32), tk_ptr(vt), tk_len(vt))) {
+			param_error(p, vt, "duplicate C enum constant");
+		}
+		let c = nd_new(p, AST_C_ENUM_CONST);
+		put64(c + 8, tk_line(vt));
+		nd_set_name(c, tk_ptr(vt), tk_len(vt));
+		if (eat_op(p, "=")) {
+			nd_child(c, parse_expr(p));
+		}
+		nd_child(n, c);
+		count = count + 1;
+		if (eat_op(p, ",") == 0) { break; }
+	}
+	need_op(p, "}", "(C enum constants)");
+	if (count == 0) { param_error(p, nt, "C enum must contain at least one constant"); }
 	eat_op(p, ";");
 	let after = tk(p, 0);
 	if (tk_is_text(after, "__attribute__") || tk_is_text(after, "__declspec")) {
 		param_error(p, after, "C layout attributes such as packed/aligned/__declspec are not supported");
 	}
-	return s;
+	return n;
 }
 fn parse_c_decl(p, hosted) {
 	let tag = adv(p);
@@ -2095,7 +2309,7 @@ fn parse_c_decl(p, hosted) {
 		param_error(p, tk(p, 0), "C layout attributes such as packed/aligned/__declspec are not supported");
 	}
 	if (at_kw(p, "enum")) {
-		param_error(p, tk(p, 0), "extern \"C\" enum declarations are not supported yet; declare integer constants instead");
+		return parse_c_enum(p, tag);
 	}
 	if (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "opaque")) {
 		if (!tk_is_text(tag, "extern")) {
@@ -2193,7 +2407,7 @@ fn c_signature_type(p, binder, kind) {
 	return tc;
 }
 fn c_sig_ptr_type(p, tc) {
-	return c_ptr(tc) || c_agg_ptr_type(p, tc);
+	return c_ptr(tc) || c_agg_ptr_type(p, tc) || c_fptr(tc);
 }
 fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
 	if (tk_is_text(tk(p, 0), "scoped") && tk_is_text(tk(p, 1), "Input")) {
@@ -2365,6 +2579,15 @@ fn parse_fn(p, uns, decl_kind) {
 	nd_set_name(fnode, tk_ptr(nt), tk_len(nt));
 	if (!at_op(p, ")")) {
 		while (1) {
+			if (at_op(p, ".") && tk_kind(tk(p, 1)) == 5 && tk_is_text(tk(p, 1), ".") &&
+				tk_kind(tk(p, 2)) == 5 && tk_is_text(tk(p, 2), ".")) {
+				if (decl_kind != AST_C_IMPORT) {
+					param_error(p, tk(p, 0), "variadic C exports are not supported");
+				}
+				adv(p); adv(p); adv(p);
+				put64(fnode + 56, 1);
+				break;
+			}
 			if (mutable_value_prefix(p)) {
 				if (decl_kind != 2 || binder || tk_is_text(nt, "main")) {
 					param_error(p, tk(p, 0), "mutable value parameters require an ordinary non-entry nongeneric Zincar function");

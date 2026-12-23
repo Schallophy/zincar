@@ -1,0 +1,145 @@
+// Hosted C ABI: enums, aggregate array fields, packed/aligned layouts,
+// hosted float values/pointers and variadic calls.
+extern "C" enum Color { Red = 1, Green, Blue = 7 }
+extern "C" struct Inner { a: i32; b: i32; }
+extern "C" struct Arrays { tag: u8; vals: [3]i32; inner: [2]Inner; }
+extern "C" struct __attribute__((packed)) Packed { a: u8; b: i32; c: u16; }
+extern "C" struct Aligned { a: u8; b: i64; } __attribute__((aligned(16)));
+extern "C" struct Vec { x: f64; y: f64; f: f32; }
+
+extern "C" struct ColorBox { c: Color; x: i32; }
+extern "C" fn c_enum_take(c: Color) i32;
+extern "C" fn c_enum_make() Color;
+extern "C" fn c_enum_field(s: ColorBox) i32;
+extern "C" fn c_arrays_sum(a: Arrays) i64;
+extern "C" fn c_arrays_make() Arrays;
+extern "C" fn c_packed_take(p: Packed) i32;
+extern "C" fn c_packed_make() Packed;
+extern "C" fn c_aligned_take(a: Aligned) i64;
+extern "C" fn c_aligned_make() Aligned;
+extern "C" fn c_vec_sum(v: Vec) f64;
+extern "C" fn c_vec_make(x: f64) Vec;
+extern "C" unsafe fn c_scale_fp(p: *f64, q: *f32) f64;
+extern "C" unsafe fn c_fill_fp(out: *f64, out2: *f32) void;
+extern "C" fn c_var_sum(n: i32, ...) i64;
+extern "C" fn c_var_mix(n: i32, ...) i64;
+extern "C" fn c_var_text(s: str, ...) i32;
+
+export "C" fn z_enum() i32 {
+    let a: Color = Color.Blue;
+    let b: i32 = Green;
+    let box: ColorBox = ColorBox { c: Red, x: 5 };
+    unsafe {
+        return (c_enum_take(a) + c_enum_take(b) + c_enum_make() + c_enum_field(box) + Color.Green).trunc_i32();
+    }
+}
+export "C" fn z_enum_make() Color { return Color.Blue; }
+
+export "C" fn z_arrays_make(x: i32) Arrays {
+    return Arrays {
+        tag: 7,
+        vals: [x, (x + 1).trunc_i32(), (x + 2).trunc_i32()],
+        inner: [Inner { a: 1, b: 2 }, Inner { a: 3, b: 4 }],
+    };
+}
+export "C" fn z_arrays_sum(a: Arrays) i64 {
+    return a.tag + a.vals[0] + a.vals[2] + a.inner[1].b;
+}
+export "C" fn z_arrays_copy(a: Arrays) Arrays {
+    var b: Arrays = a;
+    b.vals = [10, 20, 30];
+    b.inner[0].b = 9;
+    return b;
+}
+export "C" fn z_arrays_call(x: i32) i64 {
+    let a: Arrays = z_arrays_make(x);
+    unsafe { return c_arrays_sum(a) + c_arrays_sum(c_arrays_make()); }
+}
+
+export "C" fn z_packed() i64 {
+    return sizeof(Packed) + sizeof(Aligned) * 100 + alignof(Packed) * 10000 +
+           alignof(Aligned) * 1000000 + offsetof(Packed, b) * 100000000 +
+           offsetof(Packed, c) * 10000000000;
+}
+export "C" fn z_packed_make(a: u8, b: i32, c: u16) Packed {
+    return Packed { a: a, b: b, c: c };
+}
+export "C" fn z_packed_take(p: Packed) i32 {
+    return (p.a + p.b + p.c).trunc_i32();
+}
+export "C" fn z_packed_call(p: Packed) i32 {
+    unsafe { return (c_packed_take(p) + c_packed_take(c_packed_make())).trunc_i32(); }
+}
+export "C" fn z_aligned_make(a: u8, b: i64) Aligned { return Aligned { a: a, b: b }; }
+export "C" fn z_aligned_call(a: Aligned) i64 {
+    unsafe { return c_aligned_take(a) + c_aligned_take(c_aligned_make()); }
+}
+
+export "C" fn z_float_math(a: f64, b: f64) f64 {
+    var x: f64 = 1.5;
+    var y: f64 = -2.25;
+    x = x + a * b - y / 2.0;
+    let z: f64 = x + f64_from_i64(3);
+    if (z < 0.0) { return 0.0; }
+    if (z == 0.0) { return 1.0; }
+    if (z >= 100.0) { return z; }
+    return z;
+}
+export "C" fn z_float_f32(a: f32) f32 {
+    var x: f32 = 1.5;
+    x = x + a * 2.0f;
+    if (x != 0.0f) { return x; }
+    return -x;
+}
+export "C" fn z_float_vec(v: Vec) f64 {
+    let t: f64 = v.x + v.y;
+    var w: Vec = v;
+    w.y = 4.5;
+    return t + w.y + f64_from_f32(w.f);
+}
+export "C" fn z_float_call(a: f64, b: f32, v: Vec) f64 {
+    var q: Vec = v;
+    var qsum: f64 = 0.0;
+    unsafe {
+        q = c_vec_make(a + 1.0);
+        qsum = c_vec_sum(q);
+    }
+    return qsum + q.x + f64_from_f32(q.f) + f64_from_f32(b + 1.0f);
+}
+export "C" fn z_float_make(v: Vec) Vec {
+    var w: Vec = v;
+    w.x = w.x * 2.0;
+    w.f = f32_from_f64(w.x);
+    return w;
+}
+export "C" fn z_float_cast(a: f64) i64 {
+    let f: f32 = f32_from_f64(a);
+    return i64_from_f64(f64_from_f32(f)) + i64_from_f64(a);
+}
+export "C" unsafe fn z_float_ptr(p: *f64, q: *f32, v: Vec) f64 {
+    let a: f64 = p[0];
+    p[0] = a * 2.0;
+    q[0] = q[0] + 1.0f;
+    return p[0] + f64_from_f32(q[0]) + v.x;
+}
+export "C" fn z_float_local() f64 {
+    var x: f64 = 3.5;
+    var y: f32 = 2.0f;
+    unsafe { c_fill_fp(&x, &y); }
+    return x + f64_from_f32(y);
+}
+export "C" unsafe fn z_float_forward(p: *f64, q: *f32) f64 {
+    return c_scale_fp(p, q);
+}
+
+export "C" fn z_var() i64 {
+    unsafe {
+        let a: f64 = 1.5;
+        let b: f32 = 2.5f;
+        let s1: i64 = c_var_sum(3, 10i32, 20i32, 30i32);
+        let s2: i64 = c_var_sum(4, 1i32, 2i32, 3i32, 4i32);
+        let m: i64 = c_var_mix(3, 7i32, a, b);
+        let t: i32 = c_var_text("ok", 5i32, a);
+        return s1 + s2 + m + t;
+    }
+}
