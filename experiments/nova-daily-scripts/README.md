@@ -39,7 +39,7 @@ harness requires the importing line and byte column in both checked modes.
 ## Gaps to improve, not pinned as desired behavior
 
 - Undefined assignment names could suggest an existing similarly named
-  binding when unambiguous, or `:=` when a declaration is intended.
+  binding when unambiguous, or `let`/`var` when a declaration is intended.
   Same-line parsing errors could suggest a line break as well as `;`.
   The current tests do not claim those hints already exist.
 

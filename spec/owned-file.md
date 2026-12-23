@@ -64,12 +64,13 @@ provided by this slice.
 ## Propagate errors with `?`
 
 In an ordinary checked function returning the standard `Result<T,i64>`,
-append `?` to a direct File call in a checked binding. It passes through
-the exact negative errno and runs normal return cleanup. The short form
-`file := file_open_read(path)?` creates the same immovable File owner, not
+append `?` to a direct File call in a `let` binding. It passes through
+the exact negative errno and runs normal return cleanup.
+`let file = file_open_read(path)?;` creates an immovable File owner, not
 a reassignable descriptor. Scalar results such as
-`count := file_read(file, buffer)?` are ordinary inferred mutable
-locals. All existing owner and borrow restrictions still apply:
+`let count = file_read(file, buffer)?;` are immutable locals; bind with
+`let` first and copy into a separate `var` if rebinding is needed. All
+existing owner and borrow restrictions still apply:
 
 ```zincar
 use std.result;
