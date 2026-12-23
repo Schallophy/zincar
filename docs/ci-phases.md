@@ -7,11 +7,12 @@ The workflow separates two layers:
 - **Normal PR fast path.** A trusted predecessor artifact is produced from an
   earlier trusted `main` commit and reused to compile the exact PR HEAD source
   into current tools on that host. The host runs the full functional test suite
-  and installed acceptance against those exact-HEAD tools. It does not replay
-  the native cold root or repeat a from-source bootstrap/install.
+  and installed acceptance against those exact-HEAD tools. The fast trust
+  stage does not replay the native cold root; the independent CLI build
+  fixture still covers a genuinely empty checkout.
 - **Layered cold proof.** The full native source-only cold bootstrap, independent
-  reconstruction, trust suite and clean source installation run on every push to
-  `main`, nightly, manual `workflow_dispatch` runs, and automatically on PRs
+  reconstruction, trust suite and clean source installation run on nightly and
+  manual `workflow_dispatch` runs, unverified or direct pushes to `main`, and PRs
   that touch bootstrap-critical inputs. If the trusted predecessor is missing,
   expired, not yet produced, offline, or a bootstrap-critical recipe changes, the affected PR job prints a workflow notice and falls
   back to this cold/source path.
@@ -20,9 +21,22 @@ Both layers keep exact-head functional CI on all applicable native platforms.
 The trusted router may skip all native jobs for ordinary edits to a short
 allowlist of non-executable narrative documents; executable documentation,
 unknown paths, deleted or non-regular inputs, and explicit cold requests
-remain conservative. Skipped checks are not reported as passes. A cold or
-trust failure on main prevents the trusted producer from uploading a bad next
-predecessor (see below).
+remain conservative. Skipped checks are not reported as passes. The independent
+trusted main producer publishes only after its own cold and trust verification.
+
+## Exact merged-tree reuse on main
+
+A normal main push may avoid rerunning identical functional checks only if the
+trusted scope job verifies the unique upstream merged PR, its actual tested
+merge tree, the exact first parent of the push, and a completed successful CI
+run with all four native jobs and the scope job successful in the same attempt.
+The PR scope records these coordinates after checking the actual merge ref.
+Changes to the bootstrap root, workflow, launcher or verification inputs,
+partial or skipped PR checks, missing or ambiguous evidence, direct pushes, and
+any tree mismatch fall back to the full main workflow. The main summary links
+the reused run coordinates and explicitly marks native jobs as not rerun; the
+independent trusted predecessor producer still runs on every main push and
+nightly/manual cold CI remains unchanged.
 
 ## Normal PR fast path
 
