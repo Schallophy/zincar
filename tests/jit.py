@@ -651,7 +651,7 @@ def verify_installed_tree(work, installed, with_core):
             shutil.copyfile(ROOT / source, installed / source)
         core["run_core"](installed, [installed / "bin/zincar"],
                          compiler=installed / ".build/zincar1.aarch64",
-                         native_fixture_driver=True, workers=2)
+                         native_fixture_driver=True, workers=3)
 
 
 def main():
