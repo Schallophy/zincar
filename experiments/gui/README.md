@@ -47,6 +47,7 @@ about 59.6-63.4 MB footprint / 86.6-91.6 MB max RSS across runs.
 | `demo.zcr` | Runnable frame-stepping example with deterministic log, checksum and optional binary PPM output. |
 | `gui_gallery.zcr` | Shared control-gallery scene (input fields, buttons, toggles, slider ticks, disabled control, scrollable list and status) used by the Metal/GL demos and the headless showcase. |
 | `showcase.zcr` | Headless 640x360 gallery renderer using the software backend; prints a checksum and optionally writes a PPM screenshot. |
+| `RESEARCH-resize-layout.md` | Primary-source notes on window resize, fixed intrinsic sizes, flexible regions, minimum sizes/scroll overflow and DPI separation in AppKit/SwiftUI, Qt, GTK, Flutter and WinUI. |
 | `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
 | `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
@@ -1167,9 +1168,10 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   `forwardInvocation:` or protocol signature forwarding is used. The event pump only dequeues
   `NSApplication` events and calls `sendEvent:`; responder/delegate callbacks push
   key/mouse/scroll/resize/close/IME events into the shared 256-entry ring. Gallery controls
-  use fixed logical-point sizes (buttons 78x22, fields 164x22, cards 184x240, content
-  572x308) and auto-sized spacers center the fixed layout in the window; resizing adds or
-  removes margins instead of scaling widgets. The window has a 640x360 minimum content size,
+  use fixed logical-point sizes (buttons 78x22, fields/toggles/sliders 164 px wide); the left
+  and middle cards stay 196 px wide while the right card and its scroll list use auto sizing
+  to absorb extra width and height, and the cards fill the remaining content height. Resizing
+  reflows containers without scaling widgets. The window has a 640x360 minimum content size,
   the delegate renders a frame synchronously from `windowDidResize:` during AppKit's
   live-resize tracking loop, and the layer uses aspect-preserving contents gravity only as a
   fallback between drawable updates.
