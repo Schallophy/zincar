@@ -132,7 +132,8 @@ extern "C" struct HostFrame {
     tex_w: i64,
     tex_h: i64,
     presented: i64,
-    offscreen: i64
+    offscreen: i64,
+    transaction_open: i64
 }
 
 extern "C" fn getenv(name: str) cstr;
@@ -2702,6 +2703,16 @@ unsafe fn zc_frame_clear(frame: *HostFrame) {
     frame.tex_h = 0;
     frame.presented = 0;
     frame.offscreen = 0;
+    frame.transaction_open = 0;
+}
+
+unsafe fn zc_frame_end_transaction(frame: *HostFrame) {
+    if frame != 0 && frame.transaction_open != 0 {
+        let txn = zc_cls("CATransaction");
+        zc_send0_void(txn, "commit");
+        zc_send0_void(txn, "flush");
+        frame.transaction_open = 0;
+    }
 }
 
 unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRef,
@@ -2725,9 +2736,12 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
                 objc_autoreleasePoolPop(pool);
                 return 0;
             }
+            zc_send0_void(zc_cls("CATransaction"), "begin");
+            frame.transaction_open = 1;
             zc_msg_update_drawable_size(hs);
             let drawable = zc_send0(hs.layer, "nextDrawable");
             if drawable == 0 {
+                zc_frame_end_transaction(frame);
                 objc_autoreleasePoolPop(pool);
                 return 0;
             }
@@ -2740,6 +2754,7 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
         frame.tex_h = zc_send0_u64(texture, "height");
         let cmd = zc_send0(queue, "commandBuffer");
         if cmd == 0 {
+            zc_frame_end_transaction(frame);
             if frame.drawable != 0 { objc_release(frame.drawable); }
             if frame.target_texture != 0 { objc_release(frame.target_texture); }
             zc_frame_clear(frame);
@@ -2761,6 +2776,7 @@ unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRe
         let encoder = zc_send1_id(frame.command_buffer,
             "renderCommandEncoderWithDescriptor:", pass);
         if encoder == 0 {
+            zc_frame_end_transaction(frame);
             if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
             if frame.drawable != 0 { objc_release(frame.drawable); }
             if frame.target_texture != 0 { objc_release(frame.target_texture); }
@@ -2857,9 +2873,7 @@ unsafe fn zc_metal_frame_present(frame: *HostFrame) i32 {
         }
         zc_send0_void(frame.command_buffer, "commit");
         zc_send0_void(frame.command_buffer, "waitUntilCompleted");
-        if frame.drawable != 0 {
-            zc_send0_void(zc_cls("CATransaction"), "flush");
-        }
+        zc_frame_end_transaction(frame);
         if zc_send0_u64(frame.command_buffer, "status") == 5 {
             objc_autoreleasePoolPop(pool);
             return -2;
@@ -2872,6 +2886,7 @@ unsafe fn zc_metal_frame_present(frame: *HostFrame) i32 {
 unsafe fn zc_metal_frame_destroy(frame: *HostFrame) {
     unsafe {
         if frame == 0 { return; }
+        zc_frame_end_transaction(frame);
         if frame.encoder != 0 { objc_release(frame.encoder); }
         if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
         if frame.drawable != 0 { objc_release(frame.drawable); }
