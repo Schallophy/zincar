@@ -16,7 +16,7 @@ const PL_USED = 5;
 
 // Both mappings store capacities in bytes. Grow geometrically, checking
 // before doubling, and replace a mapping only after copy and release succeed.
-unsafe fn pl_grow(list: []mut i64, field: i64, need: i64, used: i64) i64 {
+unsafe fn pl_grow(list: i64[], field: i64, need: i64, used: i64) i64 {
     let old_cap = list[field + 1];
     if (need <= old_cap) { return 0; }
     var cap = old_cap;
@@ -43,7 +43,7 @@ unsafe fn pl_grow(list: []mut i64, field: i64, need: i64, used: i64) i64 {
 
 // path must be nonempty and contain no NUL. A failed append leaves every
 // existing entry and the count intact (either mapping may have grown).
-unsafe fn pathlist_push(list: []mut i64, path: []u8) i64 {
+unsafe fn pathlist_push(list: i64[], path: readonly u8[]) i64 {
     let count = list[PL_COUNT];
     let used = list[PL_USED];
     let size = len(path);
@@ -64,11 +64,11 @@ unsafe fn pathlist_push(list: []mut i64, path: []u8) i64 {
     return 0;
 }
 
-fn pathlist_len(list: []i64) i64 {
+fn pathlist_len(list: readonly i64[]) i64 {
     return list[PL_COUNT];
 }
 
-unsafe fn pathlist_get(list: []mut i64, index: i64) str {
+unsafe fn pathlist_get(list: i64[], index: i64) str {
     if (index < 0 || index >= pathlist_len(list)) { return 0; }
     let name: str = list[PL_DATA_BASE] + get64(list[PL_SLOT_BASE] + index * 8);
     return name;
@@ -80,7 +80,7 @@ unsafe fn pl_swap(base: i64, a: i64, b: i64) {
     put64(base + b * 8, saved);
 }
 
-unsafe fn pl_sift(list: []mut i64, top: i64, count: i64) {
+unsafe fn pl_sift(list: i64[], top: i64, count: i64) {
     let base = list[PL_SLOT_BASE];
     var parent = top;
     while (parent * 2 + 1 < count) {
@@ -96,7 +96,7 @@ unsafe fn pl_sift(list: []mut i64, top: i64, count: i64) {
 }
 
 // Heap sort only moves offsets, preserving stored bytes and duplicates.
-unsafe fn pathlist_sort(list: []mut i64) {
+unsafe fn pathlist_sort(list: i64[]) {
     let count = pathlist_len(list);
     var i = count / 2;
     while (i > 0) {
@@ -113,7 +113,7 @@ unsafe fn pathlist_sort(list: []mut i64) {
 
 // Invalidate the collection, release both mappings, and report the first
 // OS failure. A failed release keeps that mapping recorded for a retry.
-unsafe fn pathlist_release(list: []mut i64) i64 {
+unsafe fn pathlist_release(list: i64[]) i64 {
     var error = 0;
     list[PL_COUNT] = 0;
     list[PL_USED] = 0;

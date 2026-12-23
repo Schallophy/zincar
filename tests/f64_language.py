@@ -310,7 +310,7 @@ def f32_diagnostics(work):
         ("enum E { V(f32) } fn main() i64{return 0;}", b"f32 payloads are not supported"),
         ("fn main() i64{let a:[2]f32=[];return 0;}", b"Unknown type f32"),
         ("fn main() i64{let p:*f32=0;return 0;}", b"Unknown type f32"),
-        ("fn main() i64{let p:[]f32=0;return 0;}", b"Unknown type f32"),
+        ("fn main() i64{let p:f32[]=0;return 0;}", b"f32 views are not supported"),
         ("fn id<T>(x:T) T{return x;} fn main() i64{let x=id(f32_from_i64(1));return 0;}",
          b"requires a known scalar argument"),
         ("fn main() i64{var a=f32_from_i64(1);let b=f64_from_i64(2);a=b;return 0;}",

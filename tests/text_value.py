@@ -55,7 +55,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
          b"expected a named Text owner"),
         ("fn make() owned_bytes { let b = text(); return b; } fn main() i64 { return 0; }",
          b"expected a named local owned byte buffer"),
-        ("fn main() i64 { let t = text(); let leaked: []u8 = text_view(t); return len(leaked); }",
+        ("fn main() i64 { let t = text(); let leaked: readonly u8[] = text_view(t); return len(leaked); }",
          b"must not escape"),
         ('fn f(t: Text) i64 { return text_append(t, "x"); } fn main() i64 { return 0; }',
          b"cannot modify a read-only Text parameter"),
@@ -66,7 +66,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         ('use std.result\nfn f(t: Text) result::Result<Text,i64> {'
          " return result::Result<Text,i64>.Ok(t); } fn main() i64 { return 0; }",
          b"cannot return a read-only Text parameter"),
-        ("fn f(t: Text) []u8 { return text_view(t); } fn main() i64 { return 0; }",
+        ("fn f(t: Text) readonly u8[] { return text_view(t); } fn main() i64 { return 0; }",
          b"cannot prove the returned view"),
         ("fn f(t: Text) i64 { let copy = t; return 0; } fn main() i64 { return 0; }",
          b"Text may only be named directly"),

@@ -43,7 +43,7 @@ fn m_has(h: str, n: str) i64 {
     return 0;
 }
 
-fn m_cmd(cmds: []mut i64, idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
+fn m_cmd(cmds: i64[], idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
          p4: i64, p5: i64, p6: i64, p7: i64) i64 {
     let b = idx * zinui_draw::CMD_WORDS;
     cmds[b] = op;
@@ -164,29 +164,29 @@ fn metal_test_plan(st) i64 {
     let red = zinui_draw::rgba(200, 40, 40, 255);
     var gm: [512]i64 = [];
     var gi: [32 * zinui_gpu::INST_BYTES]u8 = [];
-    let gs = zinui_gpu::init(view_mut(gm), view_mut(gi), 220, 80, 16);
+    let gs = zinui_gpu::init(gm, gi, 220, 80, 16);
     m_chk(st, len(gs) > 0, "gpu state initializes for planning");
     var cmds: [16 * zinui_draw::CMD_WORDS]i64 = [];
     var et: [8]u8 = [];
-    let empty_text: []u8 = et;
+    let empty_text: readonly u8[] = et;
     var plan: [zinui_metal_plan::PLAN_WORDS]i64 = [];
     var short_plan: [8]i64 = [];
     let cap = 32 * zinui_gpu::INST_BYTES;
 
-    m_chk(st, zinui_metal_plan::frame_plan(gs, 0, cap, view_mut(short_plan)) == zinui_gpu::ERR_INVALID,
+    m_chk(st, zinui_metal_plan::frame_plan(gs, 0, cap, short_plan) == zinui_gpu::ERR_INVALID,
           "frame_plan rejects a short plan buffer");
-    let bad_state: []mut i64 = 0;
-    m_chk(st, zinui_metal_plan::frame_plan(bad_state, 0, cap, view_mut(plan)) == zinui_gpu::ERR_INVALID,
+    let bad_state: i64[] = 0;
+    m_chk(st, zinui_metal_plan::frame_plan(bad_state, 0, cap, plan) == zinui_gpu::ERR_INVALID,
           "frame_plan rejects an invalid state");
 
     // Full frame: clear + two rects, damage covers the viewport.
-    m_cmd(view_mut(cmds), 0, zinui_draw::OP_CLEAR, clear, 0, 0, 0, 0, 0, 0);
-    m_cmd(view_mut(cmds), 1, zinui_draw::OP_RECT, 10, 10, 20, 20, red, 0, 0);
-    m_cmd(view_mut(cmds), 2, zinui_draw::OP_RECT, 60, 10, 20, 20, red, 0, 0);
-    let c3: []i64 = cmds;
-    m_chk(st, zinui_gpu::encode(gs, view_mut(gi), c3[0..3 * zinui_draw::CMD_WORDS], empty_text, 0, 0, 220, 80) == 0,
+    m_cmd(cmds, 0, zinui_draw::OP_CLEAR, clear, 0, 0, 0, 0, 0, 0);
+    m_cmd(cmds, 1, zinui_draw::OP_RECT, 10, 10, 20, 20, red, 0, 0);
+    m_cmd(cmds, 2, zinui_draw::OP_RECT, 60, 10, 20, 20, red, 0, 0);
+    let c3: readonly i64[] = cmds;
+    m_chk(st, zinui_gpu::encode(gs, gi, c3[0..3 * zinui_draw::CMD_WORDS], empty_text, 0, 0, 220, 80) == 0,
           "full frame encodes");
-    m_chk(st, zinui_metal_plan::frame_plan(gs, 0, cap, view_mut(plan)) == 0, "full frame plans");
+    m_chk(st, zinui_metal_plan::frame_plan(gs, 0, cap, plan) == 0, "full frame plans");
     m_chk(st, plan[zinui_metal_plan::P_CLEAR_MODE] == zinui_metal_plan::CLEAR_FULL,
           "full frame clears the whole target");
     m_chk(st, plan[zinui_metal_plan::P_FLAGS] == 0, "full frame has no partial/clear-quad flags");
@@ -198,17 +198,17 @@ fn metal_test_plan(st) i64 {
           "plan carries the clamped damage rectangle");
 
     // Partial request on a full-damage frame stays a full redraw.
-    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, cap, view_mut(plan)) == 0 &&
+    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, cap, plan) == 0 &&
               plan[zinui_metal_plan::P_FLAGS] == 0 &&
               plan[zinui_metal_plan::P_CLEAR_MODE] == zinui_metal_plan::CLEAR_FULL,
           "partial request with FULL damage still clears everything");
 
     // Partial damage: encode with a small damage rect.
-    m_chk(st, zinui_gpu::encode(gs, view_mut(gi), c3[0..3 * zinui_draw::CMD_WORDS], empty_text, 56, 6, 28, 28) == 0,
+    m_chk(st, zinui_gpu::encode(gs, gi, c3[0..3 * zinui_draw::CMD_WORDS], empty_text, 56, 6, 28, 28) == 0,
           "partial frame encodes");
     m_chk(st, zinui_gpu::damage_flags(gs) == zinui_gpu::DAMAGE_PARTIAL, "damage classifies as partial");
     let ic = zinui_gpu::instance_count(gs);
-    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, cap, view_mut(plan)) == 0, "partial frame plans");
+    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, cap, plan) == 0, "partial frame plans");
     m_chk(st, plan[zinui_metal_plan::P_CLEAR_MODE] == zinui_metal_plan::CLEAR_LOAD,
           "partial frame preserves the old target (load, not clear)");
     m_chk(st, plan[zinui_metal_plan::P_FLAGS] ==
@@ -221,46 +221,46 @@ fn metal_test_plan(st) i64 {
           "clear quad covers exactly the damage rectangle");
 
     // Partial request with partial=0 stays a full clear.
-    m_chk(st, zinui_metal_plan::frame_plan(gs, 0, cap, view_mut(plan)) == 0 &&
+    m_chk(st, zinui_metal_plan::frame_plan(gs, 0, cap, plan) == 0 &&
               plan[zinui_metal_plan::P_FLAGS] == 0 &&
               plan[zinui_metal_plan::P_CLEAR_MODE] == zinui_metal_plan::CLEAR_FULL,
           "partial damage without the partial flag does a full redraw");
 
     // Clear-quad capacity boundary: exact fit works, one byte short falls back.
     let exact = (ic + 1) * zinui_gpu::INST_BYTES;
-    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, exact, view_mut(plan)) == 0 &&
+    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, exact, plan) == 0 &&
               (plan[zinui_metal_plan::P_FLAGS] & zinui_metal_plan::FLAG_CLEAR_QUAD) != 0,
           "exact capacity still fits the clear quad");
-    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, exact - 1, view_mut(plan)) == 0 &&
+    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, exact - 1, plan) == 0 &&
               plan[zinui_metal_plan::P_FLAGS] == 0 &&
               plan[zinui_metal_plan::P_CLEAR_MODE] == zinui_metal_plan::CLEAR_FULL,
           "one byte short falls back to a full clear with no partial flag");
 
     // No CLEAR command: load mode, partial scissor only, no clear quad.
     var gs2_mem: [512]i64 = [];
-    let gs2 = zinui_gpu::init(view_mut(gs2_mem), view_mut(gi), 220, 80, 16);
+    let gs2 = zinui_gpu::init(gs2_mem, gi, 220, 80, 16);
     m_chk(st, len(gs2) > 0, "second gpu state initializes");
     let only_rects = 1;
     var c2: [8 * zinui_draw::CMD_WORDS]i64 = [];
-    m_cmd(view_mut(c2), 0, zinui_draw::OP_RECT, 10, 10, 20, 20, red, 0, 0);
-    let c2v: []i64 = c2;
-    m_chk(st, zinui_gpu::encode(gs2, view_mut(gi), c2v[0..only_rects * zinui_draw::CMD_WORDS], empty_text, 56, 6, 28, 28) == 0,
+    m_cmd(c2, 0, zinui_draw::OP_RECT, 10, 10, 20, 20, red, 0, 0);
+    let c2v: readonly i64[] = c2;
+    m_chk(st, zinui_gpu::encode(gs2, gi, c2v[0..only_rects * zinui_draw::CMD_WORDS], empty_text, 56, 6, 28, 28) == 0,
           "draw list without CLEAR encodes");
     m_chk(st, zinui_gpu::has_clear(gs2) == 0, "no CLEAR means no clear in state");
-    m_chk(st, zinui_metal_plan::frame_plan(gs2, 1, cap, view_mut(plan)) == 0 &&
+    m_chk(st, zinui_metal_plan::frame_plan(gs2, 1, cap, plan) == 0 &&
               plan[zinui_metal_plan::P_CLEAR_MODE] == zinui_metal_plan::CLEAR_LOAD &&
               plan[zinui_metal_plan::P_FLAGS] == zinui_metal_plan::FLAG_PARTIAL,
           "no-clear partial frame scissor-clips without a clear quad");
-    m_chk(st, zinui_metal_plan::frame_plan(gs2, 0, cap, view_mut(plan)) == 0 &&
+    m_chk(st, zinui_metal_plan::frame_plan(gs2, 0, cap, plan) == 0 &&
               plan[zinui_metal_plan::P_CLEAR_MODE] == zinui_metal_plan::CLEAR_LOAD &&
               plan[zinui_metal_plan::P_FLAGS] == 0,
           "no-clear full frame loads without clearing");
 
     // Damage completely outside the viewport clamps to NONE (full redraw).
-    m_chk(st, zinui_gpu::encode(gs, view_mut(gi), c3[0..3 * zinui_draw::CMD_WORDS], empty_text, 400, 400, 10, 10) == 0,
+    m_chk(st, zinui_gpu::encode(gs, gi, c3[0..3 * zinui_draw::CMD_WORDS], empty_text, 400, 400, 10, 10) == 0,
           "off-viewport damage encodes");
     m_chk(st, zinui_gpu::damage_flags(gs) == zinui_gpu::DAMAGE_NONE, "off-viewport damage clamps to none");
-    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, cap, view_mut(plan)) == 0 &&
+    m_chk(st, zinui_metal_plan::frame_plan(gs, 1, cap, plan) == 0 &&
               plan[zinui_metal_plan::P_FLAGS] == 0 &&
               plan[zinui_metal_plan::P_CLEAR_MODE] == zinui_metal_plan::CLEAR_FULL,
           "damage NONE with partial=1 falls back to a full clear");
@@ -272,60 +272,60 @@ fn metal_test_scissor(st) i64 {
     let red = zinui_draw::rgba(200, 40, 40, 255);
     var gm: [512]i64 = [];
     var gi: [32 * zinui_gpu::INST_BYTES]u8 = [];
-    let gs = zinui_gpu::init(view_mut(gm), view_mut(gi), 220, 80, 16);
+    let gs = zinui_gpu::init(gm, gi, 220, 80, 16);
     var cmds: [16 * zinui_draw::CMD_WORDS]i64 = [];
     var et: [8]u8 = [];
-    let empty_text: []u8 = et;
+    let empty_text: readonly u8[] = et;
     // Batch 0: rect at (10,10,120,40) clipped to (20,20,60,30).
     // Batch 1: rect outside the clip (fully culled or separate batch).
-    m_cmd(view_mut(cmds), 0, zinui_draw::OP_CLEAR, zinui_draw::rgba(0, 0, 0, 255), 0, 0, 0, 0, 0, 0);
-    m_cmd(view_mut(cmds), 1, zinui_draw::OP_CLIP_PUSH, 20, 20, 60, 30, 0, 0, 0);
-    m_cmd(view_mut(cmds), 2, zinui_draw::OP_RECT, 10, 10, 120, 40, red, 0, 0);
-    m_cmd(view_mut(cmds), 3, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
-    m_cmd(view_mut(cmds), 4, zinui_draw::OP_RECT, 5, 5, 10, 10, red, 0, 0);
-    let c5: []i64 = cmds;
-    m_chk(st, zinui_gpu::encode(gs, view_mut(gi), c5[0..5 * zinui_draw::CMD_WORDS], empty_text, 0, 0, 220, 80) == 0,
+    m_cmd(cmds, 0, zinui_draw::OP_CLEAR, zinui_draw::rgba(0, 0, 0, 255), 0, 0, 0, 0, 0, 0);
+    m_cmd(cmds, 1, zinui_draw::OP_CLIP_PUSH, 20, 20, 60, 30, 0, 0, 0);
+    m_cmd(cmds, 2, zinui_draw::OP_RECT, 10, 10, 120, 40, red, 0, 0);
+    m_cmd(cmds, 3, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+    m_cmd(cmds, 4, zinui_draw::OP_RECT, 5, 5, 10, 10, red, 0, 0);
+    let c5: readonly i64[] = cmds;
+    m_chk(st, zinui_gpu::encode(gs, gi, c5[0..5 * zinui_draw::CMD_WORDS], empty_text, 0, 0, 220, 80) == 0,
           "clipped draw list encodes");
     m_chk(st, zinui_gpu::batch_count(gs) == 2, "clipped draw list makes two batches");
     var rect: [4]i64 = [];
-    m_chk(st, zinui_metal_plan::batch_scissor(gs, 0, 0, 0, 0, 0, 0, view_mut(rect)) == 1 &&
+    m_chk(st, zinui_metal_plan::batch_scissor(gs, 0, 0, 0, 0, 0, 0, rect) == 1 &&
               rect[0] == 20 && rect[1] == 20 && rect[2] == 80 && rect[3] == 50,
           "full-frame scissor equals the batch clip rectangle");
-    m_chk(st, zinui_metal_plan::batch_scissor(gs, 1, 0, 0, 0, 0, 0, view_mut(rect)) == 1 &&
+    m_chk(st, zinui_metal_plan::batch_scissor(gs, 1, 0, 0, 0, 0, 0, rect) == 1 &&
               rect[0] == 0 && rect[1] == 0 && rect[2] == 220 && rect[3] == 80,
           "unclipped batch uses the viewport rectangle");
     // Partial: damage intersects the clip.
     m_chk(st, zinui_metal_plan::batch_scissor(gs, 0, zinui_metal_plan::FLAG_PARTIAL,
-              30, 25, 100, 10, view_mut(rect)) == 1 &&
+              30, 25, 100, 10, rect) == 1 &&
               rect[0] == 30 && rect[1] == 25 && rect[2] == 80 && rect[3] == 35,
           "partial scissor intersects clip with damage from both sides");
     // Damage strictly inside the clip.
     m_chk(st, zinui_metal_plan::batch_scissor(gs, 0, zinui_metal_plan::FLAG_PARTIAL,
-              25, 25, 10, 10, view_mut(rect)) == 1 &&
+              25, 25, 10, 10, rect) == 1 &&
               rect[0] == 25 && rect[1] == 25 && rect[2] == 35 && rect[3] == 35,
           "damage inside the clip wins");
     // Disjoint damage culls the batch.
     m_chk(st, zinui_metal_plan::batch_scissor(gs, 0, zinui_metal_plan::FLAG_PARTIAL,
-              150, 20, 10, 10, view_mut(rect)) == 0,
+              150, 20, 10, 10, rect) == 0,
           "disjoint damage culls the batch");
     m_chk(st, zinui_metal_plan::batch_scissor(gs, 0, zinui_metal_plan::FLAG_PARTIAL,
-              20, 60, 10, 10, view_mut(rect)) == 0,
+              20, 60, 10, 10, rect) == 0,
           "touching edges with zero-overlap height cull the batch");
     // Bad batch index and short output.
-    m_chk(st, zinui_metal_plan::batch_scissor(gs, 5, 0, 0, 0, 0, 0, view_mut(rect)) == 0,
+    m_chk(st, zinui_metal_plan::batch_scissor(gs, 5, 0, 0, 0, 0, 0, rect) == 0,
           "out-of-range batch index returns 0");
     var tiny: [2]i64 = [];
-    m_chk(st, zinui_metal_plan::batch_scissor(gs, 0, 0, 0, 0, 0, 0, view_mut(tiny)) == 0,
+    m_chk(st, zinui_metal_plan::batch_scissor(gs, 0, 0, 0, 0, 0, 0, tiny) == 0,
           "short scissor output returns 0");
     // Empty batch (no instances) is never drawn.
     var gs3_mem: [512]i64 = [];
-    let gs3 = zinui_gpu::init(view_mut(gs3_mem), view_mut(gi), 220, 80, 16);
+    let gs3 = zinui_gpu::init(gs3_mem, gi, 220, 80, 16);
     var cclear: [8 * zinui_draw::CMD_WORDS]i64 = [];
-    m_cmd(view_mut(cclear), 0, zinui_draw::OP_CLEAR, 0, 0, 0, 0, 0, 0, 0);
-    let cc: []i64 = cclear;
-    zinui_gpu::encode(gs3, view_mut(gi), cc[0..zinui_draw::CMD_WORDS], empty_text, 0, 0, 220, 80);
+    m_cmd(cclear, 0, zinui_draw::OP_CLEAR, 0, 0, 0, 0, 0, 0, 0);
+    let cc: readonly i64[] = cclear;
+    zinui_gpu::encode(gs3, gi, cc[0..zinui_draw::CMD_WORDS], empty_text, 0, 0, 220, 80);
     m_chk(st, zinui_gpu::batch_count(gs3) == 0 &&
-              zinui_metal_plan::batch_scissor(gs3, 0, 0, 0, 0, 0, 0, view_mut(rect)) == 0,
+              zinui_metal_plan::batch_scissor(gs3, 0, 0, 0, 0, 0, 0, rect) == 0,
           "clear-only frame has no batches to draw");
     return 0;
 }

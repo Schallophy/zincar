@@ -17,14 +17,16 @@ runtime sandbox around code that was accepted.
 
 ### Typed storage, bounds and views
 
-- Fixed arrays `[N]T`, read-only views `[]T` and writable views `[]mut T` keep
+- Fixed arrays `[N]T`, read-only views `readonly T[]` and writable views `T[]` keep
   their length with the value. Indexing and ranges are checked at runtime and
   trap with a defined diagnostic and exit status 1 instead of reading or writing
   outside the storage. Empty ranges are valid and index nothing.
-- A `[]mut T` view cannot be created from read-only storage; `view_mut(var
-  array)` is the explicit writable borrow. Downgrading `[]mut T` to `[]T` is
-  allowed, upgrading back is not. Freezing or reinterpreting a read-only source
-  is not a safe conversion, even inside `unsafe`.
+- A `T[]` view cannot be created from read-only storage: only a writable `var`
+  fixed array, writable view, writable range, or `alloc` in unsafe code yields a
+  writable view. A `let` array, string literal or read-only view yields only
+  `readonly T[]`. Downgrading `T[]` to `readonly T[]` is allowed, upgrading back
+  is not; freezing or reinterpreting a read-only source is not a safe conversion,
+  even inside `unsafe`.
 - `slice_copy` validates all five operands before copying, defines overlap as a
   memmove, and returns `-22`/`-34` on invalid arguments without modifying the
   destination. `slice_overlaps` is a descriptor-only predicate and reads no
@@ -44,7 +46,7 @@ fn` body, or an `unsafe module` declaration: `alloc`, `get8`/`get64`,
 pointer reinterpretation, raw buffer syscalls, calls to `unsafe fn` functions
 (including the conventional raw `zcr_*` namespace), and C imports. `*T` and
 `[N]T` parameters are rejected in safe function signatures; a safe interface
-uses values, owners, handles or `[]T` views. A safe function also cannot return
+uses values, owners, handles or `readonly T[]` views. A safe function also cannot return
 a fixed array. An `unsafe module` currently makes every function in that file an
 `unsafe fn` with both raw body authority and an unsafe caller contract.
 
@@ -72,7 +74,7 @@ a fixed array. An `unsafe module` currently makes every function in that file an
   through slice bindings and calls with address-like results. Writes through a
   separately bound alias view or through arbitrary pointer/memory indirection
   are not tracked (see §3).
-- Returning a `[]T`/`[]mut T` view additionally requires a statically proven
+- Returning a `readonly T[]`/`T[]` view additionally requires a statically proven
   caller or static origin: `null`, a string literal, a caller view parameter, an
   immutable alias/subrange of those, or a checked call whose address-bearing
   arguments are also proven. Mutable descriptors and views read through fields
@@ -98,7 +100,7 @@ a fixed array. An `unsafe module` currently makes every function in that file an
   even when the OS reports an error. Cleanup preserves earlier errors and user
   defers run first.
 - Call-scoped mutable borrows (`mut Record`, `mut owned_bytes`, `mut File(...)`,
-  `mut` reborrows), read-only `Text` parameters, `scoped []u8` byte views and
+  `mut` reborrows), read-only `Text` parameters, `scoped readonly u8[]` byte views and
   `scoped Input` are loans for one direct checked call. They cannot be copied,
   stored, returned, captured by `defer`, passed to unsafe/generic/FFI/indirect
   calls, or overlapped by an access to the same owner in a later argument.
@@ -109,7 +111,7 @@ a fixed array. An `unsafe module` currently makes every function in that file an
 ### Caller-owned library handles
 
 `lib/region.zcr`, `vec.zcr`, `map.zcr`, `strbuf.zcr` and `writer.zcr` use a
-caller-owned `[]u8` (or `[]i64`) block with a checked header. Operations
+caller-owned `u8[]` (or `i64[]`) block with a checked header. Operations
 revalidate lengths, capacities, cursors, prefix counts and record bounds before
 touching memory; malformed headers trap instead of wrapping or addressing out of
 bounds. `strbuf` validates the terminating NUL on finish, `map` rejects
@@ -166,7 +168,7 @@ is needed.
 
 ## 4. Recommended safe patterns
 
-- Prefer values, fixed `[N]T` arrays and `[]T` views. Use `slice_copy` for
+- Prefer values, fixed `[N]T` arrays and `readonly T[]` views. Use `slice_copy` for
   checked range copies (it defines overlap), check capacities before loops, and
   use `checked_*`/`lib/checked_int.zcr` for arithmetic that may overflow.
 - Prefer opaque `owned_bytes`/`Text` for dynamic byte or UTF-8 data that must

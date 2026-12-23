@@ -10,20 +10,20 @@ fn ordinary(a: mut File, b: mut FileRead, c: mut FileWrite) i64 {
     return a.value;
 }
 
-fn take(file: mut File(read), out: []mut u8) i64 { return file_read(file, out); }
-fn put(file: mut File(write), src: []u8) i64 { return file_write_all(file, src); }
+fn take(file: mut File(read), out: u8[]) i64 { return file_read(file, out); }
+fn put(file: mut File(write), src: readonly u8[]) i64 { return file_write_all(file, src); }
 
 fn ping() i64 { return io::write_text(io::STDOUT, "D"); }
 fn rejected(file: mut File(read)) i64 {
     var byte: [1]u8 = [];
     if (file_status(file) != -2) { return 1; }
-    return take(mut file, view_mut(byte));
+    return take(mut file, byte);
 }
 
 fn transfer(first: i64, input: mut File(read), output: mut File(write)) result::Result<i64,i64> {
     defer ping();
     var buf: [3]u8 = [];
-    if (first != 1 || take(mut input, view_mut(buf)) != 3) { return result::Result<i64,i64>.Err(3); }
+    if (first != 1 || take(mut input, buf) != 3) { return result::Result<i64,i64>.Err(3); }
     if (put(mut output, buf) != 3) { return result::Result<i64,i64>.Err(4); }
     let propagation = result::Result<i64,i64>.Err(9)?;
     return result::Result<i64,i64>.Ok(propagation);
@@ -42,12 +42,12 @@ fn main() i64 {
     }
     // The earlier argument reads one byte; the loan in the next argument
     // starts afterward. The error result exits the helper, not the owners.
-    let got = transfer(take(mut input, view_mut(byte)), mut input, mut output);
+    let got = transfer(take(mut input, byte), mut input, mut output);
     match (got) {
         case Err(n) { if (n != 9 || byte[0] != 65) { return 2; } }
         case Ok(_) { return 3; }
     }
-    if (take(mut input, view_mut(byte)) != 1 || byte[0] != 69) { return 4; }
+    if (take(mut input, byte) != 1 || byte[0] != 69) { return 4; }
     file_close(output);
     return 42;
 }

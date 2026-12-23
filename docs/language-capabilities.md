@@ -21,7 +21,7 @@ only and are not half-implemented.
   `text_append(out, f"...")`/`bytes_append(out, f"...")` instead of
   `out_add`/`buf_add_i64` hand-rolled formatting.
 - **Length-carrying byte views.** `lib/bytes.zcr` adds checked, allocation-free
-  helpers over `scoped []u8`: equality, lexical compare, prefix/suffix tests,
+  helpers over `scoped readonly u8[]`: equality, lexical compare, prefix/suffix tests,
   byte and substring scans, trim offsets, C/Zincar-style quoted rendering and
   NUL-terminated copying into caller storage. They accept slices, arrays,
   literals, `Text` views and forwarded scoped parameters without exposing a
@@ -47,14 +47,14 @@ only and are not half-implemented.
 |---|---|---|---|
 | `lib/vec.zcr` | fixed-capacity region-backed `i64` vector; invalid handle/index traps | node IDs, token offsets, small tables with known bound | no growth, no typed elements, no checked error returns |
 | `lib/map.zcr` | fixed-capacity open-addressed `str -> i64`; borrowed NUL keys; tombstones; no resize | symbol table after interning names as NUL `str`, keyword/state lookup | no length key, no owned keys, no growth, no payload other than `i64`, corrupt-handle trap |
-| `lib/region.zcr` | caller-owned fixed arena; `[]mut u8` handles; reset invalidates old views | arena allocation for AST/children/symbol scratch; zeroed slot allocation now available | no alignment control, no typed carving, caller must pre-size |
+| `lib/region.zcr` | caller-owned fixed arena; `u8[]` handles; reset invalidates old views | arena allocation for AST/children/symbol scratch; zeroed slot allocation now available | no alignment control, no typed carving, caller must pre-size |
 | `lib/strbuf.zcr` | bounded NUL-terminated builder; trap on overflow; now accepts byte slices | small fixed diagnostics/name construction | fixed capacity, trap semantics, not growable |
 | `owned_bytes` / `Text` | safe growable byte/text owners with reserve/append/views/returns; new f-string append | source/emitter buffers, diagnostics, growing token/line storage | not first-class fields/collection elements; byte reads/writes are per-byte; no typed vec/map overlay |
-| Slices `[]T` | pointer+length, checked index/range, `[]mut T` capability; scalar/`str` elements only | lexer/parser views and token spans | no struct/enum elements |
+| Array views `T[]` / `readonly T[]` | writable/read-only view with pointer+length, checked index/range, implicit array-to-view borrowing; scalar/`str` elements only | lexer/parser views and token spans | no struct/enum elements |
 | Records | by-value structs ≤ 32 bytes with scalar/bool/eligible inline record fields | parser spans/results, small state records | pointer fields/slices excluded from values; no arrays/large state |
 | Enums | immutable value with 0–2 scalar/str/pointer payloads; match/while-let | tokens, scan results, errors | cannot be field/slice/array element, nested payload or mutable payload record |
 | Globals | scalar-only static initializers | order/error flags | no aggregates/late initialization |
-| Generics | static functions over scalar/`str`/`[]T` plus generic enums; no generic structs/containers | tiny helpers like first/option | no `Vec<T>`, `Map<K,V>`, or generic user structs |
+| Generics | static functions over scalar/`str`/`T[]`/`readonly T[]` plus generic enums; no generic structs/containers | tiny helpers like first/option | no `Vec<T>`, `Map<K,V>`, or generic user structs |
 
 ## Design proposals (not landed in this PR)
 
@@ -84,9 +84,9 @@ returns, and deterministic instantiation ordering.
 
 Keep the existing fixed tag+payload layout, but allow enums as record fields,
 array/slice elements, and nested payloads if the payload graph is finite and
-each variant's padding is fixed. A slice `[]E` uses the enum's concrete byte
+each variant's padding is fixed. A view `readonly E[]` uses the enum's concrete byte
 size as stride; indexing returns a value copy (read-only elements), and
-`view_mut` permits element replacement while preserving exhaustive `match`.
+A writable `T[]` view permits element replacement while preserving exhaustive `match`.
 The compiler must generalize element width/stride logic beyond scalar widths,
 copy all enum words on value store/return, and preserve the `--safe` frame
 check for pointer-bearing payloads. Nested recursive enums need an explicit
@@ -94,9 +94,9 @@ pointer/owner boundary; otherwise they should be rejected as infinite size.
 
 ### 3. Struct and enum elements in arrays/slices
 
-Extend `[]T`/`[N]T` element support from scalar/`str` to closed value records
+Extend `readonly T[]`/`[N]T` element support from scalar/`str` to closed value records
 and enums: element width comes from the concrete record/enum size, indexing is
-checked in element units, ranges preserve `[]mut` capability, and writes copy
+checked in element units, ranges preserve writable or read-only view capability, and writes copy
 the complete value after evaluating the RHS. Pointer-based structs remain
 unchanged. This would let parser/tool code keep token and AST-node arrays
 directly in `[N]Token` or slices instead of parallel `i64` arrays. The main

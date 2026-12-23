@@ -16,7 +16,7 @@ enum FileReplace {
 const FL_TEMP_BYTES = 15; // "." + 10 pid digits + "." + 2 attempt digits + NUL
 const FL_TEMP_TRIES = 32;
 
-fn fl_temp_digits(out: []mut u8, offset: i64, width: i64, value: i64) {
+fn fl_temp_digits(out: u8[], offset: i64, width: i64, value: i64) {
     var rest = value;
     var i = width;
     while (i > 0) {
@@ -26,7 +26,7 @@ fn fl_temp_digits(out: []mut u8, offset: i64, width: i64, value: i64) {
     }
 }
 
-fn fl_temp_is_target(out: []u8, path: str, size: i64, dir: i64) bool {
+fn fl_temp_is_target(out: readonly u8[], path: str, size: i64, dir: i64) bool {
     if (size - dir != FL_TEMP_BYTES - 1) { return false; }
     for i in 0..(FL_TEMP_BYTES - 1) {
         var byte = 0;
@@ -43,12 +43,12 @@ fn fl_temp_cleanup(path: str) i64 {
 
 // Create a temporary in the destination's parent, write and close it, and
 // rename it once as the publication step. This is not crash durability.
-fn fl_replace_atomic(path: str, mode: i64, data: scoped []u8) FileReplace {
+fn fl_replace_atomic(path: str, mode: i64, data: scoped readonly u8[]) FileReplace {
     if (path == 0 || mode < 0 || mode > 511) { return FileReplace.Invalid(-22); }
     var size = 0;
     unsafe { size = zcr_strlen(path); }
     var bytes: [4096]u8 = [];
-    let scratch = view_mut(bytes);
+    let scratch = bytes[0..len(bytes)];
     if (size >= len(scratch)) { return FileReplace.Invalid(-34); }
 
     var dir = 0;

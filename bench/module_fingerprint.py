@@ -221,7 +221,7 @@ def check_chain(probe, driver, scratch, target):
     reject("nested-field", b"record fields must be explicit",
            leaf=change(nested, b"tag: u8", b"tag: self::Hidden"))
     reject("slice-signature", b"dependent type must be a scalar or imported public record",
-           bridge=CHAIN_BRIDGE + b"pub fn sample(s: []u8) i64 { return 0; }\n")
+           bridge=CHAIN_BRIDGE + b"pub fn sample(s: readonly u8[]) i64 { return 0; }\n")
     reject("leaf-function", b"leaf exports must be scalar-field records",
            leaf=CHAIN_LEAF + b"pub fn sample() i64 { return 0; }\n")
     reject("bridge-local-record", b"dependent exports must be ordinary safe functions",

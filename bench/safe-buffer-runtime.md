@@ -8,8 +8,8 @@ included.
 
 `slice_copy(dst, dst_off, src, src_off, count) i64`:
 
-- destination: `[]mut u8` writable byte view;
-- source: `[]u8`/downgraded `[]mut u8` view or fixed `[N]u8` byte array;
+- destination: `u8[]` writable byte view;
+- source: `readonly u8[]`/downgraded `u8[]` view or fixed `[N]u8` byte array;
 - all five operands evaluate once, left to right; offsets/count must be
   fixed-width integer scalars (untyped parameters are `i64`), never `bool`,
   `str`, pointers, arrays or views;
@@ -66,5 +66,5 @@ checks.
 C ABI, syscalls (`sys_read/write/open/...`), `alloc`, `get*`/`put*`,
 `ptr`, `*T` and compiler/runtime internals remain inside explicit `unsafe`
 blocks/functions. `slice_copy` lowers to ordinary IR and treats existing
-`[]T`/`[]mut T` views as the only buffer capability; out-of-range index/range
+`readonly T[]`/`T[]` views as the only buffer capability; out-of-range index/range
 syntax keeps its defined trap contract.

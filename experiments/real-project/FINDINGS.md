@@ -164,7 +164,7 @@ pointers, never "memory it allocated itself".
 ### 2.3 No dynamic arrays / Map / sorting / hashing
 
 Array lengths are fixed and `alloc` cannot grow; there is no `Vec` and no Map. A JSON AST would most
-naturally be `[]Node` + `map[string]Node`, and in zincar it can only be:
+naturally be `readonly Node[]` + `map[string]Node`, and in zincar it can only be:
 
 - nodes chained through `next: *Node`;
 - array indexing by subscript is O(n), and object indexing by key is O(n) too (`obj_get` compares keys in order);
@@ -208,7 +208,7 @@ let s = "a\0b";
 // zcr_strlen(s) == 1, not 3
 ```
 
-JSON strings may contain `\u0000`, so every string in `zjq` is `[]u8`
+JSON strings may contain `\u0000`, so every string in `zjq` is `readonly u8[]`
 (ptr + len) rather than a bare `*u8`. `zcr_strlen`/`zcr_strcmp` are used only for command-line arguments and
 static literals; keys/values in JSON text always use slice + `zcr_strncmp`.
 
@@ -217,7 +217,7 @@ static literals; keys/values in JSON text always use slice + `zcr_strncmp`.
 AST nodes have exactly one struct:
 
 ```c
-struct Node { tag: i64, text: []u8, val: *Node, next: *Node }
+struct Node { tag: i64, text: readonly u8[], val: *Node, next: *Node }
 ```
 
 `text` is a source-text slice for numbers, a decoded arena slice for strings, and the key for object members;
@@ -359,7 +359,7 @@ cannot get argv, while `rt/zcr.zcr` actually provides `zcr_argc`/`zcr_argv`, and
 prints `argc(as seen)=0`).
 
 Desired: the spec should state `main`'s parameter convention (the first is the heap, the second the entry sp),
-or provide an explicit entry such as `fn main(args: []*u8)`, instead of leaving users to guess by reading compiler source.
+or provide an explicit entry such as a documented argv view, instead of leaving users to guess by reading compiler source.
 
 ### 3.3 Bugs that were not found (recorded explicitly)
 
@@ -418,7 +418,7 @@ this input actually touches only about 2 MB. Small inputs are dominated by fork/
    A module-level `var` would also solve §2.1's threading of global state as an argument — the first hurdle for any program with more than one file.
 
 2. **Growable containers + an explicit allocator lifetime.**
-   Give `[]T` a `push`/reserved capacity, or an allocator with `alloc/free/reset`, so "allocating to the input
+   Give `readonly T[]` a `push`/reserved capacity, or an allocator with `alloc/free/reset`, so "allocating to the input
    size" becomes possible. Today we can only use a fixed arena + linked list, and `alloc` cannot take a
    runtime length; ASTs, the string pool, and the output buffer all have to be capped up front.
 

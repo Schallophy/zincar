@@ -20,12 +20,12 @@ fn line_ok(rc: i64) i64 {
     return 0;
 }
 
-fn write_ppm(path: str, fb: []u8, width: i64, height: i64) i64 {
-    let hdr: []u8 = "P6\n160 80\n255\n";
+fn write_ppm(path: str, fb: readonly u8[], width: i64, height: i64) i64 {
+    let hdr: readonly u8[] = "P6\n160 80\n255\n";
     let hdr_len = len(hdr);
     let pixels = width * height;
     var ppm: [14 + 160 * 80 * 3]u8 = [];
-    let out = view_mut(ppm);
+    let out = ppm[0..len(ppm)];
     var i = 0;
     while (i < hdr_len) {
         out[i] = hdr[i];
@@ -45,8 +45,8 @@ fn main() i64 {
     let need = zinui_core::arena_words(16, 96, 16);
     var mem: [1500]i64 = [];
     var text: [256]u8 = [];
-    let text_arena = view_mut(text);
-    let ui = zinui_core::init(view_mut(mem), text_arena, 120, 64, 16, 96, 16);
+    let text_arena = text[0..len(text)];
+    let ui = zinui_core::init(mem, text_arena, 120, 64, 16, 96, 16);
     if (len(ui) == 0) { return 1; }
     var si = len(ui);
     while (si < 1500) {
@@ -129,9 +129,9 @@ fn main() i64 {
     let d8 = zinui_core::last_damage(ui);
     if (line_ok(io::println(f"frame=8 redraw={f} viewport={zinui_core::viewport_w(ui)}x{zinui_core::viewport_h(ui)} footer=({fr.x},{fr.y},{fr.w},{fr.h}) damage=({d8.x},{d8.y},{d8.w},{d8.h})")) != 0) { return 1; }
 
-    let rc = zinui_sw::render(zinui_core::draw_cmds(ui), text_arena, view_mut(fb), 160, 80);
+    let rc = zinui_sw::render(zinui_core::draw_cmds(ui), text_arena, fb, 160, 80);
     if (rc != 0) { return 2; }
-    let fb_ro: []u8 = fb;
+    let fb_ro: readonly u8[] = fb;
     let checksum = zinui_draw::fnv1a64(fb_ro);
     if (line_ok(io::println(f"render_status={rc} commands={zinui_core::draw_count(ui)} checksum={checksum} sentinel={mem[len(ui)]}")) != 0) { return 1; }
     if (args::count() >= 2) {

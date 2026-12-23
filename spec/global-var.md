@@ -120,7 +120,7 @@ var step = 3;
 - Globals support scalars, stored at their natural width: 1 byte (`i8/u8/bool`), 2 bytes
   (`i16/u16`), 4 bytes (`i32/u32`), 8 bytes (`i64/u64`). Writes truncate to the declared
   type, reads sign/zero-extend to the declared type; `bool` normalizes to 0/1. The expression
-  type is checked on assignment as well: `g = "x"`, `g = p`, `g = []T` are all rejected, which avoids
+  type is checked on assignment as well: `g = "x"`, `g = p`, `g = readonly T[]`/`T[]` are all rejected, which avoids
   truncating a 16-byte slice/raw address into a scalar.
 - Reading `g` lowers to:
 

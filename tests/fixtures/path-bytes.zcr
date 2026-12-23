@@ -2,7 +2,7 @@ use std.args
 use std.io
 use path_bytes
 
-fn equal(a: scoped []u8, b: scoped []u8) bool {
+fn equal(a: scoped readonly u8[], b: scoped readonly u8[]) bool {
     if (len(a) != len(b)) { return false; }
     for (var i = 0; i < len(a); i = i + 1) {
         if (a[i] != b[i]) { return false; }
@@ -10,7 +10,7 @@ fn equal(a: scoped []u8, b: scoped []u8) bool {
     return true;
 }
 
-fn matches(src: scoped []u8, result: path_bytes::Part, want: scoped []u8) bool {
+fn matches(src: scoped readonly u8[], result: path_bytes::Part, want: scoped readonly u8[]) bool {
     match (result) {
         case Span(offset, count) { return equal(src[offset..offset + count], want); }
         case None() { return false; }
@@ -19,11 +19,11 @@ fn matches(src: scoped []u8, result: path_bytes::Part, want: scoped []u8) bool {
     return false;
 }
 
-fn base(style: path_bytes::Style, src: scoped []u8, want: scoped []u8) bool {
+fn base(style: path_bytes::Style, src: scoped readonly u8[], want: scoped readonly u8[]) bool {
     return matches(src, path_bytes::basename(style, src), want);
 }
 
-fn ext(style: path_bytes::Style, src: scoped []u8, want: scoped []u8) bool {
+fn ext(style: path_bytes::Style, src: scoped readonly u8[], want: scoped readonly u8[]) bool {
     return matches(src, path_bytes::extension(style, src), want);
 }
 
@@ -45,10 +45,10 @@ fn invalid(result: path_bytes::Part) bool {
     return false;
 }
 
-fn joined(style: path_bytes::Style, left: scoped []u8, right: scoped []u8, want: scoped []u8) bool {
+fn joined(style: path_bytes::Style, left: scoped readonly u8[], right: scoped readonly u8[], want: scoped readonly u8[]) bool {
     var result: [128]u8 = [];
     result[len(want)] = 255;
-    let count = path_bytes::join(style, view_mut(result), left, right);
+    let count = path_bytes::join(style, result, left, right);
     return count == len(want) && result[count] == 255 && equal(result[0..count], want);
 }
 
@@ -96,7 +96,7 @@ fn joins(posix: path_bytes::Style, win: path_bytes::Style) i64 {
 
     var out: [16]u8 = [];
     out[0] = 33;
-    let dst = view_mut(out);
+    let dst = out[0..len(out)];
     if (path_bytes::join(posix, dst, "a", "/x") != -22 ||
         path_bytes::join(win, dst, "a", "C:foo") != -22 ||
         path_bytes::join(win, dst, "a", "C:/foo") != -22 ||
@@ -113,7 +113,7 @@ fn joins(posix: path_bytes::Style, win: path_bytes::Style) i64 {
         out[3] != 0) { return 9; }
 
     var storage: [12]u8 = [97, 98, 99, 100, 101, 102, 103, 104, 0, 0, 0, 0];
-    let writable = view_mut(storage);
+    let writable = storage[0..len(storage)];
     if (path_bytes::join(posix, writable[0..8], storage[0..2], "z") != -22 ||
         path_bytes::join(posix, writable[2..8], storage[0..3], "z") != -22 ||
         path_bytes::join(posix, writable[0..5], "z", storage[3..5]) != -22 ||
@@ -123,9 +123,9 @@ fn joins(posix: path_bytes::Style, win: path_bytes::Style) i64 {
     return 0;
 }
 
-fn cli(left: scoped []u8, right: scoped []u8) i64 {
+fn cli(left: scoped readonly u8[], right: scoped readonly u8[]) i64 {
     var result: [8192]u8 = [];
-    let n = path_bytes::join(path_bytes::Style.Windows(), view_mut(result), left, right);
+    let n = path_bytes::join(path_bytes::Style.Windows(), result, left, right);
     if (n < 0) { return 12; }
     if (io::write_all(io::STDOUT, result[0..n]) != n) { return 13; }
     return 42;

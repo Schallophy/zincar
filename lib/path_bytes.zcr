@@ -17,7 +17,7 @@ fn windows(style: self::Style) bool {
 
 fn separator(b: u8, win: bool) bool { return b == 47 || (win && b == 92); }
 
-fn drive(src: scoped []u8) bool {
+fn drive(src: scoped readonly u8[]) bool {
     if (len(src) < 2 || src[1] != 58) { return false; }
     let b = src[0];
     return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
@@ -25,7 +25,7 @@ fn drive(src: scoped []u8) bool {
 
 // Bytes before a possible basename (drive or complete UNC share). A single
 // initial separator needs no special prefix length; basename scans it.
-fn head(src: scoped []u8, win: bool) i64 {
+fn head(src: scoped readonly u8[], win: bool) i64 {
     let n = len(src);
     for (var i = 0; i < n; i = i + 1) {
         if (src[i] == 0) { return -22; }
@@ -52,7 +52,7 @@ fn head(src: scoped []u8, win: bool) i64 {
     return share_end;
 }
 
-fn bounds(src: scoped []u8, win: bool) self::Bounds {
+fn bounds(src: scoped readonly u8[], win: bool) self::Bounds {
     let prefix = self::head(src, win);
     if (prefix < 0) { return self::Bounds { first: -1, last: 0 }; }
     var last = len(src);
@@ -62,14 +62,14 @@ fn bounds(src: scoped []u8, win: bool) self::Bounds {
     return self::Bounds { first: first, last: last };
 }
 
-pub fn basename(style: self::Style, src: scoped []u8) self::Part {
+pub fn basename(style: self::Style, src: scoped readonly u8[]) self::Part {
     let b = self::bounds(src, self::windows(style));
     if (b.first < 0) { return self::Part.Invalid(); }
     if (b.first == b.last) { return self::Part.None(); }
     return self::Part.Span(b.first, b.last - b.first);
 }
 
-pub fn extension(style: self::Style, src: scoped []u8) self::Part {
+pub fn extension(style: self::Style, src: scoped readonly u8[]) self::Part {
     let b = self::bounds(src, self::windows(style));
     if (b.first < 0) { return self::Part.Invalid(); }
     var seen_name_byte = false;
@@ -84,7 +84,7 @@ pub fn extension(style: self::Style, src: scoped []u8) self::Part {
 
 // Join spelling, not paths on disk. Never replace a nonempty left operand
 // with an anchored right operand. All validation precedes the first write.
-pub fn join(style: self::Style, out: []mut u8, left: scoped []u8, right: scoped []u8) i64 {
+pub fn join(style: self::Style, out: u8[], left: scoped readonly u8[], right: scoped readonly u8[]) i64 {
     let win = self::windows(style);
     let na = len(left);
     let nb = len(right);

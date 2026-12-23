@@ -3,17 +3,17 @@ use std.io
 
 // Build-time input is the repository's canonical Markdown. The output module
 // stores exact bytes, not a parallel copy of the documentation.
-fn emit(bytes: scoped []u8) i64 {
+fn emit(bytes: scoped readonly u8[]) i64 {
     if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }
     return 0
 }
 
-fn emit_text(line: scoped []u8) i64 {
+fn emit_text(line: scoped readonly u8[]) i64 {
     return emit(line)
 }
 
-fn emit_chunk(bytes: scoped []u8) i64 {
-    let hex: []u8 = "0123456789abcdef"
+fn emit_chunk(bytes: scoped readonly u8[]) i64 {
+    let hex: readonly u8[] = "0123456789abcdef"
     var escaped: [1024]u8 = []
     var pos = 0
     while pos < len(bytes) {
@@ -44,7 +44,7 @@ fn topic_byte(b: i64) bool {
     return (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95
 }
 
-fn valid_topic(topic: scoped []u8) bool {
+fn valid_topic(topic: scoped readonly u8[]) bool {
     if len(topic) == 0 { return false; }
     for (var i = 0; i < len(topic); i = i + 1) {
         if !topic_byte(topic[i]) { return false; }
@@ -52,7 +52,7 @@ fn valid_topic(topic: scoped []u8) bool {
     return true
 }
 
-fn valid_locale(code: scoped []u8) bool {
+fn valid_locale(code: scoped readonly u8[]) bool {
     if len(code) == 0 || code[0] == 45 || code[len(code) - 1] == 45 { return false; }
     for (var i = 0; i < len(code); i = i + 1) {
         let b = code[i]
@@ -61,13 +61,13 @@ fn valid_locale(code: scoped []u8) bool {
     return true
 }
 
-fn api_field(data: scoped []u8, from: i64, separator: i64) i64 {
+fn api_field(data: scoped readonly u8[], from: i64, separator: i64) i64 {
     var at = from
     while at < len(data) && data[at] != separator { at = at + 1; }
     return at
 }
 
-fn same_bytes(a: scoped []u8, b: scoped []u8) bool {
+fn same_bytes(a: scoped readonly u8[], b: scoped readonly u8[]) bool {
     if len(a) != len(b) { return false; }
     for (var i = 0; i < len(a); i = i + 1) {
         if a[i] != b[i] { return false; }
@@ -75,7 +75,7 @@ fn same_bytes(a: scoped []u8, b: scoped []u8) bool {
     return true
 }
 
-fn decode(raw: scoped []u8, dst: []mut u8) i64 {
+fn decode(raw: scoped readonly u8[], dst: u8[]) i64 {
     var used = 0
     var i = 0
     while i < len(raw) {
@@ -96,7 +96,7 @@ fn decode(raw: scoped []u8, dst: []mut u8) i64 {
     return used
 }
 
-fn emit_description(key: scoped []u8, english: scoped []u8, catalog: scoped []u8) i64 {
+fn emit_description(key: scoped readonly u8[], english: scoped readonly u8[], catalog: scoped readonly u8[]) i64 {
     var candidate: [4096]u8 = []
     var localized: [4096]u8 = []
     var found = false
@@ -111,10 +111,10 @@ fn emit_description(key: scoped []u8, english: scoped []u8, catalog: scoped []u8
         if same_bytes(catalog[at..k], key) {
             if found { return 1; }
             found = true
-            let n = decode(catalog[k + 1..e], view_mut(candidate))
+            let n = decode(catalog[k + 1..e], candidate)
             if n < 0 { return 1; }
             if same_bytes(english, candidate[0..n]) {
-                let m = decode(catalog[e + 1..end], view_mut(localized))
+                let m = decode(catalog[e + 1..end], localized)
                 if m < 0 { return 1; }
                 length = m
             }
@@ -131,7 +131,7 @@ fn emit_description(key: scoped []u8, english: scoped []u8, catalog: scoped []u8
     return emit_chunk("\n")
 }
 
-fn emit_api(data: scoped []u8, topic: scoped []u8, catalog: scoped []u8) i64 {
+fn emit_api(data: scoped readonly u8[], topic: scoped readonly u8[], catalog: scoped readonly u8[]) i64 {
     let header = api_field(data, 0, 30)
     if header == len(data) || emit_chunk(data[0..header]) != 0 { return 1; }
     var at = header + 1
@@ -157,7 +157,7 @@ fn read_file(bytes: mut owned_bytes, path: str) i64 {
     if file_status(input) < 0 { return 1; }
     var chunk: [4096]u8 = []
     while true {
-        let n = file_read(input, view_mut(chunk))
+        let n = file_read(input, chunk)
         if n < 0 { return 1; }
         if n == 0 { return 0; }
         if bytes_len(bytes) + n > 1024 * 1024 { return 1; }
@@ -166,13 +166,13 @@ fn read_file(bytes: mut owned_bytes, path: str) i64 {
 }
 
 
-fn emit_index(path: str, topic: scoped []u8, catalog: scoped []u8) i64 {
+fn emit_index(path: str, topic: scoped readonly u8[], catalog: scoped readonly u8[]) i64 {
     let data = owned_bytes()
     if read_file(mut data, path) != 0 { return 1; }
     return emit_api(bytes_view(data), topic, catalog)
 }
 
-fn emit_topic(topic: scoped []u8, locale: scoped []u8, catalog: scoped []u8, path: str, api: bool) i64 {
+fn emit_topic(topic: scoped readonly u8[], locale: scoped readonly u8[], catalog: scoped readonly u8[], path: str, api: bool) i64 {
     if emit_text("    if self::same(topic, \"") != 0 { return 1; }
     if emit(topic) != 0 { return 1; }
     if emit_text("\") {\n") != 0 { return 1; }
@@ -200,7 +200,7 @@ fn main() i64 {
     }
 
     // One typed topic registry controls generation and the visible topic list.
-    if emit_text("module doc_pages\nuse std.io\n\nfn write_page(bytes: scoped []u8) i64 {\n    if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }\n    return 0\n}\n\nfn same(a: scoped []u8, b: scoped []u8) bool {\n    if len(a) != len(b) { return false; }\n    for (var i = 0; i < len(a); i = i + 1) {\n        if a[i] != b[i] { return false; }\n    }\n    return true\n}\n\npub fn show(topic: scoped []u8, locale: scoped []u8) i64 {\n") != 0 { return 1; }
+    if emit_text("module doc_pages\nuse std.io\n\nfn write_page(bytes: scoped readonly u8[]) i64 {\n    if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }\n    return 0\n}\n\nfn same(a: scoped readonly u8[], b: scoped readonly u8[]) bool {\n    if len(a) != len(b) { return false; }\n    for (var i = 0; i < len(a); i = i + 1) {\n        if a[i] != b[i] { return false; }\n    }\n    return true\n}\n\npub fn show(topic: scoped readonly u8[], locale: scoped readonly u8[]) i64 {\n") != 0 { return 1; }
     for (var i = 3; i < argc; i = i + 3) {
         let kind = args::get(i)
         let topic = args::get(i + 1)
@@ -225,7 +225,7 @@ fn main() i64 {
         if emit(str_view(topic)) != 0 { return 1; }
         if emit_text("\\n") != 0 { return 1; }
     }
-    if emit_text("\")\n}\n\npub fn supports_locale(locale: scoped []u8) bool {\n    return self::same(locale, \"en\") || self::same(locale, \"") != 0 { return 1; }
+    if emit_text("\")\n}\n\npub fn supports_locale(locale: scoped readonly u8[]) bool {\n    return self::same(locale, \"en\") || self::same(locale, \"") != 0 { return 1; }
     if emit(str_view(locale)) != 0 { return 1; }
     return emit_text("\")\n}\n")
 }

@@ -2,16 +2,16 @@
 
 > Status: **slice_copy and slice_overlaps implemented; borrow/lifetime rules are design only.**
 > This document adds no second slice API and no general borrow checker. It
-> reuses `[]T`, `[]mut T`, `view_mut`, checked indexing/ranges and the
-> existing `unsafe` boundary from [v0.md](v0.md).
+> reuses `readonly T[]`, `T[]`, implicit array-to-view borrowing, checked
+> indexing/ranges and the existing `unsafe` boundary from [v0.md](v0.md).
 
 ## 1. slice_copy contract
 
 `slice_copy(dst, dst_off, src, src_off, count) i64`
 
-- `dst` must be a writable byte view `[]mut u8` (for example
-  `view_mut(buf)[lo..hi]`). `src` must be a readable `[]u8` view, a
-  `[]mut u8` view downgraded for the read, or a fixed `[N]u8` array.
+- `dst` must be a writable byte view `u8[]` (for example
+  `buf[lo..hi]`). `src` must be a readable `readonly u8[]` view, a
+  `u8[]` view downgraded for the read, or a fixed `[N]u8` array.
   Other element types are compile-time errors, so strides are never mixed.
 - The operands are evaluated once, strictly left to right: `dst`, `dst_off`,
   `src`, `src_off`, `count`.
@@ -36,7 +36,7 @@
   backward; otherwise it copies forward. Same-address ranges, partially
   overlapping ranges and adjacent ranges are all defined. There is no API
   holding two mutable views: the source is used read-only, even if its static
-  type is `[]mut u8`.
+  type is `u8[]`.
 - The lowering uses ordinary IR (load/store/binop/branch) and no heap or hidden
   pointer value. Index and range syntax keep their existing trap contract:
   out-of-range `s[i]` / `s[lo..hi]` exits 1 with the defined diagnostic,
@@ -46,7 +46,7 @@
 
 `slice_overlaps(a, b) i64`
 
-- Both operands must be byte views (`[]u8`, `[]mut u8` downgraded for the
+- Both operands must be byte views (`readonly u8[]`, `u8[]` downgraded for the
   read) or fixed `[N]u8` arrays; other element types, strings, pointers and
   integers are compile-time errors. Operands evaluate once, left to right.
 - The result is 1 when the half-open byte address ranges
@@ -78,28 +78,28 @@ result may borrow. Conceptually `fn tail(a: []'a T) []'a T`.
 
 - **Local mutable borrow, one call:**
   ```zincar
-  fn fill(dst: []mut u8, v: u8) { /* writes dst */ }
-  fn main() i64 { var b: [4]u8 = []; fill(view_mut(b)[1..3], 7); return b[1]; }
+  fn fill(dst: u8[], v: u8) { /* writes dst */ }
+  fn main() i64 { var b: [4]u8 = []; fill(b[1..3], 7); return b[1]; }
   ```
   The mutable loan of `b` ends at the call; another view cannot be used to
   read or write `b` while it is live.
 - **Returning a caller-owned subview (accepted):**
   ```zincar
-  fn tail(a: []u8) []u8 { return a[1..len(a)]; } // result origin = a
+  fn tail(a: readonly u8[]) readonly u8[] { return a[1..len(a)]; } // result origin = a
   ```
   The caller must keep its owner alive while the result is used.
 - **Local storage escape (rejected):**
   ```zincar
-  fn leak() []u8 { var local: [4]u8 = []; return local[0..2]; }
+  fn leak() readonly u8[] { var local: [4]u8 = []; return local[0..2]; }
   ```
   The local storage token dies at `}`; returning any view derived from it
-  (including a `view_mut` or a view passed through a call that borrows it) is
+  (including a range or a view passed through a call that borrows it) is
   rejected.
 - **Overlapping mutable borrows (rejected):**
   ```zincar
   var b: [8]u8 = [];
-  let x: []mut u8 = view_mut(b)[0..4];
-  let y: []mut u8 = view_mut(b)[4..8]; // rejected once x's loan is live
+  let x: u8[] = b[0..4];
+  let y: u8[] = b[4..8]; // rejected once x's loan is live
   ```
   A second mutable loan overlapping a live loan is rejected; a read-only view
   overlapping a live mutable loan is also rejected. `slice_copy` exists now

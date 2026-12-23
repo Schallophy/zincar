@@ -5,7 +5,7 @@ use jsonparse
 
 const LINE_CAP = 262144;
 
-fn blank(line: []u8) bool {
+fn blank(line: readonly u8[]) bool {
     for i in 0..len(line) {
         let c = line[i];
         if (c != 9 && c != 13 && c != 32) { return false; }
@@ -13,7 +13,7 @@ fn blank(line: []u8) bool {
     return true;
 }
 
-fn field(out: []mut u8, name: str, count: i64) {
+fn field(out: u8[], name: str, count: i64) {
     wr_str(out, name);
     wr_num(out, count);
 }
@@ -29,7 +29,7 @@ fn main() i64 {
     var overlong = 0;
     var done = false;
     while (!done) {
-        match (read_buffered_line(0, view_mut(cursor)[0..2], view_mut(readbuf)[0..32768], view_mut(line)[0..LINE_CAP])) {
+        match (read_buffered_line(0, cursor[0..2], readbuf[0..32768], line[0..LINE_CAP])) {
             case End() { done = true; }
             case Overlong() { overlong = overlong + 1; }
             case Failed(_) {
@@ -50,7 +50,7 @@ fn main() i64 {
         }
     }
     var buf: [512]u8 = [];
-    let out = view_mut(buf)[0..512];
+    let out = buf[0..len(buf)][0..512];
     wr_init(out, 1);
     field(out, "{\"lines\":", valid + blanks + invalid + overlong);
     field(out, ",\"valid\":", valid);

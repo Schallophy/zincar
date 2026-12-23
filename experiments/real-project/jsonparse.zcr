@@ -34,15 +34,15 @@ const E_OOM      = 15;
 
 pub struct Node {
     tag: i64,
-    text: []u8,
+    text: readonly u8[],
     val: *self::Node,
     next: *self::Node
 }
 
 struct Parser {
-    src: []u8,
+    src: readonly u8[],
     pos: i64,
-    arena: []mut u8,
+    arena: u8[],
     used: i64,
     err_pos: i64,
     err_kind: i64,
@@ -484,7 +484,7 @@ pub enum Result { Ok(*self::Node), Err(i64, str) }
 // Parse exactly one document. The caller owns both buffers; keep them alive
 // and unchanged while using the tree (numbers borrow slices of the input).
 // The arena must be writable and 8-byte aligned. Err carries a byte offset and message.
-unsafe fn parse_mode(src: []u8, arena: []mut u8, numbers: bool) self::Result {
+unsafe fn parse_mode(src: readonly u8[], arena: u8[], numbers: bool) self::Result {
     let p: *self::Parser = alloc(sizeof(self::Parser));
     p.src = src;
     p.pos = 0;
@@ -503,7 +503,7 @@ unsafe fn parse_mode(src: []u8, arena: []mut u8, numbers: bool) self::Result {
 }
 
 
-pub unsafe fn parse(src: []u8, arena: []mut u8) self::Result {
+pub unsafe fn parse(src: readonly u8[], arena: u8[]) self::Result {
     return self::parse_mode(src, arena, false);
 }
 
@@ -511,9 +511,9 @@ pub unsafe fn parse(src: []u8, arena: []mut u8) self::Result {
 // are static literals. The scratch arena never leaves the validation call.
 pub enum Validation { Valid(), Invalid(i64, str) }
 
-pub fn validate(src: []u8) self::Validation {
+pub fn validate(src: readonly u8[]) self::Validation {
     unsafe {
-        let arena: []mut u8 = view_mut(alloc(self::VALIDATION_ARENA_CAP));
+        let arena: u8[] = alloc(self::VALIDATION_ARENA_CAP);
         match (self::parse(src, arena)) {
             case Ok(_) { return self::Validation.Valid(); }
             case Err(offset, message) { return self::Validation.Invalid(offset, message); }
@@ -530,10 +530,10 @@ pub enum Classification { Kind(i64), Malformed() }
 // Reserve 6.5 MiB so this path also fits the default hosted ELF stack.
 const CLASSIFY_ARENA_CAP = 6815744;
 
-pub fn classify(src: []u8) self::Classification {
+pub fn classify(src: readonly u8[]) self::Classification {
     if (!jsonchars::utf8_ok(src)) { return self::Classification.Malformed(); }
     unsafe {
-        let arena: []mut u8 = view_mut(alloc(self::CLASSIFY_ARENA_CAP));
+        let arena: u8[] = alloc(self::CLASSIFY_ARENA_CAP);
         match (self::parse_mode(src, arena, true)) {
             case Ok(root) { return self::Classification.Kind(root.tag); }
             case Err(_, _) { return self::Classification.Malformed(); }

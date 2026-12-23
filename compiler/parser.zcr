@@ -695,7 +695,7 @@ fn parse_c_fnptr_type(p) {
     put64(desc + 48, rt);
     return cfn_intern(p, desc);
 }
-// The type code of `[]T`: bit8 = the array/slice flag, the length bits are 0 (the length of `[N]T` is >= 1).
+// The type code of `readonly T[]`: bit8 = the array/slice flag, the length bits are 0 (the length of `[N]T` is >= 1).
 // Both named types store their id starting at bit 8.
 fn is_named(c) {
     return (c & 15) == 10 || (c & 15) == 11;
@@ -841,6 +841,27 @@ fn type_base_here(p, t) {
     }
     return type_base(p, t);
 }
+fn parse_view_type(p, b, bt, ro) i64 {
+    if (c_handle(b)) {
+        param_error(p, bt, "C handle types are not supported as array elements");
+    }
+    no_enum(p, bt, b);
+    if (b == 0) {
+        perr_begin(p, tk_line(bt), tk_col(bt));
+        w("Unknown type ");
+        wn(tk_ptr(bt), tk_len(bt));
+        perr_end();
+    }
+    if ((b & 15) == 10) {
+        perr_begin(p, tk_line(bt), tk_col(bt));
+        w("struct is not yet supported for slice elements");
+        perr_end();
+    }
+    var perm = 0;
+    if (ro == 0) { perm = SLICE_RW; }
+    return (1 << 8) | b | perm;
+}
+
 fn parse_type(p) {
     if (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "extern") &&
         tk_kind(tk(p, 1)) == 2 && tk_is_text(tk(p, 1), "C") &&
@@ -852,46 +873,31 @@ fn parse_type(p) {
         }
         return parse_c_fnptr_type(p);
     }
+    var ro = 0;
+    if (tk_is_text(tk(p, 0), "readonly")) {
+        ro = 1;
+        adv(p);
+    }
     // `[N]T`: a fixed-length array type. **The length is used for the compile-time bounds check**; semantically it is just
     // an address pointing at N Ts (an array degenerates into a pointer). N takes part in the width derivation and the check of `[i]`.
     //
-    // `[]T`: a slice of a scalar element type. The value is a pair (ptr, len) and the length is a run-time value;
-    // the encoding reuses the array flag with length 0, see is_slice_code.
+    // `T[]` is a writable view and `readonly T[]` is a read-only view. Both are a pair
+    // (ptr, len) with a run-time length; the encoding reuses the array flag with length 0,
+    // see is_slice_code.
     if (at_op(p, "[")) {
-        adv(p);
-        if (at_op(p, "]")) {
-            adv(p);
-            var perm = 0;
-            if (tk_is_text(tk(p, 0), "mut")) {
-                adv(p);
-                perm = SLICE_RW;
-            }
-            let sb = tk(p, 0);
-            if (tk_kind(sb) != 3) {
-                perr_begin(p, tk_line(sb), tk_col(sb));
-                w("Expected element type name");
-                w_tok(p);
-                perr_end();
-            }
-            let b = type_base_here(p, sb);
-            if (c_handle(b)) {
-                param_error(p, sb, "C handle types are not supported as array elements");
-            }
-            no_enum(p, sb, b);
-            if (b == 0) {
-                perr_begin(p, tk_line(sb), tk_col(sb));
-                w("Unknown type ");
-                wn(tk_ptr(sb), tk_len(sb));
-                perr_end();
-            }
-            if ((b & 15) == 10) {
-                perr_begin(p, tk_line(sb), tk_col(sb));
-                w("struct is not yet supported for slice elements");
-                perr_end();
-            }
-            adv(p);
-            return (1 << 8) | b | perm;
+        if (at_op1(p, "]")) {
+            let old = tk(p, 0);
+            perr_begin(p, tk_line(old), tk_col(old));
+            w("slice syntax is T[] or readonly T[]");
+            perr_end();
         }
+        if (ro) {
+            let rt = tk(p, 0);
+            perr_begin(p, tk_line(rt), tk_col(rt));
+            w("readonly applies to a view type T[], not a fixed array");
+            perr_end();
+        }
+        adv(p);
         let len = parse_array_bound(p);
         need_op(p, "]", "(array type)");
         let bt = tk(p, 0);
@@ -903,7 +909,7 @@ fn parse_type(p) {
         }
         let b = type_base_here(p, bt);
         if (b == TYPE_PARAM) {
-            param_error(p, bt, "fixed arrays cannot have a generic element type; use []T");
+            param_error(p, bt, "fixed arrays cannot have a generic element type; use T[] or readonly T[]");
         }
         if (c_handle(b)) {
             param_error(p, bt, "C handle types are not supported as array elements");
@@ -934,6 +940,12 @@ fn parse_type(p) {
         w("pointer depth too deep (limit 15)");
         perr_end();
     }
+    if (ro && depth > 0) {
+        let rt = tk(p, 0);
+        perr_begin(p, tk_line(rt), tk_col(rt));
+        w("readonly applies to a view type T[], not a pointer");
+        perr_end();
+    }
     let t = tk(p, 0);
     if (tk_kind(t) != 3) {
         perr_begin(p, tk_line(t), tk_col(t));
@@ -950,6 +962,9 @@ fn parse_type(p) {
         if (depth) {
             param_error(p, t, "C pointer handles do not take *");
         }
+        if (ro) {
+            param_error(p, t, "readonly applies to a view type T[]");
+        }
         adv(p);
         if (tk_is_text(t, "cstr")) {
             return C_CSTR;
@@ -960,10 +975,16 @@ fn parse_type(p) {
         return C_CBYTES;
     }
     if (!depth && tk_is_text(t, "f32") && !type_base_here(p, t)) {
+        if (ro || at_op1(p, "[")) {
+            param_error(p, t, "f32 views are not supported");
+        }
         adv(p);
         return LANG_F32;
     }
     if (!depth && tk_is_text(t, "f64") && !type_base_here(p, t)) {
+        if (ro || at_op1(p, "[")) {
+            param_error(p, t, "f64 views are not supported");
+        }
         adv(p);
         return LANG_F64;
     }
@@ -983,6 +1004,25 @@ fn parse_type(p) {
     adv(p);
     if (is_enum(b) && enum_binders(p, b)) {
         b = enum_arguments(p, t, b);
+    }
+    if (at_op(p, "[")) {
+        if (depth > 0) {
+            param_error(p, t, "a view element cannot be a pointer");
+        }
+        let lbr = adv(p);
+        if (!at_op(p, "]")) {
+            perr_begin(p, tk_line(lbr), tk_col(lbr));
+            w("view type suffix must be []");
+            perr_end();
+        }
+        adv(p);
+        return parse_view_type(p, b, t, ro);
+    }
+    if (ro) {
+        let rt = tk(p, 0);
+        perr_begin(p, tk_line(rt), tk_col(rt));
+        w("readonly requires a view type T[]");
+        perr_end();
     }
     if (depth > 0) {
         no_enum(p, t, b);
@@ -2123,6 +2163,9 @@ fn cft_intern(p, line, elem, raw) {
 }
 fn parse_c_field_type(p, owner) {
     var t = tk(p, 0);
+    if (tk_is_text(t, "readonly") || (tk_kind(t) == 3 && at_op1(p, "["))) {
+        param_error(p, t, "C aggregate fields do not support array views");
+    }
     if (at_op(p, "[")) {
         let bt = adv(p);
         if (at_op(p, "]")) {
@@ -2477,7 +2520,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
         put64(pn + 56, PARAM_INPUT_READ);
         return 0;
     }
-    let scoped = tk_is_text(tk(p, 0), "scoped") && at_op1(p, "[");
+    let scoped = tk_is_text(tk(p, 0), "scoped");
     if (scoped) {
         if (decl_kind != 2 || uns || binder || tk_is_text(nt, "main")) {
             param_error(p, pt, "a scoped byte view requires an ordinary safe non-entry Zincar function");
@@ -2511,7 +2554,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
     }
     var borrow_mut = 0;
     if (tk_is_text(tk(p, 0), "mut") &&
-        (tk_kind(tk(p, 1)) == 3 || at_op1(p, "*") || at_op1(p, "["))) {
+        (tk_kind(tk(p, 1)) == 3 || at_op1(p, "*"))) {
         adv(p);
         borrow_mut = 1;
     }
@@ -2570,7 +2613,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
     }
     if (scoped) {
         if (code != 261) {
-            param_error(p, pt, "a scoped byte view must be scoped []u8");
+            param_error(p, pt, "a scoped byte view must be scoped readonly u8[]");
         }
         put64(pn + 56, PARAM_SCOPED_BYTES);
     }
@@ -3189,12 +3232,12 @@ fn dump_type(p, code) {
         }
         return 0;
     }
-    if (is_slice_code(code)) { // []T: the array flag with length 0
-        ob(p, "[]");
-        if ((code & SLICE_RW) != 0) {
-            ob(p, "mut ");
+    if (is_slice_code(code)) { // T[] / readonly T[]: the array flag with length 0
+        if ((code & SLICE_RW) == 0) {
+            ob(p, "readonly ");
         }
         ob(p, type_name_of(code & 15));
+        ob(p, "[]");
         return 0;
     }
     if ((code >> 8) & 1) { // [N]T: bit8 = the array flag, bit9+ = the length

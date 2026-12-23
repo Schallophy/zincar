@@ -99,9 +99,9 @@ fn emit(name: str, value: i64) {
 ''')
     if old:
         L.append(r'''
-fn bench_write(root: jsonref::Value, input: []u8, out: []mut u8, iters: i64) i64 {
+fn bench_write(root: jsonref::Value, input: readonly u8[], out: u8[], iters: i64) i64 {
     var w_raw: [jsonref::WRITER_BYTES]u8 = [];
-    let w = view_mut(w_raw);
+    let w = w_raw[0..len(w_raw)];
     var total = 0;
     var i = 0;
     while (i < iters) {
@@ -114,9 +114,9 @@ fn bench_write(root: jsonref::Value, input: []u8, out: []mut u8, iters: i64) i64
     return total;
 }
 
-fn bench_parsewrite(input: []u8, out: []mut u8, iters: i64) i64 {
+fn bench_parsewrite(input: readonly u8[], out: u8[], iters: i64) i64 {
     var w_raw: [jsonref::WRITER_BYTES]u8 = [];
-    let w = view_mut(w_raw);
+    let w = w_raw[0..len(w_raw)];
     var total = 0;
     var i = 0;
     while (i < iters) {
@@ -131,9 +131,9 @@ fn bench_parsewrite(input: []u8, out: []mut u8, iters: i64) i64 {
     return total;
 }
 
-fn construct_doc(out: []mut u8) i64 {
+fn construct_doc(out: u8[]) i64 {
     var w_raw: [jsonref::WRITER_BYTES]u8 = [];
-    let w = view_mut(w_raw);
+    let w = w_raw[0..len(w_raw)];
     if (jsonref::writer_init_buffer(w, out, 0) != 0) { return 0 - 1; }
     if (jsonref::writer_begin_object(w) != 0) { return 0 - 2; }
     if (jsonref::writer_key(w, "id") != 0) { return 0 - 2; }
@@ -153,7 +153,7 @@ fn construct_doc(out: []mut u8) i64 {
     return jsonref::writer_used(w);
 }
 
-fn bench_construct(out: []mut u8, iters: i64) i64 {
+fn bench_construct(out: u8[], iters: i64) i64 {
     var total = 0;
     var i = 0;
     while (i < iters) {
@@ -166,13 +166,13 @@ fn bench_construct(out: []mut u8, iters: i64) i64 {
 ''')
     else:
         L.append(r'''
-fn bench_write(root: json::Value, input: []u8, out: []mut u8, iters: i64) i64 {
+fn bench_write(root: json::Value, input: readonly u8[], out: u8[], iters: i64) i64 {
     var seen_b: [json::WRITER_BITMAP_BYTES]u8 = [];
     var kind_b: [json::WRITER_BITMAP_BYTES]u8 = [];
     var want_b: [json::WRITER_BITMAP_BYTES]u8 = [];
-    let seen = view_mut(seen_b);
-    let kind = view_mut(kind_b);
-    let want = view_mut(want_b);
+    let seen = seen_b[0..len(seen_b)];
+    let kind = kind_b[0..len(kind_b)];
+    let want = want_b[0..len(want_b)];
     var ws = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
     var total = 0;
     var i = 0;
@@ -186,13 +186,13 @@ fn bench_write(root: json::Value, input: []u8, out: []mut u8, iters: i64) i64 {
     return total;
 }
 
-fn bench_parsewrite(input: []u8, out: []mut u8, iters: i64) i64 {
+fn bench_parsewrite(input: readonly u8[], out: u8[], iters: i64) i64 {
     var seen_b: [json::WRITER_BITMAP_BYTES]u8 = [];
     var kind_b: [json::WRITER_BITMAP_BYTES]u8 = [];
     var want_b: [json::WRITER_BITMAP_BYTES]u8 = [];
-    let seen = view_mut(seen_b);
-    let kind = view_mut(kind_b);
-    let want = view_mut(want_b);
+    let seen = seen_b[0..len(seen_b)];
+    let kind = kind_b[0..len(kind_b)];
+    let want = want_b[0..len(want_b)];
     var ws = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
     var total = 0;
     var i = 0;
@@ -208,13 +208,13 @@ fn bench_parsewrite(input: []u8, out: []mut u8, iters: i64) i64 {
     return total;
 }
 
-fn construct_doc(out: []mut u8) i64 {
+fn construct_doc(out: u8[]) i64 {
     var seen_b: [json::WRITER_BITMAP_BYTES]u8 = [];
     var kind_b: [json::WRITER_BITMAP_BYTES]u8 = [];
     var want_b: [json::WRITER_BITMAP_BYTES]u8 = [];
-    let seen = view_mut(seen_b);
-    let kind = view_mut(kind_b);
-    let want = view_mut(want_b);
+    let seen = seen_b[0..len(seen_b)];
+    let kind = kind_b[0..len(kind_b)];
+    let want = want_b[0..len(want_b)];
     var ws = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
     if (json::writer_init_buffer(mut ws, seen, kind, want, out, 0) != 0) { return 0 - 1; }
     if (json::writer_begin_object(mut ws, seen, kind, want, out, -1) != 0) { return 0 - 2; }
@@ -235,7 +235,7 @@ fn construct_doc(out: []mut u8) i64 {
     return json::writer_used(mut ws);
 }
 
-fn bench_construct(out: []mut u8, iters: i64) i64 {
+fn bench_construct(out: u8[], iters: i64) i64 {
     var total = 0;
     var i = 0;
     while (i < iters) {
@@ -254,12 +254,12 @@ fn main(h, sp) i64 {
     let mode = arg_u64(sp, 3);
     if (file == 0 || iters <= 0) { return 2; }
     var inbuf: [IN_CAP]u8 = [];
-    let src_mut = view_mut(inbuf);
+    let src_mut = inbuf[0..len(inbuf)];
     let n = fl_get(file, src_mut);
     if (n <= 0) { return 3; }
-    let input: []u8 = inbuf[0..n];
+    let input: readonly u8[] = inbuf[0..n];
     var outbuf: [OUT_CAP]u8 = [];
-    let out = view_mut(outbuf);
+    let out = outbuf[0..len(outbuf)];
     if (mode == 4) {
         let used = construct_doc(out);
         if (used <= 0) { return 4; }

@@ -325,7 +325,7 @@ work inside named modules like opaque handles (`self::Name` /
 `module::Name`).
 
 Unsupported C constructs are rejected with diagnostics: bitfields,
-flexible or zero-length arrays (`[]T`, `[0]T`), anonymous nested
+array views (`T[]`, `readonly T[]`) and zero-length arrays (`[0]T`), anonymous nested
 struct/union/enum fields, pointers deeper than one level, pointers to `bool`
 or floats, ordinary Zincar record fields inside extern aggregates, extern
 aggregates by value inside ordinary records, packed/aligned/`__declspec`
@@ -446,7 +446,7 @@ export "C" unsafe fn digest(buf: cbytes, n: i64) u64 {
   to transport arbitrary bytes.
 * `cbytes` as a C parameter is a read-only `const uint8_t *` borrowed only
   for the synchronous call. It accepts `str` values/literals, `cstr`/`cbytes`
-  handles, ordinary `[]u8`/`[]mut u8` views, `[N]u8` fixed arrays, allowed
+  handles, ordinary `readonly u8[]`/`u8[]` views, `[N]u8` fixed arrays, allowed
   `*u8` borrowed pointers or `ptr(...)` forms, and literal `0`. Length is
   never implicit: pass a separate integer argument such as `len(buf)` or
   `len(s)`. Scoped views still cannot escape to C. C must not retain, write
@@ -454,9 +454,9 @@ export "C" unsafe fn digest(buf: cbytes, n: i64) u64 {
   (`p[i] = ...`) is rejected; use `mut cbytes` for writable storage.
 * `mut cbytes` as a C parameter is a writable `uint8_t *` borrowed only for
   the synchronous call. Both imports and exports must be declared `unsafe fn`.
-  A call argument accepts a writable `[]mut u8` view, a writable `var [N]u8`
+  A call argument accepts a writable `u8[]` view, a writable `var [N]u8`
   fixed array, an allowed writable `ptr(...)`/`*u8` pointer form, a forwarded
-  original `mut cbytes` export parameter, or literal `0`. Read-only `[]u8`
+  original `mut cbytes` export parameter, or literal `0`. Read-only `readonly u8[]`
   views, `let` arrays, `str`, `cstr` and `cbytes` are rejected, so a writable
   buffer cannot silently alias read-only storage. Length is never implicit:
   pass a separate integer argument; the C callee must not write beyond the
@@ -466,7 +466,7 @@ export "C" unsafe fn digest(buf: cbytes, n: i64) u64 {
   `mut cbytes` is parameter-only syntax (it cannot annotate a local, record
   field, array element or return type), and `cbytes` stays read-only.
 * `cstrs` as a C parameter is a read-only `const char *const *` borrow for
-  the synchronous call. It accepts a `[N]str` fixed array, a `[]str` slice
+  the synchronous call. It accepts a `[N]str` fixed array, a `readonly str[]` slice
   view, a forwarded `cstrs` handle, `&name` where `name` is a `str` or `cstr`
   binding (the compiler stages that one pointer slot for the call), or literal `0`.
   Length or count is never implicit; pass a separate integer argument such as
@@ -487,7 +487,7 @@ export "C" unsafe fn digest(buf: cbytes, n: i64) u64 {
   is the corresponding borrowed byte-pointer handle (`const uint8_t *`).
   Both are nullable, copyable, comparable with `0` or the same handle type,
   and can be forwarded to `cstr`/`cbytes` C parameters. They do not convert
-  to `str` or `[]u8` in safe code. Byte indexing (`p[i]`), `get8(p)` and
+  to `str` or `readonly u8[]` in safe code. Byte indexing (`p[i]`), `get8(p)` and
   pointer arithmetic (`p + i`) require an explicit unsafe context. Zincar
   infers no length or storage lifetime: C owns the storage and the caller must
   keep it valid while viewing it. Check a returned handle against `0` before

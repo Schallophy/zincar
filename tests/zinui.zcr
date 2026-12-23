@@ -23,7 +23,7 @@ fn g_rect_is(r: zinui_core::Rect, x: i64, y: i64, w: i64, h: i64) i64 {
     return 1;
 }
 
-fn g_cmd_put(buf: []mut i64, idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
+fn g_cmd_put(buf: i64[], idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
              p4: i64, p5: i64, p6: i64, p7: i64) {
     let b = idx * zinui_draw::CMD_WORDS;
     buf[b] = op;
@@ -37,7 +37,7 @@ fn g_cmd_put(buf: []mut i64, idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
     return 0;
 }
 
-fn g_count_op(cmds: []i64, op: i64) i64 {
+fn g_count_op(cmds: readonly i64[], op: i64) i64 {
     let n = len(cmds) / zinui_draw::CMD_WORDS;
     var count = 0;
     var i = 0;
@@ -48,7 +48,7 @@ fn g_count_op(cmds: []i64, op: i64) i64 {
     return count;
 }
 
-fn g_has_cmd(cmds: []i64, op: i64, word: i64, value: i64) i64 {
+fn g_has_cmd(cmds: readonly i64[], op: i64, word: i64, value: i64) i64 {
     let n = len(cmds) / zinui_draw::CMD_WORDS;
     var i = 0;
     while (i < n) {
@@ -59,7 +59,7 @@ fn g_has_cmd(cmds: []i64, op: i64, word: i64, value: i64) i64 {
     return 0;
 }
 
-fn g_has_clip_at(cmds: []i64, x: i64, y: i64, w: i64, h: i64) i64 {
+fn g_has_clip_at(cmds: readonly i64[], x: i64, y: i64, w: i64, h: i64) i64 {
     let n = len(cmds) / zinui_draw::CMD_WORDS;
     var i = 0;
     while (i < n) {
@@ -73,7 +73,7 @@ fn g_has_clip_at(cmds: []i64, x: i64, y: i64, w: i64, h: i64) i64 {
     return 0;
 }
 
-fn g_has_rect(cmds: []i64, x: i64, y: i64, w: i64, h: i64, color: i64) i64 {
+fn g_has_rect(cmds: readonly i64[], x: i64, y: i64, w: i64, h: i64, color: i64) i64 {
     let n = len(cmds) / zinui_draw::CMD_WORDS;
     var i = 0;
     while (i < n) {
@@ -88,7 +88,7 @@ fn g_has_rect(cmds: []i64, x: i64, y: i64, w: i64, h: i64, color: i64) i64 {
     return 0;
 }
 
-fn g_balanced(cmds: []i64) i64 {
+fn g_balanced(cmds: readonly i64[]) i64 {
     if (len(cmds) % zinui_draw::CMD_WORDS != 0) { return 0; }
     let n = len(cmds) / zinui_draw::CMD_WORDS;
     var clip = 0;
@@ -123,7 +123,7 @@ fn g_balanced(cmds: []i64) i64 {
     return 1;
 }
 
-fn g_fb_same(a: []u8, b: []u8) i64 {
+fn g_fb_same(a: readonly u8[], b: readonly u8[]) i64 {
     if (len(a) != len(b)) { return 0; }
     var i = 0;
     while (i < len(a)) {
@@ -133,7 +133,7 @@ fn g_fb_same(a: []u8, b: []u8) i64 {
     return 1;
 }
 
-fn g_fb_fill(fb: []mut u8, value: u8) {
+fn g_fb_fill(fb: u8[], value: u8) {
     var i = 0;
     while (i < len(fb)) {
         fb[i] = value;
@@ -152,15 +152,15 @@ fn g_test_arena_layout(st) {
     var mem: [1200]i64 = [];
     var text: [64]u8 = [];
     let need = zinui_core::arena_words(8, 16, 4);
-    let ui = zinui_core::init(view_mut(mem), view_mut(text), 200, 100, 8, 16, 4);
+    let ui = zinui_core::init(mem, text, 200, 100, 8, 16, 4);
     g_chk(st, len(ui) == 480 && need == 480, "init returns the used arena subrange");
-    let bad = zinui_core::init(view_mut(mem)[0..479], view_mut(text), 200, 100, 8, 16, 4);
+    let bad = zinui_core::init(mem[0..479], text, 200, 100, 8, 16, 4);
     g_chk(st, len(bad) == 0, "init rejects an undersized arena");
-    let bad2 = zinui_core::init(view_mut(mem), view_mut(text), -1, 100, 8, 16, 4);
+    let bad2 = zinui_core::init(mem, text, -1, 100, 8, 16, 4);
     g_chk(st, len(bad2) == 0, "init rejects a negative viewport");
 
-    let none: []mut i64 = 0;
-    g_chk(st, zinui_core::frame(none, view_mut(text)) == zinui_core::ERR_INVALID, "frame rejects an empty handle");
+    let none: i64[] = 0;
+    g_chk(st, zinui_core::frame(none, text) == zinui_core::ERR_INVALID, "frame rejects an empty handle");
     g_chk(st, zinui_core::node_add(none, 0, 0, 0, 0, 0, 0) == zinui_core::ERR_INVALID, "node_add rejects an empty handle");
     g_chk(st, zinui_core::hit_test(none, 0, 0) == -1, "hit_test rejects an empty handle");
     g_chk(st, len(zinui_core::draw_cmds(none)) == 0, "draw_cmds rejects an empty handle");
@@ -168,7 +168,7 @@ fn g_test_arena_layout(st) {
     g_chk(st, zr.x == 0 && zr.w == 0, "node_rect returns a zero rect for an empty handle");
 
     // 200x100 viewport, root pad 10 / gap 5.
-    let ui2 = zinui_core::init(view_mut(mem), view_mut(text), 200, 100, 16, 64, 8);
+    let ui2 = zinui_core::init(mem, text, 200, 100, 16, 64, 8);
     g_chk(st, zinui_core::node_set_pad_gap(ui2, 0, 10, 5) == 0, "root padding and gap accepted");
     let row = zinui_core::node_add(ui2, 0, zinui_core::KIND_ROW, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 40);
     g_chk(st, row == 1, "node_add returns sequential ids");
@@ -190,7 +190,7 @@ fn g_test_arena_layout(st) {
     g_chk(st, zinui_core::node_add(ui2, 99, zinui_core::KIND_BOX, 0, 0, 0, 0) == zinui_core::ERR_ARG, "unknown parent rejected");
     g_chk(st, zinui_core::node_add(ui2, 0, 99, 0, 0, 0, 0) == zinui_core::ERR_ARG, "unknown node kind rejected");
 
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "first frame lays out the tree");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "first frame lays out the tree");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui2, 0), 0, 0, 200, 100) == 1, "root fills the viewport");
     g_chk(st, g_rect_is(zinui_core::node_content_rect(ui2, 0), 10, 10, 180, 80) == 1, "root content subtracts padding");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui2, row), 10, 10, 180, 40) == 1, "row takes auto cross width and fixed height");
@@ -203,40 +203,40 @@ fn g_test_arena_layout(st) {
     g_chk(st, g_rect_is(zinui_core::last_damage(ui2), 0, 0, 200, 100) == 1, "initial damage covers the viewport");
 
     // Auto remainder distribution: 50 pixels across three auto children.
-    let ui3 = zinui_core::init(view_mut(mem), view_mut(text), 50, 10, 8, 32, 4);
+    let ui3 = zinui_core::init(mem, text, 50, 10, 8, 32, 4);
     let r = zinui_core::node_add(ui3, 0, zinui_core::KIND_ROW, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_AUTO, 0);
     let e1 = zinui_core::node_add(ui3, r, zinui_core::KIND_BOX, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_AUTO, 0);
     let e2 = zinui_core::node_add(ui3, r, zinui_core::KIND_BOX, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_AUTO, 0);
     let e3 = zinui_core::node_add(ui3, r, zinui_core::KIND_BOX, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_AUTO, 0);
-    zinui_core::frame(ui3, view_mut(text));
+    zinui_core::frame(ui3, text);
     g_chk(st, g_rect_is(zinui_core::node_rect(ui3, r), 0, 0, 50, 10) == 1, "auto row fills the viewport column");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui3, e1), 0, 0, 17, 10) == 1, "first auto child receives a remainder pixel");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui3, e2), 17, 0, 17, 10) == 1, "second auto child receives a remainder pixel");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui3, e3), 34, 0, 16, 10) == 1, "third auto child receives the base share");
 
     // Overflowing fixed children collapse auto shares to zero.
-    let ui4 = zinui_core::init(view_mut(mem), view_mut(text), 40, 20, 8, 32, 4);
+    let ui4 = zinui_core::init(mem, text, 40, 20, 8, 32, 4);
     let r2 = zinui_core::node_add(ui4, 0, zinui_core::KIND_ROW, zinui_core::SIZE_FIXED, 40, zinui_core::SIZE_FIXED, 20);
     zinui_core::node_set_pad_gap(ui4, r2, 0, 2);
     let o1 = zinui_core::node_add(ui4, r2, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_AUTO, 0);
     let o2 = zinui_core::node_add(ui4, r2, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_AUTO, 0);
     let o3 = zinui_core::node_add(ui4, r2, zinui_core::KIND_BOX, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 5);
-    zinui_core::frame(ui4, view_mut(text));
+    zinui_core::frame(ui4, text);
     g_chk(st, g_rect_is(zinui_core::node_rect(ui4, r2), 0, 0, 40, 20) == 1, "fixed row keeps its declared size");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui4, o1), 0, 0, 30, 20) == 1, "first overflowing child keeps fixed width");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui4, o2), 32, 0, 30, 20) == 1, "second overflowing child keeps fixed width");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui4, o3), 64, 0, 0, 5) == 1, "auto child collapses on overflow");
 
     // Percentage sizes floor and padding clamps the content box to zero.
-    let ui5 = zinui_core::init(view_mut(mem), view_mut(text), 101, 10, 4, 8, 2);
+    let ui5 = zinui_core::init(mem, text, 101, 10, 4, 8, 2);
     let q = zinui_core::node_add(ui5, 0, zinui_core::KIND_BOX, zinui_core::SIZE_PERCENT, 33, zinui_core::SIZE_FIXED, 10);
-    zinui_core::frame(ui5, view_mut(text));
+    zinui_core::frame(ui5, text);
     g_chk(st, g_rect_is(zinui_core::node_rect(ui5, q), 0, 0, 33, 10) == 1, "percentage sizes floor");
 
-    let ui6 = zinui_core::init(view_mut(mem), view_mut(text), 10, 10, 2, 8, 2);
+    let ui6 = zinui_core::init(mem, text, 10, 10, 2, 8, 2);
     let p = zinui_core::node_add(ui6, 0, zinui_core::KIND_ROW, zinui_core::SIZE_FIXED, 10, zinui_core::SIZE_FIXED, 10);
     zinui_core::node_set_pad_gap(ui6, p, 8, 0);
-    zinui_core::frame(ui6, view_mut(text));
+    zinui_core::frame(ui6, text);
     g_chk(st, g_rect_is(zinui_core::node_content_rect(ui6, p), 8, 8, 0, 0) == 1, "padding clamps content size to zero");
     g_chk(st, zinui_core::node_add(ui6, 0, zinui_core::KIND_BOX, 0, 0, 0, 0) == zinui_core::ERR_FULL, "node table capacity is enforced");
     return 0;
@@ -248,8 +248,8 @@ fn g_test_drawlist(st) {
     tst_out("[2/6] draw list, clipping, layers and state overlays\n");
     var mem: [1200]i64 = [];
     var text: [128]u8 = [];
-    let ui = zinui_core::init(view_mut(mem), view_mut(text), 100, 60, 8, 32, 4);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1, "empty root frame rebuilds");
+    let ui = zinui_core::init(mem, text, 100, 60, 8, 32, 4);
+    g_chk(st, zinui_core::frame(ui, text) == 1, "empty root frame rebuilds");
     let cmds = zinui_core::draw_cmds(ui);
     g_chk(st, zinui_core::draw_count(ui) == 3 && len(cmds) == 24, "empty root emits clear and root clip pair");
     g_chk(st, cmds[0] == zinui_draw::OP_CLEAR && cmds[1] == zinui_core::COLOR_BG, "first command clears to the theme background");
@@ -258,7 +258,7 @@ fn g_test_drawlist(st) {
     g_chk(st, cmds[16] == zinui_draw::OP_CLIP_POP, "root clip is closed");
     g_chk(st, g_balanced(cmds) == 1, "empty root draw list is balanced");
 
-    let ui2 = zinui_core::init(view_mut(mem), view_mut(text), 100, 60, 16, 64, 8);
+    let ui2 = zinui_core::init(mem, text, 100, 60, 16, 64, 8);
     zinui_core::node_set_pad_gap(ui2, 0, 4, 2);
     let box = zinui_core::node_add(ui2, 0, zinui_core::KIND_COLUMN, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 30);
     zinui_core::node_set_pad_gap(ui2, box, 3, 1);
@@ -271,11 +271,11 @@ fn g_test_drawlist(st) {
     zinui_core::node_set_opacity(ui2, box, 128);
     let label = zinui_core::node_add(ui2, box, zinui_core::KIND_LABEL, zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 10);
     zinui_core::node_set_style(ui2, label, 0, yellow, 0, 0, 0);
-    g_chk(st, zinui_core::node_set_text(ui2, view_mut(text), label, "A") == 0, "set_text stores node bytes");
+    g_chk(st, zinui_core::node_set_text(ui2, text, label, "A") == 0, "set_text stores node bytes");
     g_chk(st, zinui_core::text_used(ui2) == zinui_core::TEXT_SLOT, "one 64-byte text slot is reserved");
-    let tv = zinui_core::node_text(ui2, view_mut(text), label);
+    let tv = zinui_core::node_text(ui2, text, label);
     g_chk(st, len(tv) == 1 && tv[0] == 65, "node_text returns the stored bytes");
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "scene frame rebuilds");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "scene frame rebuilds");
 
     let dl = zinui_core::draw_cmds(ui2);
     g_chk(st, zinui_core::draw_count(ui2) == 14 && len(dl) == 14 * 8, "scene emits fourteen commands");
@@ -300,7 +300,7 @@ fn g_test_drawlist(st) {
 
     // Hover overlay.
     g_chk(st, zinui_core::pointer_move(ui2, 20, 10) == 0, "pointer move queued");
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "hover change rebuilds the draw list");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "hover change rebuilds the draw list");
     g_chk(st, zinui_core::hot(ui2) == box, "interactive box becomes hot");
     let dl_hover = zinui_core::draw_cmds(ui2);
     g_chk(st, g_has_cmd(dl_hover, zinui_draw::OP_ROUNDED_RECT, 6, zinui_core::COLOR_HOVER) == 1, "hover overlay emitted with theme color");
@@ -308,7 +308,7 @@ fn g_test_drawlist(st) {
 
     // Pressed overlay and focus ring.
     g_chk(st, zinui_core::pointer_down(ui2, 20, 10, 0) == 0, "pointer down queued");
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "press change rebuilds the draw list");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "press change rebuilds the draw list");
     g_chk(st, zinui_core::active(ui2) == box && zinui_core::focus(ui2) == box, "press sets active and focus");
     let dl_active = zinui_core::draw_cmds(ui2);
     g_chk(st, g_has_cmd(dl_active, zinui_draw::OP_ROUNDED_RECT, 6, zinui_core::COLOR_ACTIVE) == 1, "active overlay emitted");
@@ -317,31 +317,31 @@ fn g_test_drawlist(st) {
     g_chk(st, g_balanced(dl_active) == 1, "active draw list is balanced");
 
     g_chk(st, zinui_core::pointer_up(ui2, 20, 10, 0) == 0, "pointer up queued");
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "release rebuilds the draw list");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "release rebuilds the draw list");
     g_chk(st, zinui_core::clicked(ui2) == box && zinui_core::active(ui2) == -1, "release registers a click and clears active");
     let dl_up = zinui_core::draw_cmds(ui2);
     g_chk(st, g_has_cmd(dl_up, zinui_draw::OP_ROUNDED_RECT, 6, zinui_core::COLOR_HOVER) == 1 &&
               g_has_cmd(dl_up, zinui_draw::OP_BORDER, 7, zinui_core::COLOR_FOCUS) == 1, "hover overlay returns with focus ring");
 
     // Explicit invalidate, clear color, frame reuse.
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 0, "clean frame does not rebuild");
+    g_chk(st, zinui_core::frame(ui2, text) == 0, "clean frame does not rebuild");
     g_chk(st, zinui_core::invalidate(ui2) == 0, "invalidate accepted");
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "invalidate forces rebuild");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "invalidate forces rebuild");
     g_chk(st, g_rect_is(zinui_core::last_damage(ui2), 0, 0, 100, 60) == 1, "invalidate damages the full viewport");
     let new_clear = zinui_draw::rgba(1, 2, 3, 255);
     zinui_core::set_clear(ui2, new_clear);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     let dl_clear = zinui_core::draw_cmds(ui2);
     g_chk(st, dl_clear[0] == zinui_draw::OP_CLEAR && dl_clear[1] == new_clear, "set_clear changes the clear command");
 
     // Draw-list capacity failure keeps the arena dirty.
-    let ui3 = zinui_core::init(view_mut(mem), view_mut(text), 100, 60, 4, 2, 2);
+    let ui3 = zinui_core::init(mem, text, 100, 60, 4, 2, 2);
     let bx = zinui_core::node_add(ui3, 0, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 10, zinui_core::SIZE_FIXED, 10);
     zinui_core::node_set_style(ui3, bx, box_bg, 0, 0, 0, 0);
-    g_chk(st, zinui_core::frame(ui3, view_mut(text)) == zinui_core::ERR_FULL, "command overflow returns ERR_FULL");
+    g_chk(st, zinui_core::frame(ui3, text) == zinui_core::ERR_FULL, "command overflow returns ERR_FULL");
     g_chk(st, zinui_core::is_dirty(ui3) == 1 && zinui_core::last_error(ui3) == zinui_core::ERR_FULL, "overflow keeps the arena dirty and records the error");
     g_chk(st, zinui_core::draw_count(ui3) == 2, "overflow stops emitting at capacity");
-    g_chk(st, zinui_core::frame(ui3, view_mut(text)) == zinui_core::ERR_FULL, "overflow repeats deterministically");
+    g_chk(st, zinui_core::frame(ui3, text) == zinui_core::ERR_FULL, "overflow repeats deterministically");
     return 0;
 }
 
@@ -351,7 +351,7 @@ fn g_test_hit_focus(st) {
     tst_out("[3/6] hit testing, focus and input queue\n");
     var mem: [2000]i64 = [];
     var text: [128]u8 = [];
-    let ui = zinui_core::init(view_mut(mem), view_mut(text), 120, 120, 24, 128, 16);
+    let ui = zinui_core::init(mem, text, 120, 120, 24, 128, 16);
     let row = zinui_core::node_add(ui, 0, zinui_core::KIND_ROW, zinui_core::SIZE_FIXED, 120, zinui_core::SIZE_FIXED, 50);
     let col = zinui_core::node_add(ui, row, zinui_core::KIND_COLUMN, zinui_core::SIZE_FIXED, 0, zinui_core::SIZE_AUTO, 0);
     let under = zinui_core::node_add(ui, col, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_FIXED, 20);
@@ -370,12 +370,12 @@ fn g_test_hit_focus(st) {
     let child = zinui_core::node_add(ui, parent, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 20, zinui_core::SIZE_FIXED, 20);
     zinui_core::node_set_flags(ui, parent, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE);
     zinui_core::node_set_flags(ui, child, zinui_core::FLAG_INTERACTIVE);
-    zinui_core::frame(ui, view_mut(text));
+    zinui_core::frame(ui, text);
 
     g_chk(st, zinui_core::hit_test(ui, 10, 5) == over, "later sibling wins over an overflowing earlier subtree");
     g_chk(st, zinui_core::hit_test(ui, 35, 5) == -1, "empty point misses");
     zinui_core::node_set_flags(ui, over, 0);
-    zinui_core::frame(ui, view_mut(text));
+    zinui_core::frame(ui, text);
     g_chk(st, zinui_core::hit_test(ui, 10, 5) == under, "non-interactive sibling lets hit testing pass through");
     g_chk(st, zinui_core::hit_test(ui, 10, 55) == clipped, "clipped child is hit inside the clip rect");
     g_chk(st, zinui_core::hit_test(ui, 50, 55) == -1, "child outside the container clip is not hit");
@@ -386,7 +386,7 @@ fn g_test_hit_focus(st) {
     g_chk(st, zinui_core::hit_test(ui, 200, 10) == -1 && zinui_core::hit_test(ui, -1, 5) == -1, "outside viewport misses");
 
     // Focus traversal and activation scene.
-    let ui2 = zinui_core::init(view_mut(mem), view_mut(text), 120, 120, 16, 128, 16);
+    let ui2 = zinui_core::init(mem, text, 120, 120, 16, 128, 16);
     let b1 = zinui_core::node_add(ui2, 0, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_FIXED, 20);
     let b2 = zinui_core::node_add(ui2, 0, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_FIXED, 20);
     let b3 = zinui_core::node_add(ui2, 0, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_FIXED, 20);
@@ -399,83 +399,83 @@ fn g_test_hit_focus(st) {
     zinui_core::node_set_flags(ui2, edit, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE | zinui_core::FLAG_EDITABLE);
     zinui_core::node_set_flags(ui2, hid, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE | zinui_core::FLAG_HIDDEN);
     zinui_core::node_set_flags(ui2, last, zinui_core::FLAG_INTERACTIVE);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "focus scene lays out");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "focus scene lays out");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui2, b2), 0, 20, 30, 20) == 1, "column child 2 at y=20");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui2, edit), 0, 60, 60, 20) == 1, "column child 4 at y=60");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui2, hid), 0, 0, 0, 0) == 1, "hidden focusable node has zero rect");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui2, last), 0, 80, 20, 20) == 1, "hidden node is skipped by layout flow");
 
     zinui_core::key_event(ui2, zinui_core::KEY_TAB, 0, 1);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1 && zinui_core::focus(ui2) == b1, "Tab focuses first focusable");
+    g_chk(st, zinui_core::frame(ui2, text) == 1 && zinui_core::focus(ui2) == b1, "Tab focuses first focusable");
     zinui_core::key_event(ui2, zinui_core::KEY_TAB, 0, 1);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::focus(ui2) == b2, "Tab advances to second focusable");
     zinui_core::key_event(ui2, zinui_core::KEY_TAB, 0, 1);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::focus(ui2) == edit, "Tab skips non-focusable and hidden nodes");
     zinui_core::key_event(ui2, zinui_core::KEY_TAB, 0, 1);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::focus(ui2) == b1, "Tab wraps to the first focusable");
     zinui_core::key_event(ui2, zinui_core::KEY_TAB, zinui_core::MOD_SHIFT, 1);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::focus(ui2) == edit, "Shift+Tab wraps backwards");
     zinui_core::key_event(ui2, zinui_core::KEY_ESCAPE, 0, 1);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1 && zinui_core::focus(ui2) == -1, "Escape clears focus");
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 0, "no changes means no redraw");
+    g_chk(st, zinui_core::frame(ui2, text) == 1 && zinui_core::focus(ui2) == -1, "Escape clears focus");
+    g_chk(st, zinui_core::frame(ui2, text) == 0, "no changes means no redraw");
 
     // Pointer click, focus and damage.
     zinui_core::pointer_down(ui2, 10, 25, 0);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "pointer down rebuilds");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "pointer down rebuilds");
     g_chk(st, zinui_core::hot(ui2) == b2 && zinui_core::active(ui2) == b2 && zinui_core::focus(ui2) == b2, "press sets hot, active and focus");
     g_chk(st, zinui_core::clicked(ui2) == -1, "press alone does not click");
     g_chk(st, g_rect_is(zinui_core::last_damage(ui2), 0, 20, 30, 20) == 1, "state damage covers the pressed node rect");
     zinui_core::pointer_up(ui2, 10, 25, 0);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "release rebuilds");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "release rebuilds");
     g_chk(st, zinui_core::clicked(ui2) == b2 && zinui_core::active(ui2) == -1 && zinui_core::focus(ui2) == b2, "release inside clicks the pressed node");
     g_chk(st, g_rect_is(zinui_core::last_damage(ui2), 0, 20, 30, 20) == 1, "release damage covers the active node rect");
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 0, "second clean frame skips redraw");
+    g_chk(st, zinui_core::frame(ui2, text) == 0, "second clean frame skips redraw");
     g_chk(st, zinui_core::clicked(ui2) == -1, "clicked resets on the next frame");
 
     // Press, drag out, release: cancel click.
     zinui_core::pointer_down(ui2, 10, 25, 0);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     zinui_core::pointer_move(ui2, 100, 5);
     zinui_core::pointer_up(ui2, 100, 5, 0);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::clicked(ui2) == -1 && zinui_core::active(ui2) == -1 && zinui_core::hot(ui2) == -1, "release outside cancels the click");
 
     // Non-left buttons and keyboard activation.
     zinui_core::pointer_down(ui2, 10, 5, 1);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::active(ui2) == -1 && zinui_core::focus(ui2) == b2, "non-left button does not press or refocus");
     zinui_core::pointer_up(ui2, 10, 5, 1);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::clicked(ui2) == -1, "non-left button does not click");
 
     zinui_core::pointer_down(ui2, 10, 25, 0);
     zinui_core::pointer_up(ui2, 10, 25, 0);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1 && zinui_core::clicked(ui2) == b2, "click focuses b2 again");
+    g_chk(st, zinui_core::frame(ui2, text) == 1 && zinui_core::clicked(ui2) == b2, "click focuses b2 again");
     zinui_core::key_event(ui2, zinui_core::KEY_ENTER, 0, 1);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "Enter key down rebuilds");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "Enter key down rebuilds");
     g_chk(st, zinui_core::active(ui2) == b2 && zinui_core::clicked(ui2) == b2, "Enter activates the focused button");
     zinui_core::key_event(ui2, zinui_core::KEY_ENTER, 0, 0);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "Enter key up rebuilds");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "Enter key up rebuilds");
     g_chk(st, zinui_core::active(ui2) == -1 && zinui_core::clicked(ui2) == -1, "Enter key up clears active");
     zinui_core::key_event(ui2, zinui_core::KEY_SPACE, 0, 1);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1 && zinui_core::clicked(ui2) == b2, "Space activates the focused button");
+    g_chk(st, zinui_core::frame(ui2, text) == 1 && zinui_core::clicked(ui2) == b2, "Space activates the focused button");
     zinui_core::key_event(ui2, zinui_core::KEY_SPACE, 0, 0);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::active(ui2) == -1, "Space key up clears active");
 
     // Wheel snapshot and resize.
     g_chk(st, zinui_core::pointer_wheel(ui2, 10, 5, 2, -3) == 0, "wheel event queued");
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 0, "wheel alone does not dirty the frame");
+    g_chk(st, zinui_core::frame(ui2, text) == 0, "wheel alone does not dirty the frame");
     g_chk(st, zinui_core::wheel_target(ui2) == b1 && zinui_core::wheel_dx(ui2) == 2 && zinui_core::wheel_dy(ui2) == -3, "wheel exposes target and deltas");
     g_chk(st, zinui_core::pending_events(ui2) == 0, "event queue drained");
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::wheel_target(ui2) == -1 && zinui_core::wheel_dx(ui2) == 0 && zinui_core::wheel_dy(ui2) == 0, "wheel snapshot resets per frame");
     zinui_core::resize_event(ui2, 140, 90);
-    g_chk(st, zinui_core::frame(ui2, view_mut(text)) == 1, "resize event rebuilds");
+    g_chk(st, zinui_core::frame(ui2, text) == 1, "resize event rebuilds");
     g_chk(st, zinui_core::viewport_w(ui2) == 140 && zinui_core::viewport_h(ui2) == 90, "resize updates viewport");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui2, 0), 0, 0, 140, 90) == 1, "resize relayouts root");
     g_chk(st, g_rect_is(zinui_core::last_damage(ui2), 0, 0, 140, 90) == 1, "resize damages the full viewport");
@@ -485,26 +485,26 @@ fn g_test_hit_focus(st) {
     // Hiding a node clears hot/active/focus state in its subtree.
     zinui_core::pointer_down(ui2, 10, 25, 0);
     zinui_core::pointer_up(ui2, 10, 25, 0);
-    zinui_core::frame(ui2, view_mut(text));
+    zinui_core::frame(ui2, text);
     g_chk(st, zinui_core::focus(ui2) == b2 && zinui_core::hot(ui2) == b2, "b2 focused before hiding");
     zinui_core::node_set_flags(ui2, b2, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE | zinui_core::FLAG_HIDDEN);
     g_chk(st, zinui_core::focus(ui2) == -1 && zinui_core::hot(ui2) == -1 && zinui_core::active(ui2) == -1, "hiding clears state for the subtree");
 
     // Events queued before the first frame use fresh layout coordinates.
-    let ui4 = zinui_core::init(view_mut(mem), view_mut(text), 60, 30, 4, 16, 4);
+    let ui4 = zinui_core::init(mem, text, 60, 30, 4, 16, 4);
     let early = zinui_core::node_add(ui4, 0, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_FIXED, 20);
     zinui_core::node_set_flags(ui4, early, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE);
     zinui_core::pointer_down(ui4, 10, 10, 0);
     zinui_core::pointer_up(ui4, 10, 10, 0);
-    g_chk(st, zinui_core::frame(ui4, view_mut(text)) == 1, "events before the first frame build and rebuild");
+    g_chk(st, zinui_core::frame(ui4, text) == 1, "events before the first frame build and rebuild");
     g_chk(st, zinui_core::clicked(ui4) == early && zinui_core::focus(ui4) == early, "pre-frame events hit-test fresh layout");
 
     // Event queue capacity.
-    let ui3 = zinui_core::init(view_mut(mem), view_mut(text), 40, 20, 4, 8, 2);
+    let ui3 = zinui_core::init(mem, text, 40, 20, 4, 8, 2);
     g_chk(st, zinui_core::pointer_move(ui3, 1, 1) == 0 && zinui_core::pointer_move(ui3, 2, 2) == 0, "event ring accepts capacity");
     g_chk(st, zinui_core::pointer_move(ui3, 3, 3) == zinui_core::ERR_FULL, "event ring rejects overflow");
     g_chk(st, zinui_core::pending_events(ui3) == 2 && zinui_core::dropped_events(ui3) == 1, "dropped event counted");
-    zinui_core::frame(ui3, view_mut(text));
+    zinui_core::frame(ui3, text);
     g_chk(st, zinui_core::pending_events(ui3) == 0, "queued events drain in order");
     return 0;
 }
@@ -515,88 +515,88 @@ fn g_test_text(st) {
     tst_out("[4/6] text editing and node text bounds\n");
     var mem: [700]i64 = [];
     var text: [64]u8 = [];
-    let ui = zinui_core::init(view_mut(mem), view_mut(text), 100, 60, 8, 32, 8);
+    let ui = zinui_core::init(mem, text, 100, 60, 8, 32, 8);
     let e = zinui_core::node_add(ui, 0, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 80, zinui_core::SIZE_FIXED, 20);
     zinui_core::node_set_flags(ui, e, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE | zinui_core::FLAG_EDITABLE);
     let other = zinui_core::node_add(ui, 0, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 20, zinui_core::SIZE_FIXED, 20);
-    zinui_core::frame(ui, view_mut(text));
-    g_chk(st, zinui_core::node_set_text(ui, view_mut(text)[0..32], e, "x") == zinui_core::ERR_ARG, "short text arena rejected");
+    zinui_core::frame(ui, text);
+    g_chk(st, zinui_core::node_set_text(ui, text[0..32], e, "x") == zinui_core::ERR_ARG, "short text arena rejected");
 
     zinui_core::pointer_down(ui, 10, 10, 0);
     zinui_core::pointer_up(ui, 10, 10, 0);
-    zinui_core::frame(ui, view_mut(text));
+    zinui_core::frame(ui, text);
     g_chk(st, zinui_core::focus(ui) == e && zinui_core::clicked(ui) == e, "editable node focused by click");
 
     zinui_core::text_event(ui, 72);
     zinui_core::text_event(ui, 105);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1, "ASCII text input rebuilds");
-    let t1 = zinui_core::node_text(ui, view_mut(text), e);
+    g_chk(st, zinui_core::frame(ui, text) == 1, "ASCII text input rebuilds");
+    let t1 = zinui_core::node_text(ui, text, e);
     g_chk(st, len(t1) == 2 && t1[0] == 72 && t1[1] == 105, "ASCII text appended in order");
 
     zinui_core::text_event(ui, 233);
-    zinui_core::frame(ui, view_mut(text));
-    let t2 = zinui_core::node_text(ui, view_mut(text), e);
+    zinui_core::frame(ui, text);
+    let t2 = zinui_core::node_text(ui, text, e);
     g_chk(st, len(t2) == 4 && t2[2] == 195 && t2[3] == 169, "two-byte UTF-8 encoded");
 
     zinui_core::text_event(ui, 128512);
-    zinui_core::frame(ui, view_mut(text));
-    let t3 = zinui_core::node_text(ui, view_mut(text), e);
+    zinui_core::frame(ui, text);
+    let t3 = zinui_core::node_text(ui, text, e);
     g_chk(st, len(t3) == 8 && t3[4] == 240 && t3[5] == 159 && t3[6] == 152 && t3[7] == 128, "four-byte UTF-8 encoded");
 
     zinui_core::key_event(ui, zinui_core::KEY_BACKSPACE, 0, 1);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1, "backspace rebuilds");
-    let t4 = zinui_core::node_text(ui, view_mut(text), e);
+    g_chk(st, zinui_core::frame(ui, text) == 1, "backspace rebuilds");
+    let t4 = zinui_core::node_text(ui, text, e);
     g_chk(st, len(t4) == 4 && t4[0] == 72 && t4[3] == 169, "backspace removes one UTF-8 scalar");
     zinui_core::key_event(ui, zinui_core::KEY_BACKSPACE, 0, 1);
-    zinui_core::frame(ui, view_mut(text));
+    zinui_core::frame(ui, text);
     zinui_core::key_event(ui, zinui_core::KEY_BACKSPACE, 0, 1);
-    zinui_core::frame(ui, view_mut(text));
+    zinui_core::frame(ui, text);
     zinui_core::key_event(ui, zinui_core::KEY_BACKSPACE, 0, 1);
-    zinui_core::frame(ui, view_mut(text));
-    g_chk(st, len(zinui_core::node_text(ui, view_mut(text), e)) == 0, "backspace clears remaining scalars");
+    zinui_core::frame(ui, text);
+    g_chk(st, len(zinui_core::node_text(ui, text, e)) == 0, "backspace clears remaining scalars");
     zinui_core::key_event(ui, zinui_core::KEY_BACKSPACE, 0, 1);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 0, "backspace on empty text is a no-op");
+    g_chk(st, zinui_core::frame(ui, text) == 0, "backspace on empty text is a no-op");
 
     zinui_core::text_event(ui, 10);
     zinui_core::text_event(ui, 55296);
     zinui_core::text_event(ui, 1114112);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 0, "control, surrogate and out-of-range codepoints ignored");
-    g_chk(st, len(zinui_core::node_text(ui, view_mut(text), e)) == 0, "ignored text events leave text empty");
+    g_chk(st, zinui_core::frame(ui, text) == 0, "control, surrogate and out-of-range codepoints ignored");
+    g_chk(st, len(zinui_core::node_text(ui, text, e)) == 0, "ignored text events leave text empty");
 
     zinui_core::key_event(ui, zinui_core::KEY_SPACE, 0, 1);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 0, "Space key does not activate an editable node");
+    g_chk(st, zinui_core::frame(ui, text) == 0, "Space key does not activate an editable node");
     zinui_core::key_event(ui, zinui_core::KEY_SPACE, 0, 0);
-    zinui_core::frame(ui, view_mut(text));
+    zinui_core::frame(ui, text);
     zinui_core::text_event(ui, 32);
-    zinui_core::frame(ui, view_mut(text));
-    g_chk(st, len(zinui_core::node_text(ui, view_mut(text), e)) == 1, "Space text event inserts a space");
+    zinui_core::frame(ui, text);
+    g_chk(st, len(zinui_core::node_text(ui, text, e)) == 1, "Space text event inserts a space");
 
-    g_chk(st, zinui_core::node_set_text(ui, view_mut(text), e, "Zincar") == 0, "set_text replaces label");
-    g_chk(st, zinui_core::node_append_text(ui, view_mut(text), e, " Zinui") == 0, "append_text extends label");
-    let t5 = zinui_core::node_text(ui, view_mut(text), e);
+    g_chk(st, zinui_core::node_set_text(ui, text, e, "Zincar") == 0, "set_text replaces label");
+    g_chk(st, zinui_core::node_append_text(ui, text, e, " Zinui") == 0, "append_text extends label");
+    let t5 = zinui_core::node_text(ui, text, e);
     g_chk(st, len(t5) == 12 && zinui_core::text_used(ui) == zinui_core::TEXT_SLOT, "text slot reused after replacement");
 
     var fill: [52]u8 = [];
     var i = 0;
     while (i < 52) { fill[i] = 97; i = i + 1; }
-    let fv: []u8 = fill;
-    g_chk(st, zinui_core::node_append_text(ui, view_mut(text), e, fv) == 0, "append fills the 64-byte slot");
+    let fv: readonly u8[] = fill;
+    g_chk(st, zinui_core::node_append_text(ui, text, e, fv) == 0, "append fills the 64-byte slot");
     g_chk(st, zinui_core::node_text_len(ui, e) == 64, "slot holds exactly 64 bytes");
-    g_chk(st, zinui_core::node_append_text(ui, view_mut(text), e, "x") == zinui_core::ERR_FULL, "append beyond 64 bytes rejected");
+    g_chk(st, zinui_core::node_append_text(ui, text, e, "x") == zinui_core::ERR_FULL, "append beyond 64 bytes rejected");
     var big: [65]u8 = [];
     i = 0;
     while (i < 65) { big[i] = 120; i = i + 1; }
-    let bv: []u8 = big;
-    g_chk(st, zinui_core::node_set_text(ui, view_mut(text), e, bv) == zinui_core::ERR_ARG, "65-byte replacement rejected");
+    let bv: readonly u8[] = big;
+    g_chk(st, zinui_core::node_set_text(ui, text, e, bv) == zinui_core::ERR_ARG, "65-byte replacement rejected");
     g_chk(st, zinui_core::node_text_len(ui, e) == 64, "rejected replacement preserves bytes");
-    g_chk(st, zinui_core::node_set_text(ui, view_mut(text), other, "y") == zinui_core::ERR_FULL, "exhausted text arena rejects new slot");
+    g_chk(st, zinui_core::node_set_text(ui, text, other, "y") == zinui_core::ERR_FULL, "exhausted text arena rejects new slot");
 
     // Hidden focused node loses state and no further text is accepted.
     zinui_core::node_set_flags(ui, e, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE |
                                      zinui_core::FLAG_EDITABLE | zinui_core::FLAG_HIDDEN);
     g_chk(st, zinui_core::focus(ui) == -1 && zinui_core::hot(ui) == -1, "hiding editable node clears focus and hot");
     zinui_core::text_event(ui, 65);
-    zinui_core::frame(ui, view_mut(text));
+    zinui_core::frame(ui, text);
     g_chk(st, zinui_core::node_text_len(ui, e) == 64, "text ignored while unfocused");
     return 0;
 }
@@ -616,52 +616,52 @@ fn g_test_raster(st) {
     var fb: [32 * 16 * 4]u8 = [];
     var fb2: [32 * 16 * 4]u8 = [];
     var tv: [8]u8 = [];
-    let empty_t: []u8 = tv[0..0];
+    let empty_t: readonly u8[] = tv[0..0];
 
     // Clear, pixel helper and invalid inputs.
     var l1: [4 * 8]i64 = [];
-    let c1 = view_mut(l1);
+    let c1 = l1[0..len(l1)];
     g_cmd_put(c1, 0, zinui_draw::OP_CLEAR, zinui_draw::rgba(10, 20, 30, 255), 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c1[0..8], empty_t, view_mut(fb), 32, 16) == 0, "clear renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 0, 0) == zinui_draw::rgba(10, 20, 30, 255) &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 31, 15) == zinui_draw::rgba(10, 20, 30, 255), "clear fills the framebuffer");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 32, 0) == 0 &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 0, -1) == 0, "pixel out of range returns 0");
-    g_chk(st, zinui_sw::render(c1[0..8], empty_t, view_mut(fb)[0..2047], 32, 16) == zinui_sw::ERR_INVALID, "short framebuffer rejected");
-    g_chk(st, zinui_sw::render(c1[0..7], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_INVALID, "partial command rejected");
-    g_chk(st, zinui_sw::render(c1[0..8], empty_t, view_mut(fb), -1, 16) == zinui_sw::ERR_RANGE, "negative viewport rejected");
+    g_chk(st, zinui_sw::render(c1[0..8], empty_t, fb, 32, 16) == 0, "clear renders");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 0, 0) == zinui_draw::rgba(10, 20, 30, 255) &&
+              zinui_sw::pixel(fb, 32, 16, 31, 15) == zinui_draw::rgba(10, 20, 30, 255), "clear fills the framebuffer");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 32, 0) == 0 &&
+              zinui_sw::pixel(fb, 32, 16, 0, -1) == 0, "pixel out of range returns 0");
+    g_chk(st, zinui_sw::render(c1[0..8], empty_t, fb[0..2047], 32, 16) == zinui_sw::ERR_INVALID, "short framebuffer rejected");
+    g_chk(st, zinui_sw::render(c1[0..7], empty_t, fb, 32, 16) == zinui_sw::ERR_INVALID, "partial command rejected");
+    g_chk(st, zinui_sw::render(c1[0..8], empty_t, fb, -1, 16) == zinui_sw::ERR_RANGE, "negative viewport rejected");
     g_cmd_put(c1, 0, 99, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c1[0..8], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_INVALID, "unknown opcode rejected");
+    g_chk(st, zinui_sw::render(c1[0..8], empty_t, fb, 32, 16) == zinui_sw::ERR_INVALID, "unknown opcode rejected");
     g_cmd_put(c1, 0, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c1[0..8], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_STACK, "clip pop underflow rejected");
+    g_chk(st, zinui_sw::render(c1[0..8], empty_t, fb, 32, 16) == zinui_sw::ERR_STACK, "clip pop underflow rejected");
     g_cmd_put(c1, 0, zinui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c1[0..8], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_STACK, "offset pop underflow rejected");
+    g_chk(st, zinui_sw::render(c1[0..8], empty_t, fb, 32, 16) == zinui_sw::ERR_STACK, "offset pop underflow rejected");
     g_cmd_put(c1, 0, zinui_draw::OP_LAYER_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c1[0..8], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_STACK, "layer pop underflow rejected");
+    g_chk(st, zinui_sw::render(c1[0..8], empty_t, fb, 32, 16) == zinui_sw::ERR_STACK, "layer pop underflow rejected");
     g_cmd_put(c1, 0, zinui_draw::OP_CLIP_PUSH, 0, 0, 4, 4, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c1[0..8], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_STACK, "unclosed clip rejected");
+    g_chk(st, zinui_sw::render(c1[0..8], empty_t, fb, 32, 16) == zinui_sw::ERR_STACK, "unclosed clip rejected");
 
     // Stack depth limits.
     var deep: [80 * 8]i64 = [];
-    let cd = view_mut(deep);
+    let cd = deep[0..len(deep)];
     var i = 0;
     while (i < 33) {
         g_cmd_put(cd, i, zinui_draw::OP_CLIP_PUSH, 0, 0, 4, 4, 0, 0, 0);
         i = i + 1;
     }
-    g_chk(st, zinui_sw::render(cd[0..33 * 8], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_DEPTH, "clip depth limit enforced");
+    g_chk(st, zinui_sw::render(cd[0..33 * 8], empty_t, fb, 32, 16) == zinui_sw::ERR_DEPTH, "clip depth limit enforced");
     i = 0;
     while (i < 17) {
         g_cmd_put(cd, i, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 4, 255, 0);
         i = i + 1;
     }
-    g_chk(st, zinui_sw::render(cd[0..17 * 8], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_DEPTH, "layer depth limit enforced");
+    g_chk(st, zinui_sw::render(cd[0..17 * 8], empty_t, fb, 32, 16) == zinui_sw::ERR_DEPTH, "layer depth limit enforced");
     g_cmd_put(cd, 0, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 4, 256, 0);
-    g_chk(st, zinui_sw::render(cd[0..8], empty_t, view_mut(fb), 32, 16) == zinui_sw::ERR_RANGE, "layer opacity range enforced");
+    g_chk(st, zinui_sw::render(cd[0..8], empty_t, fb, 32, 16) == zinui_sw::ERR_RANGE, "layer opacity range enforced");
 
     // Rectangle, clipping and offset transform.
     var l2: [16 * 8]i64 = [];
-    let c2 = view_mut(l2);
+    let c2 = l2[0..len(l2)];
     g_cmd_put(c2, 0, zinui_draw::OP_CLEAR, black, 0, 0, 0, 0, 0, 0);
     g_cmd_put(c2, 1, zinui_draw::OP_RECT, 2, 2, 4, 3, red, 0, 0);
     g_cmd_put(c2, 2, zinui_draw::OP_CLIP_PUSH, 3, 3, 2, 2, 0, 0, 0);
@@ -672,27 +672,27 @@ fn g_test_raster(st) {
     g_cmd_put(c2, 7, zinui_draw::OP_RECT, 0, 0, 10, 10, blue, 0, 0);
     g_cmd_put(c2, 8, zinui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
     g_cmd_put(c2, 9, zinui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c2[0..10 * 8], empty_t, view_mut(fb), 32, 16) == 0, "rect and clip list renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 5, 4) == red &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 4, 2) == red, "rect fills exact pixels");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 1, 2) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 6, 2) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 5, 5) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 1, 5) == black, "rect boundaries are half-open");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 3, 3) == green &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 4, 4) == green, "clipped rect covers only clip pixels");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 2, 3) == red &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 5, 3) == red &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 3, 2) == blue &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 3, 5) == black, "clip preserves pixels outside");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 2, 1) == blue &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 3, 2) == blue &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 2, 3) == red &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 4, 1) == black, "offset transforms clip and rect coordinates");
+    g_chk(st, zinui_sw::render(c2[0..10 * 8], empty_t, fb, 32, 16) == 0, "rect and clip list renders");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 5, 4) == red &&
+              zinui_sw::pixel(fb, 32, 16, 4, 2) == red, "rect fills exact pixels");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 1, 2) == black &&
+              zinui_sw::pixel(fb, 32, 16, 6, 2) == black &&
+              zinui_sw::pixel(fb, 32, 16, 5, 5) == black &&
+              zinui_sw::pixel(fb, 32, 16, 1, 5) == black, "rect boundaries are half-open");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 3, 3) == green &&
+              zinui_sw::pixel(fb, 32, 16, 4, 4) == green, "clipped rect covers only clip pixels");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 2, 3) == red &&
+              zinui_sw::pixel(fb, 32, 16, 5, 3) == red &&
+              zinui_sw::pixel(fb, 32, 16, 3, 2) == blue &&
+              zinui_sw::pixel(fb, 32, 16, 3, 5) == black, "clip preserves pixels outside");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 2, 1) == blue &&
+              zinui_sw::pixel(fb, 32, 16, 3, 2) == blue &&
+              zinui_sw::pixel(fb, 32, 16, 2, 3) == red &&
+              zinui_sw::pixel(fb, 32, 16, 4, 1) == black, "offset transforms clip and rect coordinates");
 
     // Alpha blend and layers.
     var l3: [16 * 8]i64 = [];
-    let c3 = view_mut(l3);
+    let c3 = l3[0..len(l3)];
     g_cmd_put(c3, 0, zinui_draw::OP_CLEAR, black, 0, 0, 0, 0, 0, 0);
     g_cmd_put(c3, 1, zinui_draw::OP_RECT, 0, 0, 1, 1, zinui_draw::rgba(100, 150, 200, 255), 0, 0);
     g_cmd_put(c3, 2, zinui_draw::OP_RECT, 0, 0, 1, 1, zinui_draw::rgba(200, 100, 50, 128), 0, 0);
@@ -704,51 +704,51 @@ fn g_test_raster(st) {
     g_cmd_put(c3, 8, zinui_draw::OP_RECT, 8, 0, 4, 4, white, 0, 0);
     g_cmd_put(c3, 9, zinui_draw::OP_LAYER_POP, 9, 0, 0, 0, 0, 0, 0);
     g_cmd_put(c3, 10, zinui_draw::OP_LAYER_POP, 8, 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c3[0..11 * 8], empty_t, view_mut(fb), 32, 16) == 0, "alpha and layer list renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 0, 0) == zinui_draw::rgba(150, 124, 124, 255), "source-over blend uses truncating integer math");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 3, 1) == zinui_draw::rgba(128, 128, 128, 255), "layer opacity scales nested draws");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 9, 1) == zinui_draw::rgba(64, 64, 64, 255), "nested layer opacities multiply");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 6, 0) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 2, 5) == black, "layer bounds clip enclosed draws");
+    g_chk(st, zinui_sw::render(c3[0..11 * 8], empty_t, fb, 32, 16) == 0, "alpha and layer list renders");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 0, 0) == zinui_draw::rgba(150, 124, 124, 255), "source-over blend uses truncating integer math");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 3, 1) == zinui_draw::rgba(128, 128, 128, 255), "layer opacity scales nested draws");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 9, 1) == zinui_draw::rgba(64, 64, 64, 255), "nested layer opacities multiply");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 6, 0) == black &&
+              zinui_sw::pixel(fb, 32, 16, 2, 5) == black, "layer bounds clip enclosed draws");
 
     // Rounded rectangles and borders.
     var l4: [8 * 8]i64 = [];
-    let c4 = view_mut(l4);
+    let c4 = l4[0..len(l4)];
     g_cmd_put(c4, 0, zinui_draw::OP_CLEAR, black, 0, 0, 0, 0, 0, 0);
     g_cmd_put(c4, 1, zinui_draw::OP_ROUNDED_RECT, 2, 2, 8, 8, 4, red, 0);
-    g_chk(st, zinui_sw::render(c4[0..16], empty_t, view_mut(fb), 32, 16) == 0, "rounded rect renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 2, 2) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 2, 3) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 9, 2) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 9, 9) == black, "rounded corners are cut out");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 3, 3) == red &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 8, 3) == red &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 8, 8) == red &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 5, 5) == red, "rounded interior is filled");
+    g_chk(st, zinui_sw::render(c4[0..16], empty_t, fb, 32, 16) == 0, "rounded rect renders");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 2, 2) == black &&
+              zinui_sw::pixel(fb, 32, 16, 2, 3) == black &&
+              zinui_sw::pixel(fb, 32, 16, 9, 2) == black &&
+              zinui_sw::pixel(fb, 32, 16, 9, 9) == black, "rounded corners are cut out");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 3, 3) == red &&
+              zinui_sw::pixel(fb, 32, 16, 8, 3) == red &&
+              zinui_sw::pixel(fb, 32, 16, 8, 8) == red &&
+              zinui_sw::pixel(fb, 32, 16, 5, 5) == red, "rounded interior is filled");
 
     g_cmd_put(c4, 1, zinui_draw::OP_BORDER, 2, 2, 8, 8, 0, 1, yellow);
-    g_chk(st, zinui_sw::render(c4[0..16], empty_t, view_mut(fb), 32, 16) == 0, "square border renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 2, 2) == yellow &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 9, 9) == yellow &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 5, 2) == yellow, "border ring covers outer pixels");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 5, 5) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 1, 1) == black, "border interior and exterior stay clear");
+    g_chk(st, zinui_sw::render(c4[0..16], empty_t, fb, 32, 16) == 0, "square border renders");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 2, 2) == yellow &&
+              zinui_sw::pixel(fb, 32, 16, 9, 9) == yellow &&
+              zinui_sw::pixel(fb, 32, 16, 5, 2) == yellow, "border ring covers outer pixels");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 5, 5) == black &&
+              zinui_sw::pixel(fb, 32, 16, 1, 1) == black, "border interior and exterior stay clear");
 
     g_cmd_put(c4, 1, zinui_draw::OP_BORDER, 2, 2, 8, 8, 4, 1, cyan);
-    zinui_sw::render(c4[0..16], empty_t, view_mut(fb), 32, 16);
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 2, 2) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 5, 2) == cyan &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 2, 5) == cyan &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 3, 3) == cyan, "rounded border follows the outer curve");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 4, 4) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 5, 5) == black, "rounded border leaves the interior clear");
+    zinui_sw::render(c4[0..16], empty_t, fb, 32, 16);
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 2, 2) == black &&
+              zinui_sw::pixel(fb, 32, 16, 5, 2) == cyan &&
+              zinui_sw::pixel(fb, 32, 16, 2, 5) == cyan &&
+              zinui_sw::pixel(fb, 32, 16, 3, 3) == cyan, "rounded border follows the outer curve");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 4, 4) == black &&
+              zinui_sw::pixel(fb, 32, 16, 5, 5) == black, "rounded border leaves the interior clear");
 
     g_cmd_put(c4, 1, zinui_draw::OP_BORDER, 2, 2, 8, 8, 0, 3, white);
-    zinui_sw::render(c4[0..16], empty_t, view_mut(fb), 32, 16);
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 2, 2) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 4, 4) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 7, 7) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 5, 5) == black, "thick border inset leaves a 2x2 interior");
+    zinui_sw::render(c4[0..16], empty_t, fb, 32, 16);
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 2, 2) == white &&
+              zinui_sw::pixel(fb, 32, 16, 4, 4) == white &&
+              zinui_sw::pixel(fb, 32, 16, 7, 7) == white &&
+              zinui_sw::pixel(fb, 32, 16, 5, 5) == black, "thick border inset leaves a 2x2 interior");
 
     // Font data and text rendering.
     g_chk(st, zinui_font::glyph_col(65, 0) == 0x7E && zinui_font::glyph_col(65, 1) == 0x11 &&
@@ -758,64 +758,64 @@ fn g_test_raster(st) {
               zinui_font::glyph_col(65, 5) == 0 && zinui_font::glyph_col(65, -1) == 0, "font bounds and fallback glyph");
 
     var l5: [8 * 8]i64 = [];
-    let c5 = view_mut(l5);
-    let tvw = view_mut(tv);
+    let c5 = l5[0..len(l5)];
+    let tvw = tv[0..len(tv)];
     tvw[0] = 65;
     tvw[1] = 66;
     tvw[2] = 1;
     g_cmd_put(c5, 0, zinui_draw::OP_CLEAR, black, 0, 0, 0, 0, 0, 0);
     g_cmd_put(c5, 1, zinui_draw::OP_TEXT, 1, 1, white, 0, 1, 1, 0);
-    g_chk(st, zinui_sw::render(c5[0..16], tv[0..1], view_mut(fb), 32, 16) == 0, "text renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 1, 1) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 1, 2) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 1, 7) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 1, 8) == black, "glyph column rows match bitmask");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 2, 1) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 2, 2) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 2, 5) == white, "second glyph column matches bitmask");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 5, 5) == white, "last glyph column matches bitmask");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 6, 3) == black, "glyph leaves a one-pixel gap column");
+    g_chk(st, zinui_sw::render(c5[0..16], tv[0..1], fb, 32, 16) == 0, "text renders");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 1, 1) == black &&
+              zinui_sw::pixel(fb, 32, 16, 1, 2) == white &&
+              zinui_sw::pixel(fb, 32, 16, 1, 7) == white &&
+              zinui_sw::pixel(fb, 32, 16, 1, 8) == black, "glyph column rows match bitmask");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 2, 1) == white &&
+              zinui_sw::pixel(fb, 32, 16, 2, 2) == black &&
+              zinui_sw::pixel(fb, 32, 16, 2, 5) == white, "second glyph column matches bitmask");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 5, 5) == white, "last glyph column matches bitmask");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 6, 3) == black, "glyph leaves a one-pixel gap column");
 
     g_cmd_put(c5, 1, zinui_draw::OP_TEXT, 1, 1, white, 0, 2, 1, 0);
-    zinui_sw::render(c5[0..16], tv[0..2], view_mut(fb), 32, 16);
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 7, 1) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 7, 7) == white, "second character advances six pixels");
+    zinui_sw::render(c5[0..16], tv[0..2], fb, 32, 16);
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 7, 1) == white &&
+              zinui_sw::pixel(fb, 32, 16, 7, 7) == white, "second character advances six pixels");
 
     g_cmd_put(c5, 1, zinui_draw::OP_TEXT, 1, 1, white, 2, 1, 1, 0);
-    zinui_sw::render(c5[0..16], tv[0..3], view_mut(fb), 32, 16);
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 1, 1) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 1, 2) == white, "unprintable byte renders the fallback glyph");
+    zinui_sw::render(c5[0..16], tv[0..3], fb, 32, 16);
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 1, 1) == black &&
+              zinui_sw::pixel(fb, 32, 16, 1, 2) == white, "unprintable byte renders the fallback glyph");
 
     g_cmd_put(c5, 1, zinui_draw::OP_TEXT, 1, 1, white, 0, 1, 2, 0);
-    zinui_sw::render(c5[0..16], tv[0..1], view_mut(fb), 32, 16);
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 32, 16, 1, 1) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 1, 3) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 2, 3) == white &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 3, 3) == black &&
-              zinui_sw::pixel(view_mut(fb), 32, 16, 3, 1) == white, "scaled text draws pixel blocks and advances");
+    zinui_sw::render(c5[0..16], tv[0..1], fb, 32, 16);
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 1, 1) == black &&
+              zinui_sw::pixel(fb, 32, 16, 1, 3) == white &&
+              zinui_sw::pixel(fb, 32, 16, 2, 3) == white &&
+              zinui_sw::pixel(fb, 32, 16, 3, 3) == black &&
+              zinui_sw::pixel(fb, 32, 16, 3, 1) == white, "scaled text draws pixel blocks and advances");
 
     g_cmd_put(c5, 1, zinui_draw::OP_TEXT, 1, 1, white, 0, 2, 1, 0);
-    g_chk(st, zinui_sw::render(c5[0..16], tv[0..1], view_mut(fb), 32, 16) == zinui_sw::ERR_RANGE, "text range beyond arena rejected");
+    g_chk(st, zinui_sw::render(c5[0..16], tv[0..1], fb, 32, 16) == zinui_sw::ERR_RANGE, "text range beyond arena rejected");
     g_cmd_put(c5, 1, zinui_draw::OP_TEXT, 1, 1, white, 0, 1, 0, 0);
-    g_chk(st, zinui_sw::render(c5[0..16], tv[0..1], view_mut(fb), 32, 16) == zinui_sw::ERR_RANGE, "zero text scale rejected");
+    g_chk(st, zinui_sw::render(c5[0..16], tv[0..1], fb, 32, 16) == zinui_sw::ERR_RANGE, "zero text scale rejected");
     g_cmd_put(c5, 1, zinui_draw::OP_TEXT, 1, 1, white, 0, 1, 17, 0);
-    g_chk(st, zinui_sw::render(c5[0..16], tv[0..1], view_mut(fb), 32, 16) == zinui_sw::ERR_RANGE, "oversized text scale rejected");
+    g_chk(st, zinui_sw::render(c5[0..16], tv[0..1], fb, 32, 16) == zinui_sw::ERR_RANGE, "oversized text scale rejected");
 
     // FNV-1a vectors, deterministic output and framebuffer checksums.
-    let e0: []u8 = "";
-    let e1: []u8 = "a";
-    let e2: []u8 = "foobar";
+    let e0: readonly u8[] = "";
+    let e1: readonly u8[] = "a";
+    let e2: readonly u8[] = "foobar";
     g_chk(st, zinui_draw::fnv1a64(e0) == 0 - 3750763034362895579, "FNV-1a 64 empty vector");
     g_chk(st, zinui_draw::fnv1a64(e1) == 0 - 5808556873153909620, "FNV-1a 64 'a' vector");
     g_chk(st, zinui_draw::fnv1a64(e2) == 0 - 8821353812377114648, "FNV-1a 64 'foobar' vector");
 
-    g_fb_fill(view_mut(fb), 0);
-    g_fb_fill(view_mut(fb2), 238);
+    g_fb_fill(fb, 0);
+    g_fb_fill(fb2, 238);
     g_cmd_put(c3, 0, zinui_draw::OP_CLEAR, zinui_draw::rgba(7, 8, 9, 255), 0, 0, 0, 0, 0, 0);
-    g_chk(st, zinui_sw::render(c3[0..11 * 8], empty_t, view_mut(fb), 32, 16) == 0 &&
-              zinui_sw::render(c3[0..11 * 8], empty_t, view_mut(fb2), 32, 16) == 0, "same list renders twice");
-    let fb_ro: []u8 = fb;
-    let fb2_ro: []u8 = fb2;
+    g_chk(st, zinui_sw::render(c3[0..11 * 8], empty_t, fb, 32, 16) == 0 &&
+              zinui_sw::render(c3[0..11 * 8], empty_t, fb2, 32, 16) == 0, "same list renders twice");
+    let fb_ro: readonly u8[] = fb;
+    let fb2_ro: readonly u8[] = fb2;
     g_chk(st, g_fb_same(fb_ro, fb2_ro) == 1, "software renderer is deterministic across buffers");
     g_chk(st, zinui_draw::fnv1a64(fb_ro) == zinui_draw::fnv1a64(fb2_ro), "framebuffer checksum matches across renders");
     g_chk(st, zinui_draw::fnv1a64(fb_ro) != 0, "framebuffer checksum is non-trivial");
@@ -834,7 +834,7 @@ fn g_test_integration(st) i64 {
     while (i < 64) { text[i] = 200; i = i + 1; }
     let need = zinui_core::arena_words(8, 32, 4);
     g_chk(st, need == 608, "integration arena size pinned");
-    let ui = zinui_core::init(view_mut(mem), view_mut(text), 64, 40, 8, 32, 4);
+    let ui = zinui_core::init(mem, text, 64, 40, 8, 32, 4);
     g_chk(st, len(ui) == 608, "integration arena initialized");
     let clear = zinui_draw::rgba(10, 10, 10, 255);
     let btn_bg = zinui_draw::rgba(40, 80, 120, 255);
@@ -845,25 +845,25 @@ fn g_test_integration(st) i64 {
     zinui_core::node_set_pad_gap(ui, btn, 2, 0);
     zinui_core::node_set_style(ui, btn, btn_bg, white, white, 1, 3);
     zinui_core::node_set_flags(ui, btn, zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE);
-    zinui_core::node_set_text(ui, view_mut(text), btn, "OK");
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1, "integration frame 1 rebuilds");
+    zinui_core::node_set_text(ui, text, btn, "OK");
+    g_chk(st, zinui_core::frame(ui, text) == 1, "integration frame 1 rebuilds");
     g_chk(st, g_rect_is(zinui_core::node_rect(ui, btn), 4, 4, 56, 20) == 1, "button layout rect");
     g_chk(st, g_rect_is(zinui_core::node_content_rect(ui, btn), 6, 6, 52, 16) == 1, "button padded content rect");
 
     var fb: [64 * 40 * 4]u8 = [];
     var fb2: [64 * 40 * 4]u8 = [];
-    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 64, 40) == 0, "integration frame renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 30, 14) == btn_bg, "button background pixel");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 4, 4) == clear, "rounded corner shows clear color");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 12, 4) == white, "button border pixel");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 6, 7) == white, "label glyph pixel");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 7, 7) == btn_bg, "label glyph gap pixel");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 60, 30) == clear, "outside button shows clear color");
+    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), text, fb, 64, 40) == 0, "integration frame renders");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 30, 14) == btn_bg, "button background pixel");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 4, 4) == clear, "rounded corner shows clear color");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 12, 4) == white, "button border pixel");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 6, 7) == white, "label glyph pixel");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 7, 7) == btn_bg, "label glyph gap pixel");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 60, 30) == clear, "outside button shows clear color");
 
-    let fb_ro: []u8 = fb;
-    g_fb_fill(view_mut(fb2), 238);
-    zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb2), 64, 40);
-    let fb2_ro: []u8 = fb2;
+    let fb_ro: readonly u8[] = fb;
+    g_fb_fill(fb2, 238);
+    zinui_sw::render(zinui_core::draw_cmds(ui), text, fb2, 64, 40);
+    let fb2_ro: readonly u8[] = fb2;
     g_chk(st, g_fb_same(fb_ro, fb2_ro) == 1, "integration framebuffer deterministic");
     let sum_idle = zinui_draw::fnv1a64(fb_ro);
     g_chk(st, sum_idle == zinui_draw::fnv1a64(fb2_ro), "idle checksum stable");
@@ -871,36 +871,36 @@ fn g_test_integration(st) i64 {
 
     // Hover.
     g_chk(st, zinui_core::pointer_move(ui, 20, 10) == 0, "hover move queued");
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1 && zinui_core::hot(ui) == btn, "hover frame rebuilds");
+    g_chk(st, zinui_core::frame(ui, text) == 1 && zinui_core::hot(ui) == btn, "hover frame rebuilds");
     g_chk(st, g_rect_is(zinui_core::last_damage(ui), 4, 4, 56, 20) == 1, "hover damage is the button rect");
-    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 64, 40) == 0, "hover frame renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 30, 14) == zinui_draw::rgba(93, 123, 153, 255), "hover overlay blends over background");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 12, 4) == white, "border remains visible on hover");
+    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), text, fb, 64, 40) == 0, "hover frame renders");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 30, 14) == zinui_draw::rgba(93, 123, 153, 255), "hover overlay blends over background");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 12, 4) == white, "border remains visible on hover");
     let sum_hover = zinui_draw::fnv1a64(fb_ro);
     g_chk(st, sum_hover != sum_idle, "hover changes the framebuffer checksum");
     g_chk(st, sum_hover == 7271900207626625597, "hover frame checksum snapshot");
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 0, "hovered frame is current without new input");
-    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb2), 64, 40) == 0 &&
+    g_chk(st, zinui_core::frame(ui, text) == 0, "hovered frame is current without new input");
+    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), text, fb2, 64, 40) == 0 &&
               g_fb_same(fb_ro, fb2_ro) == 1, "no-redraw frame leaves pixels unchanged");
 
     // Pressed and focused.
     g_chk(st, zinui_core::pointer_down(ui, 20, 10, 0) == 0, "press queued");
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1, "press frame rebuilds");
+    g_chk(st, zinui_core::frame(ui, text) == 1, "press frame rebuilds");
     g_chk(st, zinui_core::active(ui) == btn && zinui_core::focus(ui) == btn, "press sets active and focus");
-    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 64, 40) == 0, "pressed frame renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 30, 14) == zinui_draw::rgba(29, 59, 89, 255), "active overlay darkens background");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 12, 4) == zinui_core::COLOR_FOCUS, "focus ring overrides border");
+    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), text, fb, 64, 40) == 0, "pressed frame renders");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 30, 14) == zinui_draw::rgba(29, 59, 89, 255), "active overlay darkens background");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 12, 4) == zinui_core::COLOR_FOCUS, "focus ring overrides border");
     let sum_active = zinui_draw::fnv1a64(fb_ro);
     g_chk(st, sum_active != sum_hover, "active frame checksum differs");
     g_chk(st, sum_active == 0 - 2278077324313895259, "active frame checksum snapshot");
 
     g_chk(st, zinui_core::pointer_up(ui, 20, 10, 0) == 0, "release queued");
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1, "release frame rebuilds");
+    g_chk(st, zinui_core::frame(ui, text) == 1, "release frame rebuilds");
     g_chk(st, zinui_core::clicked(ui) == btn && zinui_core::active(ui) == -1 && zinui_core::focus(ui) == btn, "release clicks and keeps focus");
     g_chk(st, g_rect_is(zinui_core::last_damage(ui), 4, 4, 56, 20) == 1, "release damage is the button rect");
-    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 64, 40) == 0, "released frame renders");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 30, 14) == zinui_draw::rgba(93, 123, 153, 255), "hover returns after release");
-    g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 12, 4) == zinui_core::COLOR_FOCUS, "focus ring persists after release");
+    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), text, fb, 64, 40) == 0, "released frame renders");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 30, 14) == zinui_draw::rgba(93, 123, 153, 255), "hover returns after release");
+    g_chk(st, zinui_sw::pixel(fb, 64, 40, 12, 4) == zinui_core::COLOR_FOCUS, "focus ring persists after release");
     let sum_focus = zinui_draw::fnv1a64(fb_ro);
     g_chk(st, sum_focus != sum_hover && sum_focus != sum_active, "focus ring changes the framebuffer checksum");
     g_chk(st, sum_focus == 8965766150025878949, "focus frame checksum snapshot");
@@ -912,13 +912,13 @@ fn g_test_integration(st) i64 {
     let frames_before = zinui_core::frame_count(ui);
     var k = 0;
     while (k < 60) {
-        g_chk(st, zinui_core::frame(ui, view_mut(text)) == 0, "idle repeat frame skips redraw");
+        g_chk(st, zinui_core::frame(ui, text) == 0, "idle repeat frame skips redraw");
         k = k + 1;
     }
     g_chk(st, zinui_core::frame_count(ui) == frames_before + 60, "frame counter advances every step");
     g_chk(st, zinui_core::node_count(ui) == nodes_before && zinui_core::text_used(ui) == used_before &&
               zinui_core::draw_count(ui) == cmds_before, "idle frames do not grow arena state");
-    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb2), 64, 40) == 0 &&
+    g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), text, fb2, 64, 40) == 0 &&
               g_fb_same(fb_ro, fb2_ro) == 1, "idle frames preserve pixels");
     g_chk(st, zinui_draw::fnv1a64(fb_ro) == sum_focus, "idle frames preserve checksum");
 
@@ -927,17 +927,17 @@ fn g_test_integration(st) i64 {
     var unhover_sum = 0;
     while (cycle < 10) {
         zinui_core::pointer_move(ui, 62, 35);
-        g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1 && zinui_core::hot(ui) == -1, "move out clears hot");
+        g_chk(st, zinui_core::frame(ui, text) == 1 && zinui_core::hot(ui) == -1, "move out clears hot");
         g_chk(st, g_rect_is(zinui_core::last_damage(ui), 4, 4, 56, 20) == 1, "move out damages old hot rect");
-        g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 64, 40) == 0, "unhover frame renders");
-        g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 30, 14) == btn_bg, "unhovered pixel returns to base background");
+        g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), text, fb, 64, 40) == 0, "unhover frame renders");
+        g_chk(st, zinui_sw::pixel(fb, 64, 40, 30, 14) == btn_bg, "unhovered pixel returns to base background");
         if (cycle == 0) { unhover_sum = zinui_draw::fnv1a64(fb_ro); }
         g_chk(st, zinui_draw::fnv1a64(fb_ro) == unhover_sum && unhover_sum != sum_focus, "unhovered checksum matches the focused idle frame");
         g_chk(st, unhover_sum == 210086494916236805, "focused unhovered frame checksum snapshot");
         zinui_core::pointer_move(ui, 20, 10);
-        g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1 && zinui_core::hot(ui) == btn, "move in restores hot");
-        g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 64, 40) == 0, "rehover frame renders");
-        g_chk(st, zinui_sw::pixel(view_mut(fb), 64, 40, 30, 14) == zinui_draw::rgba(93, 123, 153, 255), "rehovered pixel blends again");
+        g_chk(st, zinui_core::frame(ui, text) == 1 && zinui_core::hot(ui) == btn, "move in restores hot");
+        g_chk(st, zinui_sw::render(zinui_core::draw_cmds(ui), text, fb, 64, 40) == 0, "rehover frame renders");
+        g_chk(st, zinui_sw::pixel(fb, 64, 40, 30, 14) == zinui_draw::rgba(93, 123, 153, 255), "rehovered pixel blends again");
         g_chk(st, zinui_draw::fnv1a64(fb_ro) == sum_focus, "rehovered checksum matches the focused hover frame");
         cycle = cycle + 1;
     }
@@ -948,7 +948,7 @@ fn g_test_integration(st) i64 {
     g_chk(st, mem[608] == -777 && mem[699] == -777, "frames never write past the used arena words");
     g_chk(st, text[2] == 200 && text[63] == 200, "label writes stay inside the 2-byte text length");
     g_chk(st, zinui_core::text_capacity(ui) == 64 && zinui_core::text_used(ui) == 64, "one text slot remains reserved");
-    g_chk(st, zinui_core::frame(ui, view_mut(text)[0..32]) == zinui_core::ERR_ARG, "frame rejects a shortened text arena");
+    g_chk(st, zinui_core::frame(ui, text[0..32]) == zinui_core::ERR_ARG, "frame rejects a shortened text arena");
     g_chk(st, zinui_core::frame_count(ui) == frames_before + 60 + 20, "every frame call advances the counter");
     return 0;
 }
@@ -959,35 +959,35 @@ fn g_test_widget_smoke(st) {
     tst_out("[7/7] widget integration smoke\n");
     var mem: [1200]i64 = [];
     var text: [128]u8 = [];
-    let ui = zinui_core::init(view_mut(mem), view_mut(text), 100, 60, 12, 64, 16);
+    let ui = zinui_core::init(mem, text, 100, 60, 12, 64, 16);
     let sc = zinui_core::scroll_add(ui, 0, 1, 60, 40);
     zinui_core::node_set_pad_gap(ui, sc, 0, 2);
     let c1 = zinui_core::node_add(ui, sc, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 50, zinui_core::SIZE_FIXED, 30);
     let c2 = zinui_core::node_add(ui, sc, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 50, zinui_core::SIZE_FIXED, 30);
     let c3 = zinui_core::node_add(ui, sc, zinui_core::KIND_BOX, zinui_core::SIZE_FIXED, 50, zinui_core::SIZE_FIXED, 30);
     let field = zinui_core::text_input_add(ui, 0, 80, 20);
-    g_chk(st, zinui_core::node_set_text(ui, view_mut(text), field, "ab") == 0 &&
-              zinui_core::frame(ui, view_mut(text)) == 1, "widget smoke scene builds");
+    g_chk(st, zinui_core::node_set_text(ui, text, field, "ab") == 0 &&
+              zinui_core::frame(ui, text) == 1, "widget smoke scene builds");
     g_chk(st, zinui_core::scroll_max(ui, sc) == 54 && zinui_core::hit_test(ui, 10, 10) == -1 &&
               zinui_core::hit_test(ui, 10, 50) == field, "scroll range, misses and field hit-test");
     g_chk(st, g_has_clip_at(zinui_core::draw_cmds(ui), 0, 0, 60, 40) == 1 &&
               g_balanced(zinui_core::draw_cmds(ui)) == 1, "scroll clip emitted in balanced list");
     zinui_core::pointer_wheel(ui, 10, 20, 0, 20);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1 && zinui_core::node_scroll(ui, sc) == 20 &&
+    g_chk(st, zinui_core::frame(ui, text) == 1 && zinui_core::node_scroll(ui, sc) == 20 &&
               zinui_core::wheel_scroll_target(ui) == sc, "wheel scrolls nested scroll container");
     g_chk(st, g_rect_is(zinui_core::last_damage(ui), 0, 0, 60, 40) == 1 &&
               g_rect_is(zinui_core::node_rect(ui, c2), 0, 12, 50, 30) == 1, "scroll damage and shifted child layout");
     zinui_core::pointer_down(ui, 10, 50, 0);
     zinui_core::pointer_up(ui, 10, 50, 0);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1 && zinui_core::focus(ui) == field &&
+    g_chk(st, zinui_core::frame(ui, text) == 1 && zinui_core::focus(ui) == field &&
               zinui_core::text_caret(ui, field) == 1, "field click focuses and places caret");
     zinui_core::text_event(ui, 90);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1 && zinui_core::frame(ui, view_mut(text)) == 0, "field edit rebuilds once");
-    let tv = zinui_core::node_text(ui, view_mut(text), field);
+    g_chk(st, zinui_core::frame(ui, text) == 1 && zinui_core::frame(ui, text) == 0, "field edit rebuilds once");
+    let tv = zinui_core::node_text(ui, text, field);
     g_chk(st, len(tv) == 3 && tv[0] == 97 && tv[1] == 90 && tv[2] == 98 &&
               zinui_core::text_caret(ui, field) == 2, "field insertion happens at caret");
     zinui_core::key_event(ui, zinui_core::KEY_LEFT, zinui_core::MOD_SHIFT, 1);
-    g_chk(st, zinui_core::frame(ui, view_mut(text)) == 1 &&
+    g_chk(st, zinui_core::frame(ui, text) == 1 &&
               zinui_core::text_selection_start(ui, field) == 1 &&
               zinui_core::text_selection_end(ui, field) == 2, "Shift+Left selects previous byte");
     g_chk(st, g_has_rect(zinui_core::draw_cmds(ui), 9, 3, 6, 7, zinui_core::COLOR_SELECTION) == 1,
@@ -995,36 +995,36 @@ fn g_test_widget_smoke(st) {
 
     var mem2: [1200]i64 = [];
     var text2: [128]u8 = [];
-    let u2 = zinui_core::init(view_mut(mem2), view_mut(text2), 120, 60, 12, 64, 16);
+    let u2 = zinui_core::init(mem2, text2, 120, 60, 12, 64, 16);
     let btn = zinui_core::button_add(u2, 0, 60, 20);
     let tg = zinui_core::toggle_add(u2, 0, 80, 20);
     let sl = zinui_core::slider_add(u2, 0, 100, 16, 10);
-    g_chk(st, btn == 1 && tg == 2 && sl == 3 && zinui_core::frame(u2, view_mut(text2)) == 1, "control smoke scene builds");
+    g_chk(st, btn == 1 && tg == 2 && sl == 3 && zinui_core::frame(u2, text2) == 1, "control smoke scene builds");
     zinui_core::pointer_down(u2, 10, 28, 0);
     zinui_core::pointer_up(u2, 10, 28, 0);
-    g_chk(st, zinui_core::frame(u2, view_mut(text2)) == 1 && zinui_core::node_value(u2, tg) == 1 &&
+    g_chk(st, zinui_core::frame(u2, text2) == 1 && zinui_core::node_value(u2, tg) == 1 &&
               zinui_core::clicked(u2) == tg, "toggle click flips value");
     zinui_core::pointer_down(u2, 50, 44, 0);
     zinui_core::pointer_up(u2, 50, 44, 0);
-    g_chk(st, zinui_core::frame(u2, view_mut(text2)) == 1 && zinui_core::node_value(u2, sl) == 5 &&
+    g_chk(st, zinui_core::frame(u2, text2) == 1 && zinui_core::node_value(u2, sl) == 5 &&
               zinui_core::clicked(u2) == sl, "slider click selects midpoint");
     zinui_core::pointer_down(u2, 20, 10, 0);
     zinui_core::pointer_up(u2, 20, 10, 0);
-    g_chk(st, zinui_core::frame(u2, view_mut(text2)) == 1 && zinui_core::clicked(u2) == btn &&
+    g_chk(st, zinui_core::frame(u2, text2) == 1 && zinui_core::clicked(u2) == btn &&
               zinui_core::active(u2) == -1, "button click reports clicked");
     let dl = zinui_core::draw_cmds(u2);
     g_chk(st, g_has_rect(dl, 2, 2, 48, 12, zinui_core::COLOR_ACCENT) == 1 &&
               g_has_rect(dl, 5, 7, 6, 6, zinui_core::COLOR_ACCENT) == 1, "control draw commands carry fill and marker");
     var fb: [120 * 60 * 4]u8 = [];
-    g_chk(st, zinui_sw::render(dl, view_mut(text2), view_mut(fb), 120, 60) == 0 &&
-              zinui_sw::pixel(view_mut(fb), 120, 60, 10, 44) == zinui_core::COLOR_ACCENT &&
-              zinui_sw::pixel(view_mut(fb), 120, 60, 5, 27) == zinui_core::COLOR_ACCENT &&
-              zinui_sw::pixel(view_mut(fb), 120, 60, 80, 44) == zinui_core::COLOR_TRACK,
+    g_chk(st, zinui_sw::render(dl, text2, fb, 120, 60) == 0 &&
+              zinui_sw::pixel(fb, 120, 60, 10, 44) == zinui_core::COLOR_ACCENT &&
+              zinui_sw::pixel(fb, 120, 60, 5, 27) == zinui_core::COLOR_ACCENT &&
+              zinui_sw::pixel(fb, 120, 60, 80, 44) == zinui_core::COLOR_TRACK,
           "software renderer paints slider fill and checked marker");
     g_chk(st, zinui_core::text_measure(ui, field) == 18 && zinui_core::node_text_len(ui, field) == 3,
           "text measurement tracks bytes");
     g_chk(st, zinui_core::scroll_set(ui, sc, -1) == 0 &&
-              zinui_core::frame(ui, view_mut(text)) == 1 && zinui_core::node_scroll(ui, sc) == 0 &&
+              zinui_core::frame(ui, text) == 1 && zinui_core::node_scroll(ui, sc) == 0 &&
               zinui_core::scroll_set(ui, c1, 1) == zinui_core::ERR_ARG, "scroll clamping and validation");
     g_chk(st, zinui_core::node_set_value(u2, sl, 99) == 0 && zinui_core::node_value(u2, sl) == 10 &&
               zinui_core::node_set_value(u2, btn, 1) == zinui_core::ERR_ARG, "slider clamping and button validation");

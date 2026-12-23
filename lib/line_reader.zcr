@@ -22,7 +22,7 @@ pub fn init_file() self::Reader { return self::init(-1); }
 const FIXED_OVERLONG = 16;
 struct FixedLine { used: i64, flags: i64 }
 
-fn fixed_check(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) i64 {
+fn fixed_check(reader: mut self::Reader, scratch: u8[], out: u8[]) i64 {
     if (slice_overlaps(scratch, out)) { return -22; }
     if (reader.status <= 0) { return reader.status; }
     if (!self::valid_scratch(len(scratch), reader.pos, reader.end)) { return -22; }
@@ -32,7 +32,7 @@ fn fixed_check(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) i64 {
 // Single fixed-line state machine used by both refill adapters. Zero means
 // this fragment ended at the chunk boundary; LF/CRLF complete the line.
 fn fixed_feed(reader: mut self::Reader, line: mut self::FixedLine,
-              scratch: []mut u8, out: []mut u8) i64 {
+              scratch: u8[], out: u8[]) i64 {
     let start = reader.pos;
     let frag = self::scan_fragment(scratch, start, reader.end,
                                    (line.flags & self::SCAN_PENDING) != 0);
@@ -57,7 +57,7 @@ fn fixed_feed(reader: mut self::Reader, line: mut self::FixedLine,
     return self::LF;
 }
 
-fn fixed_finish(line: mut self::FixedLine, out: []mut u8, ending: i64) self::Next {
+fn fixed_finish(line: mut self::FixedLine, out: u8[], ending: i64) self::Next {
     if ((line.flags & self::FIXED_OVERLONG) != 0) { return self::Next.Overlong(); }
     if (ending == self::UNTERMINATED) {
         if ((line.flags & self::SCAN_PENDING) != 0) {
@@ -80,7 +80,7 @@ fn refill_result(reader: mut self::Reader, got: i64) i64 {
 // preserve prefetched bytes and the fd position. Out may change per call.
 // Overlap fails before any I/O or mutation. EOF and I/O errors are sticky;
 // Overlong consumes through the delimiter (or EOF), without publishing data.
-pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Next {
+pub fn next(reader: mut self::Reader, scratch: u8[], out: u8[]) self::Next {
     let ready = self::fixed_check(mut reader, scratch, out);
     if (ready < 0) { return self::Next.Failed(ready); }
     if (ready == 0) { return self::Next.End(); }
@@ -101,7 +101,7 @@ pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Ne
 // Same fixed-buffer contract as next; the borrowed file, not Reader, owns
 // the file position. Do not switch sources or read ahead between calls.
 pub fn next_file(reader: mut self::Reader, file: mut File(read),
-                 scratch: []mut u8, out: []mut u8) self::Next {
+                 scratch: u8[], out: u8[]) self::Next {
     if (reader.fd != -1) { return self::Next.Failed(-22); }
     let ready = self::fixed_check(mut reader, scratch, out);
     if (ready < 0) { return self::Next.Failed(ready); }
@@ -129,7 +129,7 @@ const SCAN_PENDING = 4;
 const SCAN_PREFIX_CR = 8;
 struct Scan { stop: i64, count: i64, flags: i64 }
 
-fn scan_fragment(scratch: []u8, start: i64, end: i64, pending_cr: bool) self::Scan {
+fn scan_fragment(scratch: readonly u8[], start: i64, end: i64, pending_cr: bool) self::Scan {
     var stop = start;
     while (stop < end && scratch[stop] != 10) { stop = stop + 1; }
     let newline = stop < end;
@@ -146,7 +146,7 @@ fn scan_fragment(scratch: []u8, start: i64, end: i64, pending_cr: bool) self::Sc
 }
 
 // Positive count or normal EOF. Interrupted reads never advance state.
-fn refill(fd: i64, scratch: []mut u8) i64 {
+fn refill(fd: i64, scratch: u8[]) i64 {
     while (1) {
         let n = read_view(fd, scratch);
         if (n != -4) { return n; }
@@ -171,20 +171,20 @@ pub const MAX_LINE_BYTES = 9223372036854775807;
 
 struct GrowingLine { pending_cr: bool }
 
-fn growth_check(reader: mut self::Reader, scratch: []mut u8, limit: i64) i64 {
+fn growth_check(reader: mut self::Reader, scratch: u8[], limit: i64) i64 {
     if (limit < 0) { return -22; }
     if (reader.status <= 0) { return reader.status; }
     if (!self::valid_scratch(len(scratch), reader.pos, reader.end)) { return -22; }
     return 1;
 }
 
-fn growth_append(out: mut owned_bytes, data: []u8, limit: i64) i64 {
+fn growth_append(out: mut owned_bytes, data: readonly u8[], limit: i64) i64 {
     if (len(data) > limit - bytes_len(out)) { return -34; }
     return bytes_append(out, data);
 }
 
 fn growth_feed(reader: mut self::Reader, line: mut self::GrowingLine,
-               scratch: []mut u8, out: mut owned_bytes, limit: i64) i64 {
+               scratch: u8[], out: mut owned_bytes, limit: i64) i64 {
     let start = reader.pos;
     let frag = self::scan_fragment(scratch, start, reader.end, line.pending_cr);
     if ((frag.flags & self::SCAN_PREFIX_CR) != 0) {
@@ -218,12 +218,12 @@ fn growth_finish(reader: mut self::Reader, line: mut self::GrowingLine,
 
 // Caller owns the descriptor, prefetched scratch and growable output.
 // Only Line publishes payload bytes. Failure clears a partial prefix.
-pub fn next_growing(reader: mut self::Reader, scratch: []mut u8,
+pub fn next_growing(reader: mut self::Reader, scratch: u8[],
                     out: mut owned_bytes) self::GrowingNext {
     return self::next_growing_limited(mut reader, scratch, mut out, self::MAX_LINE_BYTES);
 }
 
-pub fn next_growing_limited(reader: mut self::Reader, scratch: []mut u8,
+pub fn next_growing_limited(reader: mut self::Reader, scratch: u8[],
                             out: mut owned_bytes, limit: i64) self::GrowingNext {
     let ready = self::growth_check(mut reader, scratch, limit);
     if (ready < 0) { return self::GrowingNext.Failed(ready); }
@@ -246,7 +246,7 @@ pub fn next_growing_limited(reader: mut self::Reader, scratch: []mut u8,
 
 // Same growing contract; no descriptor is obtained from or stored for file.
 pub fn next_growing_file(reader: mut self::Reader, file: mut File(read),
-                        scratch: []mut u8, out: mut owned_bytes, limit: i64) self::GrowingNext {
+                        scratch: u8[], out: mut owned_bytes, limit: i64) self::GrowingNext {
     if (reader.fd != -1) { return self::GrowingNext.Failed(-22); }
     let ready = self::growth_check(mut reader, scratch, limit);
     if (ready < 0) { return self::GrowingNext.Failed(ready); }
@@ -272,7 +272,7 @@ pub fn init_input() self::Reader { return self::init_file(); }
 
 // Keep the same input and scratch for the complete stream.
 // The reader does not take ownership of the input and never closes it.
-pub fn next_input(reader: mut self::Reader, source: scoped Input, scratch: []mut u8,
+pub fn next_input(reader: mut self::Reader, source: scoped Input, scratch: u8[],
                   out: mut owned_bytes, limit: i64) self::GrowingNext {
     let ready = self::growth_check(mut reader, scratch, limit);
     if (ready < 0) { return self::GrowingNext.Failed(ready); }

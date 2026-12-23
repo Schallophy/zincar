@@ -1,6 +1,6 @@
 // io.zcr — slice-based read/write.
 //
-// The API under test is lib/sliceio.zcr: io_read / io_write / io_write_all take []u8, so a safe
+// The API under test is lib/sliceio.zcr: io_read / io_write / io_write_all take readonly u8[], so a safe
 // program never names a pointer. What is checked here is not "the bytes arrive" alone:
 //   - a short read stops at EOF and the next read is 0;
 //   - io_write_all drains a short write: 256 KiB through a pipe whose reader is a child;
@@ -191,7 +191,7 @@ fn main(hp, sp) i64 {
     let rfd = get64(fds) & 4294967295;
     let wfd = (get64(fds) >> 32) & 4294967295;
     var b8_storage:[8]u8 = [];
-    let b8 = view_mut(b8_storage);
+    let b8 = b8_storage[0..len(b8_storage)];
     let wr = io_write(wfd, "abc");
     sys_close(wfd);
     let n1 = io_read(rfd, b8);
@@ -204,7 +204,7 @@ fn main(hp, sp) i64 {
     // --- [3/4] short writes through a 256 KiB pipe ----------------------
     tst_out("[3/4] io_write_all drains a short write (256 KiB, child reader)\n");
     var big_storage:[CAP]u8 = [];
-    let big = view_mut(big_storage);
+    let big = big_storage[0..len(big_storage)];
     var i = 0;
     while (i < CAP) {
         big[i] = ((i * 7 + 3) % 251).trunc_u8();
@@ -265,17 +265,17 @@ fn main(hp, sp) i64 {
 
     var bytes: [5]u8 = [97, 98, 99, 0, 99];
     io_ok(st, "str_copy_bytes leaves a short destination and its tail unchanged",
-          str_copy_bytes(view_mut(bytes)[0..2], "abc") == 0 - 34 &&
+          str_copy_bytes(bytes[0..2], "abc") == 0 - 34 &&
           bytes[0] == 97 && bytes[1] == 98 && bytes[4] == 99);
     io_ok(st, "str_copy_bytes distinguishes empty from null",
-          str_copy_bytes(view_mut(bytes)[0..0], "") == 0 &&
-          str_copy_bytes(view_mut(bytes)[0..5], 0) == 0 - 22);
+          str_copy_bytes(bytes[0..0], "") == 0 &&
+          str_copy_bytes(bytes[0..5], 0) == 0 - 22);
     io_ok(st, "str_copy_bytes accepts exact capacity without a terminator",
-          str_copy_bytes(view_mut(bytes)[0..3], "xyz") == 3 && bytes[3] == 0 && bytes[4] == 99);
+          str_copy_bytes(bytes[0..3], "xyz") == 3 && bytes[3] == 0 && bytes[4] == 99);
     var alias: str = 0;
     unsafe { alias = ptr(bytes); }
     io_ok(st, "str_copy_bytes preserves overlapping source bytes",
-          str_copy_bytes(view_mut(bytes)[1..4], alias) == 3 &&
+          str_copy_bytes(bytes[1..4], alias) == 3 &&
           bytes[1] == 120 && bytes[2] == 121 && bytes[3] == 122 && bytes[4] == 99);
 
     return tst_summary(st, "io");

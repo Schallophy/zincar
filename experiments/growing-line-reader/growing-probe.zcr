@@ -13,7 +13,7 @@ fn emit_pair(a: i64, b: i64) i64 {
         header[i] = digits[(a >> shift) & 15];
         header[i + 16] = digits[(b >> shift) & 15];
     }
-    return io::write_all(io::STDOUT, view_mut(header));
+    return io::write_all(io::STDOUT, header);
 }
 
 fn mix(digest: i64, n: i64, ending: i64, first: i64, last: i64) i64 {
@@ -32,7 +32,7 @@ fn consume(line: mut owned_bytes, frames: bool, maximum: i64, setup: i64) i64 {
         if (start < 0) { return 3; }
     }
     while (1) {
-        match (line_reader::next_growing(mut reader, view_mut(scratch), mut line)) {
+        match (line_reader::next_growing(mut reader, scratch, mut line)) {
             case Line(n, ending) {
                 if (frames) {
                     if (emit_pair(ending, n) < 0 || debug_frame(mut line, n) != 0) { return 3; }
@@ -72,8 +72,8 @@ fn debug_frame(line: mut owned_bytes, n: i64) i64 {
     // The independent byte-oracle fixtures use at most 1 MiB of output.
     // This acceptance-only copy avoids needing an escaped or borrowed view.
     var copy: [1048576]u8 = [];
-    if (n > len(copy) || bytes_copy_to(line, view_mut(copy)) != n) { return 3; }
-    if (io::write_all(io::STDOUT, view_mut(copy)[0..n]) < 0) { return 3; }
+    if (n > len(copy) || bytes_copy_to(line, copy) != n) { return 3; }
+    if (io::write_all(io::STDOUT, copy[0..n]) < 0) { return 3; }
     return 0;
 }
 

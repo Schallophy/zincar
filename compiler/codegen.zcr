@@ -127,12 +127,12 @@ fn tc_is_arr(c) {
     if (c_cft(c)) { return 0; }
     return ((c >> 8) & 1) != 0 && !is_named(c);
 }
-// A str value is one address. The bit8 flag means array/slice: [N]str and []str have
+// A str value is one address. The bit8 flag means array/slice: [N]str and readonly str[] have
 // str elements, but the value itself is not a str.
 fn tc_is_string(c) {
     return tc_base(c) == 15 && tc_depth(c) == 0 && ((c >> 8) & 1) == 0;
 }
-// `[]T`: the array flag with length 0 (the length of `[N]T` is >= 1; a struct id also occupies bit8, so it is excluded).
+// `readonly T[]`: the array flag with length 0 (the length of `[N]T` is >= 1; a struct id also occupies bit8, so it is excluded).
 fn tc_is_slice(c) {
     if (c == 0 || c_cft(c)) { return 0; }
     if (is_named(c)) { return 0; }
@@ -154,7 +154,7 @@ fn tc_arr_len(c) {
     return c >> 9;
 }
 // Keep the stride of an indexed element in sync with sizeof, including
-// sign/zero-extension widths. str[i] is a byte, but e.g. []str stores addresses.
+// sign/zero-extension widths. str[i] is a byte, but e.g. readonly str[] stores addresses.
 fn tc_elem_width(c) {
     let et = tc_elem_type(c);
     if (tc_depth(et) >= 1 || tc_base(et) == 10 || c_handle(et)) { return 8; }
@@ -323,9 +323,9 @@ fn g_type(c) {
     if (c_bytes_mut(c)) { zcr_eprint("mut cbytes"); return 0; }
     if (c_cstrs(c)) { zcr_eprint("cstrs"); return 0; }
     if (tc_is_slice(c) != 0) {
-        zcr_eprint("[]");
-        if (tc_rw_view(c)) { zcr_eprint("mut "); }
+        if (tc_rw_view(c) == 0) { zcr_eprint("readonly "); }
         g_type_base(c & 15);
+        zcr_eprint("[]");
         return 0;
     }
     if (tc_is_arr(c) != 0) {
@@ -381,10 +381,10 @@ fn tc_fail_ret(g, line, dst, src) i64 {
     return tc_done(g, dst, src);
 }
 // str is a read-only byte sequence: its bytes may live in the read-only segment, so
-// s[i] = v is rejected. Mutable bytes go through []u8 or a raw *u8.
+// s[i] = v is rejected. Mutable bytes go through u8[] or a raw *u8.
 fn tc_reject_str_store(g, line, base) i64 {
     if (tc_is_string(base) != 0) {
-        g_fail(g, line, "cannot store through str (strings are read-only; use []u8 or *u8)");
+        g_fail(g, line, "cannot store through str (strings are read-only; use u8[] or *u8)");
     }
     return 0;
 }
@@ -396,7 +396,7 @@ fn tc_reject_readonly_store(g, line, base) i64 {
     return 0;
 }
 // Field and element stores go through the same rule. Slice stores stay with
-// gen_slice_operand, which already validates []T / [N]T / string / alloc.
+// gen_slice_operand, which already validates T[] / readonly T[] / [N]T / string / alloc.
 fn tc_check_store(g, line, dst, val) i64 {
     if (dst == 0 || is_null_lit(val) != 0 || tc_is_slice(dst) != 0) { return 0; }
     tc_check_lit(g, line, dst, val);
@@ -968,13 +968,6 @@ fn expr_type(g, e) {
         return 4;
     }
     if (k == 18) {
-        if (name_is(n_name(e), n_namelen(e), "view_mut", 8) && n_kids(e) == 1) {
-            let arg = n_child(e);
-            if (n_kind(arg) == 18 && name_is(n_name(arg), n_namelen(arg), "alloc", 5)) { return 256 | SLICE_RW | 5; }
-            let c = expr_type(g, arg);
-            if (tc_is_arr(c)) { return 256 | SLICE_RW | tc_elem_type(c); }
-            return 0;
-        }
         if (name_is(n_name(e), n_namelen(e), "ptr", 3)) {
             // The type of ptr(s) is *T: take the base slice's element type and add one pointer level.
             let c = expr_type(g, n_kid(e, 0));
@@ -1001,10 +994,15 @@ fn expr_type(g, e) {
         let et = g_tc_elem_type(g, bt, n_line(e));
         return c_field_expr_type(g, et);
     }
-    if (k == 28) {                          // even a range on [N]T is []T
-        let c = expr_type(g, n_kid(e, 0));
+    if (k == 28) {                          // a range preserves the source view capability
+        let base = n_kid(e, 0);
+        let c = expr_type(g, base);
         if (tc_is_slice(c)) { return c; }
-        if (tc_is_arr(c)) { return 256 | tc_base(c); }
+        if (tc_is_arr(c)) {
+            var perm = 0;
+            if (place_writable(g, base)) { perm = SLICE_RW; }
+            return 256 | tc_base(c) | perm;
+        }
     }
     return 0;
 }
@@ -1907,7 +1905,7 @@ fn c_bytes_arg(g, a, line) {
         let pr = gen_read_slice(g, a, line, 1);
         return vp_a(pr);
     }
-    g_fail(g, line, "C byte buffer argument requires []u8, [N]u8, str, cstr, cbytes or 0");
+    g_fail(g, line, "C byte buffer argument requires readonly u8[], [N]u8, str, cstr, cbytes or 0");
     return 0;
 }
 // Mutable byte buffers are a call-scoped writable borrow; C must not retain
@@ -1919,23 +1917,23 @@ fn c_mutable_bytes_arg(g, a, line) {
     if (c_bytes_mut(at)) { return gen_expr(g, a); }
     if (tc_is_slice(at) && tc_elem_type(at) == 5) {
         if (!tc_rw_view(at)) {
-            g_fail(g, line, "C mutable byte buffer argument requires writable []mut u8, writable [N]u8, mut cbytes or 0");
+            g_fail(g, line, "C mutable byte buffer argument requires writable u8[], writable [N]u8, mut cbytes or 0");
         }
         let pr = gen_slice_operand(g, a, line, 1);
         return vp_a(pr);
     }
     if (tc_arr_len(at) != 0 && tc_elem_type(at) == 5) {
         if (!place_writable(g, a)) {
-            g_fail(g, line, "C mutable byte buffer argument requires writable []mut u8, writable [N]u8, mut cbytes or 0");
+            g_fail(g, line, "C mutable byte buffer argument requires writable u8[], writable [N]u8, mut cbytes or 0");
         }
         let pr = gen_read_slice(g, a, line, 1);
         return vp_a(pr);
     }
     if (at == 21 && n_kind(a) != 17) { return c_pointer_arg(g, a, 21); }
-    g_fail(g, line, "C mutable byte buffer argument requires writable []mut u8, writable [N]u8, mut cbytes or 0");
+    g_fail(g, line, "C mutable byte buffer argument requires writable u8[], writable [N]u8, mut cbytes or 0");
     return 0;
 }
-// const char *const *: either a pointer array ([N]str/[]str), cstrs handle,
+// const char *const *: either a pointer array ([N]str/readonly str[]), cstrs handle,
 // or the address of one local string pointer. Storage is only read by C.
 fn c_out_compare(g, e) {
     let hta = expr_type(g, n_kid(e, 0));
@@ -1986,7 +1984,7 @@ fn c_cstrs_arg(g, a, line) {
         let pr = gen_read_slice(g, a, line, 8);
         return vp_a(pr);
     }
-    g_fail(g, line, "C string pointer-array argument requires [N]str, []str, & of a local str/cstr, cstrs or 0");
+    g_fail(g, line, "C string pointer-array argument requires [N]str, readonly str[], & of a local str/cstr, cstrs or 0");
     return 0;
 }
 fn c_fnaddr_type(g, e) {
@@ -2829,7 +2827,6 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "len", 3)) { return 4; }
     if (name_is(p, n, "slice_copy", 10)) { return 20; }
     if (name_is(p, n, "slice_overlaps", 14)) { return 8; }
-    if (name_is(p, n, "view_mut", 8)) { return 4; }
     if (name_is(p, n, "ptr", 3)) { return 5; }
     if (name_is(p, n, "alloc", 5)) { return 5; }
     if (name_is(p, n, "get64", 5)) { return 5; }
@@ -3191,8 +3188,8 @@ fn bind_slot(g, v) {
     own_set(g, t);
     return vnew(g, 1, t);
 }
-// At a typed boundary, checking the stride alone would let []i64 become
-// []str, or a byte buffer become []bool without normalization. A view never
+// At a typed boundary, checking the stride alone would let readonly i64[] become
+// readonly str[], or a byte buffer become readonly bool[] without normalization. A view never
 // converts elements. Intrinsic uses such as len/ptr keep the operand's type.
 fn place_writable(g, e) {
     let t = expr_type(g, e);
@@ -3205,8 +3202,12 @@ fn place_writable(g, e) {
 }
 fn gen_slice_as(g, e, line, dst) { return gen_slice_checked(g, e, line, dst, 0); }
 fn gen_slice_checked(g, e, line, dst, scoped) {
-    if (tc_rw_view(dst) && !is_null_lit(e) && !tc_rw_view(expr_type(g, e))) {
-        g_fail(g, line, "cannot initialize writable view from read-only storage; use view_mut(var_owner)");
+    let src_t = expr_type(g, e);
+    var writable_src = tc_rw_view(src_t);
+    if (tc_is_arr(src_t) != 0 && place_writable(g, e)) { writable_src = 1; }
+    if (n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "alloc", 5)) { writable_src = 1; }
+    if (tc_rw_view(dst) && !is_null_lit(e) && writable_src == 0) {
+        g_fail(g, line, "cannot initialize writable view from read-only storage");
     }
     let width = tc_elem_width(dst);
     if (get64(g + 232) == 0) {
@@ -3230,26 +3231,16 @@ fn gen_slice_checked(g, e, line, dst, scoped) {
     if (scoped) { return gen_read_slice(g, e, line, width); }
     return gen_slice_operand(g, e, line, width);
 }
-// An expression that is expected to be []T → (ptr, len). wantw is the target element width in bytes.
+// An expression that is expected to be readonly T[] → (ptr, len). wantw is the target element width in bytes.
 // A view preserves the element count, so all sources (including calls) must match the stride.
 fn gen_slice_operand(g, e, line, wantw) {
     if (scoped_bytes_expr(g, e) || is_bytes_view(e) || is_argv_view(e) || is_str_view(e)) {
-        g_fail(g, line, "scoped byte view must not escape; use a scoped []u8 parameter");
+        g_fail(g, line, "scoped byte view must not escape; use a scoped readonly u8[] parameter");
     }
     return gen_read_slice(g, e, line, wantw);
 }
 fn gen_read_slice(g, e, line, wantw) {
     let k = n_kind(e);
-    if (k == 18 && name_is(n_name(e), n_namelen(e), "view_mut", 8)) {
-        if (n_kids(e) != 1) { g_fail(g, line, "view_mut requires exactly one array or view"); }
-        let src = n_child(e);
-        if (n_kind(src) == 18 && name_is(n_name(src), n_namelen(src), "alloc", 5)) {
-            if (!get64(g + 232)) { g_fail(g, line, "view_mut of alloc requires explicit unsafe"); }
-            return gen_slice_operand(g, src, line, wantw);
-        }
-        if (!place_writable(g, src)) { g_fail(g, line, "view_mut requires writable storage"); }
-        return gen_slice_operand(g, src, line, wantw);
-    }
     if (k == 15) {                          // variable/parameter
         let b = lookup(g, n_name(e), n_namelen(e), line);
         reject_active_borrow(g, b, line);
@@ -3267,7 +3258,7 @@ fn gen_read_slice(g, e, line, wantw) {
                             0, tc_arr_len(c));
         }
         g_fail_name(g, line, "", n_name(e), n_namelen(e),
-                    " not a matching slice or [N]T (slice initializer only supports []T, [N]T, string, alloc(N))");
+                    " not a matching view or [N]T (view initializer only supports T[], [N]T, string, alloc(N))");
     }
     if (k == 24) {                          // slice field p.f: two 8-byte slots
         let bt = expr_type(g, n_kid(e, 0));
@@ -3289,7 +3280,7 @@ fn gen_read_slice(g, e, line, wantw) {
     }
     if (k == 14) {                          // string: the length excludes the trailing 0
         if (wantw != 1) {
-            g_fail(g, line, "strings can only initialize []u8 (elements are bytes)");
+            g_fail(g, line, "strings can only initialize readonly u8[] (elements are bytes)");
         }
         let t = new_tmp(g);
         let sym = intern(g, n_blob(e), n_extra(e));
@@ -3299,7 +3290,7 @@ fn gen_read_slice(g, e, line, wantw) {
     if (k == 18 && name_is(n_name(e), n_namelen(e), "alloc", 5)) {
         require_unsafe(g, line, "alloc");
         if (wantw != 1) {
-            g_fail(g, line, "alloc can only initialize []u8 (byte-wise allocation; for []i64 use [N]i64 or a ptr view)");
+            g_fail(g, line, "alloc can only initialize u8[] (byte-wise allocation; for i64[] use [N]i64 or a ptr view)");
         }
         let size = alloc_size(g, e, line);
         let t = new_tmp(g);
@@ -3323,7 +3314,7 @@ fn gen_read_slice(g, e, line, wantw) {
         }
         g_fail(g, line, "function does not return a slice, cannot be used as slice initial value");
     }
-    g_fail(g, line, "Slice initial value only supports alloc(N), [N]T, string, []T variable, s[a..b], slice call, or 0");
+    g_fail(g, line, "View initial value only supports alloc(N), [N]T, string, T[] variable, s[a..b], view call, or 0");
     return 0;
 }
 // len(s): a slice takes the second slot; [N]T takes the compile-time length.
@@ -3628,12 +3619,14 @@ fn gen_slice_copy(g, e, line) i64 {
     let son = n_kid(e, 3);
     let cn = n_kid(e, 4);
     let dt = expr_type(g, dn);
-    if (tc_is_slice(dt) == 0 || tc_rw_view(dt) == 0 || (dt & 15) != 5) {
-        g_fail(g, line, "slice_copy destination must be a writable []mut u8 view");
+    var dst_ok = tc_is_slice(dt) && tc_rw_view(dt) && (dt & 15) == 5;
+    if (tc_is_arr(dt) && (dt & 15) == 5 && place_writable(g, dn)) { dst_ok = 1; }
+    if (!dst_ok) {
+        g_fail(g, line, "slice_copy destination must be a writable u8[] view");
     }
     let st = expr_type(g, sn);
     if ((tc_is_slice(st) == 0 && tc_arr_len(st) == 0) || (st & 15) != 5) {
-        g_fail(g, line, "slice_copy source must be a []u8 view or [N]u8 array");
+        g_fail(g, line, "slice_copy source must be a readonly u8[] view or [N]u8 array");
     }
     let dto = expr_type(g, don);
     let sto = expr_type(g, son);
@@ -4144,10 +4137,10 @@ fn call_fstring_arg(e) i64 {
     return 0;
 }
 fn gen_call(g, e, want_dst) {
-	if (is_argv_view(e)) { g_fail(g, n_line(e), "argv_view requires a direct scoped []u8 argument"); }
-	if (is_str_view(e)) { g_fail(g, n_line(e), "str_view requires a direct scoped []u8 argument"); }
+	if (is_argv_view(e)) { g_fail(g, n_line(e), "argv_view requires a direct scoped readonly u8[] argument"); }
+	if (is_str_view(e)) { g_fail(g, n_line(e), "str_view requires a direct scoped readonly u8[] argument"); }
 	if (is_bytes_view(e)) {
-		g_fail(g, n_line(e), "bytes_view is only valid as a direct argument to a scoped []u8 parameter");
+		g_fail(g, n_line(e), "bytes_view is only valid as a direct argument to a scoped readonly u8[] parameter");
 	}
 	let p = n_name(e);
 	let n = n_namelen(e);
@@ -4200,9 +4193,6 @@ fn gen_call(g, e, want_dst) {
 		}
 		if (name_is(p, n, "ptr", 3)) {
 			return gen_ptr(g, e, line);
-		}
-		if (name_is(p, n, "view_mut", 8)) {
-			g_fail(g, line, "view_mut produces a view, not a scalar");
 		}
 		if (name_is(p, n, "alloc", 5)) {
 			return gen_alloc(g, e, line);
@@ -4316,7 +4306,7 @@ fn gen_call(g, e, want_dst) {
 	}
 	return 0;
 }
-// [N]T and []T bounds checks trap through the existing branch/exit shape; *T is unchecked.
+// [N]T and readonly T[] bounds checks trap through the existing branch/exit shape; *T is unchecked.
 // Build "<file>:<line>: <text>\n" at compile time, using the loader's original-file
 // map. The runtime only sees one data-segment string, so the IR waist does not change.
 fn trap_msg(g, line, tp, tn) i64 {
@@ -4400,7 +4390,7 @@ fn gen_range_base(g, e, line, wantw) {
     }
     if (k == 15) {
         lookup(g, n_name(e), n_namelen(e), line);
-        g_fail(g, line, "Interval slice base address must be a matching []T or [N]T");
+        g_fail(g, line, "Interval slice base address must be a matching T[] or [N]T");
     }
     if (k == 24) { g_fail(g, line, "The range slice base address must be a slice field"); }
     if (k == 18) { g_fail(g, line, "The range slice base address must be a slice-returning function"); }
@@ -4889,7 +4879,7 @@ fn gen_expr(g, e) {
 				return vnew(g, 1, t);
 			}
 		}
-		// Two string literals fold into one at compile time. Strings are []u8, so
+		// Two string literals fold into one at compile time. Strings are readonly u8[], so
 		// mixing them with a binary operator is not arithmetic and is rejected below.
 		if (name_is(n_name(e), n_namelen(e), "+", 1)) {
 			let la = n_kid(e, 0);
@@ -4943,7 +4933,7 @@ fn gen_expr(g, e) {
 		if (is_enum(rt)) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
 		if (is_record(rt)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
 		if (tc_is_slice(rt)) {
-			g_fail(g, n_line(e), "A function returns a slice, which cannot be used as a single value (bind it to []T first)");
+			g_fail(g, n_line(e), "A function returns a view, which cannot be used as a single value (bind it to T[] first)");
 		}
 		return gen_call(g, e, 1);
 	}
@@ -6521,7 +6511,7 @@ fn safe_check_params(g, f) {
         g_pre(g, n_line(raw));
         zcr_eprint("parameter of safe function ");
         zcr_write_n(2, n_name(raw), n_namelen(raw));
-        g_done(" is a raw pointer/array; declare unsafe fn or use []T instead");
+        g_done(" is a raw pointer/array; declare unsafe fn or use T[] instead");
     }
     return 0;
 }

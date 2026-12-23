@@ -1,21 +1,21 @@
 // Safe byte range copy contract: bounds/error returns, no partial writes,
 // overlap memmove, zero-length no access, and left-to-right evaluation.
-fn mark(tr: []mut u8, slot: i64, digit: i64, value: i64) i64 {
+fn mark(tr: u8[], slot: i64, digit: i64, value: i64) i64 {
     tr[slot] = digit.trunc_u8();
     return value;
 }
 
-fn pick_mut(tr: []mut u8, slot: i64, digit: i64, v: []mut u8) []mut u8 {
+fn pick_mut(tr: u8[], slot: i64, digit: i64, v: u8[]) u8[] {
     tr[slot] = digit.trunc_u8();
     return v;
 }
 
-fn pick_ro(tr: []mut u8, slot: i64, digit: i64, v: []u8) []u8 {
+fn pick_ro(tr: u8[], slot: i64, digit: i64, v: readonly u8[]) readonly u8[] {
     tr[slot] = digit.trunc_u8();
     return v;
 }
 
-fn eq8(a: []u8, b: []u8, n: i64) i64 {
+fn eq8(a: readonly u8[], b: readonly u8[], n: i64) i64 {
     var i = 0;
     while (i < n) {
         if (a[i] != b[i]) { return 0; }
@@ -27,92 +27,92 @@ fn eq8(a: []u8, b: []u8, n: i64) i64 {
 fn main() i64 {
     var a: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8];
     var b: [8]u8 = [9, 9, 9, 9, 9, 9, 9, 9];
-    if (slice_copy(view_mut(b), 0, a, 0, 4) != 0) { return 1; }
+    if (slice_copy(b, 0, a, 0, 4) != 0) { return 1; }
     if (!eq8(b, a, 4) || b[4] != 9) { return 2; }
-    let arw = view_mut(a);
-    if (slice_copy(view_mut(b)[4..8], 0, arw, 4, 4) != 0) { return 3; }
+    let arw = a[0..len(a)];
+    if (slice_copy(b[4..8], 0, arw, 4, 4) != 0) { return 3; }
     if (b[4] != 5 || b[7] != 8) { return 4; }
 
     // Exact full copy and writable subrange destination.
     var full: [4]u8 = [5, 6, 7, 8];
     var tdst: [4]u8 = [1, 1, 1, 1];
-    if (slice_copy(view_mut(tdst), 0, full, 0, 4) != 0) { return 5; }
+    if (slice_copy(tdst, 0, full, 0, 4) != 0) { return 5; }
     if (tdst[0] != 5 || tdst[3] != 8) { return 6; }
-    if (slice_copy(view_mut(tdst)[1..3], 0, full, 2, 2) != 0) { return 7; }
+    if (slice_copy(tdst[1..3], 0, full, 2, 2) != 0) { return 7; }
     if (tdst[0] != 5 || tdst[1] != 7 || tdst[2] != 8 || tdst[3] != 8) { return 8; }
 
     // Zero length at every valid endpoint, including null empty views.
     var z: [4]u8 = [7, 7, 7, 7];
-    if (slice_copy(view_mut(z), 0, a, 0, 0) != 0 || z[0] != 7) { return 9; }
-    if (slice_copy(view_mut(z), 4, a, 8, 0) != 0) { return 10; }
-    if (slice_copy(view_mut(z), 2, a, 1, 0) != 0) { return 11; }
-    let empty: []mut u8 = 0;
-    let esrc: []u8 = 0;
+    if (slice_copy(z, 0, a, 0, 0) != 0 || z[0] != 7) { return 9; }
+    if (slice_copy(z, 4, a, 8, 0) != 0) { return 10; }
+    if (slice_copy(z, 2, a, 1, 0) != 0) { return 11; }
+    let empty: u8[] = 0;
+    let esrc: readonly u8[] = 0;
     if (slice_copy(empty, 0, esrc, 0, 0) != 0) { return 12; }
-    if (slice_copy(view_mut(z), 5, a, 0, 0) != 0 - 34) { return 50; }
-    if (slice_copy(view_mut(z), 0, a, 9, 0) != 0 - 34) { return 51; }
-    if (slice_copy(view_mut(z), 0 - 1, a, 0, 0) != 0 - 22) { return 52; }
+    if (slice_copy(z, 5, a, 0, 0) != 0 - 34) { return 50; }
+    if (slice_copy(z, 0, a, 9, 0) != 0 - 34) { return 51; }
+    if (slice_copy(z, 0 - 1, a, 0, 0) != 0 - 22) { return 52; }
     if (z[0] != 7) { return 53; }
 
     // Failure leaves the destination unchanged; negative and huge values do not wrap.
     var guard: [4]u8 = [11, 12, 13, 14];
-    if (slice_copy(view_mut(guard), 0, a, 0, 5) != 0 - 34) { return 13; }
+    if (slice_copy(guard, 0, a, 0, 5) != 0 - 34) { return 13; }
     if (guard[0] != 11 || guard[3] != 14) { return 14; }
-    if (slice_copy(view_mut(guard), 4, a, 0, 1) != 0 - 34) { return 15; }
-    if (slice_copy(view_mut(guard), 0, a, 8, 1) != 0 - 34) { return 16; }
-    if (slice_copy(view_mut(guard), 0, a, 7, 2) != 0 - 34) { return 17; }
+    if (slice_copy(guard, 4, a, 0, 1) != 0 - 34) { return 15; }
+    if (slice_copy(guard, 0, a, 8, 1) != 0 - 34) { return 16; }
+    if (slice_copy(guard, 0, a, 7, 2) != 0 - 34) { return 17; }
     if (guard[0] != 11 || guard[3] != 14) { return 18; }
-    if (slice_copy(view_mut(guard), 0 - 1, a, 0, 1) != 0 - 22) { return 19; }
-    if (slice_copy(view_mut(guard), 0, a, 0 - 1, 1) != 0 - 22) { return 20; }
-    if (slice_copy(view_mut(guard), 0, a, 0, 0 - 1) != 0 - 22) { return 21; }
+    if (slice_copy(guard, 0 - 1, a, 0, 1) != 0 - 22) { return 19; }
+    if (slice_copy(guard, 0, a, 0 - 1, 1) != 0 - 22) { return 20; }
+    if (slice_copy(guard, 0, a, 0, 0 - 1) != 0 - 22) { return 21; }
     let imin: i64 = 0 - 9223372036854775807 - 1;
     let imax: i64 = 9223372036854775807;
-    if (slice_copy(view_mut(guard), imin, a, 0, 0) != 0 - 22) { return 22; }
-    if (slice_copy(view_mut(guard), 1, a, 0, imax) != 0 - 34) { return 23; }
-    if (slice_copy(view_mut(guard), imax, a, 0, 0) != 0 - 34) { return 24; }
+    if (slice_copy(guard, imin, a, 0, 0) != 0 - 22) { return 22; }
+    if (slice_copy(guard, 1, a, 0, imax) != 0 - 34) { return 23; }
+    if (slice_copy(guard, imax, a, 0, 0) != 0 - 34) { return 24; }
     if (guard[0] != 11 || guard[3] != 14) { return 25; }
 
     // Unsigned extremes are rejected or used without silent narrowing.
     let u64max: u64 = (0 - 1).trunc_u64();
     let u32max: u32 = 4294967295;
     let neg8: i8 = -1;
-    if (slice_copy(view_mut(guard), u64max, a, 0, 1) != 0 - 34) { return 26; }
-    if (slice_copy(view_mut(guard), 0, a, 0, u64max) != 0 - 34) { return 27; }
-    if (slice_copy(view_mut(guard), 0, a, 0, u32max) != 0 - 34) { return 28; }
-    if (slice_copy(view_mut(guard), neg8, a, 0, 1) != 0 - 22) { return 29; }
+    if (slice_copy(guard, u64max, a, 0, 1) != 0 - 34) { return 26; }
+    if (slice_copy(guard, 0, a, 0, u64max) != 0 - 34) { return 27; }
+    if (slice_copy(guard, 0, a, 0, u32max) != 0 - 34) { return 28; }
+    if (slice_copy(guard, neg8, a, 0, 1) != 0 - 22) { return 29; }
     if (guard[0] != 11 || guard[3] != 14) { return 30; }
 
     var wide: [256]u8 = [];
     wide[0] = 21;
     let off16: u16 = 254;
     let off32: u32 = 255;
-    if (slice_copy(view_mut(wide), off16, a, 0, 1) != 0) { return 31; }
-    if (slice_copy(view_mut(wide), off32, a, 1, 1) != 0) { return 32; }
+    if (slice_copy(wide, off16, a, 0, 1) != 0) { return 31; }
+    if (slice_copy(wide, off32, a, 1, 1) != 0) { return 32; }
     if (wide[254] != 1 || wide[255] != 2) { return 33; }
 
     // Bidirectional overlap is memmove, not forward-only corruption.
     var ov: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8];
-    if (slice_copy(view_mut(ov), 3, ov, 0, 3) != 0) { return 34; }
+    if (slice_copy(ov, 3, ov, 0, 3) != 0) { return 34; }
     if (ov[0] != 1 || ov[2] != 3 || ov[3] != 1 || ov[4] != 2 || ov[5] != 3) { return 35; }
     var ov2: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8];
-    if (slice_copy(view_mut(ov2), 0, ov2, 3, 3) != 0) { return 36; }
+    if (slice_copy(ov2, 0, ov2, 3, 3) != 0) { return 36; }
     if (ov2[0] != 4 || ov2[1] != 5 || ov2[2] != 6 || ov2[3] != 4) { return 37; }
-    if (slice_copy(view_mut(ov2), 2, ov2, 2, 4) != 0) { return 38; }
+    if (slice_copy(ov2, 2, ov2, 2, 4) != 0) { return 38; }
     if (ov2[2] != 6 || ov2[5] != 6) { return 39; }
     var ov3: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8];
-    if (slice_copy(view_mut(ov3), 1, ov3, 0, 7) != 0) { return 40; }
+    if (slice_copy(ov3, 1, ov3, 0, 7) != 0) { return 40; }
     if (ov3[0] != 1 || ov3[1] != 1 || ov3[7] != 7) { return 41; }
     var ov4: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8];
-    if (slice_copy(view_mut(ov4), 0, ov4, 1, 7) != 0) { return 42; }
+    if (slice_copy(ov4, 0, ov4, 1, 7) != 0) { return 42; }
     if (ov4[0] != 2 || ov4[6] != 8 || ov4[7] != 8) { return 43; }
 
     // All five operands evaluate once, left to right.
     var evdst: [4]u8 = [1, 2, 3, 4];
     var evsrc: [4]u8 = [5, 6, 7, 8];
     var marks: [5]u8 = [];
-    let dv = view_mut(evdst);
-    let sv: []u8 = evsrc;
-    let trv = view_mut(marks);
+    let dv = evdst[0..len(evdst)];
+    let sv: readonly u8[] = evsrc;
+    let trv = marks[0..len(marks)];
     if (slice_copy(pick_mut(trv, 0, 1, dv), mark(trv, 1, 2, 1), pick_ro(trv, 2, 3, sv), mark(trv, 3, 4, 2), mark(trv, 4, 5, 2)) != 0) { return 44; }
     if (marks[0] != 1 || marks[1] != 2 || marks[2] != 3 || marks[3] != 4 || marks[4] != 5) { return 45; }
     if (evdst[1] != 7 || evdst[2] != 8 || evdst[0] != 1 || evdst[3] != 4) { return 46; }
@@ -121,15 +121,15 @@ fn main() i64 {
     if (evdst[1] != 7 || evdst[2] != 8) { return 49; }
 
     // slice_overlaps: half-open byte-range intersection, no memory access.
-    if (slice_overlaps(a, view_mut(a)) != 1) { return 54; }
+    if (slice_overlaps(a, a) != 1) { return 54; }
     if (slice_overlaps(a[0..4], a[2..6]) != 1) { return 55; }
     if (slice_overlaps(a[0..4], a[4..8]) != 0) { return 56; }
     if (slice_overlaps(a[0..0], a) != 0) { return 57; }
-    let emp: []u8 = 0;
+    let emp: readonly u8[] = 0;
     if (slice_overlaps(emp, a) != 0 || slice_overlaps(a, emp) != 0) { return 58; }
-    if (slice_overlaps(view_mut(a)[0..3], view_mut(b)[1..4]) != 0) { return 59; }
+    if (slice_overlaps(a[0..3], b[1..4]) != 0) { return 59; }
     var otr: [2]u8 = [];
-    let otrv = view_mut(otr);
+    let otrv = otr[0..len(otr)];
     if (slice_overlaps(pick_ro(otrv, 0, 7, a), pick_ro(otrv, 1, 9, a)) != 1) { return 60; }
     if (otr[0] != 7 || otr[1] != 9) { return 61; }
     return 42;

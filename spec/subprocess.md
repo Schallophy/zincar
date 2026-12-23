@@ -16,7 +16,7 @@ fn main() i64 {
 }
 ```
 
-`run(path: str, args: []str, environment: []str) Outcome` waits for one direct
+`run(path: str, args: readonly str[], environment: readonly str[]) Outcome` waits for one direct
 child. The kernel receives `path` as the executable path and `argv[0]`; `args`
 are appended, including empty strings. Relative paths are relative to the
 current directory. The library does not search PATH, invoke a shell, expand

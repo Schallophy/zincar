@@ -21,7 +21,7 @@ fn main() i64 {
   even after the source owners exit. An ordinary safe non-entry function
   can return a named snapshot as `ByteSnapshot`; bind that result directly.
 - `bytes_len`, `bytes_read`, and `bytes_view` apply to both. The view
-  is read-only and may only be passed directly to a `scoped []u8`
+  is read-only and may only be passed directly to a `scoped readonly u8[]`
   consumer; it cannot escape. An incompatible borrow is a compile error.
 - `bytes_append` appends a whole byte array or view; `bytes_write` writes
   a single checked byte at a checked index. Both reject a snapshot.

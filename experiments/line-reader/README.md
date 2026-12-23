@@ -21,7 +21,7 @@ fn consume(fd: i64) i64 {
     var scratch: [8192]u8 = [];
     var payload: [16384]u8 = [];
     while (1) {
-        match (line_reader::next(mut reader, view_mut(scratch), view_mut(payload))) {
+        match (line_reader::next(mut reader, scratch, payload)) {
             case Line(n, ending) { /* consume payload[0..n] using ending */ }
             case End() { return 0; }
             case Overlong() { continue; }

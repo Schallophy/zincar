@@ -74,7 +74,7 @@ fn main() i64 {
     var scratch: [8192]u8 = [];
     let line = owned_bytes(); // or owned_bytes(65536) for untrusted input
     while (1) {
-        match (line_reader::next_growing(mut reader, view_mut(scratch), mut line)) {
+        match (line_reader::next_growing(mut reader, scratch, mut line)) {
             case Line(n, _) {
                 if (n > 0 && bytes_read(line, 0) == 35) {
                     if (io::write_line(io::STDOUT, "comment") < 0) { return 1; }

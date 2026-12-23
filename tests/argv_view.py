@@ -5,8 +5,8 @@ import sys
 SOURCE = """use std.args
 use std.io
 
-fn find(needle: scoped []u8) i64 {
-    let text: []u8 = "A\u8bcd😀Z";
+fn find(needle: scoped readonly u8[]) i64 {
+    let text: readonly u8[] = "A\u8bcd😀Z";
     for (var i = 0; i + len(needle) <= len(text); i = i + 1) {
         var k = 0;
         while (k < len(needle) && text[i + k] == needle[k]) { k = k + 1; }
@@ -15,7 +15,7 @@ fn find(needle: scoped []u8) i64 {
     return -1;
 }
 
-fn echo(bytes: scoped []u8) i64 {
+fn echo(bytes: scoped readonly u8[]) i64 {
     return io::write_all(io::STDOUT, bytes);
 }
 
@@ -51,24 +51,24 @@ def exercise(compiler, root, target, work, *, build, cli, env=None):
         return run(compiler, source_arg, "--safe", "--emit=ir", "--target=" + target,
                    "--stdlib-root=" + (root / "lib").as_posix())
 
-    src.write_text("fn size(b: scoped []u8) i64 { return len(b); }\n"
+    src.write_text("fn size(b: scoped readonly u8[]) i64 { return len(b); }\n"
                    "fn main() i64 { return size(argv_view(0)); }", encoding="utf-8")
     ir = emit_ir()
     assert ir.returncode == 0 and not ir.stderr, ir
     assert b"alloca" not in ir.stdout and b"memcpy" not in ir.stdout and b"load1[" in ir.stdout, ir.stdout
 
     for suffix, ordinal in (("negative", "-1"), ("missing", "1")):
-        src.write_text("fn size(b: scoped []u8) i64 { return len(b); }\n"
+        src.write_text("fn size(b: scoped readonly u8[]) i64 { return len(b); }\n"
                        f"fn main() i64 {{ return size(argv_view({ordinal})); }}", encoding="utf-8")
         trap = run(build("argv-view-trap-" + suffix, source_arg), cwd=work)
         assert trap.returncode == 1 and not trap.stdout and b"index out of bounds" in trap.stderr, trap
     for text in (
         "fn main() i64 { let a = argv_view(0); return len(a); }",
-        "fn f(b: []u8) i64 { return len(b); } fn main() i64 { return f(argv_view(0)); }",
-        "fn f(b: scoped []u8) i64 { unsafe { return ptr(b); } } fn main() i64 { return f(argv_view(0)); }",
-        "fn f(b: scoped []u8) []u8 { return b; } fn main() i64 { f(argv_view(0)); return 0; }",
-        "fn f(b: scoped []u8) i64 { b[0] = 1; return 0; } fn main() i64 { return f(argv_view(0)); }",
-        'fn f(b: scoped []u8) i64 { return len(b); } fn main() i64 { return f(argv_view("x")); }',
+        "fn f(b: readonly u8[]) i64 { return len(b); } fn main() i64 { return f(argv_view(0)); }",
+        "fn f(b: scoped readonly u8[]) i64 { unsafe { return ptr(b); } } fn main() i64 { return f(argv_view(0)); }",
+        "fn f(b: scoped readonly u8[]) readonly u8[] { return b; } fn main() i64 { f(argv_view(0)); return 0; }",
+        "fn f(b: scoped readonly u8[]) i64 { b[0] = 1; return 0; } fn main() i64 { return f(argv_view(0)); }",
+        'fn f(b: scoped readonly u8[]) i64 { return len(b); } fn main() i64 { return f(argv_view("x")); }',
     ):
         src.write_text(text, encoding="utf-8")
         result = emit_ir()

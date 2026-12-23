@@ -35,7 +35,7 @@ const MAX_DIGITS = 17;
 const FIXED_MIN = 0 - 4;
 const FIXED_MAX = 15;
 
-unsafe fn fmt_core(bits: u64, dst: []mut u8) i64 {
+unsafe fn fmt_core(bits: u64, dst: u8[]) i64 {
     // Arithmetic right shift preserves the pattern here: the exponent mask
     // drops the sign-fill bits, and the sign bit is the signed word's high bit.
     let word: i64 = trunc_i64(bits);
@@ -91,7 +91,7 @@ unsafe fn fmt_core(bits: u64, dst: []mut u8) i64 {
 // Exact canonical length in bytes, 0..MAX_BYTES.
 pub fn formatted_len(bits: u64) i64 {
     var tmp: [25]u8 = [];
-    let buf = view_mut(tmp);
+    let buf = tmp[0..len(tmp)];
     var n = 0;
     unsafe { n = self::fmt_core(bits, buf); }
     return n;
@@ -99,9 +99,9 @@ pub fn formatted_len(bits: u64) i64 {
 
 // Format into out without a NUL terminator. Returns the byte count 0..MAX_BYTES,
 // or ERANGE (-34) without modifying out when len(out) is too small.
-pub fn format_bits(bits: u64, out: []mut u8) i64 {
+pub fn format_bits(bits: u64, out: u8[]) i64 {
     var tmp: [25]u8 = [];
-    let buf = view_mut(tmp);
+    let buf = tmp[0..len(tmp)];
     var n = 0;
     unsafe { n = self::fmt_core(bits, buf); }
     if (n > len(out)) { return self::ERANGE; }
@@ -115,9 +115,9 @@ pub fn format_bits(bits: u64, out: []mut u8) i64 {
 
 // Like format_bits, but also writes a terminating NUL at out[n]. Requires
 // len(out) >= n + 1; otherwise returns ERANGE without modifying out.
-pub fn format_bits_z(bits: u64, out: []mut u8) i64 {
+pub fn format_bits_z(bits: u64, out: u8[]) i64 {
     var tmp: [25]u8 = [];
-    let buf = view_mut(tmp);
+    let buf = tmp[0..len(tmp)];
     var n = 0;
     unsafe { n = self::fmt_core(bits, buf); }
     if (n + 1 > len(out)) { return self::ERANGE; }
@@ -135,7 +135,7 @@ pub fn format_bits_z(bits: u64, out: []mut u8) i64 {
 // and zero progress returns EIO (-5); a failing call may leave a prefix.
 pub fn write_bits(fd: i64, bits: u64) i64 {
     var tmp: [25]u8 = [];
-    let buf = view_mut(tmp);
+    let buf = tmp[0..len(tmp)];
     var n = 0;
     unsafe { n = self::fmt_core(bits, buf); }
     var done = 0;
@@ -151,7 +151,7 @@ pub fn write_bits(fd: i64, bits: u64) i64 {
 }
 
 // Explicitly named aliases for callers that want the operation in the name.
-pub fn f64_format_bits(bits: u64, out: []mut u8) i64 {
+pub fn f64_format_bits(bits: u64, out: u8[]) i64 {
     return self::format_bits(bits, out);
 }
 

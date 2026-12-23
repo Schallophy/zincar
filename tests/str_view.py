@@ -7,11 +7,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = '''use std.args
 use std.io
 
-fn size(bytes: scoped []u8) i64 { return len(bytes); }
-fn byte(bytes: scoped []u8) i64 { return bytes[0]; }
-fn inspect(bytes: scoped []u8) i64 {
+fn size(bytes: scoped readonly u8[]) i64 { return len(bytes); }
+fn byte(bytes: scoped readonly u8[]) i64 { return bytes[0]; }
+fn inspect(bytes: scoped readonly u8[]) i64 {
     if (io::write_all(io::STDOUT, bytes) != len(bytes)) { return -5; }
-    let text: []u8 = "A\u8bcd😀Z";
+    let text: readonly u8[] = "A\u8bcd😀Z";
     for (var i = 0; i + len(bytes) <= len(text); i = i + 1) {
         var j = 0;
         while (j < len(bytes) && text[i + j] == bytes[j]) { j = j + 1; }
@@ -77,20 +77,20 @@ for raw, expected in ((None, 3), ("", 43), ("😀", 47), ("missing", 42), ("\u8b
     assert events == want, (raw, events, want)
 '''
 
-SIZE = 'fn size(b: scoped []u8) i64 { return len(b); }\n'
+SIZE = 'fn size(b: scoped readonly u8[]) i64 { return len(b); }\n'
 MAIN = 'fn main() i64 { '
 FORGED = 'fn forged() str { let x: str = 0; unsafe { let bad: str = 1; return bad; } return x; }\n'
 NEGATIVE = (
     (MAIN + 'let b = str_view("x"); return len(b); }', b"direct scoped"),
-    ('fn ordinary(b: []u8) i64 { return len(b); }\n'
+    ('fn ordinary(b: readonly u8[]) i64 { return len(b); }\n'
      + MAIN + 'return ordinary(str_view("x")); }', b"scoped byte view"),
-    ('fn ordinary(b: []mut u8) i64 { return len(b); }\n'
+    ('fn ordinary(b: u8[]) i64 { return len(b); }\n'
      + MAIN + 'return ordinary(str_view("x")); }', b"writable view"),
-    ('fn escape(b: scoped []u8) []u8 { return b; }\n'
+    ('fn escape(b: scoped readonly u8[]) readonly u8[] { return b; }\n'
      + MAIN + 'escape(str_view("x")); return 0; }', b"returning a value that points"),
-    ('fn escape(b: scoped []u8) i64 { unsafe { return ptr(b); } }\n'
+    ('fn escape(b: scoped readonly u8[]) i64 { unsafe { return ptr(b); } }\n'
      + MAIN + 'return escape(str_view("x")); }', b"cannot extract"),
-    ('fn mutate(b: scoped []u8) i64 { b[0]=1; return 0; }\n'
+    ('fn mutate(b: scoped readonly u8[]) i64 { b[0]=1; return 0; }\n'
      + MAIN + 'return mutate(str_view("x")); }', b"read-only"),
     (SIZE + MAIN + 'var x = "literal"; return size(str_view(x)); }', b"requires proven"),
     (SIZE + MAIN + 'return size(str_view(123)); }', b"expects one str"),

@@ -11,7 +11,7 @@ use std.time
 
 fn print_utc(value: time::Timestamp) i64 {
     var storage: [time::RFC3339_MAX_BYTES]u8 = []
-    match (time::format_rfc3339(value, view_mut(storage))) {
+    match (time::format_rfc3339(value, storage)) {
         case Written(count) {
             if io::write_bytes_line(io::STDOUT, storage[0..count]) != 0 { return 1; }
             return 0
@@ -22,7 +22,7 @@ fn print_utc(value: time::Timestamp) i64 {
 }
 
 fn main() i64 {
-    let input: []u8 = "1970-01-01T01:00:00+01:00"
+    let input: readonly u8[] = "1970-01-01T01:00:00+01:00"
     match (time::parse_rfc3339(input)) {
         case Ok(seconds, nanoseconds) {
             return print_utc(time::Timestamp { seconds: seconds, nanoseconds: nanoseconds })
