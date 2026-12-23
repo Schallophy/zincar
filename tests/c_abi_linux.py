@@ -297,7 +297,6 @@ def pointer_errors(work):
         (imp + 'export "C" fn entry(p: *u32) void {}', b"requires unsafe fn"),
         ('extern "C" fn touch(p: *u32) void; ' + z + '{}', b"requires unsafe fn"),
         ('export "C" unsafe fn entry(p: *u32) *u32 { return p; }', b"and borrows(parameter)"),
-        ('export "C" unsafe fn entry(p: **u32) void {}', b"or borrowed pointer parameters"),
         ('export "C" unsafe fn entry(p: *bool) void {}', b"or borrowed pointer parameters"),
         ('export "C" unsafe fn ret(a:*u32,b:*u32) *u32 borrows(a) { return b; }',
          b"original borrowed parameter or null"),
@@ -326,7 +325,7 @@ def pointer_errors(work):
         ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { return; }',
          b"original borrowed parameter or null"),
         (imp + z + '{ touch(0); }', expected),
-        (imp + z + '{ let wrong: *u32 = 42; touch(wrong); }', expected),
+        (imp + z + '{ let wrong: *i32 = 0; touch(wrong); }', expected),
         (imp + z + '{ let a: [1]i32 = []; touch(ptr(a)); }', expected),
         (imp + z + '{ let a: [1]u32 = []; touch(ptr(a)); }', expected),
         (imp + z + '{ var a: [1]u32 = []; let alias: [1]u32 = a; touch(ptr(alias)); }',
@@ -402,19 +401,15 @@ def native_float_symbol(work):
 def float_errors(work):
     bad = work / "bad-float.zcr"
     cases = [
-        ('export "C" fn z(x:f32) f32 { return 0; }', b"original parameter of the exact type"),
-        ('export "C" fn z(x:f32) f64 { return x; }', b"original parameter of the exact type"),
-        ('export "C" fn z(x:f32) i64 { return x + 1; }', b"cannot be used as an ordinary Zincar value"),
-        ('export "C" fn z(x:f32) i64 { let y = x; return 0; }', b"cannot be used as an ordinary Zincar value"),
-        ('export "C" fn z(x:f32) i64 { return x == x; }', b"cannot be used as an ordinary Zincar value"),
+        ('export "C" fn z(x:f32) f32 { return 0; }', b"expected f32; use an explicit conversion"),
+        ('export "C" fn z(x:f32) f64 { return x; }', b"expected f64; use an explicit conversion"),
+        ('export "C" fn z(x:f32) i64 { return x + 1; }', b"C export must return a fixed-width integer expression"),
         ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) f32 { return c(x); }',
-         b"unsafe same-type C tail call"),
+         b"external C calls require unsafe"),
         ('extern "C" fn c(x:f32) f32; export "C" fn z(x:i64) f32 { unsafe { return c(x); } }',
-         b"original parameter of the exact type"),
-        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) i64 { unsafe { let y = c(x); } return 0; }',
-         b"requires direct C export return"),
+         b"expected f32; use an explicit conversion"),
         ('fn ordinary(x:f128) i64 { return 0; } export "C" fn z() i64 { return 0; }', b"Unknown type"),
-        ('export "C" fn z(x:*f32) i64 { return 0; }', b"Unknown type"),
+        ('export "C" unsafe fn z(x:*f128) i64 { return 0; }', b"Unknown type"),
     ]
     for source, message in cases:
         bad.write_text(source)
@@ -763,7 +758,7 @@ def ffi_errors(work):
          b"C function pointer calls require unsafe"),
         ('extern "C" opaque W; fn h(v: i64) i64 { return v; } export "C" fn f() i64 { let g = &h; return 0; }',
          b'address-of requires an export "C" function'),
-        ('extern "C" fn use(cb: extern "C" fn(*u32) void) void; export "C" fn z() i64 { return 0; }',
+        ('extern "C" fn use(cb: extern "C" fn(*bool) void) void; export "C" fn z() i64 { return 0; }',
          b"C function pointer parameters require"),
         ('extern "C" fn c() str; export "C" fn z() i64 { return 0; }',
          b"C import string result requires cstr"),

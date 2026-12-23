@@ -70,7 +70,7 @@ void glfwWindowHint(int32_t hint, int32_t value) {
 void *glfwCreateWindow(int32_t width, int32_t height, const char *title,
                        void *monitor, void *share) {
     if (width != 640 || height != 360) fail(5);
-    if (title == NULL || strcmp(title, "Zincar Zinui GPU") != 0) fail(6);
+    if (title == NULL || strcmp(title, "Zinui Gallery") != 0) fail(6);
     if (monitor != NULL || share != NULL) fail(7);
     if (hint_index != 4) fail(8);
     current_window_ok = 1;

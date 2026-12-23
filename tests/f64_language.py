@@ -100,6 +100,16 @@ def reject_cabi(path, target, backend, message):
     assert p.returncode and not p.stdout and message in p.stderr, p
 
 
+def accept_cabi(path, target, backend):
+    if WINDOWS_CLI and target != "windows-x86_64":
+        emit = "llvm" if backend == "llvm" else "elf-asm" if target == "linux-x86_64" else "asm"
+        p = run(compiler_tool(), checkout_arg(path), f"--target={target}", f"--emit={emit}",
+                "--c-abi", "--safe")
+    else:
+        p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
+    assert p.returncode == 0 and p.stdout and not p.stderr, (target, backend, p)
+
+
 def host_target():
     system = platform.system()
     machine = platform.machine().lower()
@@ -197,8 +207,7 @@ def f64_diagnostics(work):
     path.write_text('export "C" fn value() i64 { return i64_from_f64(f64_from_i64(42)); }')
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):
-            p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
-            assert p.returncode == 0 and p.stdout and not p.stderr, (target, backend, p)
+            accept_cabi(path, target, backend)
 
 
 def f32(work):
@@ -357,8 +366,7 @@ def f32_diagnostics(work):
     path.write_text('export "C" fn value() i64 { return i64_from_f32(f32_from_i64(42)); }')
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):
-            p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
-            assert p.returncode == 0 and p.stdout and not p.stderr, (target, backend, p)
+            accept_cabi(path, target, backend)
 
 
 GROUPS = {
