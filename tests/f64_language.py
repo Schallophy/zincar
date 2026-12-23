@@ -63,8 +63,7 @@ def emit_ir(source, target, opt, modules=()):
     return p.stdout
 
 
-with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
-    work = Path(directory)
+def f64(work):
     path = work / "case.zcr"
     exe = work / "case"
     for backend in ("native", "llvm"):
@@ -94,6 +93,9 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (fixture, p)
 
+
+def f64_diagnostics(work):
+    path = work / "case.zcr"
     for source in (
         "fn main() i64{let x:f64=1;return 0;}",
         "fn main() i64{let x:i64=f64_from_i64(1);return x;}",
@@ -130,6 +132,8 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
             p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
             assert p.returncode and not p.stdout and b"ordinary f64 requires standalone" in p.stderr, p
 
+
+def f32(work):
     # Ordinary binary32: native and LLVM, default/--opt, checked and raw modes.
     for backend in ("native", "llvm"):
         for opt_index, opt in enumerate(([], ["--opt"])):
@@ -142,6 +146,8 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 p = run(built)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (args, p)
 
+
+def f32_format(work):
     # Ordinary binary32 f-string formatting through the same public entry points.
     for backend in ("native", "llvm"):
         for opt_index, opt in enumerate(([], ["--opt"])):
@@ -154,6 +160,8 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
                 assert (p.returncode, p.stdout, p.stderr) == (42, F32_FSTRING_OUT, b""), (args, p)
 
+
+def ir(work):
     # Compiler-emitted IR through the reference interpreter, default and --opt,
     # including exact cross-backend agreement for parse/math/transcend bits.
     target = host_target()
@@ -188,6 +196,9 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (backend, opt, p)
 
+
+def f32_traps(work):
+    target = host_target()
     # i64_from_f32 traps are identical across native/LLVM (default, --opt) and IR.
     for trap in F32_TRAPS:
         for backend in ("native", "llvm"):
@@ -205,6 +216,9 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                                cwd=ROOT, capture_output=True, timeout=120)
             assert p.returncode == 1 and b"i64_from_f32 out of range" in p.stderr, (trap, p)
 
+
+def f32_diagnostics(work):
+    path = work / "case.zcr"
     # Strict scalar conversion diagnostics and separator rules.
     for source, message in (
         ("fn main() i64{let x:f32=1;return 0;}", b"expected f32; use an explicit conversion"),
@@ -276,4 +290,31 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
         for backend in ("native", "llvm"):
             p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
             assert p.returncode and not p.stdout and b"ordinary f32 requires standalone" in p.stderr, p
-print("Standalone f64/f32 type checks, runtime scalar loop and IEEE edge cases PASS")
+
+
+GROUPS = {
+    "f64": f64,
+    "f64-diagnostics": f64_diagnostics,
+    "f32": f32,
+    "f32-format": f32_format,
+    "ir": ir,
+    "f32-traps": f32_traps,
+    "f32-diagnostics": f32_diagnostics,
+}
+
+
+def main():
+    selected = sys.argv[1:]
+    if selected and (len(set(selected)) != len(selected) or
+                     any(name not in GROUPS for name in selected)):
+        raise SystemExit("usage: f64_language.py [" + " | ".join(GROUPS) + "] ...")
+    for name in selected or GROUPS:
+        with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
+            GROUPS[name](Path(directory))
+        print(f"FLOAT GROUP {name} PASS", flush=True)
+    if not selected:
+        print("Standalone f64/f32 type checks, runtime scalar loop and IEEE edge cases PASS")
+
+
+if __name__ == "__main__":
+    main()
