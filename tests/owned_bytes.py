@@ -1,4 +1,5 @@
 """Exercise opaque local owners, including deterministic syscall injection."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import platform
 import shutil
@@ -84,12 +85,18 @@ def check_rejections(work):
                         call + " return 0; }\n", want))
     sources.append(("fn main(x: mut owned_bytes) i64 { return 0; }\n",
                     "ordinary safe non-entry Zincar function"))
-    for i, (source, want) in enumerate(sources):
+    def check_case(case):
+        i, (source, want) = case
         src = work / f"reject-{i}.zcr"
         src.write_text(source, encoding="utf-8")
         for flags in ([], ["--safe", "--opt"]):
             p = run([CLI, "check", src, *flags], want=1)
             assert want in p.stderr, (source, p.stderr)
+
+    # Positive native builds above prepare the shared toolchain. Each
+    # rejection uses its own source path and still checks both flag modes.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check_case, enumerate(sources)))
 
     ffi = work / "reject-ffi.zcr"
     ffi.write_text('extern "C" fn f(x: mut owned_bytes) i64;\n', encoding="utf-8")
