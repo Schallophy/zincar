@@ -780,7 +780,50 @@ jobs:
         if: ${{ runner.os != 'Windows' }}
         working-directory: strict-source
         shell: bash
-        run: bash tools/ci_posix_extra.sh "$CI_TARGET" 4
+        run: |
+          set -euo pipefail
+          # The strict and installed acceptance phases have finished. Reusing
+          # their already-installed current driver avoids repeated launcher
+          # work, without changing the strict tests or predecessor proof.
+          case "$CI_TARGET" in
+            linux-x86_64) suffix= ;;
+            macos-aarch64) suffix=.aarch64 ;;
+            macos-x86_64) suffix=.macos ;;
+            *) echo "unexpected POSIX target: $CI_TARGET" >&2; exit 1 ;;
+          esac
+          installed=../installed-source
+          reusable=true
+          if [[ ! -d .build || -L .build || ! -d "$installed/.build" || -L "$installed/.build" ||
+                -e .build/zincar-native || -L .build/zincar-native ||
+                -e .build/native-driver.json || -L .build/native-driver.json ||
+                ! -f "$installed/.build/zincar-native" || -L "$installed/.build/zincar-native" ||
+                ! -f "$installed/.build/native-driver.json" || -L "$installed/.build/native-driver.json" ||
+                "$(git rev-parse HEAD)" != "$GITHUB_SHA" ||
+                "$(git -C "$installed" rev-parse HEAD)" != "$GITHUB_SHA" ||
+                -n "$(git status --porcelain --untracked-files=all)" ||
+                -n "$(git -C "$installed" status --porcelain --untracked-files=all)" ]]; then
+            reusable=false
+          fi
+          if [[ "$reusable" == true ]]; then
+            for tool in "zincar1$suffix" "zincar1.base$suffix" "zincar-as$suffix" \
+                        test/zincar1 test/zincar-as test/zincar-be; do
+              if [[ ! -f ".build/$tool" || -L ".build/$tool" ||
+                    ! -f "$installed/.build/$tool" || -L "$installed/.build/$tool" ]] ||
+                 ! cmp -s ".build/$tool" "$installed/.build/$tool"; then
+                reusable=false
+                break
+              fi
+            done
+          fi
+          if [[ "$reusable" == true ]]; then
+            # Copy, rather than share writable state. The launcher still
+            # authenticates the normal installed manifest and its binary.
+            cp -p "$installed/.build/zincar-native" "$installed/.build/native-driver.json" .build/
+            echo "Reused same-run installed native driver for extra regressions ($CI_TARGET)"
+          else
+            echo "No eligible same-run installed driver; using the existing extra regression route"
+          fi
+          bash tools/ci_posix_extra.sh "$CI_TARGET" 4
 
       - name: Compare native clock cost when std:time changes
         if: ${{ env.CI_TARGET == 'linux-x86_64' && (github.event_name == 'pull_request') }}
