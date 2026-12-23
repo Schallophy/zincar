@@ -16,7 +16,11 @@ The workflow separates two layers:
   expired, not yet produced, offline, or a bootstrap-critical recipe changes, the affected PR job prints a workflow notice and falls
   back to this cold/source path.
 
-Both layers keep exact-head functional CI on all four platforms. A cold or
+Both layers keep exact-head functional CI on all applicable native platforms.
+The trusted router may skip all native jobs for ordinary edits to a short
+allowlist of non-executable narrative documents; executable documentation,
+unknown paths, deleted or non-regular inputs, and explicit cold requests
+remain conservative. Skipped checks are not reported as passes. A cold or
 trust failure on main prevents the trusted producer from uploading a bad next
 predecessor (see below).
 
@@ -68,7 +72,16 @@ base commit and resolves exact-base predecessor coordinates:
 On POSIX hosts the fast step prepares the independent strict and installed
 checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
 without the independent cold-root replay) and the clean installed
-CLI/JIT/core acceptance concurrently in bounded lanes. macOS arm64 uses
+CLI/JIT/core acceptance concurrently in bounded lanes. One worker is
+reserved for the predominantly serial installed lane; the remaining workers
+execute the strict suite. The full POSIX suite already includes the native
+single-binary AOT proof, so no separate repeat is needed. Native test fixtures
+write directly using create/write/close, retaining fresh inode and error
+semantics. Each native suite reports its wall time. Ordinary installed native
+fixtures on supported single-binary hosts use the validated installed
+executable, with wrapper/direct byte and execution parity checked in both
+optimization modes and explicit module imports. Wrapper, LLVM, and other
+contract-specific tests retain their original entry points. macOS arm64 uses
 `tests/jit.py --with-core --prepared-root` relocation/acceptance against the prepared install
 instead of repeating `bootstrap --install`. Linux and macOS extra native,
 LLVM, ABI and contract tests run in bounded parallel lanes against the same
