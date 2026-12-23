@@ -181,9 +181,12 @@ static int shader_count;
 static int vertex_shaders;
 static int sdf_fragments;
 static int glyph_fragments;
+static int image_fragments;
 static int program_count;
 static int links;
 static int textures;
+static int textures_deleted;
+static int image_tex_images;
 static int vaos;
 static int vbos;
 static int gl_buffer_data_calls;
@@ -203,10 +206,13 @@ static int saw_viewport_640;
 static int saw_viewport_800;
 static int saw_sdf_draw;
 static int saw_glyph_draw;
+static int saw_image_draw;
 static int latest_instances;
+static int latest_shape;
 static int clear_color_ok;
 static int active_program;
 static int active_texture_ok;
+static uint32_t current_texture;
 
 static uint32_t gl_get_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -233,6 +239,9 @@ void glShaderSource(uint32_t shader, int32_t count,
         sdf_fragments++;
     } else if (str_has(src, "texelFetch(u_atlas") && str_has(src, "ivec2 cell")) {
         glyph_fragments++;
+    } else if (str_has(src, "texelFetch(u_image") && str_has(src, "u_image") &&
+               str_has(src, "v_params.y")) {
+        image_fragments++;
     } else {
         fail(34);
     }
@@ -272,6 +281,7 @@ int32_t glGetUniformLocation(uint32_t program, const char *name) {
     if (program < 201u || name == NULL) fail(43);
     if (strcmp(name, "u_viewport") == 0) return 100;
     if (strcmp(name, "u_atlas") == 0) return 200;
+    if (strcmp(name, "u_image") == 0) return 300;
     fail(44);
     return -1;
 }
@@ -280,7 +290,7 @@ void glUseProgram(uint32_t program) {
     active_program = (int)program;
 }
 void glUniform1i(int32_t location, int32_t value) {
-    if (location != 200 || value != 0 || active_program == 0) fail(46);
+    if ((location != 200 && location != 300) || value != 0 || active_program == 0) fail(46);
     gl_uniform1i_calls++;
 }
 void glUniform2i(int32_t location, int32_t x, int32_t y) {
@@ -334,6 +344,11 @@ void glGenTextures(int32_t count, uint32_t *out) {
 }
 void glBindTexture(uint32_t target, uint32_t texture) {
     if (target != 0x0DE1 || texture < 301u) fail(59);
+    current_texture = texture;
+}
+void glDeleteTextures(int32_t count, uint32_t *ids) {
+    if (count != 1 || ids == NULL || ids[0] < 301u) fail(133);
+    textures_deleted++;
 }
 void glTexParameteri(uint32_t target, uint32_t pname, int32_t param) {
     if (target != 0x0DE1) fail(60);
@@ -349,19 +364,30 @@ void glTexParameteri(uint32_t target, uint32_t pname, int32_t param) {
 void glTexImage2D(uint32_t target, int32_t level, int32_t internal,
                   int32_t width, int32_t height, int32_t border,
                   uint32_t format, uint32_t kind, const void *pixels) {
-    if (target != 0x0DE1 || level != 0 || internal != 0x8229 ||
-        width != 128 || height != 48 || border != 0 ||
-        format != 0x1903 || kind != 0x1401 || pixels == NULL) fail(64);
-    const uint8_t *p = (const uint8_t *)pixels;
-    int nonzero = 0;
-    for (int i = 0; i < 128 * 48; i++) {
-        if (p[i] != 0 && p[i] != 255) fail(65);
-        if (p[i] == 255) nonzero++;
+    if (target != 0x0DE1 || level != 0 || border != 0 || pixels == NULL) fail(64);
+    if (internal == 0x8229) {
+        if (width != 128 || height != 48 || format != 0x1903 ||
+            kind != 0x1401) fail(64);
+        const uint8_t *p = (const uint8_t *)pixels;
+        int nonzero = 0;
+        for (int i = 0; i < 128 * 48; i++) {
+            if (p[i] != 0 && p[i] != 255) fail(65);
+            if (p[i] == 255) nonzero++;
+        }
+        if (nonzero < 200) fail(66);
+        if (p[0] != 0 || p[7] != 0 || p[7 * 128 + 7] != 0) fail(67);
+        if (p[10] != 255) fail(68); /* '!' glyph cell (8,0), column 2, row 0 */
+        gl_tex_image_ok = 1;
+        return;
     }
-    if (nonzero < 200) fail(66);
-    if (p[0] != 0 || p[7] != 0 || p[7 * 128 + 7] != 0) fail(67);
-    if (p[10] != 255) fail(68); /* '!' glyph cell (8,0), column 2, row 0 */
-    gl_tex_image_ok = 1;
+    if (internal != 0x8058 || width != 2 || height != 2 ||
+        format != 0x1908 || kind != 0x1401) fail(126);
+    static const uint8_t demo_tex[16] = {
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255
+    };
+    if (memcmp(pixels, demo_tex, sizeof(demo_tex)) != 0) fail(127);
+    image_tex_images++;
 }
 void glGenVertexArrays(int32_t count, uint32_t *out) {
     if (count != 1 || out == NULL) fail(69);
@@ -413,13 +439,17 @@ void glBufferSubData(uint32_t target, int64_t offset, int64_t size, const void *
     if (x < -100000 || y < -100000 || w <= 0 || h <= 0) fail(77);
     if (radius < 0 || thickness < 0) fail(78);
     if ((color & 255u) == 0 || opacity < 1 || opacity > 255) fail(79);
-    if (shape < 0 || shape > 3) fail(80);
+    if (shape < 0 || shape > 4) fail(80);
     if (shape == 3) {
         if (glyph < 0 || glyph > 94 || scale < 1 || scale > 16) fail(81);
         saw_glyph_draw = 1;
+    } else if (shape == 4) {
+        if (glyph != 0 || scale != 0 || radius < 0 || thickness <= 0) fail(129);
+        saw_image_draw = 1;
     } else {
         saw_sdf_draw = 1;
     }
+    latest_shape = shape;
     latest_instances = (int)(size / 48);
     gl_buffer_subdata_calls++;
 }
@@ -428,6 +458,10 @@ void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
     if (mode != 0x0004 || first != 0 || count != 6 || instances <= 0) fail(82);
     if (instances != latest_instances) fail(83);
     if (!active_texture_ok) fail(84);
+    if (latest_shape == 3 && current_texture != 301u) fail(130);
+    if (latest_shape == 4 && (current_texture != 302u || image_tex_images <= 0)) {
+        fail(131);
+    }
     gl_draw_calls++;
 }
 void glDeleteBuffers(int32_t count, uint32_t *buffers) {
@@ -458,18 +492,21 @@ static void validate_and_exit(void) {
     if (!current_window_ok || !destroyed) fail(90);
     if (!saw_swap_interval) fail(91);
     if (hint_index != 4) fail(92);
-    if (vertex_shaders != 1 || sdf_fragments != 1 || glyph_fragments != 1) fail(93);
-    if (program_count != 2 || links != 2) fail(94);
-    if (textures != 1 || vaos != 1 || vbos != 1) fail(95);
+    if (vertex_shaders != 1 || sdf_fragments != 1 || glyph_fragments != 1 ||
+        image_fragments != 1) fail(93);
+    if (program_count != 3 || links != 3) fail(94);
+    if (textures != 2 || vaos != 1 || vbos != 1) fail(95);
     if (gl_buffer_data_calls != 1) fail(96);
-    if (!gl_pixel_store_ok || !gl_tex_image_ok || gl_tex_params != 4) fail(97);
+    if (!gl_pixel_store_ok || !gl_tex_image_ok || gl_tex_params != 8) fail(97);
     if (gl_attrib_divisors != 7u) fail(112);
     if (!active_texture_ok || !gl_blend_set) fail(98);
-    if (gl_uniform1i_calls != 2) fail(99);
+    if (gl_uniform1i_calls != 3) fail(99);
     if (!saw_viewport_640 || !saw_viewport_800) fail(100);
     if (gl_viewport_calls < 2) fail(101);
-    if (!saw_sdf_draw || !saw_glyph_draw) fail(102);
-    if (gl_draw_calls < 2 || gl_buffer_subdata_calls < 2) fail(103);
+    if (!saw_sdf_draw || !saw_glyph_draw || !saw_image_draw) fail(102);
+    if (image_tex_images < 1) fail(132);
+    if (textures_deleted != 2) fail(134);
+    if (gl_draw_calls < 3 || gl_buffer_subdata_calls < 3) fail(103);
     if (gl_clear_calls < 2) fail(104);
     if (gl_scissor_calls < 2) fail(105);
     if (gl_uniform2i_calls < gl_draw_calls) fail(106);

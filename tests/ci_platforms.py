@@ -548,7 +548,8 @@ class WorkflowRouting(unittest.TestCase):
                      "POSIX bash workflow route step")
 class NativeRootRouting(unittest.TestCase):
     def select(self, *, historical=False, event="pull_request", cold="skip",
-               pin="fixture-pin", base="a" * 40):
+               pin="fixture-pin", base="a" * 40, base_ref="main",
+               base_repo="1500105818", repo="1500105818"):
         script = workflow_step_script("Select fast predecessor candidate or layered cold proof")
         with TemporaryDirectory(prefix="zincar-native-route-") as tmp:
             root = Path(tmp)
@@ -559,6 +560,8 @@ class NativeRootRouting(unittest.TestCase):
             env = {**os.environ, "EVENT": event, "SCOPE_RESULT": "success",
                    "SCOPE_COLD": cold, "SCOPE_COLD_REASON": "fixture critical change",
                    "PR_BASE": base, "CI_TARGET": "linux-x86_64",
+                   "CI_PR_BASE_REF": base_ref, "CI_PR_BASE_REPO_ID": base_repo,
+                   "GITHUB_REPOSITORY_ID": repo,
                    "PRED_LINUX": pin, "NOTE_LINUX": "fixture missing",
                    "GITHUB_OUTPUT": str(out)}
             subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True)
@@ -572,12 +575,36 @@ class NativeRootRouting(unittest.TestCase):
             self.assertEqual(route["cold"], "false")
 
     def test_native_root_still_requires_cold_on_critical_or_unavailable_inputs(self):
-        for changes in ({"cold": "run"}, {"pin": ""}, {"base": ""},
+        for changes in ({"cold": "run"}, {"base": ""},
+                        {"base_ref": "topic"}, {"base_repo": "1"}, {"repo": "1"},
                         {"event": "push"}, {"event": "workflow_dispatch"}):
             route = self.select(**changes)
             self.assertEqual(route["native_root"], "true")
             self.assertEqual(route["fast_candidate"], "false")
             self.assertEqual(route["cold"], "true")
+
+        # An absent initial pin is now eligible for a single exact-base retry.
+        # It is not a fast result until the unchanged verifier reports ready.
+        route = self.select(pin="")
+        self.assertEqual(route["native_root"], "true")
+        self.assertEqual(route["fast_candidate"], "true")
+        self.assertIn("retrying exact-base predecessor discovery", route["reason"])
+        script = workflow_step_script("Select verified fast predecessor or cold fallback")
+        with TemporaryDirectory(prefix="zincar-native-route-") as tmp:
+            root = Path(tmp)
+            out = root / "outputs"
+            summary = root / "summary"
+            env = {**os.environ, "CI_TARGET": "linux-x86_64",
+                   "FAST_CANDIDATE": "true", "TRUSTED_BASE": "true",
+                   "TRUSTED_BASE_REASON": "", "FETCH_READY": "false",
+                   "FETCH_REASON": "exact-base predecessor remains unavailable after native-runner retry",
+                   "FETCH_RUN": "", "FETCH_ARTIFACT": "", "FETCH_REVISION": "",
+                   "ROUTE_REASON": route["reason"], "GITHUB_OUTPUT": str(out),
+                   "GITHUB_STEP_SUMMARY": str(summary)}
+            subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True)
+            decision = dict(line.split("=", 1) for line in out.read_text().splitlines())
+            self.assertEqual(decision["mode"], "cold")
+            self.assertIn("remains unavailable", decision["reason"])
 
 
 if __name__ == "__main__":

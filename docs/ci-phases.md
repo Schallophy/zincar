@@ -86,12 +86,18 @@ base commit and resolves exact-base predecessor coordinates:
   byte-identical, the independently reproduced base compiler and assembler
   can be reused. The backend, optimized tools, fresh base compiler byte
   comparison, application probes and live gates still run. Changed native
-  inputs retain full current-generation convergence. The four native policy
+  inputs retain full current-generation convergence. Independent live-tool
+  translations run concurrently from the same verified compiler, then the
+  new optimized assembler assembles both compiler images. The fresh base
+  must still equal the verified compiler before publishing the receipt.
+  The four native policy
   gates run concurrently in isolated fixture directories, with a validated
   checkout receipt and unchanged compiler and assembler bytes checked before
-  and after; any gate failure fails the proof. The protected POSIX producer
-  uses the same independent gate execution. Windows retains its native
-  reconstruction and gate path.
+  and after; any gate failure fails the proof. The protected producers
+  use the same independent gate execution. Windows retains its native
+  reconstruction and shares the gate scheduler after publishing the verified
+  generation; its current pointer and every installed tool must remain
+  byte-identical. The cold installation test exercises the same scheduler.
 
 On POSIX hosts the fast step prepares the independent strict and installed
 checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
@@ -99,12 +105,14 @@ without the independent cold-root replay) and the clean installed
 CLI/JIT/core acceptance concurrently in bounded lanes. One worker is
 reserved for the predominantly serial installed lane; the remaining workers
 execute the strict suite. For an authenticated native predecessor, the build
-fixture executes all 40 prepared and invalidation assertions; the four
+fixture executes all 40 prepared and invalidation assertions concurrently in
+independent verified checkouts (9 invalidation and 31 CLI assertions), then
+compares their build artifacts byte-for-byte. The four
 empty-checkout cold assertions and cold/warm output comparison are explicitly
 reported as not run. The protected main predecessor producer exercises the
 real cold CLI fixture as its second independent source-root reconstruction,
 compares the two compiler and assembler images and retains the live gates.
-Default, trust and cold suites still execute both fixture roles and compare
+Default, trust and cold suites still execute all three fixture roles and compare
 their outputs. The full POSIX suite already includes the native
 single-binary AOT proof, so no separate repeat is needed. Native test fixtures
 write directly using create/write/close, retaining fresh inode and error
@@ -114,10 +122,14 @@ executable, with wrapper/direct byte and execution parity checked in both
 optimization modes and explicit module imports. Wrapper, LLVM, and other
 contract-specific tests retain their original entry points. macOS arm64 uses
 `tests/jit.py --with-core --prepared-root` relocation/acceptance against the prepared install
-instead of repeating `bootstrap --install`. Linux and macOS extra native,
-LLVM, ABI and contract tests run in bounded parallel lanes against the same
-prepared exact-HEAD tools. Linux keeps the Python 3.9 floor for the primary
-fast path and runs the Python 3.12 cold/zscan lane only in the cold proof.
+instead of repeating `bootstrap --install`. Linux and both macOS hosts use a
+shared four-worker extra-test schedule against the same prepared exact-HEAD
+tools. The seven independent float groups and LLVM checks share one inventory;
+host-specific regression tasks retain their previous assertions, including
+the conditional Rosetta probes. Linux ABI and contract fixtures are scheduled
+independently rather than as long serial groups. Every scheduled task records its actual exit
+status and elapsed time. A missing result or nonzero exit fails the native
+check. Linux keeps the Python 3.9 floor for the primary fast path and runs the Python 3.12 cold/zscan lane only in the cold proof.
 
 Windows x64 reconstructs and natively verifies the exact-HEAD Win64 pair
 from the verified base predecessor. A fast Windows install then
@@ -283,9 +295,12 @@ Before upload, `tools/ci_anchor_producer.py` builds the artifact and runs an
 independent source-only cold build plus byte-for-byte comparison of the
 resulting current compiler and assembler. A cold or trust failure stops that
 target before upload, so main never advances a bad next predecessor. PR jobs
-discover the artifact for their exact base SHA; a producer still running,
-an expired artifact, or offline metadata produces the visible cold fallback
-instead of using a mutable "latest" artifact.
+discover the artifact for their exact base SHA. When discovery at scope
+finds no pin, an eligible native job retries once from its verified exact-base
+checkout, since its producer may have completed while the runner queued.
+The retry requests only its own target and passes the pin to the same full
+artifact verifier. An unavailable artifact after retry still produces the
+visible cold fallback instead of using a mutable "latest" artifact.
 
 ## Native cold preparation
 

@@ -72,11 +72,16 @@ class Memory:
         a = self._addr(base, off, width)
         # With width=1 it is zero-extended: the IR's load1 always returns 0..255; the signedness is
         # handled by the frontend with a sign-extension instruction.
+        if width == 1:
+            return self.buf[a]
         return int.from_bytes(self.buf[a:a + width], "little",
                               signed=(width == 8))
 
     def store(self, base: int, off: int, v: int, width: int = 8) -> None:
         a = self._addr(base, off, width)
+        if width == 1:
+            self.buf[a] = v & 255
+            return
         self.buf[a:a + width] = (v & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
 
     def read(self, addr: int, n: int) -> bytes:
@@ -469,10 +474,6 @@ def _apply_f64_op(op: str, a: int, b: int) -> int:
 
 
 def apply_binop(op: str, a: int, b: int) -> int:
-    if op.startswith("f64."):
-        return i64(_apply_f64_op(op, a, b))
-    if op.startswith("f32.") or op == "f64.from_f32":
-        return _apply_f32_op(op, a, b)
     if op == "+":
         return i64(a + b)
     if op == "-":
@@ -523,6 +524,10 @@ def apply_binop(op: str, a: int, b: int) -> int:
         return int(a == b)
     if op == "!=":
         return int(a != b)
+    if op.startswith("f64."):
+        return i64(_apply_f64_op(op, a, b))
+    if op.startswith("f32.") or op == "f64.from_f32":
+        return _apply_f32_op(op, a, b)
     raise IRRuntimeError(f"Unknown operator: {op!r}")
 
 
@@ -532,6 +537,15 @@ class ExitRequest(Exception):
     def __init__(self, code: int):
         super().__init__(code)
         self.code = code
+
+
+# The parser emits these concrete immutable instruction classes. Resolve
+# the class once per instruction dispatch instead of repeatedly asking
+# isinstance for each preceding opcode. Preserve the old subclass order
+# for programmatically supplied IR, including its unknown-op diagnostic.
+_INSTRUCTION_CLASSES = (Label, Const, Copy, Binop, Load, Store, Alloca, Global,
+                        Jump, Branch, Call, Syscall, Ret)
+_INSTRUCTION_KIND = {cls: cls for cls in _INSTRUCTION_CLASSES}
 
 
 class Interp:
@@ -1134,28 +1148,31 @@ class Interp:
                 if pc >= len(body):
                     raise IRRuntimeError(f"Function {f.name} reached the end without ret")
                 ins = body[pc]
+                kind = _INSTRUCTION_KIND.get(type(ins))
+                if kind is None:
+                    kind = next((cls for cls in _INSTRUCTION_CLASSES if isinstance(ins, cls)), None)
 
-                if isinstance(ins, Label):
+                if kind is Label:
                     pc += 1
-                elif isinstance(ins, Const):
+                elif kind is Const:
                     env["t", ins.dst] = i64(ins.value)
                     pc += 1
-                elif isinstance(ins, Copy):
+                elif kind is Copy:
                     env["t", ins.dst] = self._get(ins.src, env)
                     pc += 1
-                elif isinstance(ins, Binop):
+                elif kind is Binop:
                     env["t", ins.dst] = apply_binop(
                         ins.op, self._get(ins.a, env), self._get(ins.b, env))
                     pc += 1
-                elif isinstance(ins, Load):
+                elif kind is Load:
                     env["t", ins.dst] = self.mem.load(
                         self._get(ins.base, env), ins.offset, ins.width)
                     pc += 1
-                elif isinstance(ins, Store):
+                elif kind is Store:
                     self.mem.store(self._get(ins.base, env), ins.offset,
                                    self._get(ins.src, env), ins.width)
                     pc += 1
-                elif isinstance(ins, Alloca):
+                elif kind is Alloca:
                     addr = frame_allocas.get(pc)
                     if addr is None:
                         # 16-byte alignment: the structs and the stack slots require it; once wrong, unfindable
@@ -1168,24 +1185,24 @@ class Interp:
                         frame_allocas[pc] = addr
                     env["t", ins.dst] = addr
                     pc += 1
-                elif isinstance(ins, Global):
+                elif kind is Global:
                     try:
                         env["t", ins.dst] = self.globals[ins.name]
                     except KeyError:
                         raise IRRuntimeError(f"Undefined data symbol {ins.name}") from None
                     pc += 1
-                elif isinstance(ins, Jump):
+                elif kind is Jump:
                     pc = self._label(labels, ins.target)
-                elif isinstance(ins, Branch):
+                elif kind is Branch:
                     pc = self._label(labels,
                                      ins.then_ if self._get(ins.cond, env) else ins.else_)
-                elif isinstance(ins, Call):
+                elif kind is Call:
                     argv = [self._get(a, env) for a in ins.args]
                     r = self.call(ins.fn, argv)
                     if ins.dst is not None:
                         env["t", ins.dst] = r
                     pc += 1
-                elif isinstance(ins, Syscall):
+                elif kind is Syscall:
                     fn = self.syscalls.get(ins.name)
                     if fn is None:
                         # model.parse already rejects unknown names; this is only the last assertion.
@@ -1198,7 +1215,7 @@ class Interp:
                     if ins.dst is not None:
                         env["t", ins.dst] = i64(r)
                     pc += 1
-                elif isinstance(ins, Ret):
+                elif kind is Ret:
                     return self._get(ins.value, env) if ins.value is not None else 0
                 else:
                     raise IRRuntimeError(f"Unknown instruction: {type(ins).__name__}")

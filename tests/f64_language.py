@@ -1,5 +1,6 @@
 """First ordinary scalar f64/f32 slices: actual native and LLVM driver entry points."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import platform
 import subprocess
 import sys
@@ -25,10 +26,78 @@ F32_FSTRING_OUT = (
 )
 F32_TRAPS = tuple(ROOT / "tests/fixtures/f32" / name for name in (
     "trap_nan.zcr", "trap_pos_overflow.zcr", "trap_neg_overflow.zcr", "trap_inf.zcr"))
+WINDOWS_CLI = None
+WINDOWS_COMPILER = None
+WINDOWS_ENV = None
+
+
+def configure_windows(root, cli, compiler, env):
+    """Use the same matrix with the source-installed Win64 tools."""
+    global ROOT, DRIVER, F32_TYPED, F32_FSTRING, F32_TRAPS
+    global WINDOWS_CLI, WINDOWS_COMPILER, WINDOWS_ENV
+    ROOT = Path(root).resolve(strict=True)
+    DRIVER = ROOT / "bin/zincar.cmd"
+    F32_TYPED = ROOT / "tests/fixtures/f32/typed.zcr"
+    F32_FSTRING = ROOT / "tests/fixtures/fstring_f32.zcr"
+    F32_TRAPS = tuple(F32_TYPED.parent / path.name for path in F32_TRAPS)
+    WINDOWS_CLI = tuple(cli)
+    WINDOWS_COMPILER = Path(compiler).resolve(strict=True)
+    WINDOWS_ENV = dict(env)
+
+
+def executable(work, name):
+    return work / (name + (".exe" if WINDOWS_CLI else ""))
+
+
+def checkout_arg(path):
+    path = Path(path)
+    if not path.is_absolute():
+        path = ROOT / path
+    return str(path.resolve().relative_to(ROOT))
 
 
 def run(*args):
-    return subprocess.run(args, cwd=ROOT, capture_output=True, timeout=120)
+    if WINDOWS_CLI and args[0] == DRIVER:
+        operation = args[1]
+        if operation == "build":
+            # The POSIX CLI accepts flags before the entry; the Windows
+            # launcher expects the source first and checkout-relative paths.
+            source, flags = args[-1], list(args[2:-1])
+            output = flags.index("-o") + 1
+            flags[output] = checkout_arg(flags[output])
+        else:
+            source, flags = args[2], list(args[3:])
+        args = (*WINDOWS_CLI, operation, checkout_arg(source), *flags)
+    elif WINDOWS_COMPILER and Path(args[0]) == WINDOWS_COMPILER:
+        args = (WINDOWS_COMPILER, checkout_arg(args[1]), *args[2:],
+                "--stdlib-root=" + (ROOT / "lib").as_posix(),
+                "--source-cwd=" + ROOT.as_posix() + "/")
+    return subprocess.run(args, cwd=ROOT, env=WINDOWS_ENV, capture_output=True, timeout=120)
+
+
+def compiler_tool():
+    return WINDOWS_COMPILER or ROOT / ".build/test/zincar1"
+
+
+def check_target(path, target):
+    if WINDOWS_CLI and target != "windows-x86_64":
+        # The Windows launcher only accepts its own target; the installed
+        # compiler itself exercises the same cross-target front end.
+        p = run(compiler_tool(), checkout_arg(path), "--emit=ir", f"--target={target}", "--safe")
+        assert p.returncode == 0 and p.stdout and not p.stderr, (target, p)
+    else:
+        p = run(DRIVER, "check", path, f"--target={target}")
+        assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), (target, p)
+
+
+def reject_cabi(path, target, backend, message):
+    if WINDOWS_CLI and target != "windows-x86_64":
+        emit = "llvm" if backend == "llvm" else "elf-asm" if target == "linux-x86_64" else "asm"
+        p = run(compiler_tool(), checkout_arg(path), f"--target={target}", f"--emit={emit}",
+                "--c-abi", "--safe")
+    else:
+        p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
+    assert p.returncode and not p.stdout and message in p.stderr, p
 
 
 def host_target():
@@ -51,9 +120,9 @@ def emit_ir(source, target, opt, modules=()):
         names.append(".build/zincar1.macos")
     else:
         names.append(".build/zincar1")
-    compiler = next((ROOT / name for name in names if (ROOT / name).is_file()), None)
+    compiler = WINDOWS_COMPILER or next((ROOT / name for name in names if (ROOT / name).is_file()), None)
     assert compiler is not None, ("missing native compiler for IR emission", names)
-    args = [str(compiler), str(source), "--emit=ir", "--target=" + target, "--safe"]
+    args = [str(compiler), checkout_arg(source) if WINDOWS_CLI else str(source), "--emit=ir", "--target=" + target, "--safe"]
     for module in modules:
         args.append("--module-source=" + module)
     if opt:
@@ -63,10 +132,9 @@ def emit_ir(source, target, opt, modules=()):
     return p.stdout
 
 
-with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
-    work = Path(directory)
+def f64(work):
     path = work / "case.zcr"
-    exe = work / "case"
+    exe = executable(work, "case")
     for backend in ("native", "llvm"):
         for opt in ([], ["--opt"]):
             args = [DRIVER, "build", "--safe", f"--backend={backend}", *opt, "-o", exe]
@@ -86,14 +154,17 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
         for index, opt in enumerate(([], ["--opt"])):
             for label, fixture in (("format", "tests/fixtures/f64/format.zcr"),
                                    ("format-runtime", "tests/fixtures/f64/format_runtime.zcr")):
-                built = work / f"{label}-{backend}-{index}"
+                built = executable(work, f"{label}-{backend}-{index}")
                 p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
                         "--module-source", "lib/f64_format.zcr",
                         "-o", built, ROOT / fixture)
                 assert p.returncode == 0, p
-                p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
+                p = subprocess.run([built], cwd=work, env=WINDOWS_ENV, capture_output=True, timeout=120)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (fixture, p)
 
+
+def f64_diagnostics(work):
+    path = work / "case.zcr"
     for source in (
         "fn main() i64{let x:f64=1;return 0;}",
         "fn main() i64{let x:i64=f64_from_i64(1);return x;}",
@@ -117,12 +188,11 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
     assert p.returncode != 0 and not p.stdout and b"f64 function may not fall through" in p.stderr, p
     path.write_text("fn main() i64{return i64_from_f64(f64_from_i64(40));}")
     for target in ("macos-x86_64", "windows-x86_64"):
-        p = run(DRIVER, "check", path, f"--target={target}")
-        assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), (target, p)
+        check_target(path, target)
     # Intel macOS and standalone Windows LLVM target gates both accept
     # ordinary f64. Cross-host checks verify LLVM IR emission without linking.
     ir = work / "f64-windows.ll"
-    p = run(ROOT / ".build/test/zincar1", path, "--emit=llvm", "--target=windows-x86_64", "--safe")
+    p = run(compiler_tool(), path, "--emit=llvm", "--target=windows-x86_64", "--safe")
     assert p.returncode == 0 and b"x86_64-pc-windows-msvc" in p.stdout, p
     path.write_text('export "C" fn value() i64 { return i64_from_f64(f64_from_i64(42)); }')
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
@@ -130,11 +200,13 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
             p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
             assert p.returncode == 0 and p.stdout and not p.stderr, (target, backend, p)
 
+
+def f32(work):
     # Ordinary binary32: native and LLVM, default/--opt, checked and raw modes.
     for backend in ("native", "llvm"):
         for opt_index, opt in enumerate(([], ["--opt"])):
             for mode_index, mode in enumerate(([], ["--safe"], ["--raw"])):
-                built = work / f"f32-{backend}-{opt_index}-{mode_index}"
+                built = executable(work, f"f32-{backend}-{opt_index}-{mode_index}")
                 args = [DRIVER, "build", *mode, f"--backend={backend}", *opt,
                         "-o", built, F32_TYPED]
                 p = run(*args)
@@ -142,22 +214,26 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 p = run(built)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (args, p)
 
+
+def f32_format(work):
     # Ordinary binary32 f-string formatting through the same public entry points.
     for backend in ("native", "llvm"):
         for opt_index, opt in enumerate(([], ["--opt"])):
             for mode_index, mode in enumerate(([], ["--safe"], ["--raw"])):
-                built = work / f"f32-fstring-{backend}-{opt_index}-{mode_index}"
+                built = executable(work, f"f32-fstring-{backend}-{opt_index}-{mode_index}")
                 args = [DRIVER, "build", *mode, f"--backend={backend}", *opt,
                         "-o", built, F32_FSTRING]
                 p = run(*args)
                 assert p.returncode == 0, (args, p)
-                p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
+                p = subprocess.run([built], cwd=work, env=WINDOWS_ENV, capture_output=True, timeout=120)
                 assert (p.returncode, p.stdout, p.stderr) == (42, F32_FSTRING_OUT, b""), (args, p)
 
+
+def ir(work):
     # Compiler-emitted IR through the reference interpreter, default and --opt,
     # including exact cross-backend agreement for parse/math/transcend bits.
     target = host_target()
-    if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
+    if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
         for opt in (False, True):
             ir = work / ("f32-ir-" + ("opt" if opt else "default") + ".ir")
             ir.write_bytes(emit_ir(F32_TYPED, target, opt))
@@ -180,31 +256,37 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
         # fixture for the transcendental kernel.
         for backend in ("native", "llvm"):
             for opt_index, opt in enumerate(([], ["--opt"])):
-                built = work / f"transcend-bits-{backend}-{opt_index}"
+                built = executable(work, f"transcend-bits-{backend}-{opt_index}")
                 p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
                         "--module-source", "lib/transcend.zcr",
                         "-o", built, ROOT / "tests/fixtures/transcend_bits.zcr")
                 assert p.returncode == 0, p
-                p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
+                p = subprocess.run([built], cwd=work, env=WINDOWS_ENV, capture_output=True, timeout=120)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (backend, opt, p)
 
+
+def f32_traps(work):
+    target = host_target()
     # i64_from_f32 traps are identical across native/LLVM (default, --opt) and IR.
     for trap in F32_TRAPS:
         for backend in ("native", "llvm"):
             for opt_index, opt in enumerate(([], ["--opt"])):
-                built = work / f"{trap.stem}-{backend}-{opt_index}"
+                built = executable(work, f"{trap.stem}-{backend}-{opt_index}")
                 p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
                         "-o", built, trap)
                 assert p.returncode == 0, (trap, backend, opt, p)
                 p = run(built)
                 assert p.returncode == 1 and b"i64_from_f32 out of range" in p.stderr, (trap, p)
-        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
+        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
             ir = work / (trap.stem + ".ir")
             ir.write_bytes(emit_ir(trap, target, False))
             p = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "ir/interp.py"), str(ir)],
                                cwd=ROOT, capture_output=True, timeout=120)
             assert p.returncode == 1 and b"i64_from_f32 out of range" in p.stderr, (trap, p)
 
+
+def f32_diagnostics(work):
+    path = work / "case.zcr"
     # Strict scalar conversion diagnostics and separator rules.
     for source, message in (
         ("fn main() i64{let x:f32=1;return 0;}", b"expected f32; use an explicit conversion"),
@@ -253,10 +335,8 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
     path.write_text(f32_fstring)
     p = run(DRIVER, "check", path)
     assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
-    p = run(DRIVER, "check", path, "--target=macos-x86_64")
-    assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
-    p = run(DRIVER, "check", path, "--target=windows-x86_64")
-    assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
+    for target in ("macos-x86_64", "windows-x86_64"):
+        check_target(path, target)
     for source, message in (
         ('use std.io\nfn main() i64 { let x = f32_from_i64(1); let s = f"{x}"; return 0; }\n',
          b"f-string is not a value"),
@@ -271,13 +351,45 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
 
     path.write_text("fn main() i64{return i64_from_f32(f32_from_i64(40));}")
     for target in ("macos-x86_64", "windows-x86_64"):
-        p = run(DRIVER, "check", path, f"--target={target}")
-        assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), (target, p)
-    p = run(ROOT / ".build/test/zincar1", path, "--emit=llvm", "--target=windows-x86_64", "--safe")
+        check_target(path, target)
+    p = run(compiler_tool(), path, "--emit=llvm", "--target=windows-x86_64", "--safe")
     assert p.returncode == 0 and b"x86_64-pc-windows-msvc" in p.stdout, p
     path.write_text('export "C" fn value() i64 { return i64_from_f32(f32_from_i64(42)); }')
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):
             p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
             assert p.returncode == 0 and p.stdout and not p.stderr, (target, backend, p)
-print("Standalone f64/f32 type checks, runtime scalar loop and IEEE edge cases PASS")
+
+
+GROUPS = {
+    "f64": f64,
+    "f64-diagnostics": f64_diagnostics,
+    "f32": f32,
+    "f32-format": f32_format,
+    "ir": ir,
+    "f32-traps": f32_traps,
+    "f32-diagnostics": f32_diagnostics,
+}
+
+
+def run_groups(selected, workers=1):
+    if selected and (len(set(selected)) != len(selected) or
+                     any(name not in GROUPS for name in selected)):
+        raise SystemExit("usage: f64_language.py [" + " | ".join(GROUPS) + "] ...")
+    def group(name):
+        with tempfile.TemporaryDirectory(prefix="zincar-f64-language-", dir=ROOT if WINDOWS_CLI else None) as directory:
+            GROUPS[name](Path(directory))
+        print(f"FLOAT GROUP {name} PASS", flush=True)
+    names = tuple(selected or GROUPS)
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(names))) as pool:
+            list(pool.map(group, names))
+    else:
+        for name in names:
+            group(name)
+    if not selected:
+        print("Standalone f64/f32 type checks, runtime scalar loop and IEEE edge cases PASS")
+
+
+if __name__ == "__main__":
+    run_groups(sys.argv[1:])

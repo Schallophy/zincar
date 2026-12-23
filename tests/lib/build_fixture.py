@@ -65,7 +65,8 @@ def copy_verified_cache(root, fixture, target):
 def run_split(executable, tools, suite_args, root, directory, *, prepared_only=False):
     target = suite_args[0]
     jobs = []
-    roles = ("warm-and-invalidate",) if prepared_only else ("cold-only", "warm-and-invalidate")
+    warm_roles = ("warm-invalidate-only", "warm-cli-only")
+    roles = warm_roles if prepared_only else ("cold-only", *warm_roles)
     for role in roles:
         fixture = directory / (role + "-tree")
         stage(root, fixture, False)
@@ -73,7 +74,7 @@ def run_split(executable, tools, suite_args, root, directory, *, prepared_only=F
             raise ValueError("independent build fixture was not initially clean")
         private = directory / (role + "-scratch")
         private.mkdir()
-        if role == "warm-and-invalidate":
+        if role in warm_roles:
             copy_verified_cache(root, fixture, target)
         jobs.append((role, fixture, private, directory / (role + ".log")))
 
@@ -85,8 +86,8 @@ def run_split(executable, tools, suite_args, root, directory, *, prepared_only=F
                 cwd=fixture, stdout=stream, stderr=subprocess.STDOUT,
             ).returncode
 
-    # The genuine empty-checkout build and genuine modified-source
-    # invalidation use separate fixture trees and run at the same time.
+    # Empty-checkout, verified source invalidation, and ordinary CLI checks
+    # each have an isolated source tree and native cache.
     with ThreadPoolExecutor(max_workers=len(roles)) as pool:
         futures = [pool.submit(run_job, job) for job in jobs]
         results = [future.result() for future in futures]
@@ -97,12 +98,15 @@ def run_split(executable, tools, suite_args, root, directory, *, prepared_only=F
     status = next((result for result in results if result != 0), 0)
     if status != 0:
         return status
+    warm_images = [job[2] / "h1" for job in jobs if job[0] in warm_roles]
+    if warm_images[0].read_bytes() != warm_images[1].read_bytes():
+        raise AssertionError("independent warm build artifacts differ")
     if prepared_only:
         print("NOT RUN: four independent empty-checkout cold build assertions and cold/warm byte comparison; "
               "the protected main predecessor producer and full cold suite retain this proof", flush=True)
         return 0
     cold_image = jobs[0][2] / "h1"
-    warm_image = jobs[1][2] / "h1"
+    warm_image = warm_images[0]
     if cold_image.read_bytes() != warm_image.read_bytes():
         raise AssertionError("cold and prepared native build output differ")
     print("PASS: independent cold and prepared build artifacts are byte-identical", flush=True)

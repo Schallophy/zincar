@@ -320,17 +320,33 @@ def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=No
 
     if native_manifest is not None:
         start = perf_counter()
-        if tools.build_asm(str(compiler3), str(assembler1), label) != 0:
-            raise ValueError("could not reconstruct current optimized assembler")
-        if tools.build_base(str(compiler3), label) != 0:
-            raise ValueError("could not reconstruct current base compiler")
+        modules = tools.live_main_args()
+        stack = tools.tool_stack_args(str(compiler3))
+        source = str(work / "compiler/main.zcr")
+        base_args = [str(compiler3), source, tag, *stack, *modules]
+        opt_args = [str(compiler3), source, "--opt", tag, policy["COMPILER_STACK"], *modules]
+        # All three translations consume the same verified compiler and
+        # immutable source tree. The optimized translation may use compiler3
+        # because the freshly assembled base must be byte-identical to it.
+        # Never publish a checkout receipt until that comparison succeeds.
+        with ThreadPoolExecutor(max_workers=min(3, os.cpu_count() or 1)) as pool:
+            asm_job = pool.submit(tools.build_asm, str(compiler3), str(assembler1), label)
+            base_job = pool.submit(tools.capture_stage, base_args, cwd=str(work))
+            opt_job = pool.submit(tools.capture_stage, opt_args, cwd=str(work))
+            asm_rc = asm_job.result()
+            base_rc, base_cas = base_job.result()
+            opt_rc, opt_cas = opt_job.result()
+            if asm_rc or base_rc or opt_rc:
+                raise ValueError("could not translate current native checkout tools")
+            # Both assemblies depend on the newly built optimized assembler.
+            base_out = pool.submit(tools.assemble_bytes, tools.asm, base_cas, tools.base)
+            opt_out = pool.submit(tools.assemble_bytes, tools.asm, opt_cas, tools.c1)
+            base_status, opt_status = base_out.result(), opt_out.result()
+            if base_status or opt_status:
+                raise ValueError("could not assemble current native checkout tools")
         if Path(tools.base).read_bytes() != compiler3.read_bytes():
             raise ValueError("current base compiler differs from verified pair")
-        modules = tools.live_main_args()
-        argv = [tools.base, str(work / "compiler/main.zcr"), "--opt", tag,
-                policy["COMPILER_STACK"], *modules]
-        if tools.compile_then_assemble(argv, tools.asm, tools.c1, cwd=str(work)):
-            raise ValueError("could not reconstruct current optimized compiler")
+        tools.set_live_main_origin(tools.base, label, modules)
         tools.set_live_main_origin(tools.c1, "opt:" + label, modules)
         subprocess.run(["sh", "tools/checkout-bootstrap-cache.sh", "record",
                         native_manifest], cwd=work, check=True)
@@ -375,13 +391,21 @@ def native_posix_gates(work, target, compiler, assembler):
     subprocess.run(check, cwd=work, check=True)
     before = (receipt.read_bytes(), Path(compiler).read_bytes(), Path(assembler).read_bytes())
 
+    run_native_policy_gates(work, target, compiler, assembler)
+    if before != (receipt.read_bytes(), Path(compiler).read_bytes(), Path(assembler).read_bytes()):
+        raise ValueError("native policy gates changed the verified tools or receipt")
+    subprocess.run(check, cwd=work, check=True)
+
+
+def run_native_policy_gates(work, target, compiler, assembler):
+    """Run independent fixture directories; every actual subprocess must pass."""
     def gate_output(gate):
         return subprocess.run([*PY, "tools/" + gate, target, compiler, assembler],
                               cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     # The gates create distinct mkdtemp source/build paths. Their public
-    # launcher calls consume the checked receipt and cannot legitimately
-    # reconstruct current tools. Each subprocess must actually exit zero.
+    # launcher calls consume the checked receipt or published generation
+    # and cannot legitimately reconstruct current tools. Each subprocess must actually exit zero.
     workers = min(len(GATES), os.cpu_count() or 1)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(gate_output, GATES))
@@ -390,9 +414,37 @@ def native_posix_gates(work, target, compiler, assembler):
         print(result.stdout.decode("utf-8", "replace"), end="", flush=True)
     for result in results:
         result.check_returncode()
-    if before != (receipt.read_bytes(), Path(compiler).read_bytes(), Path(assembler).read_bytes()):
-        raise ValueError("native policy gates changed the verified tools or receipt")
-    subprocess.run(check, cwd=work, check=True)
+
+
+def native_windows_gates(work, target, compiler, assembler):
+    """Verify the immutable published Win64 generation around shared gates."""
+    if target != "windows-x86_64":
+        raise ValueError("native Windows gates require Win64")
+    cache = work / ".build/windows-x86_64"
+    marker = cache / "current"
+
+    def snapshot():
+        current = read_regular(marker, 128)
+        tag = current.decode("ascii").strip()
+        if not DIGEST.fullmatch(tag):
+            raise ValueError("invalid Windows native gate generation")
+        generation = cache / tag
+        if generation.resolve(strict=True) != generation:
+            raise ValueError("redirected Windows native gate generation")
+        names = ("zincar1.exe", "zincar-as.exe")
+        jit = generation / "zincar-jit.exe"
+        if os.path.lexists(jit):
+            names = (*names, jit.name)
+        values = tuple(read_regular(generation / name, MAX_TOOL) for name in names)
+        supplied = (read_regular(Path(compiler), MAX_TOOL), read_regular(Path(assembler), MAX_TOOL))
+        if supplied != values[:2] or sha(b"".join(hashlib.sha256(value).digest() for value in values)) != tag:
+            raise ValueError("published Windows policy gate generation differs from verified pair")
+        return current, values
+
+    before = snapshot()
+    run_native_policy_gates(work, target, compiler, assembler)
+    if before != snapshot():
+        raise ValueError("native Windows policy gates changed the verified generation")
 
 
 @contextmanager

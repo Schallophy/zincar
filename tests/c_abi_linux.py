@@ -834,8 +834,8 @@ def zinui_gpu_backend(work, emit_only):
                  b".globl zinui_on_cursor", b".globl zinui_on_framebuffer_size",
                  b".extern glfwCreateWindow", b".extern glfwSetCursorPosCallback",
                  b".extern glDrawArraysInstanced", b".extern glBufferSubData",
-                 b".extern glTexImage2D", b".extern glReadPixels",
-                 b".extern glVertexAttribDivisor",
+                 b".extern glTexImage2D", b".extern glDeleteTextures",
+                 b".extern glReadPixels", b".extern glVertexAttribDivisor",
                  b".extern glfwSetWindowSize", b".extern glfwSetClipboardString",
                  b".extern glfwGetClipboardString", b".extern glfwSetCursor",
                  b".extern glfwCreateStandardCursor", b".extern zinui_gl_shader_source",
@@ -847,7 +847,7 @@ def zinui_gpu_backend(work, emit_only):
     for want in (b'@"hosted_entry"', b'@"zinui_on_key"', b'@"zinui_on_close"',
                  b'@"glfwCreateWindow"', b'@"glfwSetKeyCallback"',
                  b'@"glDrawArraysInstanced"', b'@"glBufferSubData"',
-                 b'@"glTexImage2D"', b'@"glReadPixels"',
+                 b'@"glTexImage2D"', b'@"glDeleteTextures"', b'@"glReadPixels"',
                  b'@"glVertexAttribDivisor"', b'@"glfwSetWindowSize"',
                  b'@"glfwSetClipboardString"', b'@"glfwGetClipboardString"',
                  b'@"glfwSetCursor"', b'@"glfwCreateStandardCursor"',
@@ -936,10 +936,93 @@ def errors(work):
     print("C declarations, calls and unsupported modes: PASS")
 
 
+def prepare_host(work):
+    run(work, ["as", "--64", SRC / "entry_align.S", "-o", "entry_align.o"])
+    (work / "incomplete.c").write_text("int main(void) { return 0; }\n")
+    for stem, source in [("host", SRC / "host.c"), ("incomplete", work / "incomplete.c")]:
+        run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                   "-c", source, "-o", stem + ".o"])
+
+
+def linked_group(work, backend, opt):
+    linked(work, backend, opt)
+    scalar_linked(work, backend, opt)
+    pointer_linked(work, backend, opt)
+    cstruct_linked(work, backend, opt)
+    named_imports_linked(work, backend, opt)
+    ffi_modules_linked(work, backend, opt)
+    ffi_smoke_linked(work, backend, opt)
+    ffi_out_linked(work, backend, opt)
+
+
+def common_group(work):
+    hosted_emit(work)
+    hosted_aliases(work)
+    check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
+                              target_flag="--target=linux-x86_64")
+
+
+def declaration_errors(work):
+    errors(work)
+    pointer_errors(work)
+    cstruct_errors(work)
+
+
+def ffi_diagnostics(work):
+    ffi_errors(work)
+    ffi_out_errors(work)
+    ffi_module_errors(work)
+
+
+def hosted_group(work):
+    hosted_app_linked(work)
+    zinui_gpu_backend(work, False)
+
+
+def float_group(work):
+    float_bridge(work, False)
+    float_bridge(work, True)
+    native_float_symbol(work)
+    float_errors(work)
+
+
+GROUPS = ("common", "native-plain", "native-opt", "llvm-plain", "llvm-opt",
+          "declaration-errors", "ffi-errors", "hosted", "float")
+
+
+def selected_group(work, name):
+    if name == "common":
+        common_group(work)
+    elif name in ("native-plain", "native-opt", "llvm-plain", "llvm-opt"):
+        backend, mode = name.split("-")
+        prepare_host(work)
+        linked_group(work, backend, mode == "opt")
+    elif name == "declaration-errors":
+        declaration_errors(work)
+    elif name == "ffi-errors":
+        ffi_diagnostics(work)
+    elif name == "hosted":
+        hosted_group(work)
+    elif name == "float":
+        float_group(work)
+    else:
+        raise ValueError(f"unknown C ABI group {name}")
+    print(f"C ABI GROUP {name} PASS", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emit-only", action="store_true", help="cross-emit Linux output without linking or running it")
+    parser.add_argument("--group", action="append", choices=GROUPS,
+                        help="run independent native Linux groups (default: full suite)")
     args = parser.parse_args()
+    if args.group:
+        if args.emit_only or len(set(args.group)) != len(args.group):
+            parser.error("native groups must be unique and cannot be combined with --emit-only")
+        for name in args.group:
+            with tempfile.TemporaryDirectory(prefix="zincar-c-abi-") as d:
+                selected_group(Path(d), name)
+        raise SystemExit(0)
     with tempfile.TemporaryDirectory(prefix="zincar-c-abi-") as d:
         work = Path(d)
         hosted_emit(work)
@@ -969,30 +1052,11 @@ if __name__ == "__main__":
             raise SystemExit(0)
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
                                   target_flag="--target=linux-x86_64")
-        run(work, ["as", "--64", SRC / "entry_align.S", "-o", "entry_align.o"])
-        (work / "incomplete.c").write_text("int main(void) { return 0; }\n")
-        for stem, source in [("host", SRC / "host.c"), ("incomplete", work / "incomplete.c")]:
-            run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                       "-c", source, "-o", stem + ".o"])
+        prepare_host(work)
         for backend in ("native", "llvm"):
             for opt in (False, True):
-                linked(work, backend, opt)
-                scalar_linked(work, backend, opt)
-                pointer_linked(work, backend, opt)
-                cstruct_linked(work, backend, opt)
-                named_imports_linked(work, backend, opt)
-                ffi_modules_linked(work, backend, opt)
-                ffi_smoke_linked(work, backend, opt)
-                ffi_out_linked(work, backend, opt)
-        errors(work)
-        pointer_errors(work)
-        cstruct_errors(work)
-        ffi_errors(work)
-        ffi_out_errors(work)
-        ffi_module_errors(work)
-        hosted_app_linked(work)
-        zinui_gpu_backend(work, False)
-        float_bridge(work, False)
-        float_bridge(work, True)
-        native_float_symbol(work)
-        float_errors(work)
+                linked_group(work, backend, opt)
+        declaration_errors(work)
+        ffi_diagnostics(work)
+        hosted_group(work)
+        float_group(work)

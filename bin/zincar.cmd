@@ -43,6 +43,7 @@ if /i "%~1"=="--backend=llvm" goto backend_llvm
 if /i "%~1"=="--backend=native" goto backend_native
 if /i "%~1"=="--backend" goto backend_value
 if /i "%~1"=="--target=windows-x86_64" goto target_ok
+if /i "%~1"=="--target" goto target_value
 if /i "%~1"=="--stack-guard" goto guard
 if /i "%~1"=="--stack" goto stack
 goto usage
@@ -91,6 +92,9 @@ set "use_llvm="
 shift /1
 shift /1
 goto options
+:target_value
+if /i not "%~2"=="windows-x86_64" goto usage
+shift /1
 :target_ok
 shift /1
 goto options
@@ -211,10 +215,10 @@ exit /b %errorlevel%
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" --c-abi %flags% %listed_flags%
 exit /b %errorlevel%
 :llvm_emit
-set "tmp=%out%.%RANDOM%-%RANDOM%"
-if exist "%tmp%.ll" exit /b 1
-if exist "%tmp%.exe" exit /b 1
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=llvm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %flags% %listed_flags% >"%tmp%.ll"
+set "buildtmp=%out%.%RANDOM%-%RANDOM%"
+if exist "%buildtmp%.ll" exit /b 1
+if exist "%buildtmp%.exe" exit /b 1
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=llvm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %flags% %listed_flags% >"%buildtmp%.ll"
 if not "%errorlevel%"=="0" goto failed_llvm
 set "clang="
 if exist "%ProgramFiles%\LLVM\bin\clang.exe" set "clang=%ProgramFiles%\LLVM\bin\clang.exe"
@@ -223,38 +227,38 @@ if defined clang goto llvm_have_clang
 echo zincar: --backend=llvm requires clang on PATH or in Program Files\LLVM\bin 1>&2
 goto failed_llvm
 :llvm_have_clang
-"%clang%" --target=x86_64-pc-windows-msvc -fuse-ld=lld -Wno-override-module %llvm_o% "%tmp%.ll" -o "%tmp%.exe"
+"%clang%" --target=x86_64-pc-windows-msvc -fuse-ld=lld -Wno-override-module %llvm_o% "%buildtmp%.ll" -o "%buildtmp%.exe"
 if not "%errorlevel%"=="0" goto failed_llvm
-move /y "%tmp%.exe" "%out%" >nul
+move /y "%buildtmp%.exe" "%out%" >nul
 if not "%errorlevel%"=="0" goto failed_llvm
-if exist "%tmp%.ll" del "%tmp%.ll"
-if exist "%tmp%.exe" del "%tmp%.exe"
+if exist "%buildtmp%.ll" del "%buildtmp%.ll"
+if exist "%buildtmp%.exe" del "%buildtmp%.exe"
 exit /b 0
 :failed_llvm
-if exist "%tmp%.ll" del "%tmp%.ll"
-if exist "%tmp%.exe" del "%tmp%.exe"
+if exist "%buildtmp%.ll" del "%buildtmp%.ll"
+if exist "%buildtmp%.exe" del "%buildtmp%.exe"
 exit /b 1
 :compile
 rem cmd.exe redirection is binary. Never publish a partial PE on failure.
-set "tmp=%out%.%RANDOM%-%RANDOM%"
-if exist "%tmp%.s" exit /b 1
-if exist "%tmp%.exe" exit /b 1
-if exist "%tmp%.receipt" exit /b 1
-if exist "%tmp%.stamp" exit /b 1
-if defined enablecache set receipt="--source-receipt=%tmp%.receipt"
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %receipt% %flags% %stack% %listed_flags% >"%tmp%.s"
+set "buildtmp=%out%.%RANDOM%-%RANDOM%"
+if exist "%buildtmp%.s" exit /b 1
+if exist "%buildtmp%.exe" exit /b 1
+if exist "%buildtmp%.receipt" exit /b 1
+if exist "%buildtmp%.stamp" exit /b 1
+if defined enablecache set receipt="--source-receipt=%buildtmp%.receipt"
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %receipt% %flags% %stack% %listed_flags% >"%buildtmp%.s"
 if not "%errorlevel%"=="0" goto failed
-"%tools%zincar-as.exe" "%tmp%.s" --target=windows-x86_64 >"%tmp%.exe"
+"%tools%zincar-as.exe" "%buildtmp%.s" --target=windows-x86_64 >"%buildtmp%.exe"
 if not "%errorlevel%"=="0" goto failed
-if defined enablecache if exist "%tmp%.receipt" "%tools%zincar1.exe" --win-cache-seal "%tmp%.exe" "%tmp%.stamp" "%tmp%.receipt" "%tools%zincar-as.exe" "%generation%" "%CD%/" "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
-if not "%errorlevel%"=="0" if exist "%tmp%.stamp" del "%tmp%.stamp"
-move /y "%tmp%.exe" "%out%" >nul
+if defined enablecache if exist "%buildtmp%.receipt" "%tools%zincar1.exe" --win-cache-seal "%buildtmp%.exe" "%buildtmp%.stamp" "%buildtmp%.receipt" "%tools%zincar-as.exe" "%generation%" "%CD%/" "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
+if not "%errorlevel%"=="0" if exist "%buildtmp%.stamp" del "%buildtmp%.stamp"
+move /y "%buildtmp%.exe" "%out%" >nul
 if not "%errorlevel%"=="0" goto failed
 if defined listed_flags if exist "%stamp%" del "%stamp%"
-if exist "%tmp%.stamp" move /y "%tmp%.stamp" "%stamp%" >nul 2>nul
-if exist "%tmp%.stamp" del "%tmp%.stamp"
-if exist "%tmp%.receipt" del "%tmp%.receipt"
-del "%tmp%.s"
+if exist "%buildtmp%.stamp" move /y "%buildtmp%.stamp" "%stamp%" >nul 2>nul
+if exist "%buildtmp%.stamp" del "%buildtmp%.stamp"
+if exist "%buildtmp%.receipt" del "%buildtmp%.receipt"
+del "%buildtmp%.s"
 exit /b 0
 :hit
 echo "%out%" is up to date
@@ -263,10 +267,10 @@ exit /b 0
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %report% %flags% %stack%
 exit /b %errorlevel%
 :failed
-if exist "%tmp%.receipt" del "%tmp%.receipt"
-if exist "%tmp%.stamp" del "%tmp%.stamp"
-if exist "%tmp%.s" del "%tmp%.s"
-if exist "%tmp%.exe" del "%tmp%.exe"
+if exist "%buildtmp%.receipt" del "%buildtmp%.receipt"
+if exist "%buildtmp%.stamp" del "%buildtmp%.stamp"
+if exist "%buildtmp%.s" del "%buildtmp%.s"
+if exist "%buildtmp%.exe" del "%buildtmp%.exe"
 exit /b 1
 :pin
 rem Read once, then use the same complete pair even if an install races us.

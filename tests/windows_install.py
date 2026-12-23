@@ -183,10 +183,9 @@ class Publication(unittest.TestCase):
                 # existing live policy gates with that exact verified installation,
                 # not a historical predecessor or a separately rebuilt pair.
                 generation = cache / tag
-                for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
-                    subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools" / gate),
-                                    "windows-x86_64", str(generation / TOOLS[0]),
-                                    str(generation / TOOLS[1])], cwd=root, check=True)
+                proof = runpy.run_path(str(ROOT / "tools/anchor_artifact.py"))
+                proof["native_windows_gates"](root, "windows-x86_64",
+                                              generation / TOOLS[0], generation / TOOLS[1])
                 self.assertEqual(tuple((generation / name).read_bytes() for name in INSTALLED_TOOLS),
                                  installed)
                 print("NATIVE TRUST PASS: Windows current installation and four live policy gates",
@@ -482,56 +481,36 @@ class Publication(unittest.TestCase):
         bw["check_field_shape"](root, cc, root, target="windows-x86_64", env=env)
         print("PASS: Windows installed mutable borrow native, IR and rejection cases")
 
-        def verify_native_f64():
-            for name, argv, expected in (("typed", ["one", "two"], 42),
-                                           ("win64_words", ["one", "two"], 58)):
-                fp_src = root / "f64-smoke.zcr"
-                fp_exe = root / "f64-smoke.exe"
-                shutil.copyfile(ROOT / "tests/fixtures/f64" / (name + ".zcr"), fp_src)
-                for opt in ([], ["--opt"]):
-                    fp_build_args = [*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name, "--safe", *opt]
-                    subprocess.run(fp_build_args, cwd=root, env=env, capture_output=True, check=True)
-                    result = subprocess.run([fp_exe, *argv], cwd=root, env=env, capture_output=True)
-                    self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, b"", b""), result)
-            fp_src.write_bytes(b"fn main() i64{let p:u64=9218868437227405312;return i64_from_f64(f64_from_bits(p));}")
+        # Same source-level float matrix, diagnostics, traps and IR oracle as
+        # POSIX CI, with the actual source-installed Windows launcher and pair.
+        fixtures = ROOT / "tests/fixtures"
+        for source in (*fixtures.joinpath("f64").glob("*.zcr"),
+                       *fixtures.joinpath("f32").glob("*.zcr"),
+                       fixtures / "fstring_f32.zcr", fixtures / "math.zcr",
+                       fixtures / "transcend_bits.zcr"):
+            out = root / source.relative_to(ROOT)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, out)
+        float_matrix = runpy.run_path(str(ROOT / "tests/f64_language.py"))
+        float_matrix["configure_windows"](root, cmd[:-1], cc, env)
+        float_matrix["run_groups"]([], workers=2)
+        self.assertEqual(current.read_text().strip(), tag)
+        self.assertEqual(tuple((cache / tag / name).read_bytes() for name in INSTALLED_TOOLS), installed)
+
+        # Win64's register and overflow-slot ABI probes remain native-only.
+        for kind in ("f64", "f32"):
+            fp_src = root / (kind + "-win64-words.zcr")
+            fp_exe = root / (kind + "-win64-words.exe")
+            shutil.copyfile(fixtures / kind / "win64_words.zcr", fp_src)
             for opt in ([], ["--opt"]):
-                subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name, "--safe", *opt],
-                               cwd=root, env=env, capture_output=True, check=True)
-                result = subprocess.run([fp_exe], cwd=root, env=env, capture_output=True)
-                self.assertEqual(result.returncode, 1, result)
-                self.assertIn(b"i64_from_f64 out of range", result.stderr)
-            print("PASS: Windows source-installed native f64: registers, overflow slots, IEEE, and trapping")
-
-        verify_native_f64()
-
-        def verify_native_f32():
-            for name, argv, expected in (("typed", [], 42),
-                                           ("win64_words", ["one", "two"], 58)):
-                fp_src = root / "f32-smoke.zcr"
-                fp_exe = root / "f32-smoke.exe"
-                shutil.copyfile(ROOT / "tests/fixtures/f32" / (name + ".zcr"), fp_src)
-                for opt in ([], ["--opt"]):
-                    subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name,
-                                    "--safe", *opt],
-                                   cwd=root, env=env, capture_output=True, check=True)
-                    result = subprocess.run([fp_exe, *argv], cwd=root, env=env,
-                                            capture_output=True)
-                    self.assertEqual((result.returncode, result.stdout, result.stderr),
-                                     (expected, b"", b""), result)
-            for name in ("trap_nan", "trap_pos_overflow", "trap_neg_overflow", "trap_inf"):
-                fp_src = root / "f32-trap.zcr"
-                fp_exe = root / "f32-trap.exe"
-                shutil.copyfile(ROOT / "tests/fixtures/f32" / (name + ".zcr"), fp_src)
-                for opt in ([], ["--opt"]):
-                    subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name,
-                                    "--safe", *opt],
-                                   cwd=root, env=env, capture_output=True, check=True)
-                    result = subprocess.run([fp_exe], cwd=root, env=env, capture_output=True)
-                    self.assertEqual(result.returncode, 1, result)
-                    self.assertIn(b"i64_from_f32 out of range", result.stderr)
-            print("PASS: Windows source-installed native f32: registers, overflow slots, IEEE, and trapping")
-
-        verify_native_f32()
+                subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name,
+                                "--safe", *opt], cwd=root, env=env,
+                               capture_output=True, check=True)
+                result = subprocess.run([fp_exe, "one", "two"], cwd=root, env=env,
+                                        capture_output=True)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (58, b"", b""), result)
+            print(f"PASS: Windows source-installed {kind} register and overflow-slot ABI")
 
         def verify_llvm_float():
             clang_exe = shutil.which("clang.exe") or str(

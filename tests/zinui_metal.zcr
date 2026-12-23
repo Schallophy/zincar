@@ -66,6 +66,7 @@ fn metal_test_shaders(st) i64 {
     m_chk(st, m_has(src, "vertex VOut vs_main(") == 1, "vertex entry point is declared");
     m_chk(st, m_has(src, "fragment float4 fs_sdf(") == 1, "SDF fragment entry point is declared");
     m_chk(st, m_has(src, "fragment float4 fs_glyph(") == 1, "glyph fragment entry point is declared");
+    m_chk(st, m_has(src, "fragment float4 fs_image(") == 1, "image fragment entry point is declared");
     m_chk(st, m_has(src, "[[vertex_id]]") == 1 && m_has(src, "[[instance_id]]") == 1,
           "vertex shader reads vertex_id and instance_id");
     m_chk(st, m_has(src, "[[buffer(0)]]") == 1 && m_has(src, "[[buffer(1)]]") == 1,
@@ -78,14 +79,18 @@ fn metal_test_shaders(st) i64 {
     m_chk(st, m_has(src, "discard_fragment();") == 1, "fragments discard with metal syntax");
     m_chk(st, m_has(src, "texture2d<float, access::read>") == 1 && m_has(src, "atlas.read(") == 1,
           "glyph shader reads the R8 atlas directly");
+    m_chk(st, m_has(src, "image.read(") == 1 && m_has(src, "t.rgb * v.color.rgb") == 1 &&
+              m_has(src, "o.image =") == 1,
+          "image shader reads RGBA8 texels and applies the instance tint");
     m_chk(st, m_has(src, "gl_Position") == 0 && m_has(src, "gl_VertexID") == 0 &&
               m_has(src, "#version 330") == 0, "MSL source carries no OpenGL/GLSL wording");
     m_chk(st, m_has(src, "vertex_fn") == 0 || m_has(src, zinui_metal_shaders::vertex_fn()) == 1,
           "vertex function name constant is the declared entry");
     m_chk(st, m_has(src, zinui_metal_shaders::vertex_fn()) == 1 &&
               m_has(src, zinui_metal_shaders::sdf_fn()) == 1 &&
-              m_has(src, zinui_metal_shaders::glyph_fn()) == 1,
-          "the three function-name constants appear in the source");
+              m_has(src, zinui_metal_shaders::glyph_fn()) == 1 &&
+              m_has(src, zinui_metal_shaders::image_fn()) == 1,
+          "the four function-name constants appear in the source");
     m_chk(st, zinui_metal_shaders::INSTANCE_WORDS == zinui_gpu::INST_WORDS &&
               zinui_metal_shaders::CORNERS == 6,
           "MSL layout constants match zinui_gpu (12-word instance, 6 corners)");
@@ -110,8 +115,9 @@ fn metal_test_mapping(st) i64 {
               zinui_metal_plan::map_key(-1) == -1,
           "unmapped key codes return -1 (text arrives as IME insertText/EV_CHAR)");
     m_chk(st, zinui_metal_plan::pipeline_for_batch(zinui_gpu::BATCH_SDF) == zinui_metal_plan::PIPELINE_SDF &&
-              zinui_metal_plan::pipeline_for_batch(zinui_gpu::BATCH_GLYPH) == zinui_metal_plan::PIPELINE_GLYPH,
-          "batch kind selects the SDF or glyph pipeline");
+              zinui_metal_plan::pipeline_for_batch(zinui_gpu::BATCH_GLYPH) == zinui_metal_plan::PIPELINE_GLYPH &&
+              zinui_metal_plan::pipeline_for_batch(zinui_gpu::BATCH_IMAGE) == zinui_metal_plan::PIPELINE_IMAGE,
+          "batch kind selects the SDF, glyph or image pipeline");
     m_chk(st, zinui_metal_plan::pipeline_for_batch(99) == zinui_metal_plan::PIPELINE_SDF,
           "unknown batch kinds fall back to the SDF pipeline");
     return 0;
