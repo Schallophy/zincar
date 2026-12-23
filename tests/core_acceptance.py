@@ -150,6 +150,10 @@ def windows_sources():
 
 
 def checkout_output(root, output):
+    # Relative module/source paths belong to this installed checkout,
+    # not to the parent process or a different shard.
+    if not output.is_absolute():
+        output = root / output
     # GetTempPath may return an 8.3 alias for ROOT, while resolving the
     # temporary output directory returns its long spelling. Canonicalize
     # both existing directories (the executable does not exist yet).
@@ -214,7 +218,7 @@ def run_installed_core_shards(root, cli, *, env, compiler, growing_ir_workers,
             section, staged, command, log = job
             start = time.monotonic()
             with log.open("wb") as stream:
-                result = subprocess.run(command, env=env, stdout=stream,
+                result = subprocess.run(command, cwd=staged, env=env, stdout=stream,
                                         stderr=subprocess.STDOUT, timeout=1800)
             check_pair(staged)
             return result.returncode, time.monotonic() - start
