@@ -718,13 +718,18 @@ class Tools:
         os.makedirs(os.path.join(CACHE, "test"), exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="zincar-native-dev-") as tmp:
             pair = Path(tmp) / "verified"
-            result = subprocess.run(["/bin/sh", os.path.join(ROOT, "tools/bootstrap.sh"),
-                                     "--toolchain", str(pair)], cwd=ROOT, env=host_env,
-                                    stdout=sys.stderr)
-            if result.returncode != 0:
-                sys.exit(1)
+            refreshed = (self.bootstrap == "native-auto" and subprocess.run(
+                cache_helper + ["refresh", str(pair)], cwd=ROOT, env=host_env,
+                stdout=sys.stderr).returncode == 0)
+            if not refreshed:
+                result = subprocess.run(["/bin/sh", os.path.join(ROOT, "tools/bootstrap.sh"),
+                                         "--toolchain", str(pair)], cwd=ROOT, env=host_env,
+                                        stdout=sys.stderr)
+                if result.returncode != 0:
+                    sys.exit(1)
             c1, asm = str(pair / "zincar1"), str(pair / "zincar-as")
-            label = "native-source:" + _native_sha256(pair / "SOURCE_SHA256SUMS")
+            label = ("native-predecessor:" if refreshed else "native-source:") + _native_sha256(
+                pair / "SOURCE_SHA256SUMS")
             if self.build_test_tools(c1, asm, label) != 0:
                 sys.exit(1)
             for name in ("zincar1", "zincar-as"):
