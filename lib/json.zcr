@@ -32,8 +32,8 @@ pub const ERROR_CHAR = 2;
 pub const ERROR_LITERAL = 3;
 pub const ERROR_KEY = 4;
 pub const ERROR_COLON = 5;
-pub const ERROR_COMMA_OBJECT = 6;
-pub const ERROR_COMMA_ARRAY = 7;
+pub const ERROR_EXPECTED_COMMA_OR_OBJECT_END = 6;
+pub const ERROR_EXPECTED_COMMA_OR_ARRAY_END = 7;
 pub const ERROR_CONTROL = 8;
 pub const ERROR_ESCAPE = 9;
 pub const ERROR_UNICODE = 10;
@@ -79,8 +79,8 @@ pub fn error_message(code: i64) str {
     if (code == self::ERROR_LITERAL) { return "invalid literal"; }
     if (code == self::ERROR_KEY) { return "expected string key"; }
     if (code == self::ERROR_COLON) { return "expected ':'"; }
-    if (code == self::ERROR_COMMA_OBJECT) { return "expected ',' or '}'"; }
-    if (code == self::ERROR_COMMA_ARRAY) { return "expected ',' or ']'"; }
+    if (code == self::ERROR_EXPECTED_COMMA_OR_OBJECT_END) { return "expected ',' or '}'"; }
+    if (code == self::ERROR_EXPECTED_COMMA_OR_ARRAY_END) { return "expected ',' or ']'"; }
     if (code == self::ERROR_CONTROL) { return "control character in string"; }
     if (code == self::ERROR_ESCAPE) { return "invalid escape"; }
     if (code == self::ERROR_UNICODE) { return "invalid \\u escape"; }
@@ -350,9 +350,9 @@ fn js_scan_array(src: scoped readonly u8[], pos: i64, depth: i64) self::Value {
             continue;
         }
         if (src[i] == 93) { return self::mkval(self::TYPE_ARRAY, pos, i + 1, 0); }
-        return self::errval(self::ERROR_COMMA_ARRAY, i);
+        return self::errval(self::ERROR_EXPECTED_COMMA_OR_ARRAY_END, i);
     }
-    return self::errval(self::ERROR_COMMA_ARRAY, pos);
+    return self::errval(self::ERROR_EXPECTED_COMMA_OR_ARRAY_END, pos);
 }
 
 fn js_scan_object(src: scoped readonly u8[], pos: i64, depth: i64) self::Value {
@@ -378,9 +378,9 @@ fn js_scan_object(src: scoped readonly u8[], pos: i64, depth: i64) self::Value {
             continue;
         }
         if (src[i] == 125) { return self::mkval(self::TYPE_OBJECT, pos, i + 1, 0); }
-        return self::errval(self::ERROR_COMMA_OBJECT, i);
+        return self::errval(self::ERROR_EXPECTED_COMMA_OR_OBJECT_END, i);
     }
-    return self::errval(self::ERROR_COMMA_OBJECT, pos);
+    return self::errval(self::ERROR_EXPECTED_COMMA_OR_OBJECT_END, pos);
 }
 
 pub fn parse(src: scoped readonly u8[]) self::Value {
@@ -440,9 +440,9 @@ pub fn iter_next(src: scoped readonly u8[], it: u8[]) self::Value {
                 pos = self::js_skip_ws(src, pos + 1);
                 if (pos >= len(src)) { return self::errval(self::ERROR_END, len(src)); }
             } else if (kind == self::TYPE_ARRAY) {
-                return self::errval(self::ERROR_COMMA_ARRAY, pos);
+                return self::errval(self::ERROR_EXPECTED_COMMA_OR_ARRAY_END, pos);
             } else {
-                return self::errval(self::ERROR_COMMA_OBJECT, pos);
+                return self::errval(self::ERROR_EXPECTED_COMMA_OR_OBJECT_END, pos);
             }
         } else {
             if (pos == end) {
