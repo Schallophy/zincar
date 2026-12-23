@@ -15,6 +15,14 @@ source bootstrap remain supported during the additive experiments below.
 | Compiler | Keep the Zincar IR and the self-host chain. Measure fast build versus optimized build separately. Plan module interface fingerprints and dependency invalidation before persistent caches. | Cold/warm compile, private body edit, signature edit, and public generic body edit each have a separate reproducibility test. |
 | Concurrency | Consider structured tasks only after value ownership and OS I/O lifetimes are stable; do not claim data-race safety early. | On cancellation wait for child cleanup. Bound resource lifetimes and make cross-task sharing explicit. |
 | Tooling | One-command native tools, with an explicit low-level route. Formatter uses the approved syntax; diagnostics point to the source and explain the fix. | Run a first-time install, typed failure, and native/JIT scripts from an unrelated working directory. |
+| First-contact learnability | A capable LLM with no prior Zincar examples can write routine code from the quickstart and specification with few repair iterations. Prefer conventional, uniform syntax, predictable names, checked defaults, and diagnostics that state the offending span, expected form, and concrete repair. Treat unexplained special cases as defects. | Give a fresh model only `docs/quickstart.md` and a short task (file filter, JSONL transform, or buffer helper), with no Zincar examples in the prompt. Record first-compile success, repair rounds, and diagnostics that caused avoidable confusion. |
+
+First-contact learnability is a design goal alongside correctness, self-hosting and measured
+performance. It does not excuse breaking frozen-bootstrap rules or hiding unsafe behavior. For
+every new syntax form, builtin, library entry point, or diagnostic, ask whether a model or reader
+who has never seen Zincar could infer the intended form from the quickstart, the specification,
+and the error message alone. Prefer extending an existing pattern over adding a parallel special
+case, and make a confusing error message a bug even when the rejection itself is correct.
 
 Use parameter handling, a file filter, and JSON Lines transformation as the
 initial acceptance programs. Check byte-exact output and failure status first;
