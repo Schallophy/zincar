@@ -27,11 +27,12 @@ concurrency:
 jobs:
   scope:
     name: CI scope (auxiliary)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     timeout-minutes: 5
     outputs:
       linux: ${{ steps.route.outputs.linux }}
@@ -43,6 +44,7 @@ jobs:
       cold_reason: ${{ steps.route.outputs.cold_reason }}
       base_sha: ${{ steps.route.outputs.base_sha }}
       base_note: ${{ steps.route.outputs.base_note }}
+      reuse_note: ${{ steps.route.outputs.reuse_note }}
       pred_linux_x86_64: ${{ steps.route.outputs.pred_linux_x86_64 }}
       pred_note_linux_x86_64: ${{ steps.route.outputs.pred_note_linux_x86_64 }}
       pred_macos_aarch64: ${{ steps.route.outputs.pred_macos_aarch64 }}
@@ -52,14 +54,16 @@ jobs:
       pred_windows_x86_64: ${{ steps.route.outputs.pred_windows_x86_64 }}
       pred_note_windows_x86_64: ${{ steps.route.outputs.pred_note_windows_x86_64 }}
     steps:
-      - name: Check out the trusted PR base classifier
+      - name: Check out the trusted CI classifier
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 2
           path: routing
           persist-credentials: false
           sparse-checkout: |
             tools/ci_platforms.py
+            tools/ci_reuse_main.sh
             tools/ci_intel_anchor_pin.py
             tools/ci_anchor_bundle.py
             tools/anchor_artifact.py
@@ -82,6 +86,7 @@ jobs:
           CI_PR_BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_MERGE: ${{ github.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           fallback() {
             echo "Routing unavailable; all native checks will run with full cold proof."
@@ -91,10 +96,25 @@ jobs:
             echo 'windows=run' >> "$GITHUB_OUTPUT"
             echo 'intel_install=source' >> "$GITHUB_OUTPUT"
             echo 'cold=run' >> "$GITHUB_OUTPUT"
-            echo 'cold_reason=PR routing unavailable' >> "$GITHUB_OUTPUT"
+            echo 'cold_reason=verified CI route unavailable' >> "$GITHUB_OUTPUT"
             echo 'base_sha=' >> "$GITHUB_OUTPUT"
             echo 'base_note=' >> "$GITHUB_OUTPUT"
           }
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ -f tools/ci_reuse_main.sh ]] &&
+               proof=$(sh tools/ci_reuse_main.sh "$PUSH_BEFORE" "$GITHUB_SHA"); then
+              for platform in linux macos_arm64 macos_x64 windows; do
+                echo "$platform=skip" >> "$GITHUB_OUTPUT"
+              done
+              echo 'cold=skip' >> "$GITHUB_OUTPUT"
+              echo 'cold_reason=identical previously tested PR tree; independent main predecessor proof remains' >> "$GITHUB_OUTPUT"
+              echo "reuse_note=$proof" >> "$GITHUB_OUTPUT"
+              printf '%s\n' "$proof"
+            else
+              fallback
+            fi
+            exit 0
+          fi
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || [[ ! -f tools/ci_platforms.py ]]; then
             fallback
             exit 0
@@ -174,6 +194,12 @@ jobs:
             python3 -I -B tools/ci_intel_anchor_pin.py --base "$base" \
               --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
           fi
+          # Record the actual triggering merge tree, never the PR head
+          # alone. An upstream push can reuse this only if every native
+          # job in the same attempt really passes and the tree is identical.
+          tree=$(git rev-parse "$PR_MERGE^{tree}")
+          printf 'ZINCAR_PR_PROOF number=%s head=%s base=%s tree=%s run=%s attempt=%s\n' \
+            "$PR_NUMBER" "$PR_HEAD" "$base" "$tree" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
       - name: Report scheduled and skipped native checks
         if: ${{ !cancelled() }}
@@ -189,6 +215,7 @@ jobs:
           COLD_REASON: ${{ steps.route.outputs.cold_reason }}
           BASE_SHA: ${{ steps.route.outputs.base_sha }}
           BASE_NOTE: ${{ steps.route.outputs.base_note }}
+          REUSE_NOTE: ${{ steps.route.outputs.reuse_note }}
         run: |
           report() {
             local platform="$1" selection="$2" state
@@ -226,12 +253,15 @@ jobs:
           fi
           printf '| %s | %s |\n' 'Cold bootstrap proof' "$cold_state" >> "$GITHUB_STEP_SUMMARY"
           printf '::notice title=CI routing — cold proof::%s\n' "$cold_state"
+          if [[ "$ROUTE_OUTCOME" == success && -n "$REUSE_NOTE" ]]; then
+            printf '\n%s\n\nNative jobs were not rerun. The separate trusted main predecessor producer and nightly cold proof remain enabled.\n' "$REUSE_NOTE" >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [[ "$ROUTE_OUTCOME" == success && -n "$BASE_SHA" ]]; then
             printf '\nExact PR merge base: `%s` (%s)\n' "$BASE_SHA" "${BASE_NOTE:-verified}" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   # Only an explicit, successful "skip" permits avoiding a native job.
-  # On push/schedule/manual (router skipped) and routing failure, all four run.
+  # On schedule/manual, direct pushes, or routing failure, all four run.
   linux:
     name: Linux x86-64
     needs: scope
@@ -454,6 +484,7 @@ jobs:
         working-directory: strict-source
         run: |
           python -I -B tests/ci_platforms.py
+          sh tools/ci_reuse_main_test.sh
           python -I -B tests/ci_intel_anchor_pin.py
           python -I -B tests/ci_anchor_bundle.py
           python -I -B tests/anchor_audit.py
