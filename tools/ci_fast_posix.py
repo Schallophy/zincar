@@ -119,8 +119,7 @@ def native_baseline_inputs(args, target):
                 current = tuple(work / "bin" / name for name in ("zincar1.exe", "zincar-as.exe"))
                 result = tuple(FROZEN["read_regular"](path, FROZEN["MAX_TOOL"]) for path in current)
                 FROZEN["BOOT"]["publish_windows"](work / ".build/windows-x86_64", *result)
-                for gate in FROZEN["GATES"]:
-                    subprocess.run([*PY, "tools/" + gate, target, *current], cwd=work, check=True)
+                FROZEN["native_windows_gates"](work, target, *current)
             else:
                 manifest = parent / "current.sources"
                 with manifest.open("wb") as output:

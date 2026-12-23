@@ -89,9 +89,11 @@ base commit and resolves exact-base predecessor coordinates:
   inputs retain full current-generation convergence. The four native policy
   gates run concurrently in isolated fixture directories, with a validated
   checkout receipt and unchanged compiler and assembler bytes checked before
-  and after; any gate failure fails the proof. The protected POSIX producer
-  uses the same independent gate execution. Windows retains its native
-  reconstruction and gate path.
+  and after; any gate failure fails the proof. The protected producers
+  use the same independent gate execution. Windows retains its native
+  reconstruction and shares the gate scheduler after publishing the verified
+  generation; its current pointer and every installed tool must remain
+  byte-identical. The cold installation test exercises the same scheduler.
 
 On POSIX hosts the fast step prepares the independent strict and installed
 checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
