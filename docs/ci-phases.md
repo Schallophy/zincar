@@ -287,9 +287,12 @@ Before upload, `tools/ci_anchor_producer.py` builds the artifact and runs an
 independent source-only cold build plus byte-for-byte comparison of the
 resulting current compiler and assembler. A cold or trust failure stops that
 target before upload, so main never advances a bad next predecessor. PR jobs
-discover the artifact for their exact base SHA; a producer still running,
-an expired artifact, or offline metadata produces the visible cold fallback
-instead of using a mutable "latest" artifact.
+discover the artifact for their exact base SHA. When discovery at scope
+finds no pin, an eligible native job retries once from its verified exact-base
+checkout, since its producer may have completed while the runner queued.
+The retry requests only its own target and passes the pin to the same full
+artifact verifier. An unavailable artifact after retry still produces the
+visible cold fallback instead of using a mutable "latest" artifact.
 
 ## Native cold preparation
 
