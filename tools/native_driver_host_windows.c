@@ -308,29 +308,6 @@ int64_t zc_host_create(int64_t path, int64_t mode) {
     return nd_open_common((const char *)(uintptr_t)path, GENERIC_WRITE, CREATE_ALWAYS);
 }
 
-int64_t zc_host_create_exclusive(int64_t path, int64_t mode) {
-    (void)mode;
-    if (path == 0) { return -22; }
-    return nd_open_common((const char *)(uintptr_t)path, GENERIC_WRITE, CREATE_NEW);
-}
-
-int64_t zc_host_chmod(int64_t path, int64_t mode) {
-    (void)mode;
-    return path == 0 ? -22 : 0;
-}
-
-int64_t zc_host_access(int64_t path, int64_t mode) {
-    (void)mode;
-    if (path == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    DWORD attrs = GetFileAttributesW(w);
-    DWORD e = GetLastError();
-    free(w);
-    if (attrs == INVALID_FILE_ATTRIBUTES) { return nd_win_errno(e); }
-    return 0;
-}
-
 int64_t zc_host_open_append(int64_t path, int64_t mode) {
     (void)mode;
     if (path == 0) { return -22; }
@@ -345,35 +322,8 @@ int64_t zc_host_open_append(int64_t path, int64_t mode) {
     return (int64_t)(uintptr_t)h;
 }
 
-#define ND_DIR_FD_BASE 0x7fff0000
-#define ND_DIR_MAX 16
-
-typedef struct {
-    unsigned char *data;
-    size_t len;
-    size_t pos;
-    int used;
-} nd_dir;
-
-static nd_dir nd_dirs[ND_DIR_MAX];
-
-static int nd_dir_index(int64_t fd) {
-    if (fd < ND_DIR_FD_BASE || fd >= ND_DIR_FD_BASE + ND_DIR_MAX) { return -1; }
-    return (int)(fd - ND_DIR_FD_BASE);
-}
-
 int64_t zc_host_close(int64_t fd) {
     if (fd < 0) { return -9; }
-    int di = nd_dir_index(fd);
-    if (di >= 0) {
-        if (!nd_dirs[di].used) { return -9; }
-        free(nd_dirs[di].data);
-        nd_dirs[di].data = NULL;
-        nd_dirs[di].len = 0;
-        nd_dirs[di].pos = 0;
-        nd_dirs[di].used = 0;
-        return 0;
-    }
     if (fd <= 2) { return 0; }
     if (!CloseHandle((HANDLE)(uintptr_t)fd)) { return nd_win_errno(GetLastError()); }
     return 0;
@@ -527,95 +477,16 @@ int64_t zc_host_sleep_ms(int64_t ms) {
     return 0;
 }
 
-/* Directory iteration is used by the embedded formatter. Records use the
- * same packed [namelen][type][name][NUL] format as POSIX getdents. */
+/* The driver does not use directory iteration or local TCP in the hosted
+ * tool build; keep explicit negative results for callers that probe them. */
 int64_t zc_host_open_dir(int64_t path, int64_t mode) {
-    (void)mode;
-    if (path == 0) { return -22; }
-    wchar_t *base = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (base == NULL) { return -22; }
-    size_t blen = wcslen(base);
-    wchar_t *pattern = (wchar_t *)malloc((blen + 3) * sizeof(wchar_t));
-    if (pattern == NULL) { free(base); return -12; }
-    memcpy(pattern, base, blen * sizeof(wchar_t));
-    pattern[blen] = L'\\';
-    pattern[blen + 1] = L'*';
-    pattern[blen + 2] = 0;
-    free(base);
-    WIN32_FIND_DATAW entry;
-    HANDLE find = FindFirstFileW(pattern, &entry);
-    DWORD first_err = GetLastError();
-    free(pattern);
-    if (find == INVALID_HANDLE_VALUE) { return nd_win_errno(first_err); }
-    int slot = -1;
-    for (int i = 0; i < ND_DIR_MAX; ++i) {
-        if (!nd_dirs[i].used) { slot = i; break; }
-    }
-    if (slot < 0) { FindClose(find); return -24; }
-    nd_buf packed = {0};
-    int failed = 0;
-    for (;;) {
-        if (wcscmp(entry.cFileName, L".") != 0 && wcscmp(entry.cFileName, L"..") != 0) {
-            char *name = nd_utf8_from_wide(entry.cFileName);
-            if (name != NULL) {
-                size_t n = strlen(name);
-                if (n > 0 && n <= 255) {
-                    unsigned char header[2];
-                    unsigned char zero = 0;
-                    header[0] = (unsigned char)n;
-                    header[1] = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 8;
-                    if (nd_buf_append(&packed, header, 2) != 0 ||
-                        nd_buf_append(&packed, (const unsigned char *)name, n) != 0 ||
-                        nd_buf_append(&packed, &zero, 1) != 0) {
-                        failed = 1;
-                    }
-                }
-                free(name);
-            }
-        }
-        if (failed) { break; }
-        if (!FindNextFileW(find, &entry)) {
-            DWORD e = GetLastError();
-            if (e != ERROR_NO_MORE_FILES) { failed = 1; }
-            break;
-        }
-    }
-    FindClose(find);
-    if (failed) {
-        free(packed.data);
-        return -12;
-    }
-    nd_dirs[slot].data = packed.data;
-    nd_dirs[slot].len = packed.len;
-    nd_dirs[slot].pos = 0;
-    nd_dirs[slot].used = 1;
-    return (int64_t)ND_DIR_FD_BASE + slot;
+    (void)path; (void)mode;
+    return -38;
 }
 
 int64_t zc_host_getdents(int64_t fd, int64_t buf, int64_t cap) {
-    int slot = nd_dir_index(fd);
-    if (slot < 0 || !nd_dirs[slot].used) { return -9; }
-    if (buf == 0 || cap < 0) { return -22; }
-    nd_dir *d = &nd_dirs[slot];
-    size_t left = d->len - d->pos;
-    if (left == 0) { return 0; }
-    size_t take = left;
-    if (take > (size_t)cap) {
-        take = 0;
-        size_t p = d->pos;
-        while (p < d->len) {
-            if (p + 3 > d->len) { break; }
-            size_t record = 3 + d->data[p];
-            if (p + record > d->len) { break; }
-            if (take + record > (size_t)cap) { break; }
-            take += record;
-            p += record;
-        }
-        if (take == 0) { return -34; }
-    }
-    memcpy((void *)(uintptr_t)buf, d->data + d->pos, take);
-    d->pos += take;
-    return (int64_t)take;
+    (void)fd; (void)buf; (void)cap;
+    return -38;
 }
 
 int64_t zc_host_lock_open(int64_t path, int64_t out) {

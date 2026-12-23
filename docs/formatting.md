@@ -41,9 +41,10 @@ directory:
 ./tools/fmt.sh --check lib tools
 ```
 
-The tool is written in Zincar. Both entry points use `tools/fmt_cli.zcr`
-for command-line and file handling and `tools/fmt_core.zcr` for scanning
-and layout.
+The tool is written in Zincar. Entry glue (`tools/fmt_cli.zcr` on POSIX,
+`tools/fmt_cli_core.zcr` with platform wrappers on Windows) uses
+`tools/fmt_core.zcr` for scanning and layout. Windows directory and exclusive
+file operations use pure-Zincar Win32 FFI in `tools/fmt_io_windows.zcr`.
 
 ## Command line
 
