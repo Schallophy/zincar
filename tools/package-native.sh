@@ -575,8 +575,13 @@ grep -F 'zincar fmt ' "$work/out" >/dev/null || fail 'clean help did not list fm
 printf 'fn f(){return 1;}\n' > "$work/work/format me.zcr"
 status=0
 run_driver fmt --check 'format me.zcr' > "$work/out" 2> "$work/err" || status=$?
-[ "$status" = 1 ] && [ "$(cat "$work/out")" = 'format me.zcr' ] &&
-    [ ! -s "$work/err" ] || fail 'clean fmt --check did not report an unformatted file'
+if [ "$status" = 1 ] && [ "$(cat "$work/out")" = 'format me.zcr' ] &&
+    [ ! -s "$work/err" ]; then
+    :
+else
+    echo "clean fmt --check status=$status out=[$(cat "$work/out")] err=[$(cat "$work/err")]" >&2
+    fail 'clean fmt --check did not report an unformatted file'
+fi
 status=0
 run_driver fmt --diff 'format me.zcr' > "$work/out" 2> "$work/err" || status=$?
 [ "$status" = 1 ] && grep -F -- '+    return 1;' "$work/out" >/dev/null &&
