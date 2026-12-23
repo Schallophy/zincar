@@ -1128,8 +1128,18 @@ class Interp:
         for i, a in enumerate(args):
             env["p", i] = i64(a)
 
-        labels = {ins.name: i for i, ins in enumerate(f.body) if isinstance(ins, Label)}
-        body = f.body
+        # Decode instruction kinds once per invocation, rather than inside the
+        # execution loop. Each recursive call still has its own frame and labels.
+        body = []
+        labels = {}
+        for i, ins in enumerate(f.body):
+            kind = _INSTRUCTION_KIND.get(type(ins))
+            if kind is None:
+                kind = next((cls for cls in _INSTRUCTION_CLASSES if isinstance(ins, cls)), None)
+            if kind is Label:
+                labels[ins.name] = i
+            body.append((kind, ins))
+        body_len = len(body)
         pc = 0
         saved_sp = self.sp
         # The allocas allocated during this call: pc → address.
@@ -1145,12 +1155,9 @@ class Interp:
 
         try:
             while True:
-                if pc >= len(body):
+                if pc >= body_len:
                     raise IRRuntimeError(f"Function {f.name} reached the end without ret")
-                ins = body[pc]
-                kind = _INSTRUCTION_KIND.get(type(ins))
-                if kind is None:
-                    kind = next((cls for cls in _INSTRUCTION_CLASSES if isinstance(ins, cls)), None)
+                kind, ins = body[pc]
 
                 if kind is Label:
                     pc += 1
