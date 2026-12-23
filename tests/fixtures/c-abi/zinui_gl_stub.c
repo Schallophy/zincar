@@ -1,7 +1,7 @@
-/* gui_gl_stub.c — test-only host stub for the pure-Zincar GLFW/OpenGL app.
+/* zinui_gl_stub.c — test-only host stub for the pure-Zincar GLFW/OpenGL app.
  *
  * This is NOT a GPU or a real window system. It links the compiled
- * gui_gl_app.zcr object without GLFW/OpenGL development packages, records the
+ * zinui_gl_app.zcr object without GLFW/OpenGL development packages, records the
  * FFI calls, injects deterministic GLFW callbacks (cursor, button, key, char,
  * scroll, resize, close) and validates the shader sources, pipeline setup,
  * instance uploads and draw calls the Zincar backend makes.
@@ -15,7 +15,7 @@
 #include <string.h>
 
 static void fail(int code) {
-    fprintf(stderr, "gui_gl_stub: check %d failed\n", code);
+    fprintf(stderr, "zinui_gl_stub: check %d failed\n", code);
     exit(code);
 }
 
@@ -70,7 +70,7 @@ void glfwWindowHint(int32_t hint, int32_t value) {
 void *glfwCreateWindow(int32_t width, int32_t height, const char *title,
                        void *monitor, void *share) {
     if (width != 640 || height != 360) fail(5);
-    if (title == NULL || strcmp(title, "Zincar GUI GPU") != 0) fail(6);
+    if (title == NULL || strcmp(title, "Zincar Zinui GPU") != 0) fail(6);
     if (monitor != NULL || share != NULL) fail(7);
     if (hint_index != 4) fail(8);
     current_window_ok = 1;
@@ -437,7 +437,7 @@ uint32_t glGetError(void) { return 0; }
 void glReadPixels(int32_t x, int32_t y, int32_t width, int32_t height,
                   uint32_t format, uint32_t kind, uint8_t *pixels) {
     /* The fake host has no rasterizer; real readback assertions run only in
-     * the gated Linux GLFW/OpenGL check (experiments/gui/run_gl_linux.sh). */
+     * the gated Linux GLFW/OpenGL check (experiments/zinui/run_gl_linux.sh). */
     (void)x; (void)y; (void)width; (void)height; (void)format; (void)kind;
     (void)pixels;
     fail(110);

@@ -4,12 +4,12 @@
 # 3-frame present smoke against the real GLFW/OpenGL stack (via xvfb-run when
 # no display is set). Prints SKIP and exits 0 when link libraries or a display
 # are unavailable, so it is safe to invoke on minimal CI images without GUI
-# packages; never a CI requirement.
+# toolkit packages; never a CI requirement.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cc=${CC:-cc}
-tmp=${TMPDIR:-/tmp}/zincar-gui-gl-$$
+tmp=${TMPDIR:-/tmp}/zincar-zinui-gl-$$
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT INT TERM
 
@@ -28,14 +28,14 @@ if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && ! command -v xvfb-r
 fi
 
 cd "$root"
-./bin/zincar emit-c-abi --c-entry --safe --opt experiments/gui/gui_gl_app.zcr \
-    --module-source experiments/gui/gui_draw.zcr \
-    --module-source experiments/gui/gui_font.zcr \
-    --module-source experiments/gui/gui_core.zcr \
-    --module-source experiments/gui/gui_gpu.zcr > "$tmp/gui_gl.s"
-"$cc" -std=c11 -c experiments/gui/gui_host_shim.c -o "$tmp/gui_shim.o"
-"$cc" -std=c11 -no-pie "$tmp/gui_gl.s" "$tmp/gui_shim.o" \
-    -lglfw -lGL -lpthread -ldl -lm -o "$tmp/gui_gl"
+./bin/zincar emit-c-abi --c-entry --safe --opt experiments/zinui/zinui_gl_app.zcr \
+    --module-source experiments/zinui/zinui_draw.zcr \
+    --module-source experiments/zinui/zinui_font.zcr \
+    --module-source experiments/zinui/zinui_core.zcr \
+    --module-source experiments/zinui/zinui_gpu.zcr > "$tmp/zinui_gl.s"
+"$cc" -std=c11 -c experiments/zinui/zinui_host_shim.c -o "$tmp/zinui_shim.o"
+"$cc" -std=c11 -no-pie "$tmp/zinui_gl.s" "$tmp/zinui_shim.o" \
+    -lglfw -lGL -lpthread -ldl -lm -o "$tmp/zinui_gl"
 run_display() {
     if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
         xvfb-run -a timeout 20 "$@"
@@ -43,21 +43,21 @@ run_display() {
         timeout 20 "$@"
     fi
 }
-if run_display env ZC_GUI_VALIDATE=1 "$tmp/gui_gl"; then
+if run_display env ZC_ZINUI_VALIDATE=1 "$tmp/zinui_gl"; then
     echo "PASS: Linux GL rendered-output validation (pixels, clipping, glyphs, layer alpha, repeated frame, input, resize, close)"
 else
     rc=$?
     echo "FAIL: Linux GL rendered-output validation exited $rc"
     exit "$rc"
 fi
-if run_display env ZC_GUI_SMOKE_FRAMES=3 "$tmp/gui_gl"; then
+if run_display env ZC_ZINUI_SMOKE_FRAMES=3 "$tmp/zinui_gl"; then
     echo "PASS: Linux GLFW + OpenGL 3.3 host smoke (bounded 3-frame run)"
 else
     rc=$?
     echo "FAIL: Linux GLFW + OpenGL 3.3 host smoke exited $rc"
     exit "$rc"
 fi
-if run_display env ZC_GUI_SMOKE_FRAMES=1 ZC_GUI_A11Y_DUMP=1 "$tmp/gui_gl" > "$tmp/a11y.log"; then
+if run_display env ZC_ZINUI_SMOKE_FRAMES=1 ZC_ZINUI_A11Y_DUMP=1 "$tmp/zinui_gl" > "$tmp/a11y.log"; then
     if grep -Fq 'role=text_field' "$tmp/a11y.log" &&
        grep -Fq 'role=text_area' "$tmp/a11y.log" &&
        grep -Fq 'role=scroll' "$tmp/a11y.log"; then

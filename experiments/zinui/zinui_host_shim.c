@@ -1,5 +1,5 @@
-/* gui_host_shim.c — minimal unavoidable C glue for the pure-Zincar
- * GLFW + OpenGL 3.3 backend (experiments/gui/gui_gl_app.zcr).
+/* zinui_host_shim.c — minimal unavoidable C glue for the pure-Zincar
+ * GLFW + OpenGL 3.3 backend (experiments/zinui/zinui_gl_app.zcr).
  *
  * Everything in this file exists because the current hosted C ABI cannot
  * express the operation directly:
@@ -22,7 +22,7 @@
  *      MOVE/SCROLL ring entries for synthetic pointer checks.
  *
  * All UI state, batching, shader sources, pipeline setup, GPU upload, draw
- * calls, scissor math and event-to-gui_core translation stay in Zincar.
+ * calls, scissor math and event-to-zinui_core translation stay in Zincar.
  * This file has no GLFW or OpenGL headers so it compiles even where the
  * development packages are absent; the three GL entry points are declared
  * with their stable C prototypes and linked from libGL (or OpenGL.framework).
@@ -59,7 +59,7 @@ void zc_gl_vertex_attrib_ip_offset(uint32_t index, int32_t size, uint32_t type,
 
 /* ---- Input callback bridge -------------------------------------------- */
 
-/* Event kinds shared with gui_gl_app.zcr. */
+/* Event kinds shared with zinui_gl_app.zcr. */
 enum {
     ZC_EV_MOVE = 1,
     ZC_EV_BUTTON = 2,

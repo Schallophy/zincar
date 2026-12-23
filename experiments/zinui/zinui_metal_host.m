@@ -1,14 +1,14 @@
-// gui_metal_host.m — minimal Objective-C/AppKit/CAMetalLayer/Metal host boundary
-// for experiments/gui/gui_metal_app.zcr (the native macOS backend of the
-// pure-Zincar GUI core, working name Zinui).
+// zinui_metal_host.m — minimal Objective-C/AppKit/CAMetalLayer/Metal host boundary
+// for experiments/zinui/zinui_metal_app.zcr (the native macOS backend of the
+// pure-Zincar Zinui core).
 //
 // Everything that needs Objective-C dispatch, AppKit window/event objects or
 // Metal value structs lives here; nothing else does. UI state, layout,
 // draw-list translation, GPU instance/batch encoding, clip/opacity/damage
 // decisions, shader sources, pipeline selection and the frame loop all stay
-// in Zincar (gui_metal_app.zcr and the gui_* modules).
+// in Zincar (zinui_metal_app.zcr and the zinui_* modules).
 //
-// Why these entry points exist (FFI gaps listed in experiments/gui/README.md):
+// Why these entry points exist (FFI gaps listed in experiments/zinui/README.md):
 //   * objc_msgSend / classes / selectors / NSError ** (library compile)
 //   * by-value structs: NSRect/NSPoint, MTLClearColor, MTLViewport,
 //     MTLScissorRect, MTLRegion
@@ -21,7 +21,7 @@
 // created and owned by this file. Buffers/strings passed in are copied before
 // return and never retained. All functions are synchronous.
 //
-// Build: clang -fobjc-arc -O2 -c experiments/gui/gui_metal_host.m -o host.o
+// Build: clang -fobjc-arc -O2 -c experiments/zinui/zinui_metal_host.m -o host.o
 // Link:  -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal
 
 #import <Foundation/Foundation.h>
@@ -64,8 +64,8 @@ const char *zc_metal_last_error(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Host event ring shared with gui_metal_app.zcr. Kinds match the constants in
-// gui_metal_plan.zcr (they are part of the host/Zincar boundary contract).
+// Host event ring shared with zinui_metal_app.zcr. Kinds match the constants in
+// zinui_metal_plan.zcr (they are part of the host/Zincar boundary contract).
 
 enum {
     ZC_MEV_MOVE = 1,
@@ -1256,7 +1256,7 @@ int32_t zc_metal_frame_present(void *frame) {
 
 // Read one pixel from an offscreen target after its frame has been presented
 // (waitUntilCompleted already ran, and the target uses shared storage).
-// Returns packed 0xRRGGBBAA to match gui_draw; out-of-range reads return 0.
+// Returns packed 0xRRGGBBAA to match zinui_draw; out-of-range reads return 0.
 uint32_t zc_metal_target_read_pixel(void *target, int32_t x, int32_t y) {
     @autoreleasepool {
         id<MTLTexture> texture = (__bridge id<MTLTexture>)target;
@@ -1269,7 +1269,7 @@ uint32_t zc_metal_target_read_pixel(void *target, int32_t x, int32_t y) {
               bytesPerRow:4
                fromRegion:MTLRegionMake2D((NSUInteger)x, (NSUInteger)y, 1, 1)
               mipmapLevel:0];
-        // Target texture is BGRA8Unorm; return packed 0xRRGGBBAA to match gui_draw.
+        // Target texture is BGRA8Unorm; return packed 0xRRGGBBAA to match zinui_draw.
         return ((uint32_t)pixel[2] << 24) | ((uint32_t)pixel[1] << 16) |
                ((uint32_t)pixel[0] << 8) | (uint32_t)pixel[3];
     }

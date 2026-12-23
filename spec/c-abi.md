@@ -672,15 +672,15 @@ clang --target=x86_64-pc-windows-msvc host.c app.obj -o app.exe ^
 ```
 
 Cross-emission on another host uses `--target=...` plus the matching Clang
-target; the generated object is linked on the target platform. A pure-Zincar
-GUI core declares its C library imports and opaque handles
+target; the generated object is linked on the target platform. The pure-Zincar
+Zinui core declares its C library imports and opaque handles
 (`Window`/`Device`/`Context`), passes `str`/`cbytes` buffers and `&callback`
 function pointers to the library, and keeps rendering, event dispatch and
 state in Zincar modules. C host sources are only for platform startup,
 dynamic-loader lookups or thin OS shims that cannot yet be expressed through
 the C ABI surface. Linking more libraries is simply adding their C driver
-flags (`-l...`/`-framework ...`/`*.lib`); no GUI package is needed by the
-Zincar compiler's own tests.
+flags (`-l...`/`-framework ...`/`*.lib`); no GUI toolkit package is needed
+by the Zincar compiler's own tests.
 
 Dynamic library lookup (`dlopen`/`dlsym`, `LoadLibrary`/`GetProcAddress`) is
 not wired into this milestone: opaque library handles and C strings can be

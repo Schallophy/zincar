@@ -1,42 +1,42 @@
-// gui_metal_app — pure-Zincar Metal backend entry for the macOS host shim.
+// zinui_metal_app — pure-Zincar Metal backend entry for the macOS host shim.
 //
-// This is the native macOS backend of the pure-Zincar GUI core (working name
-// Zinui): AppKit + CAMetalLayer + Metal, no GLFW and no OpenGL. All UI state,
+// This is the native macOS backend of the pure-Zincar Zinui core:
+// AppKit + CAMetalLayer + Metal, no GLFW and no OpenGL. All UI state,
 // layout, draw-list translation, instance/batch encoding, clip/opacity/damage
 // decisions, shader sources, pipeline selection, event translation and the
-// frame loop live here and in the gui_* modules. gui_metal_host.m contains
+// frame loop live here and in the zinui_* modules. zinui_metal_host.m contains
 // only the Objective-C/AppKit/Metal operations the current C ABI cannot spell
 // (objc_msgSend, by-value structs, NSError **, a mutable pixel pointer, a
 // shared callback destination, hosted-float-free clear colors).
 //
-// Build and run on macOS arm64 (see experiments/gui/run_metal_macos.sh):
+// Build and run on macOS arm64 (see experiments/zinui/run_metal_macos.sh):
 //
 //   ./bin/zincar emit-c-abi --target=macos-aarch64 --c-entry --safe --opt \
-//       experiments/gui/gui_metal_app.zcr \
-//       --module-source experiments/gui/gui_draw.zcr \
-//       --module-source experiments/gui/gui_font.zcr \
-//       --module-source experiments/gui/gui_core.zcr \
-//       --module-source experiments/gui/gui_gpu.zcr \
-//       --module-source experiments/gui/gui_sw.zcr \
-//       --module-source experiments/gui/gui_metal_plan.zcr \
-//       --module-source experiments/gui/gui_metal_shaders.zcr > gui_metal.s
-//   clang -fobjc-arc -O2 -c experiments/gui/gui_metal_host.m -o gui_metal_host.o
-//   clang gui_metal.s gui_metal_host.o -framework Foundation -framework Cocoa \
-//       -framework QuartzCore -framework Metal -o gui_metal
+//       experiments/zinui/zinui_metal_app.zcr \
+//       --module-source experiments/zinui/zinui_draw.zcr \
+//       --module-source experiments/zinui/zinui_font.zcr \
+//       --module-source experiments/zinui/zinui_core.zcr \
+//       --module-source experiments/zinui/zinui_gpu.zcr \
+//       --module-source experiments/zinui/zinui_sw.zcr \
+//       --module-source experiments/zinui/zinui_metal_plan.zcr \
+//       --module-source experiments/zinui/zinui_metal_shaders.zcr > zinui_metal.s
+//   clang -fobjc-arc -O2 -c experiments/zinui/zinui_metal_host.m -o zinui_metal_host.o
+//   clang zinui_metal.s zinui_metal_host.o -framework Foundation -framework Cocoa \
+//       -framework QuartzCore -framework Metal -o zinui_metal
 //
 // Modes (environment variables):
 //   ZC_ZINUI_SMOKE_FRAMES=N   create the window, present N frames, exit 0
 //   ZC_ZINUI_SELFTEST=1       offscreen pixel readback + real input/resize/close
-use gui_draw
-use gui_font
-use gui_core
-use gui_gpu
-use gui_sw
-use gui_metal_plan
-use gui_metal_shaders
+use zinui_draw
+use zinui_font
+use zinui_core
+use zinui_gpu
+use zinui_sw
+use zinui_metal_plan
+use zinui_metal_shaders
 
 // ---------------------------------------------------------------------------
-// Host boundary declarations (gui_metal_host.m).
+// Host boundary declarations (zinui_metal_host.m).
 
 extern "C" opaque MApp;
 extern "C" opaque MWindow;
@@ -157,7 +157,7 @@ struct MetalFrameCtx {
 fn make_library(device: MDevice) MLibrary {
     var library: MLibrary = 0;
     unsafe {
-        library = zc_metal_library_create(device, gui_metal_shaders::library_source());
+        library = zc_metal_library_create(device, zinui_metal_shaders::library_source());
     }
     return library;
 }
@@ -166,17 +166,17 @@ fn make_pipeline(device: MDevice, library: MLibrary, fragment: str) MPipeline {
     var pipeline: MPipeline = 0;
     unsafe {
         pipeline = zc_metal_pipeline_create(device, library,
-            gui_metal_shaders::vertex_fn(), fragment, 1);
+            zinui_metal_shaders::vertex_fn(), fragment, 1);
     }
     return pipeline;
 }
 
 fn make_atlas_texture(device: MDevice, pixels: []u8) MTexture {
-    if (len(pixels) < gui_gpu::ATLAS_BYTES) { return 0; }
+    if (len(pixels) < zinui_gpu::ATLAS_BYTES) { return 0; }
     var texture: MTexture = 0;
     unsafe {
-        texture = zc_metal_texture_create_r8(device, gui_gpu::ATLAS_W.trunc_i32(),
-            gui_gpu::ATLAS_H.trunc_i32(), pixels);
+        texture = zc_metal_texture_create_r8(device, zinui_gpu::ATLAS_W.trunc_i32(),
+            zinui_gpu::ATLAS_H.trunc_i32(), pixels);
     }
     return texture;
 }
@@ -184,7 +184,7 @@ fn make_atlas_texture(device: MDevice, pixels: []u8) MTexture {
 fn make_instance_buffer(device: MDevice, max_instances: i64) MBuffer {
     if (max_instances < 1) { return 0; }
     var buffer: MBuffer = 0;
-    unsafe { buffer = zc_metal_buffer_create(device, max_instances * gui_gpu::INST_BYTES); }
+    unsafe { buffer = zc_metal_buffer_create(device, max_instances * zinui_gpu::INST_BYTES); }
     return buffer;
 }
 
@@ -251,7 +251,7 @@ fn cursor_kind() i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Instance buffer helpers (same little-endian i32 layout as gui_gpu).
+// Instance buffer helpers (same little-endian i32 layout as zinui_gpu).
 
 fn metal_write_i32(inst: []mut u8, base: i64, value: i64) i64 {
     let u = value & 4294967295;
@@ -265,8 +265,8 @@ fn metal_write_i32(inst: []mut u8, base: i64, value: i64) i64 {
 // Write a solid opaque rectangle instance (clear quad) at inst[idx].
 fn metal_write_rect_instance(inst: []mut u8, idx: i64, x: i64, y: i64,
                              w: i64, h: i64, rgba: i64) i64 {
-    let base = idx * gui_gpu::INST_BYTES;
-    if (base < 0 || base + gui_gpu::INST_BYTES > len(inst)) { return -1; }
+    let base = idx * zinui_gpu::INST_BYTES;
+    if (base < 0 || base + zinui_gpu::INST_BYTES > len(inst)) { return -1; }
     metal_write_i32(inst, base + 0, x);
     metal_write_i32(inst, base + 4, y);
     metal_write_i32(inst, base + 8, w);
@@ -275,7 +275,7 @@ fn metal_write_rect_instance(inst: []mut u8, idx: i64, x: i64, y: i64,
     metal_write_i32(inst, base + 20, 0);                      // thickness
     metal_write_i32(inst, base + 24, rgba & 4294967295);      // color
     metal_write_i32(inst, base + 28, 255);                    // opacity
-    metal_write_i32(inst, base + 32, gui_gpu::SHAPE_RECT);
+    metal_write_i32(inst, base + 32, zinui_gpu::SHAPE_RECT);
     metal_write_i32(inst, base + 36, 0);                      // glyph
     metal_write_i32(inst, base + 40, 0);                      // scale
     metal_write_i32(inst, base + 44, 0);                      // reserved
@@ -283,11 +283,11 @@ fn metal_write_rect_instance(inst: []mut u8, idx: i64, x: i64, y: i64,
 }
 
 // ---------------------------------------------------------------------------
-// Frame submission: gui_gpu state -> Metal encoder calls.
+// Frame submission: zinui_gpu state -> Metal encoder calls.
 
-// Render one frame of gui_gpu state into either the window drawable (target
+// Render one frame of zinui_gpu state into either the window drawable (target
 // == 0) or an offscreen target (window == 0). logical_w/logical_h must match
-// the gui_gpu viewport. partial != 0 allows damage scissoring on a target
+// the zinui_gpu viewport. partial != 0 allows damage scissoring on a target
 // whose previous contents are preserved (never the rotating drawable).
 // Returns METAL_OK, METAL_SKIP when the window has no drawable right now, or
 // a negative METAL_ERR_*.
@@ -295,31 +295,31 @@ fn metal_render(fc: MetalFrameCtx, atlas: MTexture, buffer: MBuffer,
                 capacity: i64, window: MWindow, target: MTarget,
                 state: []mut i64, inst: []mut u8,
                 logical_w: i64, logical_h: i64, partial: i64) i64 {
-    if (gui_gpu::valid(state) == 0 || gui_gpu::last_error(state) != 0) {
+    if (zinui_gpu::valid(state) == 0 || zinui_gpu::last_error(state) != 0) {
         return METAL_ERR_STATE;
     }
-    let vw = gui_gpu::viewport_w(state);
-    let vh = gui_gpu::viewport_h(state);
+    let vw = zinui_gpu::viewport_w(state);
+    let vh = zinui_gpu::viewport_h(state);
     if (vw <= 0 || vh <= 0) { return METAL_OK; }
-    if (vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
+    if (vw > zinui_gpu::MAX_VIEWPORT || vh > zinui_gpu::MAX_VIEWPORT) {
         return METAL_ERR_STATE;
     }
     if (logical_w != vw || logical_h != vh) { return METAL_ERR_ARG; }
-    let icount = gui_gpu::instance_count(state);
-    let used = icount * gui_gpu::INST_BYTES;
+    let icount = zinui_gpu::instance_count(state);
+    let used = icount * zinui_gpu::INST_BYTES;
     if (len(inst) < used) { return METAL_ERR_STATE; }
     if (used > capacity) { return METAL_ERR_CAP; }
 
-    var plan: [gui_metal_plan::PLAN_WORDS]i64 = [];
-    let prc = gui_metal_plan::frame_plan(state, partial, capacity, view_mut(plan));
+    var plan: [zinui_metal_plan::PLAN_WORDS]i64 = [];
+    let prc = zinui_metal_plan::frame_plan(state, partial, capacity, view_mut(plan));
     if (prc != 0) { return METAL_ERR_STATE; }
-    let clear_mode = plan[gui_metal_plan::P_CLEAR_MODE];
-    let flags = plan[gui_metal_plan::P_FLAGS];
-    let clear_rgba = plan[gui_metal_plan::P_CLEAR_RGBA];
-    let dmg_x = plan[gui_metal_plan::P_DAMAGE_X];
-    let dmg_y = plan[gui_metal_plan::P_DAMAGE_Y];
-    let dmg_w = plan[gui_metal_plan::P_DAMAGE_W];
-    let dmg_h = plan[gui_metal_plan::P_DAMAGE_H];
+    let clear_mode = plan[zinui_metal_plan::P_CLEAR_MODE];
+    let flags = plan[zinui_metal_plan::P_FLAGS];
+    let clear_rgba = plan[zinui_metal_plan::P_CLEAR_RGBA];
+    let dmg_x = plan[zinui_metal_plan::P_DAMAGE_X];
+    let dmg_y = plan[zinui_metal_plan::P_DAMAGE_Y];
+    let dmg_w = plan[zinui_metal_plan::P_DAMAGE_W];
+    let dmg_h = plan[zinui_metal_plan::P_DAMAGE_H];
 
     var frame: MFrame = 0;
     unsafe {
@@ -346,15 +346,15 @@ fn metal_render(fc: MetalFrameCtx, atlas: MTexture, buffer: MBuffer,
     // damage rectangle: draw one solid rectangle instance in the clear color
     // at the end of the instance buffer before the batches.
     var current_pipe: i64 = -1;
-    if ((flags & gui_metal_plan::FLAG_CLEAR_QUAD) != 0) {
-        let idx = plan[gui_metal_plan::P_CLEAR_INDEX];
-        let off = idx * gui_gpu::INST_BYTES;
-        if (off + gui_gpu::INST_BYTES <= len(inst)) {
+    if ((flags & zinui_metal_plan::FLAG_CLEAR_QUAD) != 0) {
+        let idx = plan[zinui_metal_plan::P_CLEAR_INDEX];
+        let off = idx * zinui_gpu::INST_BYTES;
+        if (off + zinui_gpu::INST_BYTES <= len(inst)) {
             metal_write_rect_instance(inst, idx, dmg_x, dmg_y, dmg_w, dmg_h, clear_rgba);
             var wrc = 0;
             unsafe {
                 wrc = zc_metal_buffer_write(buffer, off,
-                    inst[off..off + gui_gpu::INST_BYTES], gui_gpu::INST_BYTES);
+                    inst[off..off + zinui_gpu::INST_BYTES], zinui_gpu::INST_BYTES);
             }
             if (wrc == 0) {
                 unsafe {
@@ -363,23 +363,23 @@ fn metal_render(fc: MetalFrameCtx, atlas: MTexture, buffer: MBuffer,
                         dmg_w.trunc_i32(), dmg_h.trunc_i32());
                     zc_metal_frame_draw(frame, buffer, off, 1);
                 }
-                current_pipe = gui_metal_plan::PIPELINE_SDF;
+                current_pipe = zinui_metal_plan::PIPELINE_SDF;
             }
         }
     }
     unsafe { zc_metal_frame_bind_atlas(frame, atlas); }
-    let batches = gui_gpu::batch_count(state);
+    let batches = zinui_gpu::batch_count(state);
     var rect: [4]i64 = [];
     var bi = 0;
     while (bi < batches) {
-        let vis = gui_metal_plan::batch_scissor(state, bi, flags,
+        let vis = zinui_metal_plan::batch_scissor(state, bi, flags,
             dmg_x, dmg_y, dmg_w, dmg_h, view_mut(rect));
         if (vis != 0) {
-            let kind = gui_gpu::batch_word(state, bi, gui_gpu::B_KIND);
-            let pipe = gui_metal_plan::pipeline_for_batch(kind);
+            let kind = zinui_gpu::batch_word(state, bi, zinui_gpu::B_KIND);
+            let pipe = zinui_metal_plan::pipeline_for_batch(kind);
             if (pipe != current_pipe) {
                 var pstate: MPipeline = fc.pipe_sdf;
-                if (pipe == gui_metal_plan::PIPELINE_GLYPH) { pstate = fc.pipe_glyph; }
+                if (pipe == zinui_metal_plan::PIPELINE_GLYPH) { pstate = fc.pipe_glyph; }
                 unsafe { zc_metal_frame_bind_pipeline(frame, pstate); }
                 current_pipe = pipe;
             }
@@ -387,13 +387,13 @@ fn metal_render(fc: MetalFrameCtx, atlas: MTexture, buffer: MBuffer,
             let y0 = rect[1];
             let x1 = rect[2];
             let y1 = rect[3];
-            let first = gui_gpu::batch_word(state, bi, gui_gpu::B_FIRST_INST);
-            let count = gui_gpu::batch_word(state, bi, gui_gpu::B_INST_COUNT);
+            let first = zinui_gpu::batch_word(state, bi, zinui_gpu::B_FIRST_INST);
+            let count = zinui_gpu::batch_word(state, bi, zinui_gpu::B_INST_COUNT);
             unsafe {
                 zc_metal_frame_set_scissor(frame, x0.trunc_i32(), y0.trunc_i32(),
                     (x1 - x0).trunc_i32(), (y1 - y0).trunc_i32());
                 zc_metal_frame_draw(frame, buffer,
-                    first * gui_gpu::INST_BYTES, count.trunc_i32());
+                    first * zinui_gpu::INST_BYTES, count.trunc_i32());
             }
         }
         bi = bi + 1;
@@ -455,42 +455,42 @@ fn pasteboard_bytes(out: []mut u8) i64 {
 
 // Handle one Command shortcut through the shared editing command layer.
 fn handle_edit(ui: []mut i64, text: []mut u8, hist: []mut i64, action: i64) i64 {
-    if (action == gui_metal_plan::EDIT_NONE) { return 0; }
-    let fid = gui_core::focus(ui);
+    if (action == zinui_metal_plan::EDIT_NONE) { return 0; }
+    let fid = zinui_core::focus(ui);
     if (fid < 0) { return 1; }
-    if ((gui_core::node_flags(ui, fid) & gui_core::FLAG_EDITABLE) == 0) { return 1; }
-    if (action == gui_metal_plan::EDIT_SELECT_ALL) {
-        gui_core::edit_select_all(ui, text, fid);
+    if ((zinui_core::node_flags(ui, fid) & zinui_core::FLAG_EDITABLE) == 0) { return 1; }
+    if (action == zinui_metal_plan::EDIT_SELECT_ALL) {
+        zinui_core::edit_select_all(ui, text, fid);
         return 1;
     }
-    if (action == gui_metal_plan::EDIT_UNDO) {
-        gui_core::undo(ui, text, hist, fid);
+    if (action == zinui_metal_plan::EDIT_UNDO) {
+        zinui_core::undo(ui, text, hist, fid);
         return 1;
     }
-    if (action == gui_metal_plan::EDIT_REDO) {
-        gui_core::redo(ui, text, hist, fid);
+    if (action == zinui_metal_plan::EDIT_REDO) {
+        zinui_core::redo(ui, text, hist, fid);
         return 1;
     }
     var clip: [65]u8 = [];
-    if (action == gui_metal_plan::EDIT_COPY) {
-        let n = gui_core::edit_copy(ui, text, fid, view_mut(clip));
+    if (action == zinui_metal_plan::EDIT_COPY) {
+        let n = zinui_core::edit_copy(ui, text, fid, view_mut(clip));
         if (n > 0) {
             unsafe { zc_metal_pasteboard_set(clip[0..n], n); }
         }
         return 1;
     }
-    if (action == gui_metal_plan::EDIT_CUT) {
-        let n = gui_core::edit_cut(ui, text, hist, fid, view_mut(clip));
+    if (action == zinui_metal_plan::EDIT_CUT) {
+        let n = zinui_core::edit_cut(ui, text, hist, fid, view_mut(clip));
         if (n > 0) {
             unsafe { zc_metal_pasteboard_set(clip[0..n], n); }
         }
         return 1;
     }
-    if (action == gui_metal_plan::EDIT_PASTE) {
+    if (action == zinui_metal_plan::EDIT_PASTE) {
         let n = pasteboard_bytes(view_mut(clip));
         if (n > 0) {
             let ro: []u8 = clip;
-            gui_core::edit_paste(ui, text, hist, fid, ro[0..n]);
+            zinui_core::edit_paste(ui, text, hist, fid, ro[0..n]);
         }
         return 1;
     }
@@ -499,7 +499,7 @@ fn handle_edit(ui: []mut i64, text: []mut u8, hist: []mut i64, action: i64) i64 
 
 // Choose the system cursor for the current hover target using shared core policy.
 fn update_cursor(ui: []mut i64, mouse: []mut i64) i64 {
-    let kind = gui_core::cursor_at(ui, mouse[0], mouse[1]);
+    let kind = zinui_core::cursor_at(ui, mouse[0], mouse[1]);
     unsafe { zc_metal_set_cursor(kind.trunc_i32()); }
     return 0;
 }
@@ -542,29 +542,29 @@ fn sync_input_state(ui: []mut i64, text: []mut u8, window: MWindow) i64 {
     var y: i32 = 0;
     var w: i32 = 1;
     var h: i32 = 9;
-    let id = gui_core::focus(ui);
+    let id = zinui_core::focus(ui);
     if (id >= 0) {
-        let flags = gui_core::node_flags(ui, id);
-        if ((flags & (gui_core::FLAG_EDITABLE | gui_core::FLAG_READONLY |
-                      gui_core::FLAG_DISABLED | gui_core::FLAG_HIDDEN)) ==
-            gui_core::FLAG_EDITABLE) {
-            let value = gui_core::node_text(ui, text, id);
-            let s0 = gui_core::text_selection_start(ui, id);
-            let s1 = gui_core::text_selection_end(ui, id);
-            let c0 = gui_core::text_caret(ui, id);
+        let flags = zinui_core::node_flags(ui, id);
+        if ((flags & (zinui_core::FLAG_EDITABLE | zinui_core::FLAG_READONLY |
+                      zinui_core::FLAG_DISABLED | zinui_core::FLAG_HIDDEN)) ==
+            zinui_core::FLAG_EDITABLE) {
+            let value = zinui_core::node_text(ui, text, id);
+            let s0 = zinui_core::text_selection_start(ui, id);
+            let s1 = zinui_core::text_selection_end(ui, id);
+            let c0 = zinui_core::text_caret(ui, id);
             let u0 = utf16_prefix(value, s0);
             let u1 = utf16_prefix(value, s1);
             let uc = utf16_prefix(value, c0);
-            let content = gui_core::node_content_rect(ui, id);
+            let content = zinui_core::node_content_rect(ui, id);
             var scroll_x = 0;
             var scroll_y = 0;
-            if ((flags & gui_core::FLAG_MULTILINE) != 0) {
-                scroll_y = gui_core::text_scroll(ui, id);
+            if ((flags & zinui_core::FLAG_MULTILINE) != 0) {
+                scroll_y = zinui_core::text_scroll(ui, id);
             } else {
-                scroll_x = gui_core::text_scroll(ui, id);
+                scroll_x = zinui_core::text_scroll(ui, id);
             }
-            var cx = content.x + gui_core::text_caret_pos_x(ui, text, id) - scroll_x;
-            var cy = content.y + gui_core::text_caret_pos_y(ui, text, id) - scroll_y;
+            var cx = content.x + zinui_core::text_caret_pos_x(ui, text, id) - scroll_x;
+            var cy = content.y + zinui_core::text_caret_pos_y(ui, text, id) - scroll_y;
             if (cy < content.y) { cy = content.y; }
             if (content.h > 0 && cy > content.y + content.h - 9) {
                 cy = content.y + content.h - 9;
@@ -586,7 +586,7 @@ fn sync_input_state(ui: []mut i64, text: []mut u8, window: MWindow) i64 {
 
 fn host_frame(ui: []mut i64, text: []mut u8, hist: []mut i64,
               window: MWindow) i64 {
-    let result = gui_core::frame_ext(ui, text, hist);
+    let result = zinui_core::frame_ext(ui, text, hist);
     sync_input_state(ui, text, window);
     return result;
 }
@@ -609,7 +609,7 @@ fn copy_event_text(out: []mut u8) i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Input event translation (host ring -> gui_core / gui_gpu).
+// Input event translation (host ring -> zinui_core / zinui_gpu).
 
 fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
                 gs: []mut i64, mouse: []mut i64, flags: []mut i64) i64 {
@@ -636,68 +636,68 @@ fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
             let bv: i64 = b[0];
             let cv: i64 = c[0];
             let dv: i64 = d[0];
-            if (kind == gui_metal_plan::EV_MOVE) {
+            if (kind == zinui_metal_plan::EV_MOVE) {
                 mouse[0] = av;
                 mouse[1] = bv;
-                gui_core::pointer_move(ui, av, bv);
-            } else if (kind == gui_metal_plan::EV_BUTTON) {
+                zinui_core::pointer_move(ui, av, bv);
+            } else if (kind == zinui_metal_plan::EV_BUTTON) {
                 mouse[0] = cv;
                 mouse[1] = dv;
                 if (bv == 1) {
-                    gui_core::pointer_down(ui, cv, dv, av);
+                    zinui_core::pointer_down(ui, cv, dv, av);
                 } else if (bv == 0) {
-                    gui_core::pointer_up(ui, cv, dv, av);
+                    zinui_core::pointer_up(ui, cv, dv, av);
                 }
-            } else if (kind == gui_metal_plan::EV_KEY) {
-                if ((cv & gui_metal_plan::MOD_CMD) != 0) {
+            } else if (kind == zinui_metal_plan::EV_KEY) {
+                if ((cv & zinui_metal_plan::MOD_CMD) != 0) {
                     // Command shortcuts are consumed here, never forwarded.
-                    let action = gui_metal_plan::edit_action(av, cv);
-                    if (bv == 1 && action != gui_metal_plan::EDIT_NONE) {
+                    let action = zinui_metal_plan::edit_action(av, cv);
+                    if (bv == 1 && action != zinui_metal_plan::EDIT_NONE) {
                         handle_edit(ui, text, hist, action);
                     }
                 } else {
-                    let mapped = gui_metal_plan::map_key(av);
+                    let mapped = zinui_metal_plan::map_key(av);
                     if (mapped >= 0) {
                         let mods = cv & 7;
                         if (bv == 1) {
-                            gui_core::key_event(ui, mapped, mods, 1);
+                            zinui_core::key_event(ui, mapped, mods, 1);
                         } else if (bv == 0) {
-                            gui_core::key_event(ui, mapped, mods, 0);
+                            zinui_core::key_event(ui, mapped, mods, 0);
                         }
                     }
                 }
-            } else if (kind == gui_metal_plan::EV_CHAR) {
-                gui_core::text_event(ui, av);
-            } else if (kind == gui_metal_plan::EV_IME_PREEDIT) {
+            } else if (kind == zinui_metal_plan::EV_CHAR) {
+                zinui_core::text_event(ui, av);
+            } else if (kind == zinui_metal_plan::EV_IME_PREEDIT) {
                 var marked: [64]u8 = [];
                 let n = copy_event_text(view_mut(marked));
                 if (n >= 0) {
-                    gui_core::ime_update_preedit(ui, text, marked[0..n], av);
+                    zinui_core::ime_update_preedit(ui, text, marked[0..n], av);
                 }
-            } else if (kind == gui_metal_plan::EV_IME_COMMIT) {
+            } else if (kind == zinui_metal_plan::EV_IME_COMMIT) {
                 var committed: [64]u8 = [];
                 let n = copy_event_text(view_mut(committed));
                 if (n >= 0) {
-                    gui_core::ime_commit(ui, text, hist, committed[0..n]);
+                    zinui_core::ime_commit(ui, text, hist, committed[0..n]);
                 } else {
-                    gui_core::ime_cancel(ui);
+                    zinui_core::ime_cancel(ui);
                 }
-            } else if (kind == gui_metal_plan::EV_IME_CANCEL) {
-                gui_core::ime_cancel(ui);
-            } else if (kind == gui_metal_plan::EV_SCROLL) {
+            } else if (kind == zinui_metal_plan::EV_IME_CANCEL) {
+                zinui_core::ime_cancel(ui);
+            } else if (kind == zinui_metal_plan::EV_SCROLL) {
                 if (av != 0 || bv != 0) {
-                    gui_core::pointer_wheel(ui, mouse[0], mouse[1], av, bv);
+                    zinui_core::pointer_wheel(ui, mouse[0], mouse[1], av, bv);
                 }
-            } else if (kind == gui_metal_plan::EV_RESIZE) {
-                if (av > 0 && bv > 0 && av <= gui_gpu::MAX_VIEWPORT &&
-                    bv <= gui_gpu::MAX_VIEWPORT) {
-                    gui_core::resize_event(ui, av, bv);
-                    gui_gpu::resize(gs, av, bv);
+            } else if (kind == zinui_metal_plan::EV_RESIZE) {
+                if (av > 0 && bv > 0 && av <= zinui_gpu::MAX_VIEWPORT &&
+                    bv <= zinui_gpu::MAX_VIEWPORT) {
+                    zinui_core::resize_event(ui, av, bv);
+                    zinui_gpu::resize(gs, av, bv);
                     flags[1] = av;
                     flags[2] = bv;
                     flags[3] = 1;
                 }
-            } else if (kind == gui_metal_plan::EV_CLOSE) {
+            } else if (kind == zinui_metal_plan::EV_CLOSE) {
                 flags[0] = 1;
             }
         }
@@ -712,37 +712,37 @@ fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
 // ids[0] = button, ids[1] = editable field, ids[2] = percent-width bar.
 fn build_interactive_scene(ui: []mut i64, text: []mut u8, ids: []mut i64) i64 {
     if (len(ids) < 4) { return -1; }
-    let clear = gui_draw::rgba(16, 20, 26, 255);
-    let ink = gui_draw::rgba(232, 236, 240, 255);
-    let accent = gui_draw::rgba(64, 120, 190, 255);
-    let field_bg = gui_draw::rgba(34, 40, 50, 255);
-    let bar_bg = gui_draw::rgba(80, 140, 90, 255);
-    gui_core::set_clear(ui, clear);
-    gui_core::node_set_pad_gap(ui, 0, 12, 8);
-    let header = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 12);
-    gui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, header, "Zinui Metal");
-    let row = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_pad_gap(ui, row, 0, 8);
-    let button = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 80, gui_core::SIZE_FIXED, 28);
-    gui_core::node_set_style(ui, button, accent, ink, ink, 1, 4);
-    gui_core::node_set_flags(ui, button,
-        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE);
-    gui_core::node_set_text(ui, text, button, "Press");
-    let field = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 120, gui_core::SIZE_FIXED, 28);
-    gui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 3);
-    gui_core::node_set_pad_gap(ui, field, 6, 0);
-    gui_core::node_set_flags(ui, field,
-        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE |
-        gui_core::FLAG_EDITABLE);
-    gui_core::node_set_text(ui, text, field, "");
-    let bar = gui_core::node_add(ui, 0, gui_core::KIND_BOX,
-        gui_core::SIZE_PERCENT, 50, gui_core::SIZE_FIXED, 8);
-    gui_core::node_set_style(ui, bar, bar_bg, ink, 0, 0, 0);
+    let clear = zinui_draw::rgba(16, 20, 26, 255);
+    let ink = zinui_draw::rgba(232, 236, 240, 255);
+    let accent = zinui_draw::rgba(64, 120, 190, 255);
+    let field_bg = zinui_draw::rgba(34, 40, 50, 255);
+    let bar_bg = zinui_draw::rgba(80, 140, 90, 255);
+    zinui_core::set_clear(ui, clear);
+    zinui_core::node_set_pad_gap(ui, 0, 12, 8);
+    let header = zinui_core::node_add(ui, 0, zinui_core::KIND_LABEL,
+        zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 12);
+    zinui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, header, "Zinui Metal");
+    let row = zinui_core::node_add(ui, 0, zinui_core::KIND_ROW,
+        zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 32);
+    zinui_core::node_set_pad_gap(ui, row, 0, 8);
+    let button = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 80, zinui_core::SIZE_FIXED, 28);
+    zinui_core::node_set_style(ui, button, accent, ink, ink, 1, 4);
+    zinui_core::node_set_flags(ui, button,
+        zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE);
+    zinui_core::node_set_text(ui, text, button, "Press");
+    let field = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 120, zinui_core::SIZE_FIXED, 28);
+    zinui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 3);
+    zinui_core::node_set_pad_gap(ui, field, 6, 0);
+    zinui_core::node_set_flags(ui, field,
+        zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE |
+        zinui_core::FLAG_EDITABLE);
+    zinui_core::node_set_text(ui, text, field, "");
+    let bar = zinui_core::node_add(ui, 0, zinui_core::KIND_BOX,
+        zinui_core::SIZE_PERCENT, 50, zinui_core::SIZE_FIXED, 8);
+    zinui_core::node_set_style(ui, bar, bar_bg, ink, 0, 0, 0);
     ids[0] = button;
     ids[1] = field;
     ids[2] = bar;
@@ -755,38 +755,38 @@ fn build_interactive_scene(ui: []mut i64, text: []mut u8, ids: []mut i64) i64 {
 // [4] clipping child, [5] translucent layer, [6] glyph label.
 fn build_pixel_scene(ui: []mut i64, text: []mut u8, ids: []mut i64) i64 {
     if (len(ids) < 7) { return -1; }
-    let clear = gui_draw::rgba(16, 20, 26, 255);
-    let ink = gui_draw::rgba(232, 236, 240, 255);
-    let border = gui_draw::rgba(240, 240, 240, 255);
-    gui_core::set_clear(ui, clear);
-    gui_core::node_set_pad_gap(ui, 0, 4, 0);
-    let row = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
-        gui_core::SIZE_FIXED, 212, gui_core::SIZE_FIXED, 72);
-    gui_core::node_set_pad_gap(ui, row, 0, 6);
-    let solid = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 24, gui_core::SIZE_FIXED, 18);
-    gui_core::node_set_style(ui, solid, gui_draw::rgba(200, 40, 40, 255), ink, 0, 0, 0);
-    let rounded = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 28, gui_core::SIZE_FIXED, 28);
-    gui_core::node_set_style(ui, rounded, gui_draw::rgba(40, 160, 90, 255), ink, 0, 0, 10);
-    let bordered = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 28, gui_core::SIZE_FIXED, 28);
-    gui_core::node_set_style(ui, bordered, 0, ink, border, 4, 6);
-    let clipbox = gui_core::node_add(ui, row, gui_core::KIND_COLUMN,
-        gui_core::SIZE_FIXED, 30, gui_core::SIZE_FIXED, 16);
-    gui_core::node_set_flags(ui, clipbox, gui_core::FLAG_CLIP);
-    let clipchild = gui_core::node_add(ui, clipbox, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 60, gui_core::SIZE_FIXED, 10);
-    gui_core::node_set_style(ui, clipchild, gui_draw::rgba(250, 200, 40, 255), ink, 0, 0, 0);
-    let layer = gui_core::node_add(ui, row, gui_core::KIND_COLUMN,
-        gui_core::SIZE_FIXED, 40, gui_core::SIZE_FIXED, 20);
-    gui_core::node_set_flags(ui, layer, gui_core::FLAG_LAYER);
-    gui_core::node_set_opacity(ui, layer, 128);
-    gui_core::node_set_style(ui, layer, gui_draw::rgba(60, 120, 200, 255), ink, 0, 0, 0);
-    let label = gui_core::node_add(ui, row, gui_core::KIND_LABEL,
-        gui_core::SIZE_FIXED, 10, gui_core::SIZE_FIXED, 10);
-    gui_core::node_set_style(ui, label, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, label, "A");
+    let clear = zinui_draw::rgba(16, 20, 26, 255);
+    let ink = zinui_draw::rgba(232, 236, 240, 255);
+    let border = zinui_draw::rgba(240, 240, 240, 255);
+    zinui_core::set_clear(ui, clear);
+    zinui_core::node_set_pad_gap(ui, 0, 4, 0);
+    let row = zinui_core::node_add(ui, 0, zinui_core::KIND_ROW,
+        zinui_core::SIZE_FIXED, 212, zinui_core::SIZE_FIXED, 72);
+    zinui_core::node_set_pad_gap(ui, row, 0, 6);
+    let solid = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 24, zinui_core::SIZE_FIXED, 18);
+    zinui_core::node_set_style(ui, solid, zinui_draw::rgba(200, 40, 40, 255), ink, 0, 0, 0);
+    let rounded = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 28, zinui_core::SIZE_FIXED, 28);
+    zinui_core::node_set_style(ui, rounded, zinui_draw::rgba(40, 160, 90, 255), ink, 0, 0, 10);
+    let bordered = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 28, zinui_core::SIZE_FIXED, 28);
+    zinui_core::node_set_style(ui, bordered, 0, ink, border, 4, 6);
+    let clipbox = zinui_core::node_add(ui, row, zinui_core::KIND_COLUMN,
+        zinui_core::SIZE_FIXED, 30, zinui_core::SIZE_FIXED, 16);
+    zinui_core::node_set_flags(ui, clipbox, zinui_core::FLAG_CLIP);
+    let clipchild = zinui_core::node_add(ui, clipbox, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 60, zinui_core::SIZE_FIXED, 10);
+    zinui_core::node_set_style(ui, clipchild, zinui_draw::rgba(250, 200, 40, 255), ink, 0, 0, 0);
+    let layer = zinui_core::node_add(ui, row, zinui_core::KIND_COLUMN,
+        zinui_core::SIZE_FIXED, 40, zinui_core::SIZE_FIXED, 20);
+    zinui_core::node_set_flags(ui, layer, zinui_core::FLAG_LAYER);
+    zinui_core::node_set_opacity(ui, layer, 128);
+    zinui_core::node_set_style(ui, layer, zinui_draw::rgba(60, 120, 200, 255), ink, 0, 0, 0);
+    let label = zinui_core::node_add(ui, row, zinui_core::KIND_LABEL,
+        zinui_core::SIZE_FIXED, 10, zinui_core::SIZE_FIXED, 10);
+    zinui_core::node_set_style(ui, label, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, label, "A");
     ids[0] = solid;
     ids[1] = rounded;
     ids[2] = bordered;
@@ -799,66 +799,66 @@ fn build_pixel_scene(ui: []mut i64, text: []mut u8, ids: []mut i64) i64 {
 
 // Window demo scene (richer layout, same as the Linux GL prototype).
 fn build_scene(ui: []mut i64, text: []mut u8) {
-    let clear = gui_draw::rgba(16, 20, 26, 255);
-    let ink = gui_draw::rgba(232, 236, 240, 255);
-    let accent = gui_draw::rgba(64, 120, 190, 255);
-    let field_bg = gui_draw::rgba(34, 40, 50, 255);
-    let panel_bg = gui_draw::rgba(28, 34, 44, 255);
-    gui_core::set_clear(ui, clear);
-    gui_core::node_set_pad_gap(ui, 0, 12, 8);
-    let header = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 12);
-    gui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, header, "Zinui Metal");
-    let row = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_pad_gap(ui, row, 0, 8);
-    let button = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 110, gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_style(ui, button, accent, ink, ink, 1, 4);
-    gui_core::node_set_flags(ui, button,
-        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE);
-    gui_core::node_set_text(ui, text, button, "Press");
-    let field = gui_core::node_add(ui, row, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 180, gui_core::SIZE_FIXED, 32);
-    gui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 3);
-    gui_core::node_set_pad_gap(ui, field, 6, 0);
-    gui_core::node_set_flags(ui, field,
-        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE |
-        gui_core::FLAG_EDITABLE);
-    gui_core::node_set_text(ui, text, field, "Type here");
-    let panel = gui_core::node_add(ui, 0, gui_core::KIND_COLUMN,
-        gui_core::SIZE_FIXED, 320, gui_core::SIZE_FIXED, 120);
-    gui_core::node_set_pad_gap(ui, panel, 8, 4);
-    gui_core::node_set_style(ui, panel, panel_bg, ink, ink, 1, 6);
-    gui_core::node_set_flags(ui, panel, gui_core::FLAG_CLIP | gui_core::FLAG_LAYER);
-    gui_core::node_set_opacity(ui, panel, 220);
-    let title = gui_core::node_add(ui, panel, gui_core::KIND_LABEL,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 10);
-    gui_core::node_set_style(ui, title, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, title, "Layer alpha + scissor");
-    let inner = gui_core::node_add(ui, panel, gui_core::KIND_ROW,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 24);
-    gui_core::node_set_pad_gap(ui, inner, 0, 6);
-    let chip_a = gui_core::node_add(ui, inner, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 40, gui_core::SIZE_FIXED, 20);
-    gui_core::node_set_style(ui, chip_a, gui_draw::rgba(64, 160, 110, 255), ink, ink, 1, 5);
-    let chip_b = gui_core::node_add(ui, inner, gui_core::KIND_BOX,
-        gui_core::SIZE_FIXED, 40, gui_core::SIZE_FIXED, 20);
-    gui_core::node_set_style(ui, chip_b, gui_draw::rgba(190, 90, 70, 255), ink, ink, 1, 5);
-    gui_core::node_set_text(ui, text, chip_b, "SDF");
-    let footer = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
-        gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 10);
-    gui_core::node_set_style(ui, footer, 0, ink, 0, 0, 0);
-    gui_core::node_set_text(ui, text, footer, "gui_core -> gui_gpu -> Metal");
+    let clear = zinui_draw::rgba(16, 20, 26, 255);
+    let ink = zinui_draw::rgba(232, 236, 240, 255);
+    let accent = zinui_draw::rgba(64, 120, 190, 255);
+    let field_bg = zinui_draw::rgba(34, 40, 50, 255);
+    let panel_bg = zinui_draw::rgba(28, 34, 44, 255);
+    zinui_core::set_clear(ui, clear);
+    zinui_core::node_set_pad_gap(ui, 0, 12, 8);
+    let header = zinui_core::node_add(ui, 0, zinui_core::KIND_LABEL,
+        zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 12);
+    zinui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, header, "Zinui Metal");
+    let row = zinui_core::node_add(ui, 0, zinui_core::KIND_ROW,
+        zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 32);
+    zinui_core::node_set_pad_gap(ui, row, 0, 8);
+    let button = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 110, zinui_core::SIZE_FIXED, 32);
+    zinui_core::node_set_style(ui, button, accent, ink, ink, 1, 4);
+    zinui_core::node_set_flags(ui, button,
+        zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE);
+    zinui_core::node_set_text(ui, text, button, "Press");
+    let field = zinui_core::node_add(ui, row, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 180, zinui_core::SIZE_FIXED, 32);
+    zinui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 3);
+    zinui_core::node_set_pad_gap(ui, field, 6, 0);
+    zinui_core::node_set_flags(ui, field,
+        zinui_core::FLAG_INTERACTIVE | zinui_core::FLAG_FOCUSABLE |
+        zinui_core::FLAG_EDITABLE);
+    zinui_core::node_set_text(ui, text, field, "Type here");
+    let panel = zinui_core::node_add(ui, 0, zinui_core::KIND_COLUMN,
+        zinui_core::SIZE_FIXED, 320, zinui_core::SIZE_FIXED, 120);
+    zinui_core::node_set_pad_gap(ui, panel, 8, 4);
+    zinui_core::node_set_style(ui, panel, panel_bg, ink, ink, 1, 6);
+    zinui_core::node_set_flags(ui, panel, zinui_core::FLAG_CLIP | zinui_core::FLAG_LAYER);
+    zinui_core::node_set_opacity(ui, panel, 220);
+    let title = zinui_core::node_add(ui, panel, zinui_core::KIND_LABEL,
+        zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 10);
+    zinui_core::node_set_style(ui, title, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, title, "Layer alpha + scissor");
+    let inner = zinui_core::node_add(ui, panel, zinui_core::KIND_ROW,
+        zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 24);
+    zinui_core::node_set_pad_gap(ui, inner, 0, 6);
+    let chip_a = zinui_core::node_add(ui, inner, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 40, zinui_core::SIZE_FIXED, 20);
+    zinui_core::node_set_style(ui, chip_a, zinui_draw::rgba(64, 160, 110, 255), ink, ink, 1, 5);
+    let chip_b = zinui_core::node_add(ui, inner, zinui_core::KIND_BOX,
+        zinui_core::SIZE_FIXED, 40, zinui_core::SIZE_FIXED, 20);
+    zinui_core::node_set_style(ui, chip_b, zinui_draw::rgba(190, 90, 70, 255), ink, ink, 1, 5);
+    zinui_core::node_set_text(ui, text, chip_b, "SDF");
+    let footer = zinui_core::node_add(ui, 0, zinui_core::KIND_LABEL,
+        zinui_core::SIZE_AUTO, 0, zinui_core::SIZE_FIXED, 10);
+    zinui_core::node_set_style(ui, footer, 0, ink, 0, 0, 0);
+    zinui_core::node_set_text(ui, text, footer, "zinui_core -> zinui_gpu -> Metal");
     return;
 }
 
-// Minimal draw command builder for direct gui_gpu tests.
+// Minimal draw command builder for direct zinui_gpu tests.
 fn put_cmd(cmds: []mut i64, idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
            p4: i64, p5: i64, p6: i64, p7: i64) i64 {
-    let b = idx * gui_draw::CMD_WORDS;
-    if (b < 0 || b + gui_draw::CMD_WORDS > len(cmds)) { return -1; }
+    let b = idx * zinui_draw::CMD_WORDS;
+    if (b < 0 || b + zinui_draw::CMD_WORDS > len(cmds)) { return -1; }
     cmds[b] = op;
     cmds[b + 1] = p1;
     cmds[b + 2] = p2;
@@ -1014,19 +1014,19 @@ fn run_selftest() i32 {
     if (wlogical_w != 320 || wlogical_h != 200) { say("FAIL: window logical size"); return 24; }
     if (wdraw_w < wlogical_w || wdraw_h < wlogical_h) { say("FAIL: drawable size"); return 25; }
 
-    var atlas: [gui_gpu::ATLAS_BYTES]u8 = [];
-    if (gui_gpu::build_atlas(view_mut(atlas)) != 0) { say("FAIL: atlas"); return 26; }
+    var atlas: [zinui_gpu::ATLAS_BYTES]u8 = [];
+    if (zinui_gpu::build_atlas(view_mut(atlas)) != 0) { say("FAIL: atlas"); return 26; }
     let atlas_view: []u8 = atlas;
     let library = make_library(device);
     if (library == 0) { report_error(); return 27; }
-    let pipe_sdf = make_pipeline(device, library, gui_metal_shaders::sdf_fn());
-    let pipe_glyph = make_pipeline(device, library, gui_metal_shaders::glyph_fn());
+    let pipe_sdf = make_pipeline(device, library, zinui_metal_shaders::sdf_fn());
+    let pipe_glyph = make_pipeline(device, library, zinui_metal_shaders::glyph_fn());
     if (pipe_sdf == 0 || pipe_glyph == 0) { report_error(); return 27; }
     let atlas_tex = make_atlas_texture(device, atlas_view);
     if (atlas_tex == 0) { report_error(); return 27; }
     let buffer = make_instance_buffer(device, 2048);
     if (buffer == 0) { report_error(); return 27; }
-    let capacity = 2048 * gui_gpu::INST_BYTES;
+    let capacity = 2048 * zinui_gpu::INST_BYTES;
     let fc = MetalFrameCtx { device: device, queue: queue, pipe_sdf: pipe_sdf, pipe_glyph: pipe_glyph };
     report_i64("selftest: phys_footprint after Metal setup = ", phys_footprint());
 
@@ -1036,17 +1036,17 @@ fn run_selftest() i32 {
     if (target == 0) { report_error(); return 28; }
     var pix_mem: [1600]i64 = [];
     var pix_text: [256]u8 = [];
-    let pui = gui_core::init(view_mut(pix_mem), view_mut(pix_text), 220, 80, 24, 64, 16);
+    let pui = zinui_core::init(view_mut(pix_mem), view_mut(pix_text), 220, 80, 24, 64, 16);
     if (len(pui) == 0) { say("FAIL: core init (pixel scene)"); return 29; }
-    var inst: [2048 * gui_gpu::INST_BYTES]u8 = [];
+    var inst: [2048 * zinui_gpu::INST_BYTES]u8 = [];
     var pgs_mem: [512]i64 = [];
-    let pgs = gui_gpu::init(view_mut(pgs_mem), view_mut(inst), 220, 80, 20);
+    let pgs = zinui_gpu::init(view_mut(pgs_mem), view_mut(inst), 220, 80, 20);
     if (len(pgs) == 0) { say("FAIL: gpu init (pixel scene)"); return 30; }
     var pids: [8]i64 = [];
     build_pixel_scene(pui, view_mut(pix_text), view_mut(pids));
-    if (gui_core::frame(pui, view_mut(pix_text)) != 1) { say("FAIL: pixel frame"); return 31; }
-    let pdmg = gui_core::last_damage(pui);
-    if (gui_gpu::encode(pgs, view_mut(inst), gui_core::draw_cmds(pui),
+    if (zinui_core::frame(pui, view_mut(pix_text)) != 1) { say("FAIL: pixel frame"); return 31; }
+    let pdmg = zinui_core::last_damage(pui);
+    if (zinui_gpu::encode(pgs, view_mut(inst), zinui_core::draw_cmds(pui),
                         view_mut(pix_text), pdmg.x, pdmg.y, pdmg.w, pdmg.h) != 0) {
         say("FAIL: pixel encode");
         return 32;
@@ -1054,20 +1054,20 @@ fn run_selftest() i32 {
     let r1 = metal_render(fc, atlas_tex, buffer, capacity, window, target, pgs, view_mut(inst), 220, 80, 0);
     if (r1 != METAL_OK) { report_error(); return 33; }
 
-    let clear = gui_draw::rgba(16, 20, 26, 255);
-    let red = gui_draw::rgba(200, 40, 40, 255);
-    let green = gui_draw::rgba(40, 160, 90, 255);
-    let ink = gui_draw::rgba(232, 236, 240, 255);
-    let border = gui_draw::rgba(240, 240, 240, 255);
-    let child = gui_draw::rgba(250, 200, 40, 255);
-    let layer_bg = gui_draw::rgba(60, 120, 200, 255);
-    let rs = gui_core::node_rect(pui, pids[0]);
-    let rr = gui_core::node_rect(pui, pids[1]);
-    let rb = gui_core::node_rect(pui, pids[2]);
-    let rc = gui_core::node_rect(pui, pids[3]);
-    let rch = gui_core::node_rect(pui, pids[4]);
-    let rl = gui_core::node_rect(pui, pids[5]);
-    let rlab = gui_core::node_rect(pui, pids[6]);
+    let clear = zinui_draw::rgba(16, 20, 26, 255);
+    let red = zinui_draw::rgba(200, 40, 40, 255);
+    let green = zinui_draw::rgba(40, 160, 90, 255);
+    let ink = zinui_draw::rgba(232, 236, 240, 255);
+    let border = zinui_draw::rgba(240, 240, 240, 255);
+    let child = zinui_draw::rgba(250, 200, 40, 255);
+    let layer_bg = zinui_draw::rgba(60, 120, 200, 255);
+    let rs = zinui_core::node_rect(pui, pids[0]);
+    let rr = zinui_core::node_rect(pui, pids[1]);
+    let rb = zinui_core::node_rect(pui, pids[2]);
+    let rc = zinui_core::node_rect(pui, pids[3]);
+    let rch = zinui_core::node_rect(pui, pids[4]);
+    let rl = zinui_core::node_rect(pui, pids[5]);
+    let rlab = zinui_core::node_rect(pui, pids[6]);
 
     var px = target_pixel(target, 1, 1);
     if (px != clear) { report_i64("FAIL: clear pixel got ", px); return 40; }
@@ -1099,7 +1099,7 @@ fn run_selftest() i32 {
     // Glyph: compare against the software renderer oracle at glyph pixels
     // and at background pixels inside the same label rectangle.
     var swfb: [220 * 80 * 4]u8 = [];
-    if (gui_sw::render(gui_core::draw_cmds(pui), view_mut(pix_text),
+    if (zinui_sw::render(zinui_core::draw_cmds(pui), view_mut(pix_text),
                        view_mut(swfb), 220, 80) != 0) {
         say("FAIL: software oracle render");
         return 50;
@@ -1130,20 +1130,20 @@ fn run_selftest() i32 {
     say("PASS: Metal offscreen rect, rounded corner, border, clip, layer opacity, glyph pixels");
 
     // ---- Partial damage: preserve outside pixels, clear + scissor inside ----
-    var cmds: [16 * gui_draw::CMD_WORDS]i64 = [];
-    let blue = gui_draw::rgba(20, 40, 90, 255);
-    let magenta = gui_draw::rgba(200, 40, 200, 255);
-    let yellow = gui_draw::rgba(240, 220, 40, 255);
-    put_cmd(view_mut(cmds), 0, gui_draw::OP_CLEAR, blue, 0, 0, 0, 0, 0, 0);
-    put_cmd(view_mut(cmds), 1, gui_draw::OP_RECT, 10, 10, 20, 20, red, 0, 0);
-    put_cmd(view_mut(cmds), 2, gui_draw::OP_RECT, 60, 10, 20, 20, magenta, 0, 0);
+    var cmds: [16 * zinui_draw::CMD_WORDS]i64 = [];
+    let blue = zinui_draw::rgba(20, 40, 90, 255);
+    let magenta = zinui_draw::rgba(200, 40, 200, 255);
+    let yellow = zinui_draw::rgba(240, 220, 40, 255);
+    put_cmd(view_mut(cmds), 0, zinui_draw::OP_CLEAR, blue, 0, 0, 0, 0, 0, 0);
+    put_cmd(view_mut(cmds), 1, zinui_draw::OP_RECT, 10, 10, 20, 20, red, 0, 0);
+    put_cmd(view_mut(cmds), 2, zinui_draw::OP_RECT, 60, 10, 20, 20, magenta, 0, 0);
     let cmds1: []i64 = cmds;
     var dgs_mem: [512]i64 = [];
-    let dgs = gui_gpu::init(view_mut(dgs_mem), view_mut(inst), 220, 80, 20);
+    let dgs = zinui_gpu::init(view_mut(dgs_mem), view_mut(inst), 220, 80, 20);
     if (len(dgs) == 0) { say("FAIL: gpu init (damage scene)"); return 60; }
     var empty_text: [8]u8 = [];
     let et: []u8 = empty_text;
-    if (gui_gpu::encode(dgs, view_mut(inst), cmds1[0..3 * gui_draw::CMD_WORDS],
+    if (zinui_gpu::encode(dgs, view_mut(inst), cmds1[0..3 * zinui_draw::CMD_WORDS],
                         et, 0, 0, 220, 80) != 0) {
         say("FAIL: damage frame 1 encode");
         return 61;
@@ -1158,14 +1158,14 @@ fn run_selftest() i32 {
     // Frame 2: rect at (10,10) turns green (outside damage -> must stay red),
     // old magenta is absent (inside damage -> cleared to blue), new yellow
     // rect inside damage is drawn.
-    put_cmd(view_mut(cmds), 1, gui_draw::OP_RECT, 10, 10, 20, 20, green, 0, 0);
-    put_cmd(view_mut(cmds), 2, gui_draw::OP_RECT, 62, 12, 10, 10, yellow, 0, 0);
-    if (gui_gpu::encode(dgs, view_mut(inst), cmds1[0..3 * gui_draw::CMD_WORDS],
+    put_cmd(view_mut(cmds), 1, zinui_draw::OP_RECT, 10, 10, 20, 20, green, 0, 0);
+    put_cmd(view_mut(cmds), 2, zinui_draw::OP_RECT, 62, 12, 10, 10, yellow, 0, 0);
+    if (zinui_gpu::encode(dgs, view_mut(inst), cmds1[0..3 * zinui_draw::CMD_WORDS],
                         et, 56, 6, 28, 28) != 0) {
         say("FAIL: damage frame 2 encode");
         return 64;
     }
-    if (gui_gpu::damage_flags(dgs) != gui_gpu::DAMAGE_PARTIAL) {
+    if (zinui_gpu::damage_flags(dgs) != zinui_gpu::DAMAGE_PARTIAL) {
         say("FAIL: damage frame 2 is not partial");
         return 65;
     }
@@ -1193,12 +1193,12 @@ fn run_selftest() i32 {
     var ui_mem: [2304]i64 = [];
     var text: [512]u8 = [];
     var hist_mem: [1024]i64 = [];
-    let ui = gui_core::init(view_mut(ui_mem), view_mut(text), 320, 200, 24, 128, 32);
+    let ui = zinui_core::init(view_mut(ui_mem), view_mut(text), 320, 200, 24, 128, 32);
     if (len(ui) == 0) { say("FAIL: core init (window scene)"); return 80; }
-    let hist = gui_core::edit_init(view_mut(hist_mem), 32, 64);
+    let hist = zinui_core::edit_init(view_mut(hist_mem), 32, 64);
     if (len(hist) == 0) { say("FAIL: history init (window scene)"); return 80; }
     var wgs_mem: [640]i64 = [];
-    let wgs = gui_gpu::init(view_mut(wgs_mem), view_mut(inst), 320, 200, 32);
+    let wgs = zinui_gpu::init(view_mut(wgs_mem), view_mut(inst), 320, 200, 32);
     if (len(wgs) == 0) { say("FAIL: gpu init (window scene)"); return 81; }
     var ids: [8]i64 = [];
     build_interactive_scene(ui, view_mut(text), view_mut(ids));
@@ -1208,8 +1208,8 @@ fn run_selftest() i32 {
     if (win_target == 0) { say("FAIL: window readback target"); return 83; }
     var mouse: [2]i64 = [160, 100];
     var flags: [4]i64 = [];
-    var wdmg = gui_core::last_damage(ui);
-    if (gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui),
+    var wdmg = zinui_core::last_damage(ui);
+    if (zinui_gpu::encode(wgs, view_mut(inst), zinui_core::draw_cmds(ui),
                         view_mut(text), wdmg.x, wdmg.y, wdmg.w, wdmg.h) != 0) {
         say("FAIL: window scene encode");
         return 84;
@@ -1220,14 +1220,14 @@ fn run_selftest() i32 {
     let wp0 = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 320, 200, 0);
     if (wp0 != METAL_OK && wp0 != METAL_SKIP) { report_error(); return 86; }
 
-    let rb0 = gui_core::node_rect(ui, ids[0]);
-    let rf0 = gui_core::node_rect(ui, ids[1]);
+    let rb0 = zinui_core::node_rect(ui, ids[0]);
+    let rf0 = zinui_core::node_rect(ui, ids[1]);
     let bx = rb0.x + rb0.w / 2;
     let by = rb0.y + rb0.h / 2;
     let fx = rf0.x + rf0.w / 2;
     let fy = rf0.y + rf0.h / 2;
-    let accent = gui_draw::rgba(64, 120, 190, 255);
-    let focus_color = gui_core::COLOR_FOCUS;
+    let accent = zinui_draw::rgba(64, 120, 190, 255);
+    let focus_color = zinui_core::COLOR_FOCUS;
 
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
@@ -1238,12 +1238,12 @@ fn run_selftest() i32 {
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: hover frame"); return 90; }
     update_cursor(ui, view_mut(mouse));
-    if (cursor_kind() != gui_metal_plan::CURSOR_HAND) {
+    if (cursor_kind() != zinui_metal_plan::CURSOR_HAND) {
         report_i64("FAIL: hover cursor kind ", cursor_kind());
         return 97;
     }
-    if (gui_core::hot(ui) != ids[0]) {
-        report_i64("  hot = ", gui_core::hot(ui));
+    if (zinui_core::hot(ui) != ids[0]) {
+        report_i64("  hot = ", zinui_core::hot(ui));
         report_i64("  want button = ", ids[0]);
         report_i64("  mouse x = ", mouse[0]);
         report_i64("  mouse y = ", mouse[1]);
@@ -1252,8 +1252,8 @@ fn run_selftest() i32 {
         say("FAIL: hover did not reach the button");
         return 91;
     }
-    wdmg = gui_core::last_damage(ui);
-    gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
+    wdmg = zinui_core::last_damage(ui);
+    zinui_gpu::encode(wgs, view_mut(inst), zinui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     metal_render(fc, atlas_tex, buffer, capacity, window, win_target, wgs, view_mut(inst), 320, 200, 0);
     let hover_px = target_pixel(win_target, bx, by);
@@ -1264,13 +1264,13 @@ fn run_selftest() i32 {
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: click frame"); return 93; }
-    if (gui_core::clicked(ui) != ids[0] || gui_core::focus(ui) != ids[0]) {
+    if (zinui_core::clicked(ui) != ids[0] || zinui_core::focus(ui) != ids[0]) {
         say("FAIL: button click/focus");
         return 94;
     }
     update_cursor(ui, view_mut(mouse));
-    wdmg = gui_core::last_damage(ui);
-    gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
+    wdmg = zinui_core::last_damage(ui);
+    zinui_gpu::encode(wgs, view_mut(inst), zinui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     metal_render(fc, atlas_tex, buffer, capacity, window, win_target, wgs, view_mut(inst), 320, 200, 0);
     let focus_px = target_pixel(win_target, rb0.x + 1, rb0.y + rb0.h / 2);
@@ -1283,14 +1283,14 @@ fn run_selftest() i32 {
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    wdmg = gui_core::last_damage(ui);
-    gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
+    wdmg = zinui_core::last_damage(ui);
+    zinui_gpu::encode(wgs, view_mut(inst), zinui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     metal_render(fc, atlas_tex, buffer, capacity, window, win_target, wgs, view_mut(inst), 320, 200, 0);
     let away_px = target_pixel(win_target, bx, by);
     if (away_px == hover_px) { say("FAIL: hover overlay did not clear"); return 96; }
     update_cursor(ui, view_mut(mouse));
-    if (cursor_kind() != gui_metal_plan::CURSOR_ARROW) {
+    if (cursor_kind() != zinui_metal_plan::CURSOR_ARROW) {
         report_i64("FAIL: background cursor kind ", cursor_kind());
         return 98;
     }
@@ -1302,9 +1302,9 @@ fn run_selftest() i32 {
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::focus(ui) != ids[1]) { say("FAIL: field click/focus"); return 100; }
+    if (zinui_core::focus(ui) != ids[1]) { say("FAIL: field click/focus"); return 100; }
     update_cursor(ui, view_mut(mouse));
-    if (cursor_kind() != gui_metal_plan::CURSOR_IBEAM) {
+    if (cursor_kind() != zinui_metal_plan::CURSOR_IBEAM) {
         report_i64("FAIL: field cursor kind ", cursor_kind());
         return 99;
     }
@@ -1312,32 +1312,32 @@ fn run_selftest() i32 {
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::node_text_len(ui, ids[1]) != 1) {
-        report_i64("FAIL: typed text length ", gui_core::node_text_len(ui, ids[1]));
+    if (zinui_core::node_text_len(ui, ids[1]) != 1) {
+        report_i64("FAIL: typed text length ", zinui_core::node_text_len(ui, ids[1]));
         return 101;
     }
     unsafe { let scroll_dy: i32 = (0 - 3).trunc_i32();
-    unsafe { zc_metal_test_inject(gui_metal_plan::EV_SCROLL.trunc_i32(), 0, scroll_dy, 0, 0); } }
+    unsafe { zc_metal_test_inject(zinui_metal_plan::EV_SCROLL.trunc_i32(), 0, scroll_dy, 0, 0); } }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::wheel_dy(ui) != 0 - 3 || gui_core::wheel_target(ui) != ids[1]) {
+    if (zinui_core::wheel_dy(ui) != 0 - 3 || zinui_core::wheel_target(ui) != ids[1]) {
         say("FAIL: wheel event translation");
         return 102;
     }
     // Tab moves focus to another focusable node; Escape clears focus.
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_TAB.trunc_i32(), 0, 0); }
+    unsafe { zc_metal_test_key(window, zinui_metal_plan::KEYCODE_TAB.trunc_i32(), 0, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::focus(ui) == ids[1] || gui_core::focus(ui) < 0) {
+    if (zinui_core::focus(ui) == ids[1] || zinui_core::focus(ui) < 0) {
         say("FAIL: Tab focus step");
         return 103;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_ESCAPE.trunc_i32(), 0, 0); }
+    unsafe { zc_metal_test_key(window, zinui_metal_plan::KEYCODE_ESCAPE.trunc_i32(), 0, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::focus(ui) != -1) { say("FAIL: Escape focus clear"); return 104; }
+    if (zinui_core::focus(ui) != -1) { say("FAIL: Escape focus clear"); return 104; }
     say("PASS: Metal key, text, Tab focus and wheel events");
 
     // Clipboard shortcuts through real posted Command-key events: A selects
@@ -1346,42 +1346,42 @@ fn run_selftest() i32 {
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::focus(ui) != ids[1]) { say("FAIL: refocus field for clipboard"); return 130; }
+    if (zinui_core::focus(ui) != ids[1]) { say("FAIL: refocus field for clipboard"); return 130; }
     unsafe { zc_metal_test_key(window, 0, 98, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::node_text_len(ui, ids[1]) != 2) { say("FAIL: field text before clipboard"); return 131; }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_A.trunc_i32(), 0, 8); }
+    if (zinui_core::node_text_len(ui, ids[1]) != 2) { say("FAIL: field text before clipboard"); return 131; }
+    unsafe { zc_metal_test_key(window, zinui_metal_plan::KEYCODE_A.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::text_selection_start(ui, ids[1]) != 0 ||
-        gui_core::text_selection_end(ui, ids[1]) != 2) {
+    if (zinui_core::text_selection_start(ui, ids[1]) != 0 ||
+        zinui_core::text_selection_end(ui, ids[1]) != 2) {
         say("FAIL: Cmd+A did not select all");
         return 132;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_C.trunc_i32(), 0, 8); }
+    unsafe { zc_metal_test_key(window, zinui_metal_plan::KEYCODE_C.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 2) {
+    if (pasteboard_is("ab") == 0 || zinui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: Cmd+C did not copy the selection");
         return 133;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_X.trunc_i32(), 0, 8); }
+    unsafe { zc_metal_test_key(window, zinui_metal_plan::KEYCODE_X.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 0) {
+    if (pasteboard_is("ab") == 0 || zinui_core::node_text_len(ui, ids[1]) != 0) {
         say("FAIL: Cmd+X did not cut the selection");
         return 134;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_V.trunc_i32(), 0, 8); }
+    unsafe { zc_metal_test_key(window, zinui_metal_plan::KEYCODE_V.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    let pasted = gui_core::node_text(ui, view_mut(text), ids[1]);
+    let pasted = zinui_core::node_text(ui, view_mut(text), ids[1]);
     if (len(pasted) != 2 || len(pasted) < 2) {
         say("FAIL: Cmd+V did not paste the text");
         return 135;
@@ -1390,32 +1390,32 @@ fn run_selftest() i32 {
         say("FAIL: pasted bytes differ");
         return 136;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_Z.trunc_i32(), 0, 8); }
+    unsafe { zc_metal_test_key(window, zinui_metal_plan::KEYCODE_Z.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::node_text_len(ui, ids[1]) != 0) {
+    if (zinui_core::node_text_len(ui, ids[1]) != 0) {
         say("FAIL: Cmd+Z did not undo paste");
         return 137;
     }
-    unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_Z.trunc_i32(), 0, 9); }
+    unsafe { zc_metal_test_key(window, zinui_metal_plan::KEYCODE_Z.trunc_i32(), 0, 9); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::node_text_len(ui, ids[1]) != 2) {
+    if (zinui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: Shift+Cmd+Z did not redo paste");
         return 138;
     }
-    gui_core::node_set_readonly(ui, ids[1], 1);
+    zinui_core::node_set_readonly(ui, ids[1], 1);
     unsafe { zc_metal_test_key(window, 0, 99, 0); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::node_text_len(ui, ids[1]) != 2) {
+    if (zinui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: readonly field accepted input");
         return 139;
     }
-    gui_core::node_set_readonly(ui, ids[1], 0);
+    zinui_core::node_set_readonly(ui, ids[1], 0);
     say("PASS: Metal clipboard commands (Cmd+A/C/X/V), undo/redo and readonly input");
 
     // IME composition through NSTextInputClient protocol methods: preedit stays
@@ -1424,19 +1424,19 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_ime(window, 0, ni, 2, 2); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::ime_active(ui) == 0 || gui_core::ime_preedit_len(ui) != 2 ||
-        gui_core::node_text_len(ui, ids[1]) != 2) {
+    if (zinui_core::ime_active(ui) == 0 || zinui_core::ime_preedit_len(ui) != 2 ||
+        zinui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: IME preedit not visible through core");
         return 145;
     }
     unsafe { zc_metal_test_ime(window, 1, ni, 2, 0); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::ime_active(ui) != 0 || gui_core::node_text_len(ui, ids[1]) != 4) {
+    if (zinui_core::ime_active(ui) != 0 || zinui_core::node_text_len(ui, ids[1]) != 4) {
         say("FAIL: IME commit did not update focused field");
         return 146;
     }
-    let composed = gui_core::node_text(ui, view_mut(text), ids[1]);
+    let composed = zinui_core::node_text(ui, view_mut(text), ids[1]);
     if (composed[2] != 110 || composed[3] != 105) {
         say("FAIL: IME committed bytes differ");
         return 147;
@@ -1448,7 +1448,7 @@ fn run_selftest() i32 {
     unsafe { zc_metal_test_ime(window, 2, zz, 2, 0); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
-    if (gui_core::ime_active(ui) != 0 || gui_core::node_text_len(ui, ids[1]) != 4) {
+    if (zinui_core::ime_active(ui) != 0 || zinui_core::node_text_len(ui, ids[1]) != 4) {
         say("FAIL: IME cancel did not discard preedit");
         return 148;
     }
@@ -1461,18 +1461,18 @@ fn run_selftest() i32 {
     say("PASS: Metal IME preedit/commit/cancel via NSTextInputClient");
 
     // Resize the real window: AppKit resizes the view, the drawable follows
-    // the Retina scale, and gui_core reflows percentage-width nodes.
-    let bar_before = gui_core::node_rect(ui, ids[2]);
+    // the Retina scale, and zinui_core reflows percentage-width nodes.
+    let bar_before = zinui_core::node_rect(ui, ids[2]);
     unsafe { zc_metal_test_resize(window, 400, 240); }
     unsafe { zc_metal_pump_events(app); }
     drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
     if (flags[3] == 0) { say("FAIL: resize event not delivered"); return 110; }
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: resize frame"); return 111; }
-    if (gui_core::viewport_w(ui) != 400 || gui_core::viewport_h(ui) != 240) {
+    if (zinui_core::viewport_w(ui) != 400 || zinui_core::viewport_h(ui) != 240) {
         say("FAIL: core viewport after resize");
         return 112;
     }
-    if (gui_gpu::viewport_w(wgs) != 400 || gui_gpu::viewport_h(wgs) != 240) {
+    if (zinui_gpu::viewport_w(wgs) != 400 || zinui_gpu::viewport_h(wgs) != 240) {
         say("FAIL: gpu viewport after resize");
         return 113;
     }
@@ -1482,14 +1482,14 @@ fn run_selftest() i32 {
     let draw_h: i64 = win_drawable_height(window);
     if (win_w != 400 || win_h != 240) { report_i64("FAIL: window width ", win_w); return 114; }
     if (draw_w < win_w || draw_h < win_h) { say("FAIL: drawable after resize"); return 115; }
-    let bar_after = gui_core::node_rect(ui, ids[2]);
+    let bar_after = zinui_core::node_rect(ui, ids[2]);
     // 50% of the content width: (320 - 2*12) / 2 = 148, then (400 - 2*12) / 2 = 188.
     if (bar_before.w != 148 || bar_after.w != 188) {
         report_i64("FAIL: percentage bar width ", bar_after.w);
         return 116;
     }
-    wdmg = gui_core::last_damage(ui);
-    gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
+    wdmg = zinui_core::last_damage(ui);
+    zinui_gpu::encode(wgs, view_mut(inst), zinui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     let wr1 = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
     if (wr1 != METAL_OK && wr1 != METAL_SKIP) { report_error(); return 117; }
@@ -1506,10 +1506,10 @@ fn run_selftest() i32 {
         tries = tries + 1;
     }
     if (win_visible(window) != 0) { say("FAIL: miniaturize did not hide the window"); return 140; }
-    gui_core::invalidate(ui);
+    zinui_core::invalidate(ui);
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: minimized frame"); return 141; }
-    wdmg = gui_core::last_damage(ui);
-    gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
+    wdmg = zinui_core::last_damage(ui);
+    zinui_gpu::encode(wgs, view_mut(inst), zinui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     let rmin = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
     if (rmin != METAL_SKIP && rmin != METAL_OK) { report_error(); return 142; }
@@ -1521,10 +1521,10 @@ fn run_selftest() i32 {
         tries = tries + 1;
     }
     if (win_visible(window) == 0) { say("FAIL: deminiaturize did not restore visibility"); return 143; }
-    gui_core::invalidate(ui);
+    zinui_core::invalidate(ui);
     host_frame(ui, view_mut(text), hist, window);
-    wdmg = gui_core::last_damage(ui);
-    gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
+    wdmg = zinui_core::last_damage(ui);
+    zinui_gpu::encode(wgs, view_mut(inst), zinui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     let rback = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
     if (rback != METAL_OK) { report_error(); return 144; }
@@ -1580,35 +1580,35 @@ fn run_app(smoke_frames: i64) i32 {
     if (window == 0) { report_error(); return 13; }
     var vw: i64 = win_width(window);
     var vh: i64 = win_height(window);
-    if (vw < 1 || vh < 1 || vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
+    if (vw < 1 || vh < 1 || vw > zinui_gpu::MAX_VIEWPORT || vh > zinui_gpu::MAX_VIEWPORT) {
         say("zinui: bad window size");
         return 14;
     }
-    var atlas: [gui_gpu::ATLAS_BYTES]u8 = [];
-    if (gui_gpu::build_atlas(view_mut(atlas)) != 0) { say("zinui: atlas"); return 15; }
+    var atlas: [zinui_gpu::ATLAS_BYTES]u8 = [];
+    if (zinui_gpu::build_atlas(view_mut(atlas)) != 0) { say("zinui: atlas"); return 15; }
     let atlas_view: []u8 = atlas;
     let library = make_library(device);
     if (library == 0) { report_error(); return 16; }
-    let pipe_sdf = make_pipeline(device, library, gui_metal_shaders::sdf_fn());
-    let pipe_glyph = make_pipeline(device, library, gui_metal_shaders::glyph_fn());
+    let pipe_sdf = make_pipeline(device, library, zinui_metal_shaders::sdf_fn());
+    let pipe_glyph = make_pipeline(device, library, zinui_metal_shaders::glyph_fn());
     if (pipe_sdf == 0 || pipe_glyph == 0) { report_error(); return 16; }
     let atlas_tex = make_atlas_texture(device, atlas_view);
     if (atlas_tex == 0) { report_error(); return 16; }
     let buffer = make_instance_buffer(device, 2048);
     if (buffer == 0) { report_error(); return 16; }
-    let capacity = 2048 * gui_gpu::INST_BYTES;
+    let capacity = 2048 * zinui_gpu::INST_BYTES;
     let fc = MetalFrameCtx { device: device, queue: queue, pipe_sdf: pipe_sdf, pipe_glyph: pipe_glyph };
 
     var ui_mem: [4096]i64 = [];
     var text: [1024]u8 = [];
     var hist_mem: [1024]i64 = [];
-    let ui = gui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 24, 256, 32);
+    let ui = zinui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 24, 256, 32);
     if (len(ui) == 0) { say("zinui: core init"); return 17; }
-    let hist = gui_core::edit_init(view_mut(hist_mem), 32, 64);
+    let hist = zinui_core::edit_init(view_mut(hist_mem), 32, 64);
     if (len(hist) == 0) { say("zinui: history init"); return 17; }
-    var inst: [2048 * gui_gpu::INST_BYTES]u8 = [];
+    var inst: [2048 * zinui_gpu::INST_BYTES]u8 = [];
     var gpu_mem: [1024]i64 = [];
-    let gs = gui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 32);
+    let gs = zinui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 32);
     if (len(gs) == 0) { say("zinui: gpu init"); return 18; }
     build_scene(ui, view_mut(text));
     var mouse: [2]i64 = [vw / 2, vh / 2];
@@ -1632,10 +1632,10 @@ fn run_app(smoke_frames: i64) i32 {
                 running = 0;
             } else {
                 if (redraw != 0) {
-                    let cur_w = gui_gpu::viewport_w(gs);
-                    let cur_h = gui_gpu::viewport_h(gs);
-                    let dmg = gui_core::last_damage(ui);
-                    let rc = gui_gpu::encode(gs, view_mut(inst), gui_core::draw_cmds(ui),
+                    let cur_w = zinui_gpu::viewport_w(gs);
+                    let cur_h = zinui_gpu::viewport_h(gs);
+                    let dmg = zinui_core::last_damage(ui);
+                    let rc = zinui_gpu::encode(gs, view_mut(inst), zinui_core::draw_cmds(ui),
                         view_mut(text), dmg.x, dmg.y, dmg.w, dmg.h);
                     if (rc != 0) {
                         result = 21;
@@ -1660,13 +1660,13 @@ fn run_app(smoke_frames: i64) i32 {
                     if (smoke_frames > 0 && iterations >= smoke_frames) {
                         running = 0;
                     } else if (smoke_frames > 0 && redraw == 0) {
-                        gui_core::invalidate(ui);
+                        zinui_core::invalidate(ui);
                     } else if (redraw == 0) {
                         if (skipped != 0) {
                             // No drawable (minimized or occluded): poll briefly
                             // and retry the pending frame until it is back.
                             wait_events_for(app, 50);
-                            gui_core::invalidate(ui);
+                            zinui_core::invalidate(ui);
                         } else {
                             unsafe { zc_metal_wait_events(app); }
                         }
@@ -1696,9 +1696,6 @@ export "C" fn hosted_entry() i32 {
     if (selftest != 0) {
         return run_selftest();
     }
-    var smoke = env_limit("ZC_ZINUI_SMOKE_FRAMES", 100000);
-    if (smoke == 0) {
-        smoke = env_limit("ZC_GUI_SMOKE_FRAMES", 100000);
-    }
+    let smoke = env_limit("ZC_ZINUI_SMOKE_FRAMES", 100000);
     return run_app(smoke);
 }
