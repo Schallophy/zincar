@@ -375,13 +375,21 @@ def native_posix_gates(work, target, compiler, assembler):
     subprocess.run(check, cwd=work, check=True)
     before = (receipt.read_bytes(), Path(compiler).read_bytes(), Path(assembler).read_bytes())
 
+    run_native_policy_gates(work, target, compiler, assembler)
+    if before != (receipt.read_bytes(), Path(compiler).read_bytes(), Path(assembler).read_bytes()):
+        raise ValueError("native policy gates changed the verified tools or receipt")
+    subprocess.run(check, cwd=work, check=True)
+
+
+def run_native_policy_gates(work, target, compiler, assembler):
+    """Run independent fixture directories; every actual subprocess must pass."""
     def gate_output(gate):
         return subprocess.run([*PY, "tools/" + gate, target, compiler, assembler],
                               cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     # The gates create distinct mkdtemp source/build paths. Their public
-    # launcher calls consume the checked receipt and cannot legitimately
-    # reconstruct current tools. Each subprocess must actually exit zero.
+    # launcher calls consume the checked receipt or published generation
+    # and cannot legitimately reconstruct current tools. Each subprocess must actually exit zero.
     workers = min(len(GATES), os.cpu_count() or 1)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(gate_output, GATES))
@@ -390,9 +398,37 @@ def native_posix_gates(work, target, compiler, assembler):
         print(result.stdout.decode("utf-8", "replace"), end="", flush=True)
     for result in results:
         result.check_returncode()
-    if before != (receipt.read_bytes(), Path(compiler).read_bytes(), Path(assembler).read_bytes()):
-        raise ValueError("native policy gates changed the verified tools or receipt")
-    subprocess.run(check, cwd=work, check=True)
+
+
+def native_windows_gates(work, target, compiler, assembler):
+    """Verify the immutable published Win64 generation around shared gates."""
+    if target != "windows-x86_64":
+        raise ValueError("native Windows gates require Win64")
+    cache = work / ".build/windows-x86_64"
+    marker = cache / "current"
+
+    def snapshot():
+        current = read_regular(marker, 128)
+        tag = current.decode("ascii").strip()
+        if not DIGEST.fullmatch(tag):
+            raise ValueError("invalid Windows native gate generation")
+        generation = cache / tag
+        if generation.resolve(strict=True) != generation:
+            raise ValueError("redirected Windows native gate generation")
+        names = ("zincar1.exe", "zincar-as.exe")
+        jit = generation / "zincar-jit.exe"
+        if os.path.lexists(jit):
+            names = (*names, jit.name)
+        values = tuple(read_regular(generation / name, MAX_TOOL) for name in names)
+        supplied = (read_regular(Path(compiler), MAX_TOOL), read_regular(Path(assembler), MAX_TOOL))
+        if supplied != values[:2] or sha(b"".join(hashlib.sha256(value).digest() for value in values)) != tag:
+            raise ValueError("published Windows policy gate generation differs from verified pair")
+        return current, values
+
+    before = snapshot()
+    run_native_policy_gates(work, target, compiler, assembler)
+    if before != snapshot():
+        raise ValueError("native Windows policy gates changed the verified generation")
 
 
 @contextmanager

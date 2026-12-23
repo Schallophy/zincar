@@ -84,9 +84,7 @@ def produce_native(proof, target, head, parent, artifact):
             if (pair / name).read_bytes() != (ROOT / ".build/test" / name).read_bytes():
                 raise ValueError("independent POSIX root tools disagree")
     if windows:
-        for gate in proof["GATES"]:
-            subprocess.run([*PY, "tools/" + gate, target, str(compiler), str(assembler)],
-                           cwd=ROOT, check=True)
+        proof["native_windows_gates"](ROOT, target, compiler, assembler)
     else:
         proof["native_posix_gates"](ROOT, target, compiler, assembler)
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT):
