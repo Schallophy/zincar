@@ -152,6 +152,11 @@ view[0] = 66;                    // bytes[0] is now 66
 let ro: readonly u8[] = bytes;   // read-only view
 ```
 
+A `str` value is a NUL-terminated address; direct `str` indexing is a raw
+pointer operation in `--safe` mode. Use `str_view(...)` for checked byte
+access, as described below. Struct fields like `str`, pointers, and views
+require a pointer-based struct (`*Struct`), not a by-value record.
+
 For checked `?` propagation, use `use std.option;` or
 `use std.result;` with `--safe`. A carrier selected from your own listed
 module still works with explicit `match`; it does not
@@ -235,6 +240,20 @@ do not need an unsafe startup-address reader in an ordinary program.
 An out-of-range index returns null. See the
 [standard library contract](../spec/stdlib.md) for argument lifetime and
 host behavior.
+
+`io::STDIN`, `io::STDOUT`, and `io::STDERR` are descriptors `0`, `1`, and `2`.
+`io::read(fd, buffer)` performs one read, may return a short count, returns
+`0` at EOF, and returns a negative error on failure; loop with a remaining
+subview until EOF or the wanted size and retry `-4` on EINTR.
+
+A `str` is a NUL-terminated address, not a length-bearing view. Direct
+`text[i]` indexing is a raw pointer subscript and requires `unsafe` under
+`--safe`; pass `str_view(text)` directly to a `scoped readonly u8[]`
+parameter for checked byte access (for literals, `args::get`, and immutable
+local aliases). For checked integer text parsing, write a loop over
+`str_view(text)` bytes or use the local `decimal` module (`use decimal` with
+`--module-source lib/decimal.zcr`); see
+[checked decimal integers](../spec/stdlib.md#checked-decimal-integers).
 
 ## Formatted output with f-strings
 

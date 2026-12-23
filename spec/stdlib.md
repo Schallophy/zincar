@@ -381,6 +381,36 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
+### Reading bytes (`std.io`)
+
+`io::STDIN`, `io::STDOUT` and `io::STDERR` are the portable descriptors
+`0`, `1` and `2`.
+
+`io::read(fd, buffer: u8[]) i64` performs one read of up to `len(buffer)`
+bytes into a writable byte view. It returns the number of bytes read, `0` at
+EOF, or a negative errno. It may return fewer bytes than requested (a short
+read from a pipe or terminal), so continue with a subview of the remaining
+buffer until the desired count or EOF is reached and retry `-4` (EINTR). An
+empty buffer returns `0` without a syscall. `io::read` is the public checked
+wrapper over the same one-call `read_view` operation; `lib/sliceio.zcr`'s
+`io_read` has the same short-read behavior, while `io::write_all` retries
+short writes as documented below.
+
+### Command-line arguments (`std.args`)
+
+`use std.args` provides checked access to the process argument vector:
+
+| Function | Result |
+|---|---|
+| `args::count()` | i64 argument count, including `argv[0]` when present |
+| `args::get(index)` | borrowed process-lifetime `str`, or null `0` when out of range |
+
+Index `0` is the program name when present. `args::get` returns a null `str`
+for negative or out-of-range indices; test `text == 0` when absence matters
+(empty strings are distinguishable). Use `str_view(args::get(i))` directly as
+a `scoped readonly u8[]` argument for checked byte access; the backing lives
+for the process lifetime. See [Runtime text as read-only bytes](#runtime-text-as-read-only-bytes).
+
 ### Writing text to the standard streams (`std.io`)
 
 `io::print(text: str)` and `io::eprint(text: str)` write text to standard
@@ -496,7 +526,9 @@ A checked script can reuse the bytes from an argument without a scratch
 copy: `let text = args::get(1);` then `find(str_view(text))`, where `find`
 takes `scoped readonly u8[]`. See the [proven backing and scope rules](v0.md).
 An out-of-range `args::get` remains null; the view has zero bytes, just as
-for empty text. Test `text == 0` first if absence matters.
+for empty text. Test `text == 0` first if absence matters. Direct `text[i]`
+subscripting on a `str` is a raw pointer operation and requires `unsafe` in
+checked mode; use `str_view(text)` with `scoped readonly u8[]` instead.
 
 ### Buffered input by physical line
 
