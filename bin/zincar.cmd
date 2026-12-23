@@ -43,6 +43,7 @@ if /i "%~1"=="--backend=llvm" goto backend_llvm
 if /i "%~1"=="--backend=native" goto backend_native
 if /i "%~1"=="--backend" goto backend_value
 if /i "%~1"=="--target=windows-x86_64" goto target_ok
+if /i "%~1"=="--target" goto target_value
 if /i "%~1"=="--stack-guard" goto guard
 if /i "%~1"=="--stack" goto stack
 goto usage
@@ -91,6 +92,9 @@ set "use_llvm="
 shift /1
 shift /1
 goto options
+:target_value
+if /i not "%~2"=="windows-x86_64" goto usage
+shift /1
 :target_ok
 shift /1
 goto options
