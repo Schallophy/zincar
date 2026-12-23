@@ -164,7 +164,10 @@ def checkout_output(root, output):
 # Every installed case belongs to exactly one shard. Each shard receives a
 # fresh copy of the same prepared source installation and its own scratch.
 # Separate interpreter processes avoid runpy and process-environment races.
-CORE_SECTIONS = ("cli-and-ownership", "streaming-and-contracts", "numeric-and-modules",
+# Start the expensive independent interpreter workloads early rather than
+# serializing them behind the other streaming and ownership assertions.
+CORE_SECTIONS = ("growing-reader-ir", "cli-and-ownership", "growing-filter-ir",
+                 "streaming-and-contracts", "numeric-and-modules",
                  "public-and-values", "resources")
 
 
@@ -710,7 +713,6 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             passed("byte-values")
         if section is None or section == "streaming-and-contracts":
             file_borrow = runpy.run_path(str(ROOT / "tests/file_borrow.py"))
-            filter_checks = runpy.run_path(str(ROOT / "tests/line_filter.py"))
             cc_path = Path(compiler)
             assembler = cc_path.with_name(cc_path.name.replace("zincar1", "zincar-as", 1))
             exercise("branch_relax.py")(assembler, root, work, env=env)
@@ -769,12 +771,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             passed("file-borrow")
             exercise("directory_open.py")(compiler, root, target, DIRECTORY_OPEN, work, build=fixture_build, env=env)
             passed("explicit-directory-open")
-            filter_checks["exercise"](compiler, root, target, LINE_FILTER, env=env)
-            passed("ir-growing-line-filter")
             exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
             passed("source-path-identity")
-            exercise("growing_line_reader.py")(compiler, root, target, env=env, workers=growing_ir_workers)
-            passed("ir-growing-line-reader")
             append_exe = fixture_build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
             exercise("append.py")(append_exe, work, env=env)
             passed("std-append")
@@ -782,6 +780,14 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             passed("atomic-file-replace")
             exercise("append_ir.py")(sys.executable, ROOT, work, env=env)
             passed("ir-std-append")
+
+        if section is None or section == "growing-filter-ir":
+            exercise("line_filter.py")(compiler, root, target, LINE_FILTER, env=env)
+            passed("ir-growing-line-filter")
+
+        if section is None or section == "growing-reader-ir":
+            exercise("growing_line_reader.py")(compiler, root, target, env=env, workers=growing_ir_workers)
+            passed("ir-growing-line-reader")
 
     if section is None or section == "streaming-and-contracts":
         # Keep the full platform-aware argument/help contract, once.
