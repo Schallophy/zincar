@@ -74,15 +74,21 @@ enum {
     ZC_MEV_CHAR = 4,
     ZC_MEV_SCROLL = 5,
     ZC_MEV_RESIZE = 6,
-    ZC_MEV_CLOSE = 7
+    ZC_MEV_CLOSE = 7,
+    ZC_MEV_IME_PREEDIT = 8,
+    ZC_MEV_IME_COMMIT = 9,
+    ZC_MEV_IME_CANCEL = 10
 };
 
+#define ZC_METAL_EVENT_TEXT_MAX 64
 typedef struct {
     int32_t kind;
     int32_t a;
     int32_t b;
     int32_t c;
     int32_t d;
+    int32_t len;
+    uint8_t text[ZC_METAL_EVENT_TEXT_MAX];
 } ZcMetalEvent;
 
 #define ZC_METAL_EVENT_CAP 256
@@ -92,6 +98,8 @@ static int32_t zc_ev_tail;
 static int32_t zc_ev_count;
 static int32_t zc_cursor_x;
 static int32_t zc_cursor_y;
+static uint8_t zc_event_text[ZC_METAL_EVENT_TEXT_MAX];
+static int32_t zc_event_text_len;
 
 static void zc_push_event(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
     if (zc_ev_count >= ZC_METAL_EVENT_CAP) { return; }
@@ -100,6 +108,22 @@ static void zc_push_event(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t
     zc_events[zc_ev_tail].b = b;
     zc_events[zc_ev_tail].c = c;
     zc_events[zc_ev_tail].d = d;
+    zc_events[zc_ev_tail].len = 0;
+    zc_ev_tail = (zc_ev_tail + 1) % ZC_METAL_EVENT_CAP;
+    zc_ev_count++;
+}
+
+static void zc_push_text_event(int32_t kind, int32_t a, const uint8_t *text, int32_t len) {
+    if (zc_ev_count >= ZC_METAL_EVENT_CAP) { return; }
+    if (!text || len < 0) { len = 0; }
+    if (len > ZC_METAL_EVENT_TEXT_MAX) { len = ZC_METAL_EVENT_TEXT_MAX; }
+    zc_events[zc_ev_tail].kind = kind;
+    zc_events[zc_ev_tail].a = a;
+    zc_events[zc_ev_tail].b = 0;
+    zc_events[zc_ev_tail].c = 0;
+    zc_events[zc_ev_tail].d = 0;
+    zc_events[zc_ev_tail].len = len;
+    if (len > 0) { memcpy(zc_events[zc_ev_tail].text, text, (size_t)len); }
     zc_ev_tail = (zc_ev_tail + 1) % ZC_METAL_EVENT_CAP;
     zc_ev_count++;
 }
@@ -119,12 +143,37 @@ static int32_t zc_round_i32(double v) {
 @property (nonatomic, assign) BOOL closed;
 @end
 
-@interface ZcMetalView : NSView
+@interface ZcMetalView : NSView <NSTextInputClient>
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
 @property (nonatomic, assign) BOOL hasReportedSize;
 @property (nonatomic, assign) int32_t lastWidth;
 @property (nonatomic, assign) int32_t lastHeight;
+@property (nonatomic, assign) int32_t inputFocused;
+@property (nonatomic, assign) NSInteger inputSelLoc;
+@property (nonatomic, assign) NSInteger inputSelLen;
+@property (nonatomic, assign) NSInteger inputCaret;
+@property (nonatomic, assign) int32_t inputX;
+@property (nonatomic, assign) int32_t inputY;
+@property (nonatomic, assign) int32_t inputW;
+@property (nonatomic, assign) int32_t inputH;
+@property (nonatomic, assign) int32_t markedLen;
+@property (nonatomic, assign) int32_t markedCaret;
+@property (nonatomic, assign) NSInteger markedUnitsLen;
+@property (nonatomic, assign) NSInteger markedSelLoc;
+@property (nonatomic, assign) NSInteger markedSelLen;
+@property (nonatomic, assign) NSInteger markedStart;
+@property (nonatomic, copy) NSData *markedData;
 - (void)updateDrawableSize;
+- (void)setInputStateFocused:(int32_t)focused
+                   selection:(NSInteger)selLoc
+                      length:(NSInteger)selLen
+                       caret:(NSInteger)caret
+                           x:(int32_t)x
+                           y:(int32_t)y
+                       width:(int32_t)width
+                      height:(int32_t)height;
+- (void)clearMarked;
+- (void)commitMarked;
 @end
 
 @implementation ZcMetalView
@@ -147,8 +196,191 @@ static int32_t zc_round_i32(double v) {
         _lastWidth = (int32_t)llround(frame.size.width);
         _lastHeight = (int32_t)llround(frame.size.height);
         _hasReportedSize = NO;
+        _inputFocused = 0;
+        _markedLen = 0;
+        _markedData = nil;
     }
     return self;
+}
+
+- (void)clearMarked {
+    self.markedLen = 0;
+    self.markedCaret = 0;
+    self.markedStart = 0;
+    self.markedUnitsLen = 0;
+    self.markedSelLoc = 0;
+    self.markedSelLen = 0;
+    self.markedData = nil;
+}
+
+- (void)commitMarked {
+    if (self.markedLen <= 0 || !self.markedData) {
+        zc_push_event(ZC_MEV_IME_CANCEL, 0, 0, 0, 0);
+        [self clearMarked];
+        return;
+    }
+    const uint8_t *bytes = (const uint8_t *)self.markedData.bytes;
+    zc_push_text_event(ZC_MEV_IME_COMMIT, 0, bytes, self.markedLen);
+    [self clearMarked];
+}
+
+- (void)setInputStateFocused:(int32_t)focused
+                   selection:(NSInteger)selLoc
+                      length:(NSInteger)selLen
+                       caret:(NSInteger)caret
+                           x:(int32_t)x
+                           y:(int32_t)y
+                       width:(int32_t)width
+                      height:(int32_t)height {
+    self.inputFocused = focused;
+    if (focused == 0) { return; }
+    self.inputSelLoc = selLoc;
+    self.inputSelLen = selLen;
+    self.inputCaret = caret;
+    self.inputX = x;
+    self.inputY = y;
+    self.inputW = width;
+    self.inputH = height;
+}
+
+- (NSString *)plainString:(id)value {
+    if (!value) { return @""; }
+    if ([value isKindOfClass:[NSAttributedString class]]) {
+        return [(NSAttributedString *)value string];
+    }
+    if ([value isKindOfClass:[NSString class]]) { return (NSString *)value; }
+    return @"";
+}
+
+- (int32_t)utf8Bytes:(NSString *)string out:(uint8_t *)out capacity:(int32_t)capacity {
+    NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) { return 0; }
+    if (data.length > (NSUInteger)capacity) { return -1; }
+    if (data.length > 0) { memcpy(out, data.bytes, data.length); }
+    return (int32_t)data.length;
+}
+
+- (int32_t)byteOffsetForUTF16:(NSInteger)units inBytes:(const uint8_t *)bytes length:(int32_t)n {
+    int32_t pos = 0;
+    NSInteger seen = 0;
+    while (pos < n && seen < units) {
+        uint8_t b = bytes[pos];
+        int32_t adv = 1;
+        int32_t u = 1;
+        if ((b & 0xE0) == 0xC0) { adv = 2; }
+        else if ((b & 0xF0) == 0xE0) { adv = 3; }
+        else if ((b & 0xF8) == 0xF0) { adv = 4; u = 2; }
+        if (pos + adv > n) { break; }
+        pos += adv;
+        seen += u;
+    }
+    return pos;
+}
+
+- (NSInteger)utf16Length:(const uint8_t *)bytes length:(int32_t)n {
+    int32_t pos = 0;
+    NSInteger units = 0;
+    while (pos < n) {
+        uint8_t b = bytes[pos];
+        int32_t adv = 1;
+        NSInteger u = 1;
+        if ((b & 0xE0) == 0xC0) { adv = 2; }
+        else if ((b & 0xF0) == 0xE0) { adv = 3; }
+        else if ((b & 0xF8) == 0xF0) { adv = 4; u = 2; }
+        if (pos + adv > n) { break; }
+        pos += adv;
+        units += u;
+    }
+    return units;
+}
+
+- (BOOL)hasMarkedText { return self.markedLen > 0; }
+
+- (NSRange)markedRange {
+    if (self.markedLen > 0) {
+        return NSMakeRange((NSUInteger)self.markedStart, (NSUInteger)self.markedUnitsLen);
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+- (NSRange)selectedRange {
+    if (self.markedLen > 0) {
+        return NSMakeRange((NSUInteger)(self.markedStart + self.markedSelLoc),
+                           (NSUInteger)self.markedSelLen);
+    }
+    if (self.inputFocused != 0) {
+        return NSMakeRange((NSUInteger)self.inputSelLoc, (NSUInteger)self.inputSelLen);
+    }
+    return NSMakeRange(0, 0);
+}
+
+- (NSArray<NSString *> *)validAttributesForMarkedText { return @[]; }
+
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
+                                                actualRange:(NSRangePointer)actualRange {
+    if (actualRange) { *actualRange = range; }
+    return [[NSAttributedString alloc] initWithString:@""];
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    (void)point;
+    if (self.inputFocused == 0) { return 0; }
+    return (NSUInteger)self.inputCaret;
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    if (actualRange) { *actualRange = range; }
+    if (self.inputFocused == 0 || !self.window) { return NSZeroRect; }
+    CGFloat w = self.inputW > 0 ? (CGFloat)self.inputW : 1.0;
+    CGFloat h = self.inputH > 0 ? (CGFloat)self.inputH : 9.0;
+    NSRect viewRect = NSMakeRect((CGFloat)self.inputX, (CGFloat)self.inputY, w, h);
+    NSRect winRect = [self convertRect:viewRect toView:nil];
+    return [self.window convertRectToScreen:winRect];
+}
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    uint8_t bytes[ZC_METAL_EVENT_TEXT_MAX];
+    int32_t n = [self utf8Bytes:[self plainString:string] out:bytes capacity:ZC_METAL_EVENT_TEXT_MAX];
+    if (n > 0 && n <= ZC_METAL_EVENT_TEXT_MAX) {
+        zc_push_text_event(ZC_MEV_IME_COMMIT, 0, bytes, n);
+    } else {
+        zc_push_event(ZC_MEV_IME_CANCEL, 0, 0, 0, 0);
+    }
+    [self clearMarked];
+}
+
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange
+     replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    uint8_t bytes[ZC_METAL_EVENT_TEXT_MAX];
+    int32_t n = [self utf8Bytes:[self plainString:string] out:bytes capacity:ZC_METAL_EVENT_TEXT_MAX];
+    if (n <= 0) {
+        [self clearMarked];
+        zc_push_event(ZC_MEV_IME_CANCEL, 0, 0, 0, 0);
+        return;
+    }
+    if (self.markedLen == 0) { self.markedStart = self.inputCaret; }
+    NSInteger selLoc = (selectedRange.location == NSNotFound) ? 0 : (NSInteger)selectedRange.location;
+    if (selLoc < 0) { selLoc = 0; }
+    NSInteger selLen = (NSInteger)selectedRange.length;
+    if (selLen < 0) { selLen = 0; }
+    int32_t caret = [self byteOffsetForUTF16:selLoc inBytes:bytes length:n];
+    self.markedLen = n;
+    self.markedCaret = caret;
+    self.markedData = [NSData dataWithBytes:bytes length:(NSUInteger)n];
+    self.markedUnitsLen = [self utf16Length:bytes length:n];
+    self.markedSelLoc = selLoc;
+    self.markedSelLen = selLen;
+    zc_push_text_event(ZC_MEV_IME_PREEDIT, caret, bytes, n);
+}
+
+- (void)unmarkText {
+    if (self.markedLen > 0) {
+        [self commitMarked];
+    } else {
+        zc_push_event(ZC_MEV_IME_CANCEL, 0, 0, 0, 0);
+    }
 }
 
 - (void)updateDrawableSize {
@@ -290,13 +522,14 @@ static int32_t zc_round_i32(double v) {
     // Command/Control shortcuts are not text input; AppKit still puts the
     // base character into event.characters for them.
     if ((flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0) { return; }
-    NSString *chars = event.characters;
-    NSUInteger n = [chars length];
-    for (NSUInteger i = 0; i < n; i++) {
-        UniChar c = [chars characterAtIndex:i];
-        if (c >= 32 && c != 127) {
-            zc_push_event(ZC_MEV_CHAR, (int32_t)c, 0, 0, 0);
-        }
+    NSTextInputContext *context = [self inputContext];
+    if (context) { [context handleEvent:event]; }
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    if (selector == @selector(cancelOperation:)) {
+        zc_push_event(ZC_MEV_IME_CANCEL, 0, 0, 0, 0);
+        [self clearMarked];
     }
 }
 
@@ -520,9 +753,43 @@ int32_t zc_metal_next_event(int32_t *kind, int32_t *a, int32_t *b,
     if (b) { *b = zc_events[zc_ev_head].b; }
     if (c) { *c = zc_events[zc_ev_head].c; }
     if (d) { *d = zc_events[zc_ev_head].d; }
+    zc_event_text_len = zc_events[zc_ev_head].len;
+    if (zc_event_text_len < 0) { zc_event_text_len = 0; }
+    if (zc_event_text_len > ZC_METAL_EVENT_TEXT_MAX) {
+        zc_event_text_len = ZC_METAL_EVENT_TEXT_MAX;
+    }
+    if (zc_event_text_len > 0) {
+        memcpy(zc_event_text, zc_events[zc_ev_head].text, (size_t)zc_event_text_len);
+    }
     zc_ev_head = (zc_ev_head + 1) % ZC_METAL_EVENT_CAP;
     zc_ev_count--;
     return 1;
+}
+
+int32_t zc_metal_event_text_length(void) {
+    return zc_event_text_len;
+}
+
+int32_t zc_metal_event_text_byte(int32_t index) {
+    if (index < 0 || index >= zc_event_text_len) { return -1; }
+    return (int32_t)zc_event_text[index];
+}
+
+void zc_metal_set_input_state(void *window, int32_t focused, int32_t sel_loc,
+                              int32_t sel_len, int32_t caret, int32_t x,
+                              int32_t y, int32_t width, int32_t height) {
+    @autoreleasepool {
+        ZcMetalWindowHandle *handle = (__bridge ZcMetalWindowHandle *)window;
+        if (!handle || !handle.view) { return; }
+        [handle.view setInputStateFocused:focused
+                                selection:(NSInteger)sel_loc
+                                   length:(NSInteger)sel_len
+                                    caret:(NSInteger)caret
+                                        x:x
+                                        y:y
+                                    width:width
+                                   height:height];
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,6 +1442,41 @@ void zc_metal_test_key(void *window, int32_t keycode, int32_t codepoint, int32_t
                                          keyCode:(unsigned short)keycode];
         if (down) { [NSApp postEvent:down atStart:NO]; }
         if (up) { [NSApp postEvent:up atStart:NO]; }
+    }
+}
+
+void zc_metal_test_ime(void *window, int32_t kind, const char *text,
+                       int64_t length, int32_t caret) {
+    @autoreleasepool {
+        ZcMetalWindowHandle *handle = (__bridge ZcMetalWindowHandle *)window;
+        if (!handle || !handle.view) { return; }
+        id<NSTextInputClient> client = (id<NSTextInputClient>)handle.view;
+        if (length < 0) { length = 0; }
+        if (!text) { length = 0; }
+        NSString *string = (length > 0)
+            ? [[NSString alloc] initWithBytes:text length:(NSUInteger)length encoding:NSUTF8StringEncoding]
+            : @"";
+        if (!string) { string = @""; }
+        if (kind == 0) {
+            [client setMarkedText:string
+                   selectedRange:NSMakeRange((NSUInteger)caret, 0)
+                replacementRange:NSMakeRange(0, 0)];
+        } else if (kind == 1) {
+            [client insertText:string replacementRange:NSMakeRange(0, 0)];
+        } else if (kind == 2) {
+            [client doCommandBySelector:@selector(cancelOperation:)];
+        }
+    }
+}
+
+int32_t zc_metal_test_first_rect(void *window) {
+    @autoreleasepool {
+        ZcMetalWindowHandle *handle = (__bridge ZcMetalWindowHandle *)window;
+        if (!handle || !handle.view) { return 0; }
+        id<NSTextInputClient> client = (id<NSTextInputClient>)handle.view;
+        NSRect rect = [client firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
+        if (rect.size.width >= 1.0 && rect.size.height >= 1.0) { return 1; }
+        return 0;
     }
 }
 
