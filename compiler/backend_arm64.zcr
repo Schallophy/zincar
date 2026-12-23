@@ -2616,6 +2616,7 @@ const AM_PLAN_SCALAR = 0;
 const AM_PLAN_AGG_PTR = 1;
 const AM_PLAN_AGG_HFA = 2;
 const AM_PLAN_AGG_GP = 3;
+const AM_PLAN_AGG_VAL = 4;
 fn am_c_has_agg(h, d) {
     if (c_agg_find(h, c_ret(d)) != 0) { return 1; }
     var i = 0;
@@ -2647,10 +2648,31 @@ fn am_c_agg_plan(g, h, d, table) {
     var fp = 0;
     var stack = 0;
     let n = get64(d + 16);
+    var fixed = n;
+    if (c_variadic(d)) { fixed = c_var_fixed(d); }
     var i = 0;
     while (i < n) {
         let tc = c_param(d, i);
         let ad = c_agg_find(h, tc);
+        if (c_variadic(d) && i >= fixed) {
+            stack = (stack + 7) / 8 * 8;
+            if (ad == 0) {
+                am_pl_put(table, i, i, AM_PLAN_SCALAR, stack, 1, 1);
+                stack = stack + 8;
+            } else if (c_agg_arg_kind(ad) == 2) {
+                am_pl_put(table, i, i, AM_PLAN_AGG_PTR, stack, 1, 1);
+                stack = stack + 8;
+            } else {
+                let sz = c_agg_size(ad);
+                var al = c_agg_align(ad);
+                if (al < 8) { al = 8; }
+                stack = (stack + al - 1) / al * al;
+                am_pl_put(table, i, i, AM_PLAN_AGG_VAL, stack, sz, 1);
+                stack = (stack + sz + 7) / 8 * 8;
+            }
+            i = i + 1;
+            continue;
+        }
         if (ad == 0) {
             if (c_float(tc)) {
                 if (fp < 8) {
@@ -2688,7 +2710,7 @@ fn am_c_agg_plan(g, h, d, table) {
                 am_pl_put(table, i, i, AM_PLAN_AGG_HFA, 8 + fp, cnt, 0);
                 fp = fp + cnt;
             } else {
-                let al = c_agg_align(ad);
+                var al = c_agg_align(ad);
                 stack = (stack + al - 1) / al * al;
                 am_pl_put(table, i, i, AM_PLAN_AGG_HFA, stack, cnt, 1);
                 stack = stack + c_agg_size(ad);
@@ -2700,7 +2722,7 @@ fn am_c_agg_plan(g, h, d, table) {
                 am_pl_put(table, i, i, AM_PLAN_AGG_GP, gp, cnt, 0);
                 gp = gp + cnt;
             } else {
-                let al = c_agg_align(ad);
+                var al = c_agg_align(ad);
                 stack = (stack + al - 1) / al * al;
                 am_pl_put(table, i, i, AM_PLAN_AGG_GP, stack, cnt, 1);
                 stack = stack + c_agg_size(ad);
@@ -2856,6 +2878,12 @@ fn am_c_agg_c_agg(g, ad, loc, is_stack, wordbase, widx) {
     }
     return 0;
 }
+fn am_c_agg_c_varagg(g, ad, loc, wordbase, widx) {
+    am_agg_ld9(g, "sp", wordbase + widx * 8, 8);
+    am_beg(g); bo(g, "mov x11, x9"); bo_end(g);
+    am_agg_copy(g, "x11", 0, "sp", loc, c_agg_size(ad));
+    return 0;
+}
 fn am_c_agg_c_setup_arg(g, h, d, table, i, wordbase, widx) {
     let ad = c_agg_find(h, c_param(d, i));
     let kind = am_pl_kind(table, i);
@@ -2863,6 +2891,7 @@ fn am_c_agg_c_setup_arg(g, h, d, table, i, wordbase, widx) {
     let is_stack = am_pl_stack(table, i);
     if (ad == 0) { am_c_agg_c_scalar(g, c_param(d, i), loc, is_stack, wordbase, widx); }
     else if (kind == AM_PLAN_AGG_PTR) { am_c_agg_c_ptr(g, loc, is_stack, wordbase, widx); }
+    else if (kind == AM_PLAN_AGG_VAL) { am_c_agg_c_varagg(g, ad, loc, wordbase, widx); }
     else { am_c_agg_c_agg(g, ad, loc, is_stack, wordbase, widx); }
     return 0;
 }

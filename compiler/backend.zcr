@@ -2584,6 +2584,24 @@ fn e_x86_plan(h,d,table){
   if(is_windows(h)){return e_x86_plan_win(h,d,table);}
   return e_x86_plan_sysv(h,d,table);
 }
+fn e_x86_plan_nfp(table,n){
+  var c=0;
+  var i=0;
+  while(i<n){
+    let mode=x86_pl_mode(table,i);
+    if(mode==X86_PLAN_SCALAR && x86_pl_stack(table,i)==0){
+      let l=x86_pl_loc0(table,i);
+      if(l>=100 && l-99>c){c=l-99;}
+    }else if(mode==X86_PLAN_SPLIT){
+      let l0=x86_pl_loc0(table,i);
+      let l1=x86_pl_loc1(table,i);
+      if(l0>=100 && l0-99>c){c=l0-99;}
+      if(l1>=100 && l1-99>c){c=l1-99;}
+    }
+    i=i+1;
+  }
+  return c;
+}
 fn e_x86_addr(g,base,off){
   bo(g,"[");bo(g,base);
   if(off>0){bo(g,"+");bon(g,off);}else if(off<0){bon(g,off);}
@@ -2714,11 +2732,13 @@ fn e_x86_stash_internal(g,h,wordbase,nwords){
   }
   return 0;
 }
-fn e_x86_c_scalar(g,h,tc,loc0,is_stack,off,win,wordbase,widx){
+fn e_x86_c_scalar(g,h,tc,loc0,is_stack,off,win,dup,wordbase,widx){
   e_x86_load_word_slot(g,wordbase,widx);
   if(!is_stack){
     if(win){
-      if(c_float(tc)){e_x86_gp_to_xmm(g,loc0,tc,"rax");}
+      if(c_float(tc)){e_x86_gp_to_xmm(g,loc0,tc,"rax");
+        if(dup){bo_beg(g);bo(g,"mov ");bo(g,argreg(h,loc0));bo(g,", rax");bo_end(g);}
+      }
       else{bo_beg(g);bo(g,"mov ");bo(g,argreg(h,loc0));bo(g,", rax");bo_end(g);}
     }else{
       if(c_float(tc)){e_x86_gp_to_xmm(g,loc0-100,tc,"rax");}
@@ -2768,7 +2788,7 @@ fn e_x86_c_win(g,h,ad,loc0,is_stack,off,wordbase,widx){
 fn e_x86_c_setup_arg(g,h,d,table,i,wordbase,widx){
   let mode=x86_pl_mode(table,i);
   let ad=c_agg_find(h,c_param(d,i));
-  if(mode==X86_PLAN_SCALAR){e_x86_c_scalar(g,h,c_param(d,i),x86_pl_loc0(table,i),x86_pl_stack(table,i),x86_pl_off(table,i),is_windows(h),wordbase,widx);}
+  if(mode==X86_PLAN_SCALAR){e_x86_c_scalar(g,h,c_param(d,i),x86_pl_loc0(table,i),x86_pl_stack(table,i),x86_pl_off(table,i),is_windows(h),c_variadic(d),wordbase,widx);}
   else if(mode==X86_PLAN_SPLIT){e_x86_c_split(g,h,ad,table,i,x86_pl_loc0(table,i),x86_pl_loc1(table,i),wordbase,widx);}
   else if(mode==X86_PLAN_BYVAL){e_x86_c_byval(g,h,ad,x86_pl_off(table,i),wordbase,widx);}
   else if(mode==X86_PLAN_PTR){e_x86_c_ptr(g,h,x86_pl_loc0(table,i),x86_pl_stack(table,i),x86_pl_off(table,i),wordbase,widx);}
@@ -2994,6 +3014,9 @@ fn e_x86_agg_call_wrapper(g,h,d,table,is_icall){
   }
   if(is_icall){
     e_x86_load_word_slot_reg(g,wordbase,0,"r11");
+    if(c_variadic(d)&&!is_windows(h)){
+      bo_beg(g);bo(g,"mov eax, ");bon(g,e_x86_plan_nfp(table,get64(d+16)));bo_end(g);
+    }
     bo_beg(g);bo(g,"call r11");bo_end(g);
   }else{
     e_direct_call(g,get64(d+8),0);
