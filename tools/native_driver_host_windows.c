@@ -319,6 +319,18 @@ int64_t zc_host_chmod(int64_t path, int64_t mode) {
     return path == 0 ? -22 : 0;
 }
 
+int64_t zc_host_access(int64_t path, int64_t mode) {
+    (void)mode;
+    if (path == 0) { return -22; }
+    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
+    if (w == NULL) { return -22; }
+    DWORD attrs = GetFileAttributesW(w);
+    DWORD e = GetLastError();
+    free(w);
+    if (attrs == INVALID_FILE_ATTRIBUTES) { return nd_win_errno(e); }
+    return 0;
+}
+
 int64_t zc_host_open_append(int64_t path, int64_t mode) {
     (void)mode;
     if (path == 0) { return -22; }
