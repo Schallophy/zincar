@@ -114,10 +114,14 @@ executable, with wrapper/direct byte and execution parity checked in both
 optimization modes and explicit module imports. Wrapper, LLVM, and other
 contract-specific tests retain their original entry points. macOS arm64 uses
 `tests/jit.py --with-core --prepared-root` relocation/acceptance against the prepared install
-instead of repeating `bootstrap --install`. Linux and macOS extra native,
-LLVM, ABI and contract tests run in bounded parallel lanes against the same
-prepared exact-HEAD tools. Linux keeps the Python 3.9 floor for the primary
-fast path and runs the Python 3.12 cold/zscan lane only in the cold proof.
+instead of repeating `bootstrap --install`. Linux and both macOS hosts use a
+shared four-worker extra-test schedule against the same prepared exact-HEAD
+tools. The seven independent float groups and LLVM checks share one inventory;
+host-specific regression tasks retain their previous assertions, including
+the conditional Rosetta probes. Linux ABI and contract fixtures are scheduled
+independently rather than as long serial groups. Every scheduled task records its actual exit
+status and elapsed time. A missing result or nonzero exit fails the native
+check. Linux keeps the Python 3.9 floor for the primary fast path and runs the Python 3.12 cold/zscan lane only in the cold proof.
 
 Windows x64 reconstructs and natively verifies the exact-HEAD Win64 pair
 from the verified base predecessor. A fast Windows install then
