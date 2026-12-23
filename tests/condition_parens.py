@@ -5,6 +5,7 @@ import subprocess
 # Marker pairs define precisely the parentheses removed for the bare spelling.
 # The physical lines remain identical for source-mapped IR comparison.
 PROGRAM = """struct Flag { x: i64 }
+enum Choice { None, Some(i64) }
 var calls: i64 = 0;
 fn tick() i64 {
     calls = calls + 1
@@ -41,6 +42,17 @@ fn main() i64 {
     }
     if @L!n || calls != 4@R {
         return 4
+    }
+    let choice = Choice.Some(n)
+    match @Lchoice@R {
+        case None() { return 5; }
+        case Some(value) {
+            if @Lvalue != n@R { return 6; }
+        }
+    }
+    switch @Ln@R {
+        case 42 { }
+        default { return 7; }
     }
     return n
 }
@@ -82,6 +94,27 @@ def exercise(compiler, root, target, work, *, build, relative_output, env=None):
         ("if true {} else {}", None),
     ):
         source.write_text("fn main() i64 {\n    " + fragment + "\n    return 42\n}\n", encoding="ascii")
+        result = call()
+        if message is None:
+            assert result.returncode == 0 and not result.stderr, result
+        else:
+            assert result.returncode != 0 and message in result.stderr, result
+
+    enum_prefix = "enum E { A, B(i64) }\n"
+    for fragment, message in (
+        ("match (E.A()) { case A() {} case B(x) {} }", None),
+        ("match E.A() { case A() {} case B(x) {} }", None),
+        ("match E.A() { case A() {} }", b"missing match arm B"),
+        ("match () { case A() {} }", b"Expected expression"),
+        ("match (E.A() { case A() {} }", b"Expected ')'(match)"),
+        ("match { case A() {} }", b"Expected expression"),
+        ("switch 1 { case 1 {} default {} }", None),
+        ("switch (1) { case 1 {} default {} }", None),
+        ("switch () { case 1 {} default {} }", b"Expected expression"),
+        ("switch (1 { case 1 {} default {} }", b"Expected ')'(switch expression)"),
+    ):
+        source.write_text(enum_prefix + "fn main() i64 {\n    " + fragment + "\n    return 42\n}\n",
+                          encoding="ascii")
         result = call()
         if message is None:
             assert result.returncode == 0 and not result.stderr, result
