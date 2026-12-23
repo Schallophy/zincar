@@ -1384,8 +1384,10 @@ fn e_test_images(st) i64 {
                                   dmg.x, dmg.y, dmg.w, dmg.h) == 0 &&
               zinui_gpu::batch_count(gs) == 1 &&
               zinui_gpu::batch_word(gs, 0, zinui_gpu::B_KIND) == zinui_gpu::BATCH_IMAGE &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_TEX_OFF) == 0 &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_TEX_DIMS) == dims &&
               zinui_gpu::instance_count(gs) == 1,
-          "GPU encoder emits an image batch and instance");
+          "GPU encoder emits an image batch with texture metadata and instance");
     let gro: []u8 = gi;
     e_chk(st, zinui_gpu::instance_i32(gro, 0, zinui_gpu::I_SHAPE) == zinui_gpu::SHAPE_IMAGE &&
               zinui_gpu::instance_i32(gro, 0, zinui_gpu::I_X) == 0 &&
@@ -1404,6 +1406,39 @@ fn e_test_images(st) i64 {
                               dmg.x, dmg.y, dmg.w, dmg.h) == zinui_gpu::ERR_RANGE &&
               zinui_gpu::last_error(gs2) == zinui_gpu::ERR_RANGE,
           "GPU image encoding without a texture arena reports ERR_RANGE");
+
+    // Image batches are split by texture key so every backend draw binds one
+    // uploaded texture; tint remains per-instance within a batch.
+    var tex2: [20]u8 = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        90, 180, 240, 255
+    ];
+    let tex2_ro: []u8 = tex2;
+    let dims_b = zinui_draw::pack_image_dims(1, 1);
+    var cmds2: [24]i64 = [];
+    cmds2[0] = zinui_draw::OP_IMAGE;
+    cmds2[1] = 0; cmds2[2] = 0; cmds2[3] = 4; cmds2[4] = 4;
+    cmds2[5] = 0; cmds2[6] = dims; cmds2[7] = white;
+    cmds2[8] = zinui_draw::OP_IMAGE;
+    cmds2[9] = 4; cmds2[10] = 0; cmds2[11] = 4; cmds2[12] = 4;
+    cmds2[13] = 0; cmds2[14] = dims; cmds2[15] = 0xFF00FFFF;
+    cmds2[16] = zinui_draw::OP_IMAGE;
+    cmds2[17] = 0; cmds2[18] = 4; cmds2[19] = 4; cmds2[20] = 4;
+    cmds2[21] = 16; cmds2[22] = dims_b; cmds2[23] = white;
+    var gm3: [400]i64 = [];
+    var gi3: [64 * 48]u8 = [];
+    let gs3 = zinui_gpu::init(view_mut(gm3), view_mut(gi3), 8, 8, 8);
+    e_chk(st, zinui_gpu::encode_tex(gs3, view_mut(gi3), cmds2[0..24],
+                                  et, tex2_ro, 0, 0, 8, 8) == 0 &&
+              zinui_gpu::batch_count(gs3) == 2 &&
+              zinui_gpu::instance_count(gs3) == 3 &&
+              zinui_gpu::batch_word(gs3, 0, zinui_gpu::B_TEX_OFF) == 0 &&
+              zinui_gpu::batch_word(gs3, 0, zinui_gpu::B_TEX_DIMS) == dims &&
+              zinui_gpu::batch_word(gs3, 0, zinui_gpu::B_INST_COUNT) == 2 &&
+              zinui_gpu::batch_word(gs3, 1, zinui_gpu::B_TEX_OFF) == 16 &&
+              zinui_gpu::batch_word(gs3, 1, zinui_gpu::B_TEX_DIMS) == dims_b &&
+              zinui_gpu::batch_word(gs3, 1, zinui_gpu::B_INST_COUNT) == 1,
+          "GPU image batches split on texture key and keep same-texture tints together");
     return 0;
 }
 
