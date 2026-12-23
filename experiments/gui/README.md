@@ -1157,8 +1157,11 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   (`BGRA8Unorm`, `framebufferOnly`, `maximumDrawableCount = 2`), Retina `contentsScale`/
   `drawableSize` and direct typed `objc_msgSend` calls for by-value struct/float APIs (`NSRect`,
   `NSPoint`, `NSSize`, `NSRange`, `MTLViewport`, `MTLScissorRect`, `MTLClearColor`, `MTLRegion`,
-  `NSEvent` creation) using Zincar's extern C aggregate and hosted float support. No
-  `NSInvocation`/`RawSlot` forwarding and no manual IEEE-754 bit construction remains.
+  `NSEvent` creation) using Zincar's extern C aggregate and hosted float support. `NSError **`
+  out slots for `newLibraryWithSource:options:error:` and
+  `newRenderPipelineStateWithDescriptor:error:` use typed `**u64` pointer signatures with
+  writable `&error_slot` values. No `NSInvocation`/`RawSlot` forwarding and no manual
+  IEEE-754 bit construction remains.
 - Event-driven AppKit bridge: `objc_allocateClassPair`/`class_addMethod` create Zincar IMP
   subclasses of `NSView` (mouse/key/scroll responders, `isFlipped`, `acceptsFirstResponder`,
   `makeBackingLayer`) and `NSObject` (`NSWindowDelegate` `windowWillClose:`/`windowDidResize:`).
