@@ -260,11 +260,13 @@ def extended_linked(work, backend, opt):
     emitted = run(work, [DRIVER, "emit-c-abi", SRC / "extended.zcr", "--safe",
                          "--backend=" + backend, *flags])
     if backend == "llvm":
-        for want in (b'@"z_enum"', b'@"c_var_sum"', b'call i64 (i32, ...)',
+        for want in (b'@"z_enum"', b'@"z_bits_make"', b'@"z_ptr2_local"',
+                     b'@"z_var_export"', b'@"c_var_sum"', b'call i64 (i32, ...)',
                      b'byval(%zcr.cagg.'):
             assert want in emitted, want
     else:
-        for want in (b".globl z_enum", b".extern c_var_sum", b".Lzcr.cabi.icall."):
+        for want in (b".globl z_enum", b".globl z_ptr2_local", b".extern c_var_sum",
+                     b".Lzcr.cabi.icall."):
             assert want in emitted, want
     path = work / ("extended.s" if backend == "native" else "extended.ll")
     obj = work / "extended.o"
@@ -279,7 +281,7 @@ def extended_linked(work, backend, opt):
         run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
                    SRC / "extended.c", obj, "-o", exe])
         run(work, [exe])
-    print("C enums, aggregate arrays, packed/aligned, hosted floats and variadics:",
+    print("C enums, layouts, bitfields, flexible arrays, floats, pointers and variadics:",
           backend, "opt" if opt else "plain", "PASS")
 
 
@@ -287,14 +289,18 @@ def cstruct_errors(work):
     f = work / "bad-cstruct.zcr"
     good = 'extern "C" fn ok() i64; export "C" fn z() i64 { return 0; }'
     raw_cases = [
-        ('extern "C" struct S { a: u32 : 3; } ' + good,
-         b"C bitfields are not supported"),
-        ('extern "C" struct S { a: []u8; } ' + good,
-         b"flexible or incomplete C arrays"),
-        ('extern "C" struct S { a: [0]u8; } ' + good,
-         b"flexible or zero-length C arrays"),
-        ('extern "C" struct S { a: **i32; } ' + good,
-         b"at most one pointer level"),
+        ('extern "C" struct S { a: f32 : 3; } ' + good,
+         b"C bitfield requires an integer scalar type"),
+        ('extern "C" struct S { a: u8 : 9; } ' + good,
+         b"exceeds its declared integer type"),
+        ('extern "C" struct S { a: []u8; b: u8; } ' + good,
+         b"flexible array member must be the last field"),
+        ('extern "C" union U { a: []u8; } ' + good,
+         b"flexible array member is not allowed in a C union"),
+        ('extern "C" struct S { a: ****************i32; } ' + good,
+         b"pointer depth too deep (limit 15)"),
+        ('extern "C" struct __declspec(deprecated) S { a: u8; } ' + good,
+         b"unsupported C attribute"),
         ('extern "C" struct S { a: S; } ' + good,
          b"layout cycle"),
         ('struct R { a: u8; } extern "C" struct S { r: R; } ' + good,
@@ -341,7 +347,7 @@ def cstruct_errors(work):
          'extern "C" unsafe fn c(p: *Inner) void; '
          'export "C" unsafe fn f(p: *Outer) void { c(p); }',
          b"matching *Name pointer"),
-        ('extern "C" struct S { a: u8; } extern "C" fn f(cb: extern "C" fn(*S) *S) void; ' + good,
+        ('extern "C" struct S { a: u8; } extern "C" fn f(cb: extern "C" fn(*S) *bool) void; ' + good,
          b"C function pointer result requires"),
         ('extern "C" struct S { p: *i32; } '
          'export "C" unsafe fn f(q: *S) void { var a: [1]i32 = [0]; q.p = ptr(a); }',
@@ -380,7 +386,7 @@ def pointer_errors(work):
         (imp + 'export "C" fn entry(p: *u32) void {}', b"requires unsafe fn"),
         ('extern "C" fn touch(p: *u32) void; ' + z + '{}', b"requires unsafe fn"),
         ('export "C" unsafe fn entry(p: *u32) *u32 { return p; }', b"and borrows(parameter)"),
-        ('export "C" unsafe fn entry(p: **u32) void {}', b"or borrowed pointer parameters"),
+        ('export "C" unsafe fn entry(p: ****************u32) void {}', b"pointer depth too deep (limit 15)"),
         ('export "C" unsafe fn entry(p: *bool) void {}', b"or borrowed pointer parameters"),
         ('export "C" unsafe fn ret(a:*u32,b:*u32) *u32 borrows(a) { return b; }',
          b"original borrowed parameter or null"),
@@ -409,7 +415,7 @@ def pointer_errors(work):
         ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { return; }',
          b"original borrowed parameter or null"),
         (imp + z + '{ touch(0); }', expected),
-        (imp + z + '{ let wrong: *u32 = 42; touch(wrong); }', expected),
+        (imp + z + '{ let wrong: *i64 = 0; touch(wrong); }', expected),
         (imp + z + '{ let a: [1]i32 = []; touch(ptr(a)); }', expected),
         (imp + z + '{ let a: [1]u32 = []; touch(ptr(a)); }', expected),
         (imp + z + '{ var a: [1]u32 = []; let alias: [1]u32 = a; touch(ptr(alias)); }',
@@ -496,11 +502,11 @@ def float_errors(work):
         ('extern "C" fn c(x:f32) f32; export "C" fn z(x:i64) f32 { unsafe { return c(x); } }',
          b"expected f32"),
         ('fn ordinary(x:f128) i64 { return 0; } export "C" fn z() i64 { return 0; }', b"Unknown type"),
-        ('export "C" unsafe fn z(x:**f64) i64 { return 0; }', b"float pointers support one pointer level"),
+        ('export "C" unsafe fn z(x:****************f64) i64 { return 0; }', b"pointer depth too deep (limit 15)"),
         ('export "C" fn z(x:*f64) i64 { return 0; }', b"borrowed pointer declaration requires unsafe fn"),
-        ('export "C" fn f(n: i32, ...) i32 { return 0; }', b"variadic C exports are not supported"),
-        ('extern "C" fn f(cb: extern "C" fn(i32, ...) i32) void; export "C" fn z() i64 { return 0; }',
-         b"variadic C function pointer types are not supported"),
+        ('export "C" fn f(...) i32 { return 0; }', b"variadic C function requires at least one fixed parameter"),
+        ('extern "C" fn f(cb: extern "C" fn(...) i32) void; export "C" fn z() i64 { return 0; }',
+         b"variadic C function pointer requires at least one fixed parameter"),
     ]
     for source, message in cases:
         bad.write_text(source)
@@ -715,8 +721,8 @@ def ffi_out_errors(work):
         (imp + 'extern "C" unsafe fn c_two(a: *i32, b: *i32) void; '
          'export "C" fn z() i64 { var x: i32 = 1; unsafe { c_two(&x, &x); } return x; }',
          b"C call cannot pass the address of x more than once"),
-        (imp + 'export "C" fn z() i64 { var x: i32 = 1; let p = &x; unsafe { c_set(p); } return x; }',
-         b"address-of requires a C ABI function declaration"),
+        (imp + 'export "C" fn z() i64 { let x: i32 = 1; let p = &x; unsafe { c_set(p); } return x; }',
+         b"address-of requires a writable var local"),
         ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
          'export "C" fn z() i64 { let a: [4]u8 = [0, 0, 0, 0]; unsafe { c_fill(a, 4); } return 0; }',
          b"C mutable byte buffer argument requires writable"),

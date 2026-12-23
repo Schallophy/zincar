@@ -143,3 +143,255 @@ export "C" fn z_var() i64 {
         return s1 + s2 + m + t;
     }
 }
+
+// Hosted float globals, arrays, slices and ordinary record fields.
+var g_f64: f64 = 1.25;
+var g_f32: f32 = -2.5f;
+struct FloatRec { a: f32; b: f64; c: i32; }
+
+export "C" fn z_float_globals(scale: f64) f64 {
+    let before: f64 = g_f64 + f64_from_f32(g_f32);
+    g_f64 = g_f64 + scale;
+    g_f32 = f32_from_f64(g_f64);
+    return before + g_f64 + f64_from_f32(g_f32);
+}
+export "C" fn z_float_arrays(seed: f64) f64 {
+    var a: [3]f64 = [seed, seed + 1.0, seed * 2.0];
+    let s: []f64 = a;
+    let m: []mut f64 = view_mut(a);
+    m[1] = 9.5;
+    var b: [2]f32 = [1.5f, 2.5f];
+    let t: []mut f32 = view_mut(b);
+    t[0] = t[0] + 2.0f;
+    return s[0] + s[1] + s[2] + f64_from_f32(t[0] + t[1]);
+}
+export "C" fn z_float_record(x: f32, y: f64) f64 {
+    var r: FloatRec = FloatRec { a: x, b: y, c: 7 };
+    r.a = r.a + 1.0f;
+    r.b = r.b * 2.0;
+    r.c = (r.c + 3).trunc_i32();
+    return r.b + f64_from_f32(r.a) + f64_from_i64(r.c.trunc_i64());
+}
+
+// __declspec alignment / linkage and flexible / zero-length arrays.
+extern "C" __declspec(align(16)) struct DeclAligned { a: u8; b: u64; }
+extern "C" __declspec(dllimport) fn c_decl_call(a: DeclAligned) i64;
+export "C" __declspec(dllexport) fn z_decl_make(a: u8, b: u64) DeclAligned {
+    return DeclAligned { a: a, b: b };
+}
+export "C" fn z_decl_call(a: DeclAligned) i64 {
+    unsafe { return c_decl_call(a); }
+}
+extern "C" struct Flex { n: i32; data: []u8; }
+extern "C" struct FlexWords { tag: u8; vals: []i32; }
+extern "C" struct Zero { a: u8; z: [0]i32; b: u16; }
+export "C" unsafe fn z_flex_read(p: *Flex, i: i32) u8 { return p.data[i]; }
+export "C" unsafe fn z_flex_write(p: *Flex, i: i32, v: u8) void { p.data[i] = v; }
+export "C" unsafe fn z_flex_sum(p: *FlexWords) i64 {
+    return p.vals[0].trunc_i64() + p.vals[2].trunc_i64();
+}
+export "C" fn z_flex_sizes() i64 {
+    return sizeof(DeclAligned) + sizeof(Flex) * 100 + sizeof(FlexWords) * 10000 +
+           sizeof(Zero) * 1000000 + alignof(DeclAligned) * 100000000 +
+           alignof(Zero) * 10000000000 + offsetof(DeclAligned, b) * 1000000000000 +
+           offsetof(Flex, data) * 100000000000000 + offsetof(FlexWords, vals) * 10000000000000000 +
+           offsetof(Zero, z) * 100000000000000000 + offsetof(Zero, b) * 1000000000000000000;
+}
+
+// C bitfields: read/write, signed extension, zero-width, 64-bit, packed and union.
+extern "C" struct Bits {
+    a: u32 : 3;
+    b: u32 : 5;
+    c: i32 : 5;
+    d: u64 : 40;
+    e: u64 : 20;
+}
+extern "C" struct __attribute__((packed)) PackedBits {
+    x: u8 : 3;
+    y: u32 : 20;
+    z: i16 : 9;
+}
+extern "C" struct __attribute__((packed)) ZeroBits {
+    a: u8 : 3;
+    pad: u32 : 0;
+    b: u8 : 2;
+}
+extern "C" union BitUnion { a: u16 : 10; b: u32 : 20; }
+extern "C" unsafe fn c_bits_take(p: *Bits, v: u32, q: i32) i64;
+extern "C" fn c_bits_make() Bits;
+export "C" fn z_bits_make() Bits {
+    return Bits { a: 5, b: 17, c: -7, d: 1000000000000, e: 12345 };
+}
+export "C" unsafe fn z_bits_rw(p: *Bits, v: u32) i64 {
+    let old: i64 = p.a.trunc_i64() + p.b.trunc_i64() + p.c.trunc_i64() +
+                   p.d.trunc_i64() + p.e.trunc_i64();
+    p.a = v.trunc_u32();
+    p.b = 9;
+    p.c = -4;
+    p.d = 123456789012;
+    p.e = 777;
+    return old + p.a.trunc_i64() + p.b.trunc_i64() + p.c.trunc_i64() +
+           p.d.trunc_i64() + p.e.trunc_i64();
+}
+export "C" fn z_bits_call(p: Bits) i64 {
+    var q: Bits = p;
+    unsafe {
+        let a: i64 = c_bits_take(&q, 6, -3);
+        return a + q.a.trunc_i64() + q.b.trunc_i64() + q.d.trunc_i64();
+    }
+}
+export "C" fn z_bits_other() i64 {
+    var q: PackedBits = PackedBits { x: 5, y: 0xabcde, z: -123 };
+    q.z = 77;
+    q.y = (q.y + 1).trunc_u32();
+    var z: ZeroBits = ZeroBits { a: 3, pad: 0, b: 2 };
+    z.b = 1;
+    var u: BitUnion = BitUnion { b: 0xabcde };
+    u.a = 700;
+    return q.x.trunc_i64() + q.y.trunc_i64() + q.z.trunc_i64() +
+           z.a.trunc_i64() + z.b.trunc_i64() + u.a.trunc_i64() + u.b.trunc_i64();
+}
+export "C" fn z_bits_sizes() i64 {
+    return sizeof(Bits) + sizeof(PackedBits) * 100 + sizeof(ZeroBits) * 10000 +
+           sizeof(BitUnion) * 1000000 + alignof(Bits) * 100000000 +
+           alignof(PackedBits) * 10000000000 + alignof(BitUnion) * 1000000000000;
+}
+export "C" fn z_bits_scale() i64 {
+    return (sizeof(PackedBits) * 1000 + sizeof(ZeroBits) * 100000 + sizeof(BitUnion) * 10000000);
+}
+
+// Pointer depth >1, local address-of, general pointers and C callbacks.
+extern "C" struct Deep { val: i32; pp: **i32; next: *Deep; }
+extern "C" unsafe fn c_out_ptr(out: **i32, v: *i32) i32;
+extern "C" unsafe fn c_bump_ptr2(pp: **i32) void;
+extern "C" unsafe fn c_choose_ptr2(mode: i32, p: **i32, q: **i32) **i32 borrows(p);
+extern "C" unsafe fn c_deep_check(d: *Deep, out: **i32) i32;
+extern "C" unsafe fn c_cb_ptr2(cb: extern "C" fn(**i32) void, p: **i32) i32;
+export "C" fn z_ptr2_local(x: i32) i32 {
+    var v: i32 = x;
+    var p: *i32 = &v;
+    unsafe {
+        var q: *i32 = 0;
+        if (c_out_ptr(&q, p) != 0) { return -1; }
+        c_bump_ptr2(&q);
+        return (v + q[0]).trunc_i32();
+    }
+}
+export "C" unsafe fn z_ptr2_nested(x: i32) i32 {
+    var a: i32 = x;
+    var p: *i32 = &a;
+    var pp: **i32 = &p;
+    var back: *i32 = pp[0];
+    let before: i32 = back[0];
+    pp[0][0] = (pp[0][0] + 3).trunc_i32();
+    return (before + a + p[0]).trunc_i32();
+}
+export "C" unsafe fn z_ptr2_choose(mode: i32, p: **i32, q: **i32) **i32 borrows(p) {
+    return c_choose_ptr2(mode, p, q);
+}
+export "C" unsafe fn z_ptr2_cb(p: **i32) i32 {
+    return c_cb_ptr2(&z_ptr2_set, p);
+}
+export "C" unsafe fn z_ptr2_set(p: **i32) void {
+    p[0][0] = (p[0][0] + 2).trunc_i32();
+}
+export "C" unsafe fn z_ptr2_deep(n: *Deep) i32 {
+    let old: i32 = n.val;
+    let pv: *i32 = &n.val;
+    pv[0] = (pv[0] + 1).trunc_i32();
+    let r: i32 = c_deep_check(n, n.pp);
+    let nested: i32 = n.next.val;
+    return (old + n.val + r + nested).trunc_i32();
+}
+export "C" fn z_addr_c_agg(x: i32) i32 {
+    var d: Deep = Deep { val: x, pp: 0, next: 0 };
+    var p: *Deep = &d;
+    var vp: *i32 = 0;
+    unsafe {
+        vp = &p.val;
+        vp[0] = (vp[0] + 4).trunc_i32();
+    }
+    return d.val;
+}
+export "C" unsafe fn z_float_ptr2(x: f64) f64 {
+    var v: f64 = x;
+    var p: *f64 = &v;
+    var pp: **f64 = &p;
+    pp[0][0] = pp[0][0] + 1.5;
+    return v;
+}
+
+// Variadic exports, function pointers and aggregate varargs.
+extern "C" struct Pair { a: i64; b: i64; }
+extern "C" struct Big { a: i64; b: i64; c: i64; }
+extern "C" struct F2 { x: f64; y: f64; }
+extern "C" fn c_take_vfp(cb: extern "C" fn(i32, ...) i64, n: i32) i64;
+extern "C" fn c_use_vfp2(cb: extern "C" fn(Pair, i32, ...) i64, p: Pair) i64;
+extern "C" fn c_fix_pair(p: Pair, n: i32, ...) i64;
+extern "C" fn c_ret_pair(n: i32, ...) Pair;
+extern "C" fn c_var_pair(n: i32, ...) i64;
+extern "C" fn c_var_pair_mix(n: i32, ...) Pair;
+extern "C" fn c_var_big(n: i32, ...) i64;
+extern "C" fn c_var_f2(n: i32, ...) f64;
+extern "C" fn c_ret_big(n: i32, ...) Big;
+
+export "C" fn z_var_export(tag: i32, ...) i32 {
+    if (tag == 7) { return 77; }
+    return (tag + 1).trunc_i32();
+}
+export "C" fn z_var_export_call(tag: i32) i32 {
+    let a: i32 = z_var_export(tag, 10i32, 20i32);
+    let b: i32 = z_var_export(7, 1i32);
+    return (a + b).trunc_i32();
+}
+export "C" fn z_var_fp() i64 {
+    var f: extern "C" fn(i32, ...) i64 = &c_var_sum;
+    let p: Pair = Pair { a: 2, b: 3 };
+    var g: extern "C" fn(Pair, i32, ...) i64 = &c_fix_pair;
+    unsafe {
+        let a: i64 = f(3, 10i32, 20i32, 30i32);
+        let b: i64 = c_take_vfp(&c_var_sum, 2);
+        let c: i64 = c_use_vfp2(&z_pairok, p);
+        let d: i64 = g(p, 2, 4i32, 5i32);
+        return a + b + c + d;
+    }
+}
+export "C" fn z_pairok(p: Pair, n: i32, ...) i64 {
+    return p.a * 100 + p.b * 10 + n.trunc_i64();
+}
+export "C" unsafe fn z_var_cb(dummy: i64, ...) i64 {
+    return dummy + 1;
+}
+export "C" fn z_var_fix() i64 {
+    let p: Pair = Pair { a: 3, b: 4 };
+    unsafe { return c_fix_pair(p, 2, 10i32, 20i32); }
+}
+export "C" fn z_var_ret() i64 {
+    unsafe { let p: Pair = c_ret_pair(2, 5i32, 6i32); return p.a + p.b; }
+}
+export "C" fn z_var_pair() i64 {
+    let p: Pair = Pair { a: 7, b: 8 };
+    unsafe { return c_var_pair(1, p); }
+}
+export "C" fn z_var_pair_mix() i64 {
+    let p: Pair = Pair { a: 9, b: 10 };
+    unsafe { let r: Pair = c_var_pair_mix(2, 3i32, p); return r.a + r.b; }
+}
+export "C" fn z_var_big() i64 {
+    let b: Big = Big { a: 1, b: 2, c: 3 };
+    unsafe { let r: Big = c_ret_big(1, b); return c_var_big(1, b) + r.a + r.b + r.c; }
+}
+export "C" fn z_var_f2() f64 {
+    let f: F2 = F2 { x: 1.5, y: 2.5 };
+    unsafe { return c_var_f2(1, f); }
+}
+export "C" fn z_var_result_export(n: i32, ...) Pair {
+    return Pair { a: (n + 1).trunc_i64(), b: 9 };
+}
+export "C" fn z_var_pair_param(p: Pair, n: i32, ...) i64 {
+    return p.a * 10 + p.b + n.trunc_i64();
+}
+export "C" fn z_var_fp_ret() i64 {
+    var f: extern "C" fn(i32, ...) Pair = &c_ret_pair;
+    unsafe { let p: Pair = f(2, 7i32, 8i32); return p.a + p.b; }
+}
