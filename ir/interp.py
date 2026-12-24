@@ -1124,9 +1124,13 @@ class Interp:
             self.depth -= 1
 
     def _run(self, f, args: list[int]) -> int:
-        env: dict[tuple[str, int], int] = {}
+        # Temporaries and parameters have separate integer-keyed namespaces.
+        # Avoid manufacturing a tuple on each read or write of a frame value.
+        temps: dict[int, int] = {}
+        params: dict[int, int] = {}
+        env = (temps, params)
         for i, a in enumerate(args):
-            env["p", i] = i64(a)
+            params[i] = i64(a)
 
         # Decode instruction kinds once per invocation, rather than inside the
         # execution loop. Each recursive call still has its own frame and labels.
@@ -1162,17 +1166,17 @@ class Interp:
                 if kind is Label:
                     pc += 1
                 elif kind is Const:
-                    env["t", ins.dst] = i64(ins.value)
+                    temps[ins.dst] = i64(ins.value)
                     pc += 1
                 elif kind is Copy:
-                    env["t", ins.dst] = self._get(ins.src, env)
+                    temps[ins.dst] = self._get(ins.src, env)
                     pc += 1
                 elif kind is Binop:
-                    env["t", ins.dst] = apply_binop(
+                    temps[ins.dst] = apply_binop(
                         ins.op, self._get(ins.a, env), self._get(ins.b, env))
                     pc += 1
                 elif kind is Load:
-                    env["t", ins.dst] = self.mem.load(
+                    temps[ins.dst] = self.mem.load(
                         self._get(ins.base, env), ins.offset, ins.width)
                     pc += 1
                 elif kind is Store:
@@ -1190,11 +1194,11 @@ class Interp:
                         self.sp = sp
                         addr = sp
                         frame_allocas[pc] = addr
-                    env["t", ins.dst] = addr
+                    temps[ins.dst] = addr
                     pc += 1
                 elif kind is Global:
                     try:
-                        env["t", ins.dst] = self.globals[ins.name]
+                        temps[ins.dst] = self.globals[ins.name]
                     except KeyError:
                         raise IRRuntimeError(f"Undefined data symbol {ins.name}") from None
                     pc += 1
@@ -1207,7 +1211,7 @@ class Interp:
                     argv = [self._get(a, env) for a in ins.args]
                     r = self.call(ins.fn, argv)
                     if ins.dst is not None:
-                        env["t", ins.dst] = r
+                        temps[ins.dst] = r
                     pc += 1
                 elif kind is Syscall:
                     fn = self.syscalls.get(ins.name)
@@ -1220,7 +1224,7 @@ class Interp:
                     argv = [self._get(a, env) for a in ins.args]
                     r = fn(*argv)
                     if ins.dst is not None:
-                        env["t", ins.dst] = i64(r)
+                        temps[ins.dst] = i64(r)
                     pc += 1
                 elif kind is Ret:
                     return self._get(ins.value, env) if ins.value is not None else 0
@@ -1232,17 +1236,17 @@ class Interp:
     def _get(self, v: Val, env) -> int:
         if v.kind == "imm":
             return i64(v.n)
-        key = ("t", v.n) if v.kind == "tmp" else ("p", v.n)
         try:
-            return env[key]
+            return env[0 if v.kind == "tmp" else 1][v.n]
         except KeyError:
             raise IRRuntimeError(f"read of unassigned {v}") from None
 
     @staticmethod
     def _label(labels: dict, name: str) -> int:
-        if name not in labels:
-            raise IRRuntimeError(f"Undefined label: {name}")
-        return labels[name]
+        try:
+            return labels[name]
+        except KeyError:
+            raise IRRuntimeError(f"Undefined label: {name}") from None
 
 
 def main(argv: list[str]) -> int:
