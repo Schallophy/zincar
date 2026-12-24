@@ -67,6 +67,69 @@ fn licm_check_labels(st) {
     return 0;
 }
 
+fn licm_check_defs(st) {
+    let table = alloc(LICM_DEF_BYTES);
+    let f = alloc(64);
+    let nodes = alloc(7 * 120);
+    var i = 0;
+    while (i < 7) {
+        let x = nodes + i * 120;
+        var n = 0;
+        while (n < 15) { put64(x + n * 8, 0); n = n + 1; }
+        put64(x, 6);
+        put64(x + 104, (x + 120) * (i < 6));
+        i = i + 1;
+    }
+    put64(f + 24, nodes);
+    put64(nodes, 1); put64(nodes + 8, 3);
+    put64(nodes + 2 * 120, 3); put64(nodes + 2 * 120 + 8, 4);
+    put64(nodes + 3 * 120, 1); put64(nodes + 3 * 120 + 8, 3);
+    // A nondefining instruction's dst-shaped field is not a definition.
+    put64(nodes + 4 * 120, 7); put64(nodes + 4 * 120 + 8, 4);
+    put64(nodes + 5 * 120, 1); put64(nodes + 5 * 120 + 8, TMP_MAX);
+    licm_defs_init(table);
+    licm_defs_build(table, f);
+    if (licm_one_def(table, f, nodes, 3) != 0 ||
+        licm_one_def(table, f, nodes + 2 * 120, 4) != 1 ||
+        licm_one_def(table, f, nodes + 5 * 120, TMP_MAX) != 1) {
+        tst_bad(st, "definition index changed single-definition semantics");
+        return 0;
+    }
+    i = 0;
+    while (i < 7) {
+        let l = nodes + i * 120;
+        var t = 0;
+        while (t < 6) {
+            if (licm_def_after(table, f, l, 0, t, i) != licm_defined(f, l, 0, t)) {
+                tst_bad(st, "definition index changed suffix semantics");
+                return 0;
+            }
+            t = t + 1;
+        }
+        if (licm_def_after(table, f, l, 0, TMP_MAX, i) != licm_defined(f, l, 0, TMP_MAX)) {
+            tst_bad(st, "definition index changed fallback semantics");
+            return 0;
+        }
+        i = i + 1;
+    }
+    put64(nodes + 3 * 120 + 8, 5);
+    licm_defs_build(table, f);
+    if (licm_one_def(table, f, nodes, 3) != 1 ||
+        licm_def_after(table, f, nodes + 120, 0, 3, 1) != 0 ||
+        licm_def_after(table, f, nodes + 120, 0, 5, 1) != 1) {
+        tst_bad(st, "definition index retained old definition positions");
+        return 0;
+    }
+    put64(f + 24, nodes + 6 * 120);
+    licm_defs_build(table, f);
+    if (licm_def_after(table, f, nodes + 6 * 120, 0, 5, 0) != 0) {
+        tst_bad(st, "definition index retained a previous function");
+    } else {
+        tst_ok(st, "definition index: duplicates, suffix, fallback and rewrite epochs");
+    }
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -100,6 +163,7 @@ fn main(hp, sp) i64 {
     }
 
     licm_check_labels(st);
+    licm_check_defs(st);
 
     let src = alloc(1024);
     tst_path(src, scratch, "loop.zcr");

@@ -22,6 +22,9 @@ script="$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")"
 run_task() {
     case "$1" in
         float-*) python3 -I -B tests/f64_language.py "${1#float-}" ;;
+        cabi-native-*|cabi-declaration-errors|cabi-ffi-errors)
+            ZINCAR_TEST_INSTALLED_SEMANTICS=1 python3 -I -B tests/c_abi_linux.py --group "${1#cabi-}"
+            ;;
         cabi-*) python3 -I -B tests/c_abi_linux.py --group "${1#cabi-}" ;;
         llvm)
             uname -m
