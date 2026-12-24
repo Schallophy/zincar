@@ -638,17 +638,21 @@ class Tools:
     def set_live_main_origin(self, product, label, module_args):
         self.set_origin(product, label.split("\n", 1)[0] + self.live_main_marker(module_args))
 
-    def build_base(self, compiler, label):
+    def build_base(self, compiler, label, main_assembly=None):
         """Compile compiler/main.zcr with <compiler>; the new zincar-as assembles it."""
         module_args = self.live_main_args()
         argv = [compiler, os.path.join(ROOT, "compiler/main.zcr"),
                 "--target=" + self.target] + self.tool_stack_args(compiler) + module_args
-        if self.compile_then_assemble(argv, self.asm, self.base, cwd=ROOT) != 0:
+        if main_assembly is not None and main_assembly[0] == argv:
+            status = self.assemble_bytes(self.asm, main_assembly[1], self.base)
+        else:
+            status = self.compile_then_assemble(argv, self.asm, self.base, cwd=ROOT)
+        if status != 0:
             return 1
         self.set_live_main_origin(self.base, label, module_args)
         return 0
 
-    def build_test_tools(self, compiler, assembler, label):
+    def build_test_tools(self, compiler, assembler, label, main_assembly=None):
         """The unoptimized test pair. The new zincar-as assembles zincar1 and zincar-be."""
         d = os.path.join(CACHE, "test")
         for src, out, asm in (
@@ -661,7 +665,12 @@ class Tools:
                            self.live_main_args() if src in ("compiler/main.zcr", "compiler/asmprint.zcr") else [])
             argv = [compiler, os.path.join(ROOT, src),
                     "--target=" + self.target] + self.tool_stack_args(compiler) + module_args
-            if self.compile_then_assemble(argv, asm, out, cwd=ROOT) != 0:
+            if src == "compiler/main.zcr" and main_assembly is not None:
+                rc, cas = self.capture_stage(argv, cwd=ROOT)
+                if rc != 0 or self.assemble_bytes(asm, cas, out) != 0:
+                    return 1
+                main_assembly.extend((argv, cas))
+            elif self.compile_then_assemble(argv, asm, out, cwd=ROOT) != 0:
                 return 1
             if module_args:
                 self.set_live_main_origin(out, label, module_args)
@@ -735,13 +744,19 @@ class Tools:
             c1, asm = str(pair / "zincar1"), str(pair / "zincar-as")
             label = ("native-predecessor:" if refreshed else "native-source:") + _native_sha256(
                 pair / "SOURCE_SHA256SUMS")
-            if self.build_test_tools(c1, asm, label) != 0:
+            # The audited source root has already proved three independent
+            # generations. This same-run installation translates the base
+            # compiler once; still assemble it with both the test assembler
+            # and the freshly built optimized assembler and check both
+            # resulting binaries against that verified fixed point.
+            main_assembly = []
+            if self.build_test_tools(c1, asm, label, main_assembly) != 0:
                 sys.exit(1)
             for name in ("zincar1", "zincar-as"):
                 if _native_sha256(Path(CACHE) / "test" / name) != _native_sha256(pair / name):
                     sys.stderr.write("zincar: native test tool fixed point differs: %s\n" % name)
                     sys.exit(1)
-            if self.build_asm(c1, asm, label) != 0 or self.build_base(c1, label) != 0:
+            if self.build_asm(c1, asm, label) != 0 or self.build_base(c1, label, main_assembly) != 0:
                 sys.exit(1)
             if _native_sha256(self.base) != _native_sha256(pair / "zincar1"):
                 sys.stderr.write("zincar: native base compiler fixed point differs\n")
