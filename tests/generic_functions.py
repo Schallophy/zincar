@@ -1,7 +1,11 @@
 """Black-box tests for Zincar checked generic functions on Linux x86-64."""
 from collections import Counter
 from pathlib import Path
+import atexit
+import json
+import os
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -22,9 +26,88 @@ fn first_or<T>(xs: readonly T[], fallback: T) T {
 """
 MAIN = "fn main() i64 { return 42; }\n"
 
+_semantic_install = None
+_semantic_checked = False
+_semantic_driver = None
+_semantic_counts = Counter()
+
+
+def report_semantic_entry():
+    if _semantic_counts:
+        print(f"semantic CLI calls: installed={_semantic_counts['installed']} "
+              f"source={_semantic_counts['source']}", flush=True)
+
+
+if os.environ.get("ZINCAR_TEST_INSTALLED_SEMANTICS") == "1":
+    atexit.register(report_semantic_entry)
+
+
+def semantic_driver():
+    """Validate the installed public CLI once for these semantic fixtures."""
+    global _semantic_install, _semantic_checked, _semantic_driver
+    if _semantic_checked:
+        return _semantic_driver
+    _semantic_checked = True
+    launcher = runpy.run_path(str(CLI))
+    host = launcher["host_target"]()
+    if host not in launcher["NATIVE_TARGETS"]:
+        return None
+    cache = ROOT / ".build"
+    manifest_path = cache / launcher["NATIVE_MANIFEST"]
+    if not manifest_path.exists():
+        print("semantic CLI: no standalone installation; using source entry", flush=True)
+        return None
+    pinned = manifest_path.read_bytes()
+    driver, state, detail = launcher["validate_native_driver"](ROOT, cache, host)
+    if state != "ok" or driver is None:
+        raise AssertionError(f"semantic CLI installation {state}: {detail}")
+    expected = json.loads(pinned)["tool"]
+    _semantic_install = tempfile.TemporaryDirectory(prefix="zincar-semantic-install-")
+    executable = Path(_semantic_install.name) / "zincar"
+    shutil.copy2(driver, executable)
+    if (manifest_path.read_bytes() != pinned or
+            executable.stat().st_size != expected["size"] or
+            launcher["_native_sha256"](executable) != expected["sha256"]):
+        raise AssertionError("semantic CLI installation changed while copying")
+    _semantic_driver = executable
+    print("semantic CLI: validated installed standalone release executable", flush=True)
+    return _semantic_driver
+
+
+def semantic_argv(args):
+    # This module and its importers exercise language semantics, not the
+    # source launcher's cache/bootstrap/project contract. Preserve the source
+    # entry for all unsupported or non-native commands rather than retrying
+    # a failed native command through a different implementation.
+    if (os.environ.get("ZINCAR_TEST_INSTALLED_SEMANTICS") != "1" or
+            os.environ.get("ZINCAR_NO_NATIVE_DISPATCH") == "1" or
+            len(args) < 3 or Path(args[0]) != CLI or
+            args[1] not in ("build", "check") or str(args[2]).startswith("-")):
+        return args
+    i = 3
+    while i < len(args):
+        flag = str(args[i])
+        if flag in ("-o", "--module-source"):
+            if i + 1 >= len(args):
+                return args
+            i += 2
+            continue
+        if (flag not in ("--safe", "--raw", "--opt", "--stack=compiler",
+                         "--backend=native", "--target=linux-x86_64") and
+                not flag.startswith("--module-source=")):
+            return args
+        i += 1
+    driver = semantic_driver()
+    if driver is None:
+        return args
+    return (driver, *args[1:], "--stdlib-root=" + str(ROOT / "lib"))
+
 
 def run(*args, code=0):
-    p = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=90)
+    argv = semantic_argv(args)
+    if os.environ.get("ZINCAR_TEST_INSTALLED_SEMANTICS") == "1" and Path(args[0]) == CLI:
+        _semantic_counts["source" if argv is args else "installed"] += 1
+    p = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=90)
     assert p.returncode == code, (args, p.returncode, p.stdout[:1000], p.stderr[:1000])
     return p
 
