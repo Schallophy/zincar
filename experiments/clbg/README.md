@@ -142,10 +142,10 @@ seconds; RSS is median maximum resident set size in KiB.
 ```text
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
-nbody             2000000      1.290      0.270       1828       1900     4.78
-spectralnorm         1000      0.890      0.070       1828       2360    12.71
-fannkuchredux          10      0.620      0.260       1892       1900     2.38
-mandelbrot           2000      1.060      0.470       1828       1900     2.26
+nbody             2000000      1.290      0.280       1892       1900     4.61
+spectralnorm         1000      0.900      0.070       1828       2484    12.86
+fannkuchredux          10      0.610      0.250       1828       1900     2.44
+mandelbrot           2000      1.050      0.470       1828       1900     2.23
 ```
 
 These are checked Zincar `--opt` builds against GCC `-O2` C. The ratios are
