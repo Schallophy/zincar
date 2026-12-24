@@ -204,6 +204,8 @@ def prepare_installed(root, target, payload):
 def extra_driver_bytes(root):
     """Read the same-run installed driver and its manifest as regular files."""
     cache = root / ".build"
+    if not cache.is_dir() or cache.is_symlink():
+        raise ValueError("extra regression cache must be an independent directory")
     names = ("zincar-native", "native-driver.json")
     if not any(os.path.lexists(cache / name) for name in names):
         return {}
@@ -379,7 +381,9 @@ def main():
                 or os.path.lexists(args.source_root / "bootstrap.lock")):
             raise ValueError("parallel extra regressions require the native Linux install route")
         args.extra_root = args.extra_root.resolve(strict=True)
-        if args.extra_root in (args.source_root, args.strict_root, args.installed_root):
+        if any(args.extra_root == root or args.extra_root in root.parents
+               or root in args.extra_root.parents
+               for root in (args.source_root, args.strict_root, args.installed_root)):
             raise ValueError("extra regressions need an independent clean checkout")
         check_checkout(args.extra_root, expected)
     start = perf_counter()
