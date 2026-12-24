@@ -9,7 +9,10 @@
 //
 // Stack limits: 32 nested clip/offset scopes and 16 nested layers. An
 // unbalanced or truncated command list fails with a negative status instead
-// of corrupting state.
+// of corrupting state. Group-mode layers (zinui_draw::LAYER_MODE_GROUP) need
+// caller-owned offscreen scratch (render_ex_layers); each nested group uses
+// one width*height*4-byte slice. Legacy render/render_ex reject group layers
+// with ERR_SCRATCH rather than silently blending them per instance.
 module zinui_sw;
 
 use zinui_draw
@@ -20,9 +23,11 @@ pub const ERR_INVALID = -1;
 pub const ERR_RANGE = -2;
 pub const ERR_DEPTH = -3;
 pub const ERR_STACK = -4;
+pub const ERR_SCRATCH = -5;
 
 pub const MAX_STACK = 32;
 pub const MAX_LAYERS = 16;
+pub const MAX_GROUP_LAYERS = 16;
 pub const MAX_SCALE = 16;
 
 fn min_i64(a: i64, b: i64) i64 {
@@ -43,6 +48,66 @@ fn clear_fb(fb: u8[], width: i64, height: i64, color: i64) {
         fb[idx + 2] = b;
         fb[idx + 3] = a;
         px = px + 1;
+    }
+}
+
+// Clear an already-clipped pixel region to transparent for a group layer.
+fn clear_region(fb: u8[], width: i64, x0: i64, y0: i64, x1: i64, y1: i64) {
+    var py = y0;
+    while (py < y1) {
+        var px = x0;
+        while (px < x1) {
+            let idx = (py * width + px) * 4;
+            fb[idx] = 0;
+            fb[idx + 1] = 0;
+            fb[idx + 2] = 0;
+            fb[idx + 3] = 0;
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+// Source-over for group compositing. Drawing into a cleared group buffer with
+// blend_pixel already produces premultiplied RGBA, so scaling the source by the
+// group opacity and blending against the parent uses the premultiplied form.
+fn group_blend_pixel(dst: u8[], width: i64, px: i64, py: i64,
+                     sr: i64, sg: i64, sb: i64, sa: i64, opacity: i64) {
+    let ca = (sa * opacity) / 255;
+    if (ca <= 0) { return; }
+    let idx = (py * width + px) * 4;
+    let keep = 255 - ca;
+    let dr: i64 = dst[idx];
+    let dg: i64 = dst[idx + 1];
+    let db: i64 = dst[idx + 2];
+    let da: i64 = dst[idx + 3];
+    dst[idx] = ((sr * opacity + dr * keep) / 255).trunc_u8();
+    dst[idx + 1] = ((sg * opacity + dg * keep) / 255).trunc_u8();
+    dst[idx + 2] = ((sb * opacity + db * keep) / 255).trunc_u8();
+    dst[idx + 3] = (ca + (da * keep) / 255).trunc_u8();
+}
+
+// Composite a group's offscreen region onto its parent once with the group
+// opacity. Source pixels are premultiplied RGBA; alpha 0 leaves the parent
+// intact.
+fn composite_region(dst: u8[], src: readonly u8[], width: i64,
+                    x0: i64, y0: i64, x1: i64, y1: i64, opacity: i64) {
+    if (opacity <= 0) { return; }
+    var py = y0;
+    while (py < y1) {
+        var px = x0;
+        while (px < x1) {
+            let idx = (py * width + px) * 4;
+            let sa: i64 = src[idx + 3];
+            if (sa > 0) {
+                let sr: i64 = src[idx];
+                let sg: i64 = src[idx + 1];
+                let sb: i64 = src[idx + 2];
+                self::group_blend_pixel(dst, width, px, py, sr, sg, sb, sa, opacity);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
     }
 }
 
@@ -282,11 +347,26 @@ pub fn pixel(fb: readonly u8[], width: i64, height: i64, x: i64, y: i64) i64 {
 // clip rectangle, translation and layer opacity.
 pub fn render(cmds: readonly i64[], text: readonly u8[], fb: u8[], width: i64, height: i64) i64 {
     let empty: readonly u8[] = 0;
-    return self::render_ex(cmds, text, empty, fb, width, height);
+    let no_scratch: u8[] = 0;
+    return self::render_inner(cmds, text, empty, fb, width, height, no_scratch);
 }
 
 pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], fb: u8[],
                  width: i64, height: i64) i64 {
+    let no_scratch: u8[] = 0;
+    return self::render_inner(cmds, text, tex, fb, width, height, no_scratch);
+}
+
+// Render with caller-owned scratch for group-mode layers. `scratch` must hold
+// width*height*4 bytes per simultaneously nested group; a missing or short
+// buffer returns ERR_SCRATCH instead of approximating group opacity.
+pub fn render_ex_layers(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[],
+                        fb: u8[], width: i64, height: i64, scratch: u8[]) i64 {
+    return self::render_inner(cmds, text, tex, fb, width, height, scratch);
+}
+
+fn render_inner(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], fb: u8[],
+                width: i64, height: i64, scratch: u8[]) i64 {
     if (width < 0 || height < 0 || width > 1000000 || height > 1000000) {
         return self::ERR_RANGE;
     }
@@ -297,6 +377,10 @@ pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], 
     var off_stack: [64]i64 = [];
     var layer_clip: [64]i64 = [];
     var layer_alpha: [16]i64 = [];
+    var layer_mode: [16]i64 = [];
+    var layer_opacity: [16]i64 = [];
+    var layer_zone: [64]i64 = [];
+    let fb_bytes = width * height * 4;
 
     var cx0 = 0;
     var cy0 = 0;
@@ -308,6 +392,8 @@ pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], 
     var off_depth = 0;
     var alpha_mul = 255;
     var layer_depth = 0;
+    var group_depth = 0;
+    var cur = fb;
 
     let count = len(cmds) / zinui_draw::CMD_WORDS;
     var i = 0;
@@ -315,21 +401,21 @@ pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], 
         let b = i * zinui_draw::CMD_WORDS;
         let op = cmds[b];
         if (op == zinui_draw::OP_CLEAR) {
-            self::clear_fb(fb, width, height, cmds[b + 1]);
+            self::clear_fb(cur, width, height, cmds[b + 1]);
         } else if (op == zinui_draw::OP_RECT) {
             let x = cmds[b + 1] + ox;
             let y = cmds[b + 2] + oy;
-            self::fill_rect(fb, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
+            self::fill_rect(cur, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
                             cx0, cy0, cx1, cy1, alpha_mul);
         } else if (op == zinui_draw::OP_ROUNDED_RECT) {
             let x = cmds[b + 1] + ox;
             let y = cmds[b + 2] + oy;
-            self::fill_rounded(fb, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
+            self::fill_rounded(cur, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
                                cmds[b + 6], cx0, cy0, cx1, cy1, alpha_mul);
         } else if (op == zinui_draw::OP_BORDER) {
             let x = cmds[b + 1] + ox;
             let y = cmds[b + 2] + oy;
-            self::fill_border(fb, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
+            self::fill_border(cur, width, x, y, cmds[b + 3], cmds[b + 4], cmds[b + 5],
                               cmds[b + 6], cmds[b + 7], cx0, cy0, cx1, cy1, alpha_mul);
         } else if (op == zinui_draw::OP_CLIP_PUSH) {
             if (clip_depth >= self::MAX_STACK) { return self::ERR_DEPTH; }
@@ -383,13 +469,19 @@ pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], 
             if (layer_depth >= self::MAX_LAYERS) { return self::ERR_DEPTH; }
             let opacity = cmds[b + 6];
             if (opacity < 0 || opacity > 255) { return self::ERR_RANGE; }
+            let mode = cmds[b + 7];
+            if (mode != zinui_draw::LAYER_MODE_ALPHA &&
+                mode != zinui_draw::LAYER_MODE_GROUP) {
+                return self::ERR_RANGE;
+            }
             let sb = layer_depth * 4;
             layer_clip[sb] = cx0;
             layer_clip[sb + 1] = cy0;
             layer_clip[sb + 2] = cx1;
             layer_clip[sb + 3] = cy1;
             layer_alpha[layer_depth] = alpha_mul;
-            layer_depth = layer_depth + 1;
+            layer_mode[layer_depth] = mode;
+            layer_opacity[layer_depth] = opacity;
             let lx = cmds[b + 2] + ox;
             let ly = cmds[b + 3] + oy;
             let lw = cmds[b + 4];
@@ -404,15 +496,43 @@ pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], 
             var ny1 = ly + lh;
             if (ny1 > cy1) { ny1 = cy1; }
             if (ny1 < ny0) { ny1 = ny0; }
+            layer_zone[sb] = nx0;
+            layer_zone[sb + 1] = ny0;
+            layer_zone[sb + 2] = nx1;
+            layer_zone[sb + 3] = ny1;
             cx0 = nx0;
             cy0 = ny0;
             cx1 = nx1;
             cy1 = ny1;
-            alpha_mul = (alpha_mul * opacity) / 255;
+            layer_depth = layer_depth + 1;
+            if (mode == zinui_draw::LAYER_MODE_GROUP) {
+                if (group_depth >= self::MAX_GROUP_LAYERS) { return self::ERR_SCRATCH; }
+                let base = group_depth * fb_bytes;
+                if (base + fb_bytes > len(scratch)) { return self::ERR_SCRATCH; }
+                let tgt = scratch[base..base + fb_bytes];
+                self::clear_region(tgt, width, nx0, ny0, nx1, ny1);
+                group_depth = group_depth + 1;
+                cur = tgt;
+            } else {
+                alpha_mul = (alpha_mul * opacity) / 255;
+            }
         } else if (op == zinui_draw::OP_LAYER_POP) {
             if (layer_depth == 0) { return self::ERR_STACK; }
             layer_depth = layer_depth - 1;
             let sb = layer_depth * 4;
+            if (layer_mode[layer_depth] == zinui_draw::LAYER_MODE_GROUP) {
+                group_depth = group_depth - 1;
+                var parent = fb;
+                if (group_depth > 0) {
+                    let pbase = (group_depth - 1) * fb_bytes;
+                    parent = scratch[pbase..pbase + fb_bytes];
+                }
+                self::composite_region(parent, cur, width,
+                    layer_zone[sb], layer_zone[sb + 1],
+                    layer_zone[sb + 2], layer_zone[sb + 3],
+                    layer_opacity[layer_depth]);
+                cur = parent;
+            }
             cx0 = layer_clip[sb];
             cy0 = layer_clip[sb + 1];
             cx1 = layer_clip[sb + 2];
@@ -429,12 +549,12 @@ pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], 
             if (off < 0 || tlen < 0 || off > len(text) || tlen > len(text) - off) {
                 return self::ERR_RANGE;
             }
-            self::draw_text(fb, width, text, tx, ty, color, off, tlen, scale,
+            self::draw_text(cur, width, text, tx, ty, color, off, tlen, scale,
                             cx0, cy0, cx1, cy1, alpha_mul);
         } else if (op == zinui_draw::OP_IMAGE) {
             let ix = cmds[b + 1] + ox;
             let iy = cmds[b + 2] + oy;
-            let rc = self::draw_image(fb, width, tex, ix, iy, cmds[b + 3],
+            let rc = self::draw_image(cur, width, tex, ix, iy, cmds[b + 3],
                 cmds[b + 4], cmds[b + 5], cmds[b + 6], cmds[b + 7],
                 cx0, cy0, cx1, cy1, alpha_mul);
             if (rc != self::OK) { return rc; }
@@ -443,7 +563,7 @@ pub fn render_ex(cmds: readonly i64[], text: readonly u8[], tex: readonly u8[], 
         }
         i = i + 1;
     }
-    if (clip_depth != 0 || off_depth != 0 || layer_depth != 0) {
+    if (clip_depth != 0 || off_depth != 0 || layer_depth != 0 || group_depth != 0) {
         return self::ERR_STACK;
     }
     return self::OK;

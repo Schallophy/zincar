@@ -771,6 +771,86 @@ fn g_test_raster(st) {
     g_chk(st, zinui_sw::pixel(fb, 32, 16, 6, 0) == black &&
               zinui_sw::pixel(fb, 32, 16, 2, 5) == black, "layer bounds clip enclosed draws");
 
+    // Group-mode layers render enclosed commands offscreen and composite the
+    // result once, so overlapping children do not show the parent through each
+    // other. Legacy alpha layers keep their per-draw behavior.
+    var empty_tex_buf: [1]u8 = [];
+    let empty_tex: readonly u8[] = empty_tex_buf[0..0];
+    var scratch: [2 * 32 * 16 * 4]u8 = [];
+    var gl1: [16 * 8]i64 = [];
+    let gc1 = gl1[0..len(gl1)];
+    g_cmd_put(gc1, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc1, 1, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 2, 128,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_cmd_put(gc1, 2, zinui_draw::OP_RECT, 0, 0, 3, 2, red, 0, 0);
+    g_cmd_put(gc1, 3, zinui_draw::OP_RECT, 1, 0, 3, 2, blue, 0, 0);
+    g_cmd_put(gc1, 4, zinui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
+    g_chk(st, zinui_sw::render_ex_layers(gc1[0..5 * 8], empty_t, empty_tex, fb,
+                                         32, 16, scratch) == 0,
+          "group layer renders with caller scratch");
+    g_chk(st, zinui_sw::pixel(fb, 32, 16, 3, 0) == zinui_draw::rgba(127, 127, 255, 255) &&
+              zinui_sw::pixel(fb, 32, 16, 1, 0) == zinui_draw::rgba(127, 127, 255, 255) &&
+              zinui_sw::pixel(fb, 32, 16, 0, 0) == zinui_draw::rgba(255, 127, 127, 255) &&
+              zinui_sw::pixel(fb, 32, 16, 4, 0) == white,
+          "group opacity composites the enclosed overlap once and respects bounds");
+    g_cmd_put(gc1, 1, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 2, 128,
+              zinui_draw::LAYER_MODE_ALPHA);
+    g_chk(st, zinui_sw::render(gc1[0..5 * 8], empty_t, fb2, 32, 16) == 0 &&
+              zinui_sw::pixel(fb2, 32, 16, 1, 0) == zinui_draw::rgba(127, 63, 191, 255) &&
+              zinui_sw::pixel(fb2, 32, 16, 3, 0) == zinui_draw::rgba(127, 127, 255, 255),
+          "legacy layer alpha keeps per-draw blending in overlaps");
+    g_cmd_put(gc1, 1, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 2, 128,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_chk(st, zinui_sw::render(gc1[0..5 * 8], empty_t, fb, 32, 16) ==
+              zinui_sw::ERR_SCRATCH,
+          "group layer without scratch is rejected");
+    g_chk(st, zinui_sw::render_ex_layers(gc1[0..5 * 8], empty_t, empty_tex, fb,
+                                         32, 16, scratch[0..2047]) ==
+              zinui_sw::ERR_SCRATCH,
+          "short group scratch is rejected");
+    g_cmd_put(gc1, 1, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 2, 128, 2);
+    g_chk(st, zinui_sw::render_ex_layers(gc1[0..5 * 8], empty_t, empty_tex, fb,
+                                         32, 16, scratch) == zinui_sw::ERR_RANGE,
+          "unknown layer mode is rejected");
+    g_cmd_put(gc1, 1, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 2, 128,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_chk(st, zinui_sw::render_ex_layers(gc1[0..4 * 8], empty_t, empty_tex, fb,
+                                         32, 16, scratch) == zinui_sw::ERR_STACK,
+          "unclosed group layer is rejected");
+
+    // Nested groups composite inner content into the outer group first, then
+    // apply the outer opacity.
+    var gl2: [16 * 8]i64 = [];
+    let gc2 = gl2[0..len(gl2)];
+    g_cmd_put(gc2, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc2, 1, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 2, 128,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_cmd_put(gc2, 2, zinui_draw::OP_LAYER_PUSH, 2, 0, 0, 4, 2, 128,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_cmd_put(gc2, 3, zinui_draw::OP_RECT, 0, 0, 3, 2, red, 0, 0);
+    g_cmd_put(gc2, 4, zinui_draw::OP_RECT, 1, 0, 3, 2, blue, 0, 0);
+    g_cmd_put(gc2, 5, zinui_draw::OP_LAYER_POP, 2, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc2, 6, zinui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
+    g_chk(st, zinui_sw::render_ex_layers(gc2[0..7 * 8], empty_t, empty_tex, fb,
+                                         32, 16, scratch) == 0 &&
+              zinui_sw::pixel(fb, 32, 16, 2, 0) == zinui_draw::rgba(191, 191, 255, 255),
+          "nested group opacities composite inner then outer");
+
+    // A translucent child inside a fully opaque group must keep straight-alpha
+    // semantics (premultiplied group buffer + premultiplied composite).
+    var gl3: [8 * 8]i64 = [];
+    let gc3 = gl3[0..len(gl3)];
+    g_cmd_put(gc3, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc3, 1, zinui_draw::OP_LAYER_PUSH, 1, 0, 0, 2, 2, 255,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_cmd_put(gc3, 2, zinui_draw::OP_RECT, 0, 0, 2, 2,
+              zinui_draw::rgba(255, 255, 255, 128), 0, 0);
+    g_cmd_put(gc3, 3, zinui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
+    g_chk(st, zinui_sw::render_ex_layers(gc3[0..4 * 8], empty_t, empty_tex, fb,
+                                         32, 16, scratch) == 0 &&
+              zinui_sw::pixel(fb, 32, 16, 0, 0) == white,
+          "translucent group children keep straight-alpha color over an opaque parent");
+
     // Rounded rectangles and borders.
     var l4: [8 * 8]i64 = [];
     let c4 = l4[0..len(l4)];

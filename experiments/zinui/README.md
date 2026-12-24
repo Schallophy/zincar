@@ -43,10 +43,10 @@ footprint / 86.6-91.6 MB max RSS across runs.
 
 | File | Role |
 | --- | --- |
-| `zinui_draw.zcr` | Draw-list format constants, packed RGBA helpers and FNV-1a 64-bit hashing. |
+| `zinui_draw.zcr` | Draw-list format constants, layer modes, packed RGBA helpers and FNV-1a 64-bit hashing. |
 | `zinui_font.zcr` | Built-in 5x7 bitmap font for printable ASCII 32..126 (column-major, bit 0 = top row). |
 | `zinui_core.zcr` | Arena header, retained tree, flex layout, style, hit testing, focus, input queue, frame/damage state, scroll/input/control widgets, shared editing/polish APIs, accessibility/cursor queries and draw-list emission. |
-| `zinui_sw.zcr` | Integer-only software rasterizer for `zinui_draw` command lists into an RGBA8888 framebuffer. |
+| `zinui_sw.zcr` | Integer-only software rasterizer for `zinui_draw` command lists into an RGBA8888 framebuffer, including caller-scratch group-layer compositing. |
 | `zinui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, image texture keys, persistent texture-cache table and batch splitting, damage flags and bounded capacities. |
 | `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, widgets, software renderer and GPU encoder. |
 | `demo.zcr` | Runnable frame-stepping example with deterministic log, checksum and optional binary PPM output. |
@@ -60,7 +60,7 @@ footprint / 86.6-91.6 MB max RSS across runs.
 | `zinui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`, `fs_image`) and entry-point names. |
 | `zinui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad and RGBA8 image texture uploads, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, direct typed `objc_msgSend` struct/float calls, Metal objects, bounded persistent image-texture cache, encoder/present, readback), shared gallery scene via `zinui_gallery`, inline self-test and frame loop. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
-| `tests/zinui.zcr` | headless UI suite registered in `tests/runner.zcr` as `zinui` (473 items, including coalesced/lifecycle resize and fixed-control layout checks). |
+| `tests/zinui.zcr` | headless UI suite registered in `tests/runner.zcr` as `zinui` (482 items, including coalesced/lifecycle resize, group-layer compositing and fixed-control layout checks). |
 | `tests/zinui_widgets.zcr` | widget/interaction companion suite registered as `zinui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/zinui_editing.zcr` | shared editing/polish companion suite registered as `zinui_editing` (164 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor, image nodes/software sampling/GPU image encoding and batch splitting and GPU compatibility; no golden files). |
 | `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (125 structural/behavioral items, including the persistent texture-cache table; no golden files). |
@@ -618,7 +618,7 @@ and a future GPU backend share one relative-coordinate stream.
 | `OP_BORDER` | `x, y, w, h, radius, thickness, color` |
 | `OP_CLIP_PUSH` / `OP_CLIP_POP` | `x, y, w, h` / none |
 | `OP_OFFSET_PUSH` / `OP_OFFSET_POP` | `dx, dy` / none |
-| `OP_LAYER_PUSH` / `OP_LAYER_POP` | `layer_id, x, y, w, h, opacity` / `layer_id` |
+| `OP_LAYER_PUSH` / `OP_LAYER_POP` | `layer_id, x, y, w, h, opacity, mode` / `layer_id` |
 | `OP_TEXT` | `x, y, color, text_offset, text_len, scale` |
 | `OP_IMAGE` | `x, y, w, h, tex_off, dims, tint` (`dims = (src_w << 16) | src_h`) |
 
@@ -635,6 +635,10 @@ manage it; image nodes return `ROLE_IMAGE` from the accessibility query.
 wraps its children in `OP_CLIP_PUSH(content rect)`/`OP_CLIP_POP`. A node with
 `FLAG_LAYER` wraps its own drawing and children in `OP_LAYER_PUSH`/`OP_LAYER_POP`;
 the layer bounds clip enclosed draws and scale their alpha by `opacity / 255`.
+`mode = LAYER_MODE_ALPHA (0)` is that per-draw blend. `mode = LAYER_MODE_GROUP (1)`
+marks a group layer: a backend renders the enclosed commands at full group alpha
+and blends the result once with `opacity / 255`, so overlapping children do not
+show the background through each other.
 
 ## Software renderer (`zinui_sw`)
 
@@ -642,6 +646,11 @@ the layer bounds clip enclosed draws and scale their alpha by `opacity / 255`.
 list into a caller-owned RGBA8888 framebuffer (`width * height * 4` bytes).
 `render_ex(cmds, text, tex, fb, width, height)` also supplies the RGBA8
 texture arena used by `OP_IMAGE` (`render` passes an empty arena).
+`render_ex_layers(cmds, text, tex, fb, width, height, scratch)` adds
+caller-owned offscreen storage for group-mode layers: `scratch` holds
+`width * height * 4` bytes per simultaneously nested group. The plain entry
+points reject group layers with `ERR_SCRATCH` rather than approximating them as
+per-draw alpha.
 It is integer-only and single-threaded, so output is byte-identical across
 targets:
 
@@ -659,11 +668,13 @@ targets:
 - Images sample the RGBA8 texture arena with nearest-neighbor scaling,
   multiply by `tint` and the active layer alpha, and clip to the active clip
   rectangle; out-of-range texture offsets/dimensions return `ERR_RANGE`.
-- Stacks: 32 nested clip/offset scopes, 16 nested layers, text scale 1..16.
-  Unknown opcodes, malformed stream lengths, stack underflow/unbalanced
-  stacks and out-of-range text/opacity/scale values return a negative status
-  (`ERR_INVALID = -1`, `ERR_RANGE = -2`, `ERR_DEPTH = -3`, `ERR_STACK = -4`)
-  instead of corrupting state.
+- Stacks: 32 nested clip/offset scopes, 16 nested layers, 16 nested group
+  layers, text scale 1..16. Group layers composite the enclosed region once
+  with the group opacity (nested group opacities combine at the outer
+  composite). Unknown opcodes, malformed stream lengths, stack
+  underflow/unbalanced stacks and out-of-range text/opacity/scale values return
+  a negative status (`ERR_INVALID = -1`, `ERR_RANGE = -2`, `ERR_DEPTH = -3`,
+  `ERR_STACK = -4`, `ERR_SCRATCH = -5`) instead of corrupting state.
 
 `zinui_sw::pixel(fb, width, height, x, y)` returns the packed `0xRRGGBBAA` pixel
 or 0 out of bounds. `zinui_draw::fnv1a64(bytes)` provides a deterministic
@@ -892,9 +903,11 @@ The plan to stay inside the budget once real backends run:
   ring of 2–3 buffers) matching `zinui_gpu::instance_bytes`; upload each batch
   with a buffer offset rather than growing storage.
 - Keep the glyph atlas as a 128×48 R8 texture (6,144 bytes) and prefer no MSAA
-  and no full-viewport offscreen layers. Layers currently match `zinui_sw`
-  semantics with per-instance alpha plus scissor; true group opacity would
-  need a bounded offscreen target, enabled only when required.
+  and no full-viewport offscreen layers. The software oracle supports group
+  layers with caller-owned offscreen scratch (`render_ex_layers`); the GPU hosts
+  still implement alpha-mode layers with per-instance alpha plus scissor, and
+  wiring group markers to bounded GPU offscreen targets is the next backend
+  step.
 - Limit platform resources explicitly: Linux GLFW/OpenGL context baseline;
   macOS `CAMetalLayer.maximumDrawableCount = 2`, shared `MTLBuffer`s, fixed
   SDF/glyph/image pipelines, no per-frame host allocations beyond the frame
@@ -1566,8 +1579,8 @@ No wasm/WebGPU code is implemented or tested here.
 ## Current scope limits and next steps
 
 These foundations deliberately still omit: Windows and WebGPU/wasm backends,
-hardware-GPU Linux RSS, a met 50 MB target, true offscreen group layers, text
-shaping/rich text, absolute positioning, rounded clip masks, scrollbar
+hardware-GPU Linux RSS, a met 50 MB target, GPU-host offscreen group layers,
+text shaping/rich text, absolute positioning, rounded clip masks, scrollbar
 theming/momentum scrolling, multi-touch and native macOS/Linux accessibility
 bridges. Shared editing/history/IME/scrollbar/disabled-readonly/accessibility-query
 APIs are implemented and tested in `zinui_editing`; the macOS Metal host wires
@@ -1579,8 +1592,11 @@ software rendering, GPU image batch/instance encoding and actual GL/Metal
 texture upload + shader sampling are implemented (`OP_IMAGE`,
 `zinui_sw::render_ex`, `zinui_gpu::encode_tex`, `BATCH_IMAGE`/`SHAPE_IMAGE`,
 `PIPELINE_IMAGE`, `fs_image`, GL `GL_RGBA8` uploads, and the backend-neutral
-persistent texture cache with LRU eviction). Backends now reuse uploaded image
-textures across frames; remaining gaps are texture atlasing, mipmaps and linear
+persistent texture cache with LRU eviction). Group-mode layers now have a
+draw-list contract and a software oracle (`LAYER_MODE_GROUP`,
+`zinui_sw::render_ex_layers`); the GPU hosts still need bounded offscreen
+targets and group begin/end plumbing. Backends reuse uploaded image textures
+across frames; remaining gaps are texture atlasing, mipmaps and linear
 filtering, and each source dimension is limited to 15 bits by the packed `dims`
 word. Concrete next steps:
 
@@ -1600,7 +1616,8 @@ word. Concrete next steps:
 3. Keep the hosted C ABI and Linux GL shim minimal as remaining platform seams
    are ported.
 4. Expand the widget subset with text measurement/dynamic atlas, texture
-   atlasing, rounded clipping masks and true offscreen layers when needed.
+   atlasing and rounded clipping masks, and wire group-mode layers to bounded
+   GPU offscreen targets in both hosts when needed.
 5. Validate WebGPU/wasm once a wasm C ABI/host-import target is available,
    keeping `zinui_sw` as the pixel oracle and `tests/zinui_gpu.zcr` as the structural
    contract.
