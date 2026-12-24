@@ -582,6 +582,8 @@ def apply_binop(op: str, a: int, b: int) -> int:
         if ub == 0:
             raise IRRuntimeError("integer modulo zero")
         return i64((a & MASK) % ub)
+    if op == "u64.ult":
+        return int((a & MASK) < (b & MASK))
     if op == "<":
         return int(a < b)
     if op == "<=":
