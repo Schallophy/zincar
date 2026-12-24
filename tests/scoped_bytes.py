@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import platform
+import runpy
+import os
 import shutil
 import subprocess
 import sys
@@ -9,11 +11,19 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin/zincar"
+_semantic_entry = None
+if __name__ == "__main__" and os.environ.get("ZINCAR_TEST_INSTALLED_SEMANTICS") == "1" and os.environ.get("ZINCAR_NO_NATIVE_DISPATCH") != "1":
+    _semantic_module = runpy.run_path(str(ROOT / "tests/generic_functions.py"))
+    # Validate/copy before any rejection workers start. The copy is read-only in use.
+    _semantic_module["semantic_driver"]()
+    _semantic_entry = _semantic_module["semantic_test_argv"]
 FIXTURE = ROOT / "tests/fixtures/owned-bytes-view.zcr"
 DOC = b'{"name":"Ada","ok":true}'
 
 
 def run(argv, status=0, output=None):
+    if _semantic_entry is not None:
+        argv = _semantic_entry(argv)
     p = subprocess.run([str(x) for x in argv], cwd=ROOT, capture_output=True, timeout=120)
     assert p.returncode == status, (argv, p.returncode, p.stdout, p.stderr)
     if output is not None:
