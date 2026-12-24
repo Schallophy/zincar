@@ -24,7 +24,9 @@ CI requirement. **macOS now has its own native backend: Cocoa/AppKit + CAMetalLa
 (`zinui_metal_app.zcr`, no GLFW, no OpenGL and **no C or Objective-C host source**), built with
 `emit-c-abi --c-entry`, linked directly against Foundation/Cocoa/QuartzCore/Metal and executed
 on macOS arm64 with offscreen pixel readback assertions, window/input/resize/close checks and
-measured memory. The entire AppKit/Metal host is written in Zincar using the hosted C ABI
+measured memory. It also renders group-mode layers into a bounded stack of cached offscreen
+targets with a premultiplied composite shader, matching the Linux GL and software-oracle
+semantics. The entire AppKit/Metal host is written in Zincar using the hosted C ABI
 (`c_fncast`, opaque handles, `extern "C"` struct pointers and Objective-C runtime C entry
 points). The Metal host wires the shared editing/polish APIs (history arena, undo/redo,
 clipboard, native IME event handling, `cursor_at`, text-input caret sync and a debug FPS overlay);
@@ -58,14 +60,14 @@ footprint / 86.6-91.6 MB max RSS across runs.
 | `zinui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
 | `zinui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection (SDF/glyph/image), host event kinds (including IME preedit/commit/cancel) and macOS key-code mapping. |
-| `zinui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`, `fs_image`) and entry-point names. |
-| `zinui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad and RGBA8 image texture uploads, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, direct typed `objc_msgSend` struct/float calls, Metal objects, bounded persistent image-texture cache, encoder/present, readback), shared gallery scene via `zinui_gallery`, inline self-test and frame loop. |
+| `zinui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`, `fs_image`, `fs_group`) and entry-point names. |
+| `zinui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad and RGBA8 image texture uploads, bounded out-of-band image-texture and group-target caches, offscreen group render passes/composite, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, direct typed `objc_msgSend` struct/float calls, Metal objects, encoder/present, readback), shared gallery scene via `zinui_gallery`, inline self-test and frame loop. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/zinui.zcr` | headless UI suite registered in `tests/runner.zcr` as `zinui` (482 items, including coalesced/lifecycle resize, group-layer compositing and fixed-control layout checks). |
 | `tests/zinui_widgets.zcr` | widget/interaction companion suite registered as `zinui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/zinui_editing.zcr` | shared editing/polish companion suite registered as `zinui_editing` (164 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor, image nodes/software sampling/GPU image encoding and batch splitting and GPU compatibility; no golden files). |
 | `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (136 structural/behavioral items, including the persistent texture-cache table and group marker batches; no golden files). |
-| `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (81 items: MSL source invariants including the image shader, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
+| `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (85 items: MSL source invariants including the image and group shaders, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/zinui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, RGBA8 image uploads/bindings, offscreen group framebuffers/blends, deletes, draws and callback bridge without a GPU. |
 
 All modules are local (`use zinui_core` etc.) and must be listed explicitly when
@@ -787,9 +789,11 @@ items, deterministic, no golden snapshots):
 `tests/zinui_metal.zcr` is the headless Metal backend suite (runs on every platform,
 no GPU or window):
 
-1. MSL source invariants (four entry points, semantics/buffer indices,
+1. MSL source invariants (five entry points, semantics/buffer indices,
    12-word stride, `discard_fragment`, R8 atlas and RGBA8 image `texture2d`
-   reads, no GLSL wording) and layout constants shared with `zinui_gpu`;
+   reads, top-left-origin group texture read without a Y flip, premultiplied
+   group-opacity scaling, no GLSL wording) and layout constants shared with
+   `zinui_gpu`;
 2. host event kind contract, macOS key-code mapping (Escape/Return/keypad
    Enter/Tab/Backspace/Space/unmapped) and SDF/glyph/image pipeline selection by
    batch kind;
@@ -810,7 +814,7 @@ Run the suites with:
 ./bin/zincar test zinui_widgets --strict --trust  # 195 widget/interaction items
 ./bin/zincar test zinui_editing --strict --trust  # 164 editing/polish/a11y/image items
 ./bin/zincar test zinui_gpu --strict --trust      # 110 GPU encoder items
-./bin/zincar test zinui_metal --strict --trust    # 80 Metal planning/shader/policy items
+./bin/zincar test zinui_metal --strict --trust    # 85 Metal planning/shader/policy items
 python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
                                                 # and host-stub-executes the GL app
 sh experiments/zinui/run_gl_linux.sh              # optional real GL check under
@@ -908,17 +912,20 @@ The plan to stay inside the budget once real backends run:
   keep any offscreen layers bounded. The software oracle supports group
   layers with caller-owned offscreen scratch (`render_ex_layers`); the Linux GL
   host renders them into a bounded stack of four lazily created full-viewport
-  RGBA8 FBO targets, created on first use and released on resize/teardown, while
-  the Metal host still implements alpha-mode layers with per-instance alpha plus
-  scissor and rejects group markers.
+  RGBA8 FBO targets, created on first use and released on resize/teardown. The
+  Metal host uses the same four-level bound with cached logical-viewport
+  `BGRA8Unorm` textures and one command buffer per frame (see "Group layers on
+  Metal" below).
 - Limit platform resources explicitly: Linux GLFW/OpenGL context baseline;
   macOS `CAMetalLayer.maximumDrawableCount = 2`, shared `MTLBuffer`s, fixed
-  SDF/glyph/image pipelines, no per-frame host allocations beyond the frame
-  encoder and drawable, and an autorelease pool per frame. Image uploads use a
+  SDF/glyph/image/group pipelines, no per-frame host allocations beyond the
+  frame command buffer, its render pass encoders and the drawable, and an
+  autorelease pool per frame. Image uploads use a
   bounded eight-slot cache keyed by arena offset/dimensions plus a caller
   revision; a texture is created and uploaded only on a miss, and evicted
   textures are released after the frame completes. There is no texture
-  atlasing, mipmapping or linear filtering yet.
+  atlasing, mipmapping or linear filtering yet. Group targets are the same
+  bounded lazy-cache pattern (four levels at logical viewport size).
 - Account for the GPU/display driver baseline separately from UI/GPU buffers.
   Measure peak RSS on a fixed scene and input script with `/usr/bin/time -v`
   on Linux, `/usr/bin/time -l` plus `task_vm_info.phys_footprint` on macOS and
@@ -1013,10 +1020,9 @@ except group-mode layers: those emit zero-instance `BATCH_GROUP_BEGIN` and
 `BATCH_GROUP_END` marker batches whose clip words hold the group bounds, whose
 `B_OPACITY` is the group opacity, and whose layer id/depth identify the nesting
 level. Content batches between the markers carry `B_LAYER_MODE = 1` and leave
-the group opacity out of instance alpha. The Linux GL host implements the
-markers with bounded offscreen framebuffers (see "Group layers on GL" below);
-the Metal host still rejects marker batches with a host error rather than
-drawing them as opaque, so wiring the Mac targets is the remaining backend step.
+the group opacity out of instance alpha. Both native hosts implement the
+markers with bounded offscreen targets (see "Group layers on GL" and "Group
+layers on Metal" below); the software oracle remains the pixel reference.
 `CLIP_PUSH`/`LAYER_PUSH` intersect the active clip; `OFFSET_PUSH` folds into
 instance coordinates; alpha-mode layer opacity multiplies with truncating integer
 division (`(alpha * opacity) / 255`) matching `zinui_sw`; text uses the 5x7 font,
@@ -1303,9 +1309,9 @@ portable; the Linux prototype files are untouched.
 | File | Role |
 | --- | --- |
 | `zinui_metal_plan.zcr` | Checked-safe planning: full vs partial clear mode, damage clear quad, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
-| `zinui_metal_shaders.zcr` | MSL source: `vs_main` (six-vertex quad from `[[vertex_id]]`, 12-word instance load by `[[instance_id]]`, logical viewport uniform), `fs_sdf` (rounded-box SDF, smoothstep AA, border inset), `fs_glyph` (`texture2d<float, access::read>` R8 atlas), `fs_image` (`texture2d<float, access::read>` RGBA8 image + tint). |
-| `zinui_metal_app.zcr` | Pure-Zincar entry: FFI declarations, resource setup, `metal_render` (plan -> frame begin -> buffer upload -> clear quad -> per-batch scissor/pipeline/texture upload/draw -> present), event translation, scenes, inline self-test and `hosted_entry`. |
-| `zinui_metal_app.zcr` (host section) | Pure-Zincar runtime host: `NSApplication`/`NSWindow`, layer-backed `CAMetalLayer` view, Retina `drawableSize`, event pump/ring, direct typed `objc_msgSend` wrappers, Metal object creation, bounded persistent RGBA8 image-texture cache, frame encoder/present and one-pixel target readback. |
+| `zinui_metal_shaders.zcr` | MSL source: `vs_main` (six-vertex quad from `[[vertex_id]]`, 12-word instance load by `[[instance_id]]`, logical viewport uniform), `fs_sdf` (rounded-box SDF, smoothstep AA, border inset), `fs_glyph` (`texture2d<float, access::read>` R8 atlas), `fs_image` (`texture2d<float, access::read>` RGBA8 image + tint), `fs_group` (1:1 top-left-origin group target read, premultiplied RGB/coverage scaled by group opacity). |
+| `zinui_metal_app.zcr` | Pure-Zincar entry: FFI declarations, resource setup, `metal_render` (plan -> frame begin -> buffer upload -> clear quad -> per-batch scissor/pipeline/texture upload/draw with bounded group render passes and one composite per group -> present), event translation, scenes, inline self-test and `hosted_entry`. |
+| `zinui_metal_app.zcr` (host section) | Pure-Zincar runtime host: `NSApplication`/`NSWindow`, layer-backed `CAMetalLayer` view, Retina `drawableSize`, event pump/ring, direct typed `objc_msgSend` wrappers, Metal object creation, bounded persistent RGBA8 image-texture cache, cached offscreen group targets, frame encoder/passes/present and one-pixel target readback. |
 | `run_metal_macos.sh` | Build (clang + frameworks), no-OpenGL/GLFW link check, inline self-test, 3- and 60-frame smoke with `/usr/bin/time -l` memory output. |
 
 ### Build and run
@@ -1403,15 +1409,17 @@ ZINUI_DEBUG=1 ZINUI_FPS=1 /tmp/zinui_metal  # start with FPS overlay visible
   anchored over the scene background color between updates.
 - `c_ptrcast` carries the `HostState` pointer through one module-level scalar cell so exported
   Zincar callbacks can recover the host state from their `self`/`_cmd` IMP context.
-- Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, three
-  pipelines from scalar options (`BGRA8Unorm`, source-alpha blending), R8 atlas `replaceRegion`,
+- Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, four
+  pipelines from scalar options (`BGRA8Unorm`; source-alpha blending for content, premultiplied
+  `ONE`/`ONE_MINUS_SRC_ALPHA` for the group composite), R8 atlas `replaceRegion`,
   a bounded persistent image-texture cache (`zinui_gpu::tex_cache_*`) whose `RGBA8Unorm`
   textures are created and uploaded on a cache miss with `replaceRegion`, reused across frames
   on a hit, and released after the presenting frame completes when evicted; shared `MTLBuffer`
-  create/write, offscreen `BGRA8Unorm` target, render pass descriptor,
-  `MTLViewport` (drawable pixels), `MTLScissorRect` (logical rectangles scaled by
-  drawable/logical ratio and clamped inside the host), `MTLClearColor` from packed RGBA8,
-  `setVertexBytes` viewport uniform, instanced `drawPrimitives`, `presentDrawable`/
+  create/write, offscreen `BGRA8Unorm` targets, render pass descriptors (one command buffer with
+  an initial pass plus one pass per group begin/end), `MTLViewport` (current pass texture),
+  `MTLScissorRect` (logical rectangles scaled to the current pass texture and clamped inside the
+  host), `MTLClearColor` from packed RGBA8,
+  `setVertexBytes` viewport/composite uniforms, instanced `drawPrimitives`, `presentDrawable`/
   `commit`/`waitUntilCompleted`, and `zinui_metal_target_read_pixel` (`getBytes` of one pixel
   converted to 0xRRGGBBAA).
 - Test hooks (`zinui_metal_test_*`) synthesize real `NSEvent` objects through direct typed
@@ -1424,6 +1432,59 @@ ZINUI_DEBUG=1 ZINUI_FPS=1 /tmp/zinui_metal  # start with FPS overlay visible
   `phys_footprint` diagnostics are currently 0 in the pure-Zincar host; memory is measured with
   `/usr/bin/time -l`.
 
+### Group layers on Metal
+
+`metal_render` implements the group marker batches with a bounded target cache
+(`METAL_MAX_GROUP_LAYERS = 4`, caller-owned `groups` words
+`[viewport_w, viewport_h, texture per depth]`):
+
+- `BATCH_GROUP_BEGIN` lazily creates (or reuses) a logical-viewport
+  `BGRA8Unorm` texture at that depth, ends the current encoder and starts a new
+  render pass in the same `MTLCommandBuffer` into that texture. The pass clears
+  the whole target to transparent and keeps the content pipelines' existing
+  straight-alpha blend (`SOURCE_ALPHA`/`ONE_MINUS_SOURCE_ALPHA`, alpha
+  `ONE`/`ONE_MINUS_SOURCE_ALPHA`), so blending into the cleared target
+  accumulates premultiplied RGB with coverage alpha exactly like
+  `zinui_sw`'s group buffer. Content batches are scissored by their batch clip,
+  which `zinui_gpu` has already intersected with the group bounds and damage.
+- `BATCH_GROUP_END` ends the group pass, resumes a pass on the parent target
+  with `MTLLoadActionLoad` (the next outer group texture, or the frame's root
+  drawable/offscreen texture), and draws one full-viewport quad with
+  `fs_group` and a dedicated premultiplied pipeline
+  (`ONE`/`ONE_MINUS_SOURCE_ALPHA` for RGB and alpha). The marker bounds
+  intersected with the damage rectangle become the scissor; the fragment
+  samples the group texture 1:1 at logical pixels (Metal's top-left origin needs
+  no Y flip, unlike the GL FBO path), scales premultiplied RGB and coverage by
+  `B_OPACITY`, and discards zero coverage. After the composite, the next batch
+  rebinds its own pipeline/scissor, so parent state is restored.
+- Nested groups therefore composite inner into outer before the outer opacity
+  applies once; sequential groups reuse the same one command buffer and the
+  same four cached textures. A frame costs one command buffer and
+  `1 + 2 * (group begin/end pairs)` render passes, and there is no
+  per-frame target allocation after the first frame at a given viewport.
+- Targets are released when the viewport changes (checked before every frame)
+  and at teardown. Each level costs `viewport_w * viewport_h * 4` bytes: at
+  640x360 that is 900 KB per level and 3.6 MB for the full four-level bound.
+  The targets are created at logical resolution, so Retina group content is
+  composited at logical resolution (matching the GL host) and upscaled by the
+  final drawable pass.
+- A fifth simultaneous nesting level, an unbalanced marker sequence, or an
+  out-of-range opacity fails the frame with `METAL_ERR_STATE` instead of
+  drawing the enclosed content at full opacity. All passes share the frame's
+  command buffer, which is committed and waited on once in
+  `zinui_metal_frame_present`; the target textures stay alive through the cache
+  until the frame completes.
+
+The inline `ZINUI_SELFTEST` scenes build group draw lists directly through
+`zinui_gpu` (the core tree still only emits alpha-mode layers): two overlapping
+opaque children at opacity 128, the same content as a legacy alpha layer, and
+a nested pair. Overlap/background/nested pixels are compared against the
+premultiplied `zinui_sw::group_blend_pixel` model within 3 per channel, and the
+legacy alpha pixel must differ from the single group composite. The headless
+`tests/zinui_metal.zcr` suite locks the `fs_group` source invariants (1:1
+top-left read without a Y flip, opacity scaling, zero-coverage discard); the
+real pass/pixel/scissor behaviour runs only in the macOS self-test.
+
 ### Verified on real hardware
 
 Environment: macOS 27.2.1 (26B131), Apple A18 Pro (arm64, Metal 4, built-in Retina display,
@@ -1431,7 +1492,10 @@ Environment: macOS 27.2.1 (26B131), Apple A18 Pro (arm64, Metal 4, built-in Reti
 Run on 2026-12-24 with `experiments/zinui/run_metal_macos.sh` at the current head
 (image texture upload and sampling included). The persistent texture cache landed after that run;
 the current self-test additionally renders the same scene twice and fails unless the second frame
-reuses the uploaded texture, so a fresh hardware run is still required.
+reuses the uploaded texture, so a fresh hardware run is still required. Offscreen Metal group
+layers landed after that run as well: they are compile-checked for macOS arm64 and the inline
+self-test now asserts their pixels, but no macOS hardware has executed the group path yet
+(the remaining verification item).
 
 - **Image textures** (220x80 target): a 2x2 RGBA8 demo texture drawn as a 14-px quad returns the
   red, green, blue and white quadrant colors at nearest-neighbor sample points, and the tinted
@@ -1485,18 +1549,23 @@ noted:
 
 Reading: the floor is the platform — a minimal AppKit window with a CAMetalLayer and three cleared
 drawables already costs ~53.6 MB peak footprint / ~75.6 MB max RSS here. The pure-Zincar app sits
-~6 MB footprint above that floor (runtime-compiled MSL library, three pipelines, atlas texture,
+~6 MB footprint above that floor (runtime-compiled MSL library, four pipelines, atlas texture,
 98 KB instance buffer, Zincar code and pure-Zincar host); 3- and 60-frame runs measured
 59.6-63.4 MB footprint (drawable/driver allocation variation; the 3-frame footprint stayed at
 59.6-59.8 MB across runs). **The 50 MB footprint target is not met**; on this machine it is below
 the minimal AppKit + CAMetalLayer floor. Zincar-side buffers are small
 (gallery scene: 96 KB UI arena, 4 KB text, 98 KB instance buffer, 6 KB atlas, 16 KB GPU arena,
 480 bytes texture-cache table; self-test adds one 70 KB software framebuffer and a 12.8 KB
-pixel-scene arena). The image path adds one 16-byte demo arena and up to eight cached 2x2 RGBA8
-textures created once per key and released after the presenting frame when evicted; the
+pixel-scene arena, plus a 320x80 readback target and a 6-word group-target cache
+for the group scenes). The image path adds one 16-byte demo arena and up to eight cached 2x2 RGBA8
+textures created once per key and released after the presenting frame when evicted. Group layers
+add up to four cached logical-viewport BGRA8 targets (`viewport_w * viewport_h * 4` bytes each,
+900 KB per level / 3.6 MB for all four at 640x360), allocated only when a group reaches that
+depth and released on viewport change or teardown; the gallery scene emits no group layers, and
+the self-test peaks at two levels (204.8 KB at 320x80). The
 2026-12-24 run on the same machine measured 89.2-90.5 MB RSS / 60.1-60.7 MB footprint for
-3 frames and 88.9-90.7 MB / 60.2-64.4 MB for 60 frames, inside the ranges above. The cache change
-came after that measurement and has not been re-measured on hardware.
+3 frames and 88.9-90.7 MB / 60.2-64.4 MB for 60 frames, inside the ranges above. The cache and
+group-target changes came after that measurement and have not been re-measured on hardware.
 
 ### Desktop integration (second cut)
 
@@ -1619,7 +1688,7 @@ The GPU contract is the batch table + 48-byte instance stream + R8 glyph atlas
 | Images | cached `GL_RGBA8` upload per texture key + `texelFetch`/tint | cached `RGBA8Unorm` upload per texture key + `read`/tint | RGBA8 texture + integer texel fetch/tint |
 | Clip/layer | per-batch scissor + opacity in instance | `setScissorRect` + opacity in instance | scissor rect per batch, opacity attribute |
 | Clear/damage | clear color + optional scissor | clear color from RGBA8 + optional damage rect | clear value + scissor/partial pass |
-| Layer opacity | per-instance alpha for alpha layers; bounded offscreen RGBA8 FBO stack + premultiplied group composite for group layers | per-instance alpha; bounded offscreen group targets still unimplemented | per-instance alpha; offscreen group targets |
+| Layer opacity | per-instance alpha for alpha layers; bounded offscreen RGBA8 FBO stack + premultiplied group composite for group layers | per-instance alpha for alpha layers; bounded cached BGRA8 group targets + premultiplied `fs_group` composite | per-instance alpha; offscreen group targets |
 
 The software renderer remains the deterministic reference oracle; GPU
 rendering intentionally differs by anti-aliased coverage and normalized
@@ -1639,8 +1708,8 @@ No wasm/WebGPU code is implemented or tested here.
 ## Current scope limits and next steps
 
 These foundations deliberately still omit: Windows and WebGPU/wasm backends,
-hardware-GPU Linux RSS, a met 50 MB target, Metal offscreen group layers,
-text shaping/rich text, absolute positioning, rounded clip masks, scrollbar
+hardware-GPU Linux RSS, a met 50 MB target, text shaping/rich text, absolute
+positioning, rounded clip masks, scrollbar
 theming/momentum scrolling, multi-touch and native macOS/Linux accessibility
 bridges. Shared editing/history/IME/scrollbar/disabled-readonly/accessibility-query
 APIs are implemented and tested in `zinui_editing`; the macOS Metal host wires
@@ -1655,14 +1724,12 @@ texture upload + shader sampling are implemented (`OP_IMAGE`,
 persistent texture cache with LRU eviction). Group-mode layers have a full
 draw-list contract, a software oracle (`LAYER_MODE_GROUP`,
 `zinui_sw::render_ex_layers`), GPU batch markers
-(`BATCH_GROUP_BEGIN`/`BATCH_GROUP_END`) and real Linux GL offscreen rendering
-with a four-level bounded target stack and pixel-checked overlap/nested
-compositing; the Metal host still rejects marker batches instead of
-misrendering them, so bounded Metal offscreen targets remain the next backend
-step. The headless core tree still only emits `LAYER_MODE_ALPHA` for
-`FLAG_LAYER` nodes; group scenes are currently built as explicit draw lists
-(tests and the GL validation) until a node-level group flag lands.
-Backends reuse uploaded image textures
+(`BATCH_GROUP_BEGIN`/`BATCH_GROUP_END`), real Linux GL offscreen rendering and
+bounded cached Metal offscreen targets, both with a four-level bound and
+pixel-checked overlap/nested compositing. The headless core tree still only
+emits `LAYER_MODE_ALPHA` for `FLAG_LAYER` nodes; group scenes are currently
+built as explicit draw lists (tests and the GL/Metal validation) until a
+node-level group flag lands. Backends reuse uploaded image textures
 across frames; remaining gaps are texture atlasing, mipmaps and linear
 filtering, and each source dimension is limited to 15 bits by the packed `dims`
 word. Concrete next steps:
@@ -1674,8 +1741,9 @@ word. Concrete next steps:
    NSEvent input/resize/close/minimize checks, coalesced live resize, debug F12
    FPS overlay, shared clipboard/history/IME/cursor integration and measured
    memory on macOS arm64. Next for macOS: native NSAccessibility bridge,
-   persistent drawable damage, bounded offscreen group targets and an offline
-   metallib.
+   persistent drawable damage, an offline metallib, and a real-hardware run of
+   the group-layer self-test (the group path is compile-checked but has not
+   executed on a Mac yet).
 2. Run the Linux GL prototype and its `ZINUI_VALIDATE=1` checks on real
    hardware GPU drivers (not only Xvfb/Mesa llvmpipe) and record the
    driver/hardware max RSS alongside the explicit buffer accounting; keep
@@ -1685,8 +1753,7 @@ word. Concrete next steps:
    are ported.
 4. Expand the widget subset with text measurement/dynamic atlas and texture
    atlasing, add a node-level group-layer flag so core trees can emit
-   `LAYER_MODE_GROUP`, port the bounded offscreen targets to Metal, and add
-   rounded clipping masks when needed.
+   `LAYER_MODE_GROUP`, and add rounded clipping masks when needed.
 5. Validate WebGPU/wasm once a wasm C ABI/host-import target is available,
    keeping `zinui_sw` as the pixel oracle and `tests/zinui_gpu.zcr` as the structural
    contract.
