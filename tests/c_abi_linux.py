@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 import os
 import platform
+import runpy
 import subprocess
 import tempfile
 
@@ -13,10 +14,20 @@ MODULES = SRC / "modules"
 EXPECTED_EXPORTS = ("value", "left_value", "right_value")
 CC = os.environ.get("CC", "cc")
 CLANG = os.environ.get("CLANG", "clang")
+_semantic_entry = None
+
+
+def semantic_argv(args):
+    global _semantic_entry
+    if os.environ.get("ZINCAR_TEST_INSTALLED_SEMANTICS") != "1" or Path(args[0]) != DRIVER:
+        return args
+    if _semantic_entry is None:
+        _semantic_entry = runpy.run_path(str(ROOT / "tests/generic_functions.py"))["semantic_test_argv"]
+    return _semantic_entry(args)
 
 
 def run(work, args, *, reject=False, message=None):
-    p = subprocess.run(args, cwd=work, capture_output=True, timeout=180)
+    p = subprocess.run(semantic_argv(args), cwd=work, capture_output=True, timeout=180)
     if reject:
         if p.returncode not in (1, 2) or p.stdout or message not in p.stderr:
             raise AssertionError((args, p.returncode, p.stdout[:200], p.stderr, message))
@@ -422,6 +433,8 @@ def emit_named(work, emit_cmd, source, backend, opt, target_flag="", cwd=None, e
         args.append(target_flag)
     if opt:
         args.append("--opt")
+    if env is None and cwd is None:
+        args = semantic_argv(args)
     p = subprocess.run(args, cwd=cwd or work, env=env, capture_output=True, timeout=180)
     if p.returncode:
         raise AssertionError((args, p.returncode, p.stdout[:200], p.stderr))
