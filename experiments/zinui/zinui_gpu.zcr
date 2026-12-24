@@ -51,6 +51,13 @@
 // 16 columns x 6 rows of 8x8 cells, each holding one 5x7 zinui_font glyph in
 // its top-left corner. The caller owns the 6144-byte atlas buffer and uploads
 // it as a texture; zinui_gpu::build_atlas fills it from zinui_font.
+//
+// The texture-cache table below is backend-neutral bookkeeping for persistent
+// image uploads. It is a caller-owned i64[] arena mapping an image key
+// (arena byte offset, packed source dimensions, caller revision) to a backend
+// handle. The table is pure integer logic and performs no GPU or OS calls:
+// each host stores its texture id/pointer in the handle slot, reuses it on a
+// hit, and releases the handle reported by tex_cache_evicted() on a miss.
 module zinui_gpu;
 
 use zinui_draw
@@ -100,6 +107,38 @@ pub const ATLAS_CELL = 8;
 pub const ATLAS_W = 128;
 pub const ATLAS_H = 48;
 pub const ATLAS_BYTES = 6144;
+
+// Persistent image-texture cache table. The default capacities are small and
+// explicit; a host chooses its slot count and owns the arena.
+pub const TEX_CACHE_MAX_SLOTS = 64;
+pub const TEX_CACHE_HDR_WORDS = 12;
+pub const TEX_CACHE_SLOT_WORDS = 6;
+pub const TEX_CACHE_DEFAULT_SLOTS = 8;
+pub const TEX_CACHE_WORDS = 60;  // HDR_WORDS + DEFAULT_SLOTS * SLOT_WORDS
+pub const TEX_CACHE_MAGIC = 0x5A545843;
+pub const TEX_CACHE_VERSION = 1;
+
+// Slot words: key offset, packed dimensions, caller revision, backend handle,
+// last-use stamp, live flag.
+pub const TEX_SLOT_OFF = 0;
+pub const TEX_SLOT_DIMS = 1;
+pub const TEX_SLOT_REV = 2;
+pub const TEX_SLOT_HANDLE = 3;
+pub const TEX_SLOT_STAMP = 4;
+pub const TEX_SLOT_LIVE = 5;
+
+const TC_MAGIC = 0;
+const TC_VERSION = 1;
+const TC_WORDS = 2;
+const TC_SLOTS = 3;
+const TC_CLOCK = 4;
+const TC_HITS = 5;
+const TC_MISSES = 6;
+const TC_EVICTIONS = 7;
+const TC_LAST_HIT = 8;
+const TC_LAST_EVICTED = 9;
+const TC_USED = 10;
+const TC_ERROR = 11;
 
 // Batch word offsets.
 pub const B_KIND = 0;
@@ -325,6 +364,215 @@ pub fn build_atlas(out: u8[]) i64 {
         g = g + 1;
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent image-texture cache table.
+//
+// Each slot is keyed by (arena byte offset, packed dimensions, revision). A
+// hit updates the slot's last-use stamp and reuses the backend handle stored
+// there. A miss picks a free slot, or evicts the least-recently-used slot and
+// reports its handle through tex_cache_evicted() so the host can release the
+// old GPU object before storing the new one. `revision` is caller-owned: pass
+// 0 for an immutable arena region, or bump it whenever the bytes at the same
+// offset/dimensions change. All operations are checked and allocator-free.
+
+pub fn tex_cache_words(slots: i64) i64 {
+    if (slots < 1 || slots > self::TEX_CACHE_MAX_SLOTS) { return -1; }
+    return self::TEX_CACHE_HDR_WORDS + slots * self::TEX_CACHE_SLOT_WORDS;
+}
+
+fn tc_ok(cache: i64[]) i64 {
+    if (len(cache) < self::TEX_CACHE_HDR_WORDS) { return 0; }
+    if (cache[self::TC_MAGIC] != self::TEX_CACHE_MAGIC) { return 0; }
+    if (cache[self::TC_VERSION] != self::TEX_CACHE_VERSION) { return 0; }
+    let slots = cache[self::TC_SLOTS];
+    if (slots < 1 || slots > self::TEX_CACHE_MAX_SLOTS) { return 0; }
+    let words = self::TEX_CACHE_HDR_WORDS + slots * self::TEX_CACHE_SLOT_WORDS;
+    if (cache[self::TC_WORDS] != words || words > len(cache)) { return 0; }
+    let used = cache[self::TC_USED];
+    if (used < 0 || used > slots) { return 0; }
+    let hits = cache[self::TC_HITS];
+    let misses = cache[self::TC_MISSES];
+    let evictions = cache[self::TC_EVICTIONS];
+    if (hits < 0 || misses < 0 || evictions < 0) { return 0; }
+    return 1;
+}
+
+fn tc_slot_base(cache: i64[], slot: i64) i64 {
+    return self::TEX_CACHE_HDR_WORDS + slot * self::TEX_CACHE_SLOT_WORDS;
+}
+
+pub fn tex_cache_init(mem: i64[], slots: i64) i64[] {
+    let none: i64[] = 0;
+    let need = self::tex_cache_words(slots);
+    if (need < 0 || need > len(mem)) { return none; }
+    var i = 0;
+    while (i < need) {
+        mem[i] = 0;
+        i = i + 1;
+    }
+    mem[self::TC_MAGIC] = self::TEX_CACHE_MAGIC;
+    mem[self::TC_VERSION] = self::TEX_CACHE_VERSION;
+    mem[self::TC_WORDS] = need;
+    mem[self::TC_SLOTS] = slots;
+    mem[self::TC_CLOCK] = 0;
+    mem[self::TC_HITS] = 0;
+    mem[self::TC_MISSES] = 0;
+    mem[self::TC_EVICTIONS] = 0;
+    mem[self::TC_LAST_HIT] = 0;
+    mem[self::TC_LAST_EVICTED] = 0;
+    mem[self::TC_USED] = 0;
+    mem[self::TC_ERROR] = 0;
+    return mem[0..need];
+}
+
+pub fn tex_cache_valid(cache: i64[]) i64 {
+    return self::tc_ok(cache);
+}
+
+pub fn tex_cache_slots(cache: i64[]) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    return cache[self::TC_SLOTS];
+}
+
+pub fn tex_cache_used(cache: i64[]) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    return cache[self::TC_USED];
+}
+
+pub fn tex_cache_hits(cache: i64[]) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    return cache[self::TC_HITS];
+}
+
+pub fn tex_cache_misses(cache: i64[]) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    return cache[self::TC_MISSES];
+}
+
+pub fn tex_cache_evictions(cache: i64[]) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    return cache[self::TC_EVICTIONS];
+}
+
+// 1 when the most recent acquire reused an existing entry.
+pub fn tex_cache_hit(cache: i64[]) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    return cache[self::TC_LAST_HIT];
+}
+
+// Handle displaced by the most recent acquire; 0 when the slot was free or
+// the acquire was a hit. The host owns that handle and must release it.
+pub fn tex_cache_evicted(cache: i64[]) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    return cache[self::TC_LAST_EVICTED];
+}
+
+pub fn tex_cache_acquire(cache: i64[], tex_off: i64, dims: i64,
+                         revision: i64) i64 {
+    if (self::tc_ok(cache) == 0) { return self::ERR_INVALID; }
+    if (tex_off < 0 || revision < 0) { return self::ERR_RANGE; }
+    if (zinui_draw::image_src_w(dims) <= 0 || zinui_draw::image_src_h(dims) <= 0) {
+        return self::ERR_RANGE;
+    }
+    let slots = cache[self::TC_SLOTS];
+    var i = 0;
+    while (i < slots) {
+        let b = self::tc_slot_base(cache, i);
+        if (cache[b + self::TEX_SLOT_LIVE] != 0 &&
+            cache[b + self::TEX_SLOT_OFF] == tex_off &&
+            cache[b + self::TEX_SLOT_DIMS] == dims &&
+            cache[b + self::TEX_SLOT_REV] == revision) {
+            let clock = cache[self::TC_CLOCK] + 1;
+            cache[self::TC_CLOCK] = clock;
+            cache[b + self::TEX_SLOT_STAMP] = clock;
+            cache[self::TC_HITS] = cache[self::TC_HITS] + 1;
+            cache[self::TC_LAST_HIT] = 1;
+            cache[self::TC_LAST_EVICTED] = 0;
+            return i;
+        }
+        i = i + 1;
+    }
+    // Miss: reuse a slot with the same offset/dimensions (content revision
+    // changed), else prefer a free slot, else evict the least-recently-used.
+    var slot = -1;
+    var reuse = 0;
+    i = 0;
+    while (i < slots && slot < 0) {
+        let b = self::tc_slot_base(cache, i);
+        if (cache[b + self::TEX_SLOT_LIVE] != 0 &&
+            cache[b + self::TEX_SLOT_OFF] == tex_off &&
+            cache[b + self::TEX_SLOT_DIMS] == dims) {
+            slot = i;
+            reuse = 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < slots && slot < 0) {
+        let b = self::tc_slot_base(cache, i);
+        if (cache[b + self::TEX_SLOT_LIVE] == 0) { slot = i; }
+        i = i + 1;
+    }
+    var evicted = 0;
+    if (slot < 0) {
+        var best_stamp = 0;
+        i = 0;
+        while (i < slots) {
+            let b = self::tc_slot_base(cache, i);
+            let stamp = cache[b + self::TEX_SLOT_STAMP];
+            if (slot < 0 || stamp < best_stamp) {
+                slot = i;
+                best_stamp = stamp;
+            }
+            i = i + 1;
+        }
+        let b = self::tc_slot_base(cache, slot);
+        evicted = cache[b + self::TEX_SLOT_HANDLE];
+        cache[self::TC_EVICTIONS] = cache[self::TC_EVICTIONS] + 1;
+    } else if (reuse == 0) {
+        cache[self::TC_USED] = cache[self::TC_USED] + 1;
+    }
+    let b = self::tc_slot_base(cache, slot);
+    let clock = cache[self::TC_CLOCK] + 1;
+    cache[self::TC_CLOCK] = clock;
+    cache[b + self::TEX_SLOT_OFF] = tex_off;
+    cache[b + self::TEX_SLOT_DIMS] = dims;
+    cache[b + self::TEX_SLOT_REV] = revision;
+    if (reuse == 0) {
+        cache[b + self::TEX_SLOT_HANDLE] = 0;
+    }
+    cache[b + self::TEX_SLOT_STAMP] = clock;
+    cache[b + self::TEX_SLOT_LIVE] = 1;
+    cache[self::TC_MISSES] = cache[self::TC_MISSES] + 1;
+    cache[self::TC_LAST_HIT] = 0;
+    cache[self::TC_LAST_EVICTED] = evicted;
+    return slot;
+}
+
+pub fn tex_cache_handle(cache: i64[], slot: i64) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    if (slot < 0 || slot >= cache[self::TC_SLOTS]) { return 0; }
+    let b = self::tc_slot_base(cache, slot);
+    if (cache[b + self::TEX_SLOT_LIVE] == 0) { return 0; }
+    return cache[b + self::TEX_SLOT_HANDLE];
+}
+
+pub fn tex_cache_set_handle(cache: i64[], slot: i64, handle: i64) i64 {
+    if (self::tc_ok(cache) == 0) { return self::ERR_INVALID; }
+    if (slot < 0 || slot >= cache[self::TC_SLOTS]) { return self::ERR_RANGE; }
+    let b = self::tc_slot_base(cache, slot);
+    if (cache[b + self::TEX_SLOT_LIVE] == 0) { return self::ERR_RANGE; }
+    cache[b + self::TEX_SLOT_HANDLE] = handle;
+    return 0;
+}
+
+pub fn tex_cache_slot_word(cache: i64[], slot: i64, word: i64) i64 {
+    if (self::tc_ok(cache) == 0) { return 0; }
+    if (slot < 0 || slot >= cache[self::TC_SLOTS]) { return 0; }
+    if (word < 0 || word >= self::TEX_CACHE_SLOT_WORDS) { return 0; }
+    return cache[self::tc_slot_base(cache, slot) + word];
 }
 
 // ---------------------------------------------------------------------------

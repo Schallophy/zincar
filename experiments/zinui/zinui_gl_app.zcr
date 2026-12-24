@@ -219,8 +219,11 @@ const GL_ERR_LINK = -13;
 const GL_ERR_GL = -14;
 const GL_ERR_FULL = -15;
 
-// Backend context word offsets (caller-owned i64[] of CTX_WORDS).
+// Backend context word offsets (caller-owned i64[] of CTX_WORDS). The
+// texture-cache table follows the fixed context words in the same arena.
 const CTX_WORDS = 32;
+const C_TEX_CACHE = CTX_WORDS;
+const CTX_TOTAL = 92;  // CTX_WORDS + zinui_gpu::TEX_CACHE_WORDS
 const C_MAGIC = 0;
 const C_VERSION = 1;
 const C_PROG_SDF = 2;
@@ -236,7 +239,6 @@ const C_CAP_BYTES = 11;
 const C_ERROR = 12;
 const C_FRAMES = 13;
 const C_PROG_IMAGE = 14;
-const C_IMAGE_TEX = 15;
 const C_U_VIEW_IMAGE = 16;
 const C_U_IMAGE_IMAGE = 17;
 const CTX_MAGIC = 0x5A474C33;
@@ -429,7 +431,7 @@ fn link_program(vertex: u32, fragment: u32) u32 {
 }
 
 fn gl_init(ctx: i64[], atlas: u8[], max_instance_bytes: i64) i64 {
-    if (len(ctx) < CTX_WORDS) { return GL_ERR_ARG; }
+    if (len(ctx) < CTX_TOTAL) { return GL_ERR_ARG; }
     if (len(atlas) < zinui_gpu::ATLAS_BYTES) { return GL_ERR_ARG; }
     if (max_instance_bytes < zinui_gpu::INST_BYTES || max_instance_bytes > 67108864) {
         return GL_ERR_ARG;
@@ -439,6 +441,9 @@ fn gl_init(ctx: i64[], atlas: u8[], max_instance_bytes: i64) i64 {
         ctx[i] = 0;
         i = i + 1;
     }
+    let cache = zinui_gpu::tex_cache_init(ctx[C_TEX_CACHE..CTX_TOTAL],
+        zinui_gpu::TEX_CACHE_DEFAULT_SLOTS);
+    if (len(cache) == 0) { return GL_ERR_ARG; }
     var vs: u32 = 0;
     var fs_sdf: u32 = 0;
     var fs_glyph: u32 = 0;
@@ -498,23 +503,6 @@ fn gl_init(ctx: i64[], atlas: u8[], max_instance_bytes: i64) i64 {
         glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_S.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
         glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_T.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
 
-        var image_ids: [1]u32 = [];
-        glGenTextures(1, ptr(image_ids));
-        if (image_ids[0] == 0) {
-            var del_atlas: [1]u32 = [atlas_tex];
-            glDeleteTextures(1, ptr(del_atlas));
-            glDeleteProgram(prog_sdf);
-            glDeleteProgram(prog_glyph);
-            glDeleteProgram(prog_image);
-            return GL_ERR_GL;
-        }
-        let image_tex = image_ids[0];
-        glBindTexture(GL_TEXTURE_2D.trunc_u32(), image_tex);
-        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_MIN_FILTER.trunc_u32(), GL_NEAREST.trunc_i32());
-        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_MAG_FILTER.trunc_u32(), GL_NEAREST.trunc_i32());
-        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_S.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
-        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_T.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
-
         let u_view_sdf: i32 = glGetUniformLocation(prog_sdf, "u_viewport");
         let u_atlas_sdf: i32 = glGetUniformLocation(prog_sdf, "u_atlas");
         let u_view_glyph: i32 = glGetUniformLocation(prog_glyph, "u_viewport");
@@ -533,8 +521,6 @@ fn gl_init(ctx: i64[], atlas: u8[], max_instance_bytes: i64) i64 {
         if (vao_ids[0] == 0) {
             var del_tex: [1]u32 = [atlas_tex];
             glDeleteTextures(1, ptr(del_tex));
-            var del_img: [1]u32 = [image_tex];
-            glDeleteTextures(1, ptr(del_img));
             glDeleteProgram(prog_sdf);
             glDeleteProgram(prog_glyph);
             glDeleteProgram(prog_image);
@@ -548,8 +534,6 @@ fn gl_init(ctx: i64[], atlas: u8[], max_instance_bytes: i64) i64 {
             glDeleteVertexArrays(1, ptr(del_vao));
             var del_tex: [1]u32 = [atlas_tex];
             glDeleteTextures(1, ptr(del_tex));
-            var del_img: [1]u32 = [image_tex];
-            glDeleteTextures(1, ptr(del_img));
             glDeleteProgram(prog_sdf);
             glDeleteProgram(prog_glyph);
             glDeleteProgram(prog_image);
@@ -578,7 +562,6 @@ fn gl_init(ctx: i64[], atlas: u8[], max_instance_bytes: i64) i64 {
         ctx[C_VAO] = vao_ids[0];
         ctx[C_VBO] = vbo_ids[0];
         ctx[C_ATLAS] = atlas_tex;
-        ctx[C_IMAGE_TEX] = image_tex;
         ctx[C_U_VIEW_SDF] = u_view_sdf;
         ctx[C_U_VIEW_GLYPH] = u_view_glyph;
         ctx[C_U_VIEW_IMAGE] = u_view_image;
@@ -594,6 +577,7 @@ fn gl_init(ctx: i64[], atlas: u8[], max_instance_bytes: i64) i64 {
 
 fn gl_destroy(ctx: i64[]) {
     if (ctx_ok(ctx) == 0) { return; }
+    let cache = ctx[C_TEX_CACHE..CTX_TOTAL];
     unsafe {
         let prog_sdf = ctx[C_PROG_SDF];
         let prog_glyph = ctx[C_PROG_GLYPH];
@@ -616,25 +600,64 @@ fn gl_destroy(ctx: i64[]) {
             var ids: [1]u32 = [atlas.trunc_u32()];
             glDeleteTextures(1, ptr(ids));
         }
-        let image = ctx[C_IMAGE_TEX];
-        if (image != 0) {
-            var ids: [1]u32 = [image.trunc_u32()];
-            glDeleteTextures(1, ptr(ids));
+        let slots = zinui_gpu::tex_cache_slots(cache);
+        var slot = 0;
+        while (slot < slots) {
+            let handle = zinui_gpu::tex_cache_handle(cache, slot);
+            if (handle != 0) {
+                var ids: [1]u32 = [handle.trunc_u32()];
+                glDeleteTextures(1, ptr(ids));
+            }
+            slot = slot + 1;
         }
     }
     ctx[C_MAGIC] = 0;
 }
 
-fn gl_upload_image(ctx: i64[], tex: readonly u8[], tex_off: i64, dims: i64) i64 {
+// Resolve one image key through the caller-owned texture cache. A hit binds
+// the existing GL texture without re-uploading; a miss creates (or reuses) a
+// texture object, uploads the RGBA8 bytes once, and stores the id in the slot.
+fn gl_bind_image(ctx: i64[], tex: readonly u8[], tex_off: i64,
+                 dims: i64, revision: i64) i64 {
     if (ctx_ok(ctx) == 0) { return GL_ERR_STATE; }
+    let cache = ctx[C_TEX_CACHE..CTX_TOTAL];
     let tw = zinui_draw::image_src_w(dims);
     let th = zinui_draw::image_src_h(dims);
     if (tw <= 0 || th <= 0 || tex_off < 0) { return GL_ERR_ARG; }
     let bytes = tw * th * 4;
     if (tex_off > len(tex) || bytes > len(tex) - tex_off) { return GL_ERR_ARG; }
+    let slot = zinui_gpu::tex_cache_acquire(cache, tex_off, dims, revision);
+    if (slot < 0) { return GL_ERR_ARG; }
     unsafe {
         glActiveTexture(GL_TEXTURE0.trunc_u32());
-        glBindTexture(GL_TEXTURE_2D.trunc_u32(), ctx[C_IMAGE_TEX].trunc_u32());
+        let evicted = zinui_gpu::tex_cache_evicted(cache);
+        if (evicted != 0) {
+            var del: [1]u32 = [evicted.trunc_u32()];
+            glDeleteTextures(1, ptr(del));
+        }
+        var handle = zinui_gpu::tex_cache_handle(cache, slot);
+        if (zinui_gpu::tex_cache_hit(cache) != 0 && handle != 0) {
+            glBindTexture(GL_TEXTURE_2D.trunc_u32(), handle.trunc_u32());
+            return GL_OK;
+        }
+        if (handle == 0) {
+            var ids: [1]u32 = [];
+            glGenTextures(1, ptr(ids));
+            if (ids[0] == 0) { return GL_ERR_GL; }
+            handle = ids[0].trunc_i64();
+            if (zinui_gpu::tex_cache_set_handle(cache, slot, handle) != 0) {
+                var del: [1]u32 = [handle.trunc_u32()];
+                glDeleteTextures(1, ptr(del));
+                return GL_ERR_STATE;
+            }
+            glBindTexture(GL_TEXTURE_2D.trunc_u32(), handle.trunc_u32());
+            glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_MIN_FILTER.trunc_u32(), GL_NEAREST.trunc_i32());
+            glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_MAG_FILTER.trunc_u32(), GL_NEAREST.trunc_i32());
+            glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_S.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
+            glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_T.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
+        } else {
+            glBindTexture(GL_TEXTURE_2D.trunc_u32(), handle.trunc_u32());
+        }
         glPixelStorei(GL_UNPACK_ALIGNMENT.trunc_u32(), 1);
         glTexImage2D(GL_TEXTURE_2D.trunc_u32(), 0, GL_RGBA8.trunc_i32(),
                      tw.trunc_i32(), th.trunc_i32(), 0, GL_RGBA.trunc_u32(),
@@ -643,8 +666,8 @@ fn gl_upload_image(ctx: i64[], tex: readonly u8[], tex_off: i64, dims: i64) i64 
     return GL_OK;
 }
 
-fn gl_render(ctx: i64[], state: i64[], inst: u8[], tex: readonly u8[],
-             partial: i64) i64 {
+fn gl_render(ctx: i64[], state: i64[], inst: u8[],
+             tex: readonly u8[], revision: i64, partial: i64) i64 {
     if (ctx_ok(ctx) == 0) { return GL_ERR_STATE; }
     if (zinui_gpu::valid(state) == 0 || zinui_gpu::last_error(state) != 0) {
         return GL_ERR_STATE;
@@ -719,7 +742,7 @@ fn gl_render(ctx: i64[], state: i64[], inst: u8[], tex: readonly u8[],
                                                             zinui_gpu::B_TEX_OFF);
                         let dims = zinui_gpu::batch_word(state, bi,
                                                          zinui_gpu::B_TEX_DIMS);
-                        let urc = gl_upload_image(ctx, tex, tex_off, dims);
+                        let urc = gl_bind_image(ctx, tex, tex_off, dims, revision);
                         if (urc != GL_OK) {
                             rc = urc;
                             break;
@@ -1467,7 +1490,7 @@ fn validation_draw(ui: i64[], text: u8[], hist: i64[],
                             dmg.x, dmg.y, dmg.w, dmg.h) != 0) {
         return -2;
     }
-    if (gl_render(gctx, gs, inst, tex, 0) != 0) { return -3; }
+    if (gl_render(gctx, gs, inst, tex, 0, 0) != 0) { return -3; }
     return 1;
 }
 
@@ -1854,8 +1877,8 @@ export "C" fn hosted_entry() i32 {
     var gpu_mem: [2048]i64 = [];
     var inst: [2048 * zinui_gpu::INST_BYTES]u8 = [];
     var atlas: [zinui_gpu::ATLAS_BYTES]u8 = [];
-    var gctx: [32]i64 = [];
-    if (len(gctx) < CTX_WORDS) { window_destroy(window); return 13; }
+    var gctx: [CTX_TOTAL]i64 = [];
+    if (len(gctx) < CTX_TOTAL) { window_destroy(window); return 13; }
 
     let ui = zinui_core::init(ui_mem, text, vw, vh, 96, 512, 32);
     if (len(ui) == 0) { window_destroy(window); return 14; }
@@ -1937,7 +1960,7 @@ export "C" fn hosted_entry() i32 {
                         running = 0;
                     } else {
                         let rr = gl_render(gctx, gs, inst,
-                                           image_view, 0);
+                                           image_view, 0, 0);
                         if (rr != 0) {
                             result = 22;
                             running = 0;

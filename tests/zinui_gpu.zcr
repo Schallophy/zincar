@@ -452,9 +452,119 @@ fn gpu_test(st) {
     return 0;
 }
 
+fn gpu_tex_cache_test(st) {
+    tst_out("GPU texture cache: keys, revisions, LRU eviction and bounds\n");
+    let dims = zinui_draw::pack_image_dims(2, 2);
+    let dims_b = zinui_draw::pack_image_dims(1, 1);
+    let hdr = zinui_gpu::TEX_CACHE_HDR_WORDS;
+    let width = zinui_gpu::TEX_CACHE_SLOT_WORDS;
+    g_chk(st, zinui_gpu::tex_cache_words(8) == hdr + 8 * width &&
+              zinui_gpu::tex_cache_words(1) == hdr + width,
+          "texture cache sizes header and fixed-stride slots");
+    g_chk(st, zinui_gpu::TEX_CACHE_WORDS ==
+              zinui_gpu::tex_cache_words(zinui_gpu::TEX_CACHE_DEFAULT_SLOTS),
+          "texture cache default arena matches the default slot count");
+    g_chk(st, zinui_gpu::tex_cache_words(0) == -1 &&
+              zinui_gpu::tex_cache_words(zinui_gpu::TEX_CACHE_MAX_SLOTS + 1) == -1,
+          "texture cache rejects invalid slot counts");
+
+    var mem: [64]i64 = [];
+    let none: i64[] = 0;
+    let need = zinui_gpu::tex_cache_words(8);
+    g_chk(st, need == 60 && len(zinui_gpu::tex_cache_init(mem[0..need - 1], 8)) == 0,
+          "texture cache rejects an undersized arena");
+    let cache = zinui_gpu::tex_cache_init(mem, 8);
+    g_chk(st, len(cache) == need && zinui_gpu::tex_cache_valid(cache) == 1,
+          "texture cache initializes a caller-owned arena");
+    g_chk(st, zinui_gpu::tex_cache_slots(cache) == 8 &&
+              zinui_gpu::tex_cache_used(cache) == 0 &&
+              zinui_gpu::tex_cache_hits(cache) == 0 &&
+              zinui_gpu::tex_cache_misses(cache) == 0 &&
+              zinui_gpu::tex_cache_evictions(cache) == 0 &&
+              zinui_gpu::tex_cache_hit(cache) == 0 &&
+              zinui_gpu::tex_cache_evicted(cache) == 0,
+          "texture cache starts empty with zero counters");
+
+    // First use claims slot 0; the host stores its backend handle there.
+    let s0 = zinui_gpu::tex_cache_acquire(cache, 0, dims, 0);
+    g_chk(st, s0 == 0 && zinui_gpu::tex_cache_hit(cache) == 0 &&
+              zinui_gpu::tex_cache_evicted(cache) == 0 &&
+              zinui_gpu::tex_cache_used(cache) == 1 &&
+              zinui_gpu::tex_cache_misses(cache) == 1,
+          "texture cache miss claims a free slot");
+    g_chk(st, zinui_gpu::tex_cache_set_handle(cache, s0, 0x111) == 0 &&
+              zinui_gpu::tex_cache_handle(cache, s0) == 0x111 &&
+              zinui_gpu::tex_cache_slot_word(cache, s0, zinui_gpu::TEX_SLOT_OFF) == 0 &&
+              zinui_gpu::tex_cache_slot_word(cache, s0, zinui_gpu::TEX_SLOT_DIMS) == dims &&
+              zinui_gpu::tex_cache_slot_word(cache, s0, zinui_gpu::TEX_SLOT_LIVE) == 1,
+          "texture cache stores the backend handle and key");
+
+    // An identical key is a hit and preserves the handle.
+    let s1 = zinui_gpu::tex_cache_acquire(cache, 0, dims, 0);
+    g_chk(st, s1 == 0 && zinui_gpu::tex_cache_hit(cache) == 1 &&
+              zinui_gpu::tex_cache_evicted(cache) == 0 &&
+              zinui_gpu::tex_cache_hits(cache) == 1 &&
+              zinui_gpu::tex_cache_misses(cache) == 1 &&
+              zinui_gpu::tex_cache_handle(cache, s1) == 0x111,
+          "texture cache hit reuses the same slot and handle");
+
+    // A content revision at the same offset/dims updates in place and tells
+    // the host to re-upload without releasing the handle.
+    let s2 = zinui_gpu::tex_cache_acquire(cache, 0, dims, 1);
+    g_chk(st, s2 == 0 && zinui_gpu::tex_cache_hit(cache) == 0 &&
+              zinui_gpu::tex_cache_evicted(cache) == 0 &&
+              zinui_gpu::tex_cache_used(cache) == 1 &&
+              zinui_gpu::tex_cache_handle(cache, s2) == 0x111 &&
+              zinui_gpu::tex_cache_slot_word(cache, s2, zinui_gpu::TEX_SLOT_REV) == 1,
+          "texture revision reuses the slot for re-upload");
+
+    // A different key claims another free slot.
+    let s3 = zinui_gpu::tex_cache_acquire(cache, 16, dims_b, 0);
+    g_chk(st, s3 == 1 && zinui_gpu::tex_cache_used(cache) == 2 &&
+              zinui_gpu::tex_cache_evictions(cache) == 0,
+          "texture cache assigns distinct keys to free slots");
+
+    // With every slot live the least-recently-used entry is evicted and its
+    // handle is reported for the host to release.
+    var small: [32]i64 = [];
+    let lru = zinui_gpu::tex_cache_init(small, 2);
+    let l0 = zinui_gpu::tex_cache_acquire(lru, 0, dims, 0);
+    let l1 = zinui_gpu::tex_cache_acquire(lru, 16, dims_b, 0);
+    let set0 = zinui_gpu::tex_cache_set_handle(lru, l0, 0x111);
+    let set1 = zinui_gpu::tex_cache_set_handle(lru, l1, 0x112);
+    let l2 = zinui_gpu::tex_cache_acquire(lru, 32, dims, 0);
+    g_chk(st, set0 == 0 && set1 == 0 && l0 == 0 && l1 == 1 && l2 == 0 &&
+              zinui_gpu::tex_cache_evicted(lru) == 0x111 &&
+              zinui_gpu::tex_cache_evictions(lru) == 1 &&
+              zinui_gpu::tex_cache_used(lru) == 2,
+          "texture cache evicts the least-recently-used slot");
+    g_chk(st, zinui_gpu::tex_cache_set_handle(lru, l2, 0x222) == 0 &&
+              zinui_gpu::tex_cache_acquire(lru, 32, dims, 0) == 0 &&
+              zinui_gpu::tex_cache_hit(lru) == 1 &&
+              zinui_gpu::tex_cache_handle(lru, l2) == 0x222,
+          "texture cache reuses the replacement handle");
+
+    // Bounds and invalid handles.
+    g_chk(st, zinui_gpu::tex_cache_acquire(none, 0, dims, 0) == zinui_gpu::ERR_INVALID &&
+              zinui_gpu::tex_cache_acquire(cache, -1, dims, 0) == zinui_gpu::ERR_RANGE &&
+              zinui_gpu::tex_cache_acquire(cache, 0, dims, -1) == zinui_gpu::ERR_RANGE &&
+              zinui_gpu::tex_cache_acquire(cache, 0, 0, 0) == zinui_gpu::ERR_RANGE,
+          "texture cache validates arena, offset, revision and dimensions");
+    g_chk(st, zinui_gpu::tex_cache_set_handle(cache, 99, 1) == zinui_gpu::ERR_RANGE &&
+              zinui_gpu::tex_cache_handle(cache, -1) == 0 &&
+              zinui_gpu::tex_cache_handle(none, 0) == 0 &&
+              zinui_gpu::tex_cache_slot_word(cache, 0, 99) == 0 &&
+              zinui_gpu::tex_cache_valid(none) == 0 &&
+              zinui_gpu::tex_cache_hits(none) == 0 &&
+              zinui_gpu::tex_cache_hit(none) == 0,
+          "texture cache accessors reject invalid slots and handles");
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let st = alloc(16);
     tst_reset(st);
     gpu_test(st);
+    gpu_tex_cache_test(st);
     return tst_summary(st, "zinui_gpu");
 }
