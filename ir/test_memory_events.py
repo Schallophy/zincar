@@ -15,16 +15,9 @@ from ir.interp import Interp
 from ir.model import parse
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--want", type=int, required=True, help="expected main result")
-    parser.add_argument("--oom-size", type=int, help="inject ENOMEM at this allocation size")
-    parser.add_argument("--oom-match", type=int, default=0,
-                        help="inject only on the Nth matching size (0: all)")
-    args = parser.parse_args()
-    if args.oom_match < 0:
-        parser.error("--oom-match must be nonnegative")
-    model = Interp(parse(sys.stdin.read()))
+def trace(module, want, oom_size=None, oom_match=0):
+    # Every scenario starts with a fresh interpreter, memory and hooks.
+    model = Interp(module)
     alloc, free = model.syscalls["mem_alloc"], model.syscalls["mem_free"]
     events, live = [], {}
 
@@ -32,9 +25,9 @@ def main():
 
     def track_alloc(size):
         nonlocal same_size
-        if size == args.oom_size:
+        if size == oom_size:
             same_size += 1
-            if not args.oom_match or args.oom_match == same_size:
+            if not oom_match or oom_match == same_size:
                 events.append(("oom", size))
                 return -12
         ptr = alloc(size)
@@ -52,9 +45,36 @@ def main():
 
     model.syscalls.update(mem_alloc=track_alloc, mem_free=track_free)
     result = model.call("main", [])
-    assert result == args.want, (result, events)
+    assert result == want, (result, events)
     assert not live and not model.mappings, (live, model.mappings)
-    print(json.dumps(events))
+    return events
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--want", type=int, help="expected main result")
+    parser.add_argument("--oom-size", type=int, help="inject ENOMEM at this allocation size")
+    parser.add_argument("--oom-match", type=int, default=0,
+                        help="inject only on the Nth matching size (0: all)")
+    parser.add_argument("--case", type=int, nargs=3, action="append",
+                        metavar=("WANT", "OOM_SIZE", "OOM_MATCH"),
+                        help="independent scenario; -1 size means no injected failure")
+    args = parser.parse_args()
+    if args.case:
+        if args.want is not None or args.oom_size is not None or args.oom_match != 0:
+            parser.error("--case cannot be combined with single-scenario options")
+        if any(match < 0 for _, _, match in args.case):
+            parser.error("OOM_MATCH must be nonnegative")
+        module = parse(sys.stdin.read())
+        print(json.dumps([trace(module, want, None if size == -1 else size, match)
+                          for want, size, match in args.case]))
+    else:
+        if args.want is None:
+            parser.error("--want or --case is required")
+        if args.oom_match < 0:
+            parser.error("--oom-match must be nonnegative")
+        print(json.dumps(trace(parse(sys.stdin.read()), args.want,
+                               args.oom_size, args.oom_match)))
 
 
 if __name__ == "__main__":

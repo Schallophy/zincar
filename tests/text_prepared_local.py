@@ -26,10 +26,12 @@ def exercise(compiler, root, target, work, *, build, env=None):
              "--stdlib-root=" + (root / "lib").as_posix(), *flags],
             cwd=root, env=env, capture_output=True, timeout=90)
 
-    def trace(path, flags, *, want=0, oom_args=()):
+    def traces(path, flags, *cases):
         ir = emit_ir(path, flags)
         assert ir.returncode == 0 and ir.stdout and not ir.stderr, ir
-        events = run([sys.executable, "-I", "-B", TRACE, "--want", str(want), *oom_args],
+        case_args = [part for want, size, match in cases
+                     for part in ("--case", str(want), str(size), str(match))]
+        events = run([sys.executable, "-I", "-B", TRACE, *case_args],
                      data=ir.stdout)
         return json.loads(events)
 
@@ -37,28 +39,30 @@ def exercise(compiler, root, target, work, *, build, env=None):
         for source, want in ((LOCAL, 0), (RETURNED, 0), (RAW, 42)):
             exe = build(source.stem + suffix, source, *flags)
             assert not run([exe], want=want)
-        assert trace(LOCAL, flags) == [
+        normal, oom = traces(LOCAL, flags, (0, -1, 0), (7, 22, 2))
+        assert normal == [
             ["alloc", 19], ["alloc", 22], ["free", 19], ["alloc", 22],
             ["free", 22], ["free", 22], ["alloc", 17], ["free", 17],
             ["alloc", 4096], ["alloc", 4112], ["free", 4112], ["free", 4096],
             ["alloc", 17], ["free", 17],
         ]
-        assert trace(LOCAL, flags, want=7, oom_args=("--oom-size", "22", "--oom-match", "2")) == [
+        assert oom == [
             ["alloc", 19], ["alloc", 22], ["free", 19], ["oom", 22], ["free", 22],
         ]
-        assert trace(RETURNED, flags) == [
+        normal, oom = traces(RETURNED, flags, (0, -1, 0), (7, 18, 0))
+        assert normal == [
             ["alloc", 17], ["alloc", 18], ["free", 17], ["alloc", 1],
             ["alloc", 1], ["alloc", 1], ["alloc", 19], ["free", 19],
             ["alloc", 19], ["free", 19], ["alloc", 19], ["alloc", 19],
             ["free", 19], ["free", 19], ["free", 1], ["free", 1],
             ["free", 1], ["free", 18],
         ]
-        assert trace(RETURNED, flags, want=7, oom_args=("--oom-size", "18")) == [
+        assert oom == [
             ["alloc", 17], ["oom", 18], ["free", 17],
         ]
-        assert trace(RAW, flags, want=42) == [
+        assert traces(RAW, flags, (42, -1, 0)) == [[
             ["alloc", 1], ["alloc", 3], ["free", 1], ["free", 3],
-        ]
+        ]]
     for index, (source, diag) in enumerate([
         ("fn f(t: Text) i64 { let copy = t; return text_len(copy); }"
          " fn main() i64 { let a = text(); return f(a); }",
