@@ -589,6 +589,39 @@ fn e_f32(g,op){
   }
   return 0;
 }
+// Signed division/modulo by a positive power-of-two literal in the stack
+// emitter (unoptimized fallback). Returns 1 when it emitted the sequence.
+fn e_div_pow2_stack(g,x){
+  let op=i_f1(x);
+  if(op!=4&&op!=5){return 0;}
+  if(vtag(x+32,1)!=0){return 0;}
+  let d=vnum(x+32,1);
+  if(d<=1||(d&(d-1))!=0){return 0;}
+  var kk=0;var t=d;
+  while(t>1){t=t>>1;kk=kk+1;}
+  if(kk<1||kk>62){return 0;}
+  e_ldv(g,"rax",vtag(x+32,0),vnum(x+32,0));
+  if(op==4){
+    bol(g,"mov rcx, rax");
+    bol(g,"sar rcx, 63");
+    bo_beg(g);bo(g,"shr rcx, ");bon(g,64-kk);bo_end(g);
+    bol(g,"add rax, rcx");
+    bo_beg(g);bo(g,"sar rax, ");bon(g,kk);bo_end(g);
+    e_svd(g,i_dst(x),"rax");
+    return 1;
+  }
+  bol(g,"mov rdx, rax");
+  bol(g,"sar rdx, 63");
+  bo_beg(g);bo(g,"shr rdx, ");bon(g,64-kk);bo_end(g);
+  bol(g,"mov rcx, rax");
+  bol(g,"add rax, rdx");
+  bo_beg(g);bo(g,"sar rax, ");bon(g,kk);bo_end(g);
+  bo_beg(g);bo(g,"shl rax, ");bon(g,kk);bo_end(g);
+  bol(g,"sub rcx, rax");
+  bol(g,"mov rax, rcx");
+  e_svd(g,i_dst(x),"rax");
+  return 1;
+}
 fn e_binop(g,op){
   if(ir_f64(op)){return e_f64(g,op);}
   if(ir_f32(op)){return e_f32(g,op);}
@@ -624,6 +657,10 @@ fn e_binop(g,op){
     bol(g,"xor rdx, rdx");
     bol(g,"div rcx");
     bol(g,"mov rax, rdx");
+  }else if(op==IR_U64_ULT){
+    bol(g,"cmp rax, rcx");
+    bol(g,"setb al");
+    bol(g,"movzx rax, al");
   }else{
     bol(g,"cmp rax, rcx");
     bo_beg(g);bo(g,"set");
@@ -1277,7 +1314,7 @@ fn e_rg_ok(g,f){
    // while conversions and f32 fall back to the GPR path. A single float op no
    // longer drops the whole function to the stack emitter.
    if(ir_float(op)==0){
-    if(op<1||op>19){return 0;}
+    if(op!=IR_U64_ULT&&(op<1||op>19)){return 0;}
     if(op==4||op==5||op==IR_U64_UDIV||op==IR_U64_UREM){r=1;}
    }
   }
@@ -1471,6 +1508,7 @@ fn e_rg_jmp(g,f,mn,lbl){
  bo_beg(g);bo(g,mn);bo(g," ");e_local_prefix(g,f);bo(g,"_");bo_sym(g,lbl);bo_end(g);return 0;
 }
 fn e_rg_rel_jcc(op,inv){
+ if(op==IR_U64_ULT){if(inv!=0){return "jae";}return "jb";}
  var k=op;
  if(inv!=0){if(k<=14){k=25-k;}else{k=31-k;}}
  if(k==11){return "jl";}else if(k==12){return "jle";}
@@ -1506,7 +1544,9 @@ fn e_rg_br_use(f,t,nx){
  return 1;
 }
 fn e_rg_cmp_br(g,f,x){
- if(ik(x)!=3||i_f1(x)<11||i_f1(x)>16){return 0;}
+ if(ik(x)!=3){return 0;}
+ let cop=i_f1(x);
+ if(!(cop>=11&&cop<=16)&&cop!=IR_U64_ULT){return 0;}
  let br=i_next(x);
  if(br==0||ik(br)!=8||i_dst(x)<0){return 0;}
  if(e_rg_is(br,0,i_dst(x))==0){return 0;}
@@ -1761,6 +1801,41 @@ fn e_inst_rg_binop(g,x){
  let op=i_f1(x);
  let dst=i_dst(x);
  let dh=e_rg_home(g,1,dst);
+ if((op==4||op==5)&&vtag(x+32,1)==0){
+  let d=vnum(x+32,1);
+  var k=0-1;
+  if(d>1&&(d&(d-1))==0){
+   var t=d;
+   var kk=0;
+   while(t>1){t=t>>1;kk=kk+1;}
+   if(kk>=1&&kk<=62){k=kk;}
+  }
+  if(k>=1){
+   // Signed division by a positive power of two: replace idiv with a
+   // sign-corrected arithmetic shift (truncates toward zero).
+   e_rg_load_fixed(g,"rax",vtag(x+32,0),vnum(x+32,0));
+   if(op==4){
+    bol(g,"mov rcx, rax");
+    bol(g,"sar rcx, 63");
+    bo_beg(g);bo(g,"shr rcx, ");bon(g,64-k);bo_end(g);
+    bol(g,"add rax, rcx");
+    bo_beg(g);bo(g,"sar rax, ");bon(g,k);bo_end(g);
+    e_rg_put_rax(g,dst);
+    return 0;
+   }
+   bol(g,"mov rdx, rax");
+   bol(g,"sar rdx, 63");
+   bo_beg(g);bo(g,"shr rdx, ");bon(g,64-k);bo_end(g);
+   bol(g,"mov rcx, rax");
+   bol(g,"add rax, rdx");
+   bo_beg(g);bo(g,"sar rax, ");bon(g,k);bo_end(g);
+   bo_beg(g);bo(g,"shl rax, ");bon(g,k);bo_end(g);
+   bol(g,"sub rcx, rax");
+   bol(g,"mov rax, rcx");
+   e_rg_put_rax(g,dst);
+   return 0;
+  }
+ }
  if(op==4||op==5||op==IR_U64_UDIV||op==IR_U64_UREM){
     // div / rem: fixed rax/rcx; rax:rdx is the dividend pair.
   e_rg_load_fixed(g,"rax",vtag(x+32,0),vnum(x+32,0));
@@ -1808,6 +1883,17 @@ fn e_inst_rg_binop(g,x){
   else{bo(g,"shr ");}
   bo(g,dreg);bo(g,", cl");bo_end(g);
   if(dh<0){e_rg_store_slot(g,dst,"rax");}
+  return 0;
+ }
+ if(op==IR_U64_ULT){
+  e_rg_cmp_set(g,x);
+  bol(g,"setb al");
+  if(dh>=0){
+   bo_beg(g);bo(g,"movzx ");bo(g,e_rg_name(dh));bo(g,", al");bo_end(g);
+  }else{
+   bol(g,"movzx rax, al");
+   e_rg_store_slot(g,dst,"rax");
+  }
   return 0;
  }
  if(op>=11&&op<=16){// comparisons -> 0/1
@@ -1942,8 +2028,28 @@ fn e_inst_rg_call(g,x){
   var i=0;
   var nr=na;
   if(nr>NREG_ARGS){nr=NREG_ARGS;}
+  // Stage register-argument sources that live in homes into their own stack
+  // slots first: a home may be another argument register, and loading arg
+  // registers in sequence would clobber it before it is read.
+  i=0;
   while(i<nr){
-    e_rg_load_fixed(g,argreg(h,i),get64(ap+i*16),get64(ap+i*16+8));
+    let tg=get64(ap+i*16);
+    let nm=get64(ap+i*16+8);
+    if(tg!=0){
+      e_rg_load_fixed(g,"rax",tg,nm);
+      bo_beg(g);bo_num(g,"mov [rbp-",e_rg_slot_off(g,tg,nm));bo(g,"], rax");bo_end(g);
+    }
+    i=i+1;
+  }
+  i=0;
+  while(i<nr){
+    let tg=get64(ap+i*16);
+    let nm=get64(ap+i*16+8);
+    if(tg==0){
+      bo_beg(g);bo(g,"mov ");bo(g,argreg(h,i));bo(g,", ");bon(g,nm);bo_end(g);
+    }else{
+      bo_beg(g);bo(g,"mov ");bo(g,argreg(h,i));bo(g,", [rbp-");bon(g,e_rg_slot_off(g,tg,nm));bo(g,"]");bo_end(g);
+    }
     i=i+1;
   }
   e_direct_call(g,i_f1(x),c_abi(h)&&be_c_shim_sig(h,c_sig(h,i_f1(x))));
@@ -2027,8 +2133,23 @@ fn e_inst_rg(g,f,x){
       e_rg_fst(g,i_dst(x),"rax");
       return 0;
     }
+    if(bop==42){
+      // f64.i64: convert the integer operand directly into xmm0 (skip the
+      // unused dummy second operand).
+      e_rg_load_fixed(g,"rax",vtag(x+32,0),vnum(x+32,0));
+      bol(g,"cvtsi2sd xmm0, rax");
+      e_rg_xst(g,i_dst(x),"xmm0");
+      return 0;
+    }
+    if(bop==43){
+      // f64.to_i64.in_range: read the float operand straight from xmm/stack.
+      e_rg_xld(g,"xmm0",vtag(x+32,0),vnum(x+32,0));
+      bol(g,"cvttsd2si rax, xmm0");
+      e_rg_fst(g,i_dst(x),"rax");
+      return 0;
+    }
     if(ir_float(bop)){
-      // Conversions (f64.i64 / f64.to_i64) and f32 stay on the GPR path.
+      // f32 and remaining conversions stay on the GPR path.
       e_rg_fld(g,"rax",vtag(x+32,0),vnum(x+32,0));
       e_rg_fld(g,"rcx",vtag(x+32,1),vnum(x+32,1));
       e_binop(g,bop);
@@ -2076,8 +2197,26 @@ fn e_inst_rg(g,f,x){
     let h=get64(g);
     let ap=i_argp(x);
     var ai=0;
+    // Stage home-resident arguments to their slots before writing any argument
+    // register (the syscall argument registers can hold live homes).
     while(ai<i_nargs(x)){
-      e_rg_load_fixed(g,sysreg(ai),get64(ap+ai*16),get64(ap+ai*16+8));
+      let tg=get64(ap+ai*16);
+      let nm=get64(ap+ai*16+8);
+      if(tg!=0){
+        e_rg_load_fixed(g,"rax",tg,nm);
+        bo_beg(g);bo_num(g,"mov [rbp-",e_rg_slot_off(g,tg,nm));bo(g,"], rax");bo_end(g);
+      }
+      ai=ai+1;
+    }
+    ai=0;
+    while(ai<i_nargs(x)){
+      let tg=get64(ap+ai*16);
+      let nm=get64(ap+ai*16+8);
+      if(tg==0){
+        bo_beg(g);bo(g,"mov ");bo(g,sysreg(ai));bo(g,", ");bon(g,nm);bo_end(g);
+      }else{
+        bo_beg(g);bo(g,"mov ");bo(g,sysreg(ai));bo(g,", [rbp-");bon(g,e_rg_slot_off(g,tg,nm));bo(g,"]");bo_end(g);
+      }
       ai=ai+1;
     }
     bo_beg(g);bo_num(g,"mov rax, ",sys_num_of(h,i_f1(x)));bo_end(g);
@@ -2154,6 +2293,7 @@ fn e_inst(g,f,x){
   }
   if(k==3){// Binop
     if(e_mul_immediate(g,x)!=0){return 0;}
+    if(e_div_pow2_stack(g,x)!=0){return 0;}
     e_ldv(g,"rax",vtag(x+32,0),vnum(x+32,0));
     e_ldv(g,"rcx",vtag(x+32,1),vnum(x+32,1));
     e_binop(g,i_f1(x));
@@ -2482,7 +2622,7 @@ fn e_func(g,f){
   let h=get64(g);
   var use_rg=0;
  if(e_rg_enabled(g)){
-  if(e_rg_ok(g,f)!=0&&ra_plan_with_pool(g,f,10+e_rg_ok(g,f),5,7)!=0){use_rg=1;}
+  if(e_rg_ok(g,f)!=0&&ra_plan_with_pool(g,f,10+e_rg_ok(g,f),5,10+e_rg_ok(g,f))!=0){use_rg=1;}
   }
   var nsaves=0;
   if(use_rg!=0){

@@ -15,7 +15,7 @@ include "propagate.zcr";
 // +112 sigmask, +120 sigcap, +128 nlabels, +136 exported, +144 vbuf, +152 vbump,
 // +160 vend, +168 path, +176 curline, +184 map, +192 consts, +200 nconst, +208 prog,
 // +216 rettype, +224 safe, +232 unsafe, +240 gvars, +248 ngvars, +256 frame,
-// +264 sigidx, +272 epoch, +280 checking, +288 item, +296 notes.
+// +264 sigidx, +272 epoch, +280 checking, +288 item, +296 notes, +328 proof table.
 fn GH(g)  { return get64(g + 0); }
 fn GF(g)  { return get64(g + 8); }
 fn GNV(g) { return get64(g + 48); }
@@ -2031,7 +2031,11 @@ fn resolve_bound(g, raw) {
         zcr_eputn(ARRAY_MAX);
         g_done(" inclusive");
     }
-    return (n << 9) | (1 << 8) | tc_base(tc);
+    // The element tag for f32/f64 fixed arrays is C_F32 plus C_F64_ELEM_FLAG;
+    // keep that flag when replacing an expression length with its value.
+    var et = tc_base(tc);
+    if (et == C_F32 && (tc & C_F64_ELEM_FLAG) != 0) { et = et | C_F64_ELEM_FLAG; }
+    return (n << 9) | (1 << 8) | et;
 }
 fn c_add(g, c) {
     let nm = n_name(c);
@@ -5802,15 +5806,10 @@ fn gen_slice_range(g, e, line, wantw) {
 // idx must already be a temporary (the caller guarantees the index expression is evaluated only once).
 fn gen_bounds_check(g, idx, n, line) {
     let ltrap = new_lab(g);
-    let lnext = new_lab(g);
     let lok = new_lab(g);
     let t = new_tmp(g);
-    emit_binop(g, t, 11, idx, vnew(g, 0, 0));      // t = idx < 0
-    emit_br(g, vnew(g, 1, t), ltrap, lnext);
-    emit_label(g, lnext);
-    let u = new_tmp(g);
-    emit_binop(g, u, 14, idx, vnew(g, 0, n));      // u = idx >= N
-    emit_br(g, vnew(g, 1, u), ltrap, lok);
+    emit_binop(g, t, IR_U64_ULT, idx, vnew(g, 0, n));   // unsigned idx < N
+    emit_br(g, vnew(g, 1, t), lok, ltrap);
     emit_label(g, ltrap);
     gen_index_trap(g, line);
     emit_label(g, lok);
@@ -5819,15 +5818,10 @@ fn gen_bounds_check(g, idx, n, line) {
 // The same shape as gen_bounds_check, except that N comes from a value (the len slot of a slice).
 fn gen_bounds_check_v(g, idx, lenv, line) {
     let ltrap = new_lab(g);
-    let lnext = new_lab(g);
     let lok = new_lab(g);
     let t = new_tmp(g);
-    emit_binop(g, t, 11, idx, vnew(g, 0, 0));      // t = idx < 0
-    emit_br(g, vnew(g, 1, t), ltrap, lnext);
-    emit_label(g, lnext);
-    let u = new_tmp(g);
-    emit_binop(g, u, 14, idx, lenv);               // u = idx >= len
-    emit_br(g, vnew(g, 1, u), ltrap, lok);
+    emit_binop(g, t, IR_U64_ULT, idx, lenv);       // unsigned idx < len
+    emit_br(g, vnew(g, 1, t), lok, ltrap);
     emit_label(g, ltrap);
     gen_index_trap(g, line);
     emit_label(g, lok);
@@ -5853,6 +5847,95 @@ fn index_width(g, e) {
     }
     return checked_index_width(g, c, n_line(e));
 }
+// Bounds-check elision for proven range loops. Lowering records a proof per
+// loop depth (index binding, base binding, kind, bound); each index site
+// consults it. This drops a redundant check, it does not weaken checked
+// semantics: a different index/base/range keeps its check.
+const PROOF_STRIDE = 32;                 // four words per loop depth
+const PROOF_BYTES = LOOPS_MAX * PROOF_STRIDE;
+const PROOF_KIND_LEN = 1;                // upper bound is exactly len(base)
+const PROOF_KIND_FIXED = 2;              // upper bound is the literal N
+fn proof_slot(g, depth) {
+    return get64(g + PROOF_ENTRY) + depth * PROOF_STRIDE;
+}
+// A cleared slot has a zero index binding; a live binding record is never null,
+// and proof_has tests the binding word before reading the rest of the slot.
+fn proof_clear(g, depth) {
+    put64(proof_slot(g, depth), 0);
+    return 0;
+}
+// True when idxnode is exactly a proven induction binding and base is the
+// proven base (or, for the literal form, a fixed array of exactly that N).
+fn proof_has(g, idxnode, base) {
+    if (n_kind(idxnode) != 15) { return 0; }
+    let ib = find_var_raw(g, n_name(idxnode), n_namelen(idxnode));
+    if (ib == 0) { return 0; }
+    var depth = get64(g + 80) - 1;
+    while (depth >= 0) {
+        let slot = proof_slot(g, depth);
+        if (get64(slot) == ib) {
+            let kind = get64(slot + 16);
+            if (kind == PROOF_KIND_LEN) { return get64(slot + 8) == base; }
+            if (kind == PROOF_KIND_FIXED) {
+                let len = tc_arr_len(get64(base + 40));
+                if (len != 0 && len == get64(slot + 24)) { return 1; }
+            }
+        }
+        depth = depth - 1;
+    }
+    return 0;
+}
+// A compile-time positive integer upper bound: a plain literal or a named
+// integer constant. A local or global with the same name shadows the constant,
+// exactly as in gen_expr.
+fn proof_bound_literal(g, e) {
+    if (n_kind(e) == 13 && lit_flavor(e) == 0 && n_extra(e) > 0) { return n_extra(e); }
+    if (n_kind(e) != 15) { return 0; }
+    if (find_var_raw(g, n_name(e), n_namelen(e)) != 0) { return 0; }
+    if (gv_find(g, n_name(e), n_namelen(e)) != 0) { return 0; }
+    let c = c_find(g, n_name(e), n_namelen(e));
+    if (c == 0) { return 0; }
+    let ct = tc_base(get64(c + 24));
+    if (ct < 1 || ct > 8) { return 0; }
+    if (get64(c + 16) <= 0) { return 0; }
+    return get64(c + 16);
+}
+// Record a proof for the range loop s after its loop slot was pushed. ib is
+// the freshly declared induction binding.
+fn proof_record_range(g, s, ib) {
+    let lo = n_kid(s, 0);
+    let hi = n_kid(s, 1);
+    // The induction must start at 0, otherwise i < upper does not imply i >= 0.
+    if (n_kind(lo) != 13 || lit_flavor(lo) != 0 || n_extra(lo) != 0) { return 0; }
+    let slot = proof_slot(g, get64(g + 80) - 1);
+    // 0..N with a compile-time N: any fixed array of length N is in range.
+    let bound = proof_bound_literal(g, hi);
+    if (bound > 0) {
+        put64(slot, ib);
+        put64(slot + 8, 0);
+        put64(slot + 16, PROOF_KIND_FIXED);
+        put64(slot + 24, bound);
+        return 0;
+    }
+    // 0..len(base): base must be a fixed [N]T (its length cannot change) or an
+    // immutable let/parameter slice (its length slot cannot be rebound).
+    if (n_kind(hi) == 18 && name_is(n_name(hi), n_namelen(hi), "len", 3) &&
+        n_kids(hi) == 1) {
+        let a = n_kid(hi, 0);
+        if (n_kind(a) != 15) { return 0; }
+        let b = find_var_raw(g, n_name(a), n_namelen(a));
+        if (b == 0) { return 0; }
+        let c = get64(b + 40);
+        if (tc_arr_len(c) == 0 && !(tc_is_slice(c) != 0 && get64(b + 32) <= 0)) {
+            return 0;
+        }
+        put64(slot, ib);
+        put64(slot + 8, b);
+        put64(slot + 16, PROOF_KIND_LEN);
+        put64(slot + 24, 0);
+    }
+    return 0;
+}
 // The element address of a variable record b: idxnode is the index expression node.
 fn gen_index_addr_var(g, b, idxnode, w, line) {
     let c = get64(b + 40);
@@ -5873,17 +5956,18 @@ fn gen_index_addr_var(g, b, idxnode, w, line) {
     }
     let idx = gen_expr(g, idxnode);
     var ix = idx;
+    let proven = proof_has(g, idxnode, b);
     if (tc_is_slice(c)) {
         // Run-time length: the check and the address computation share the same index temporary.
         let lenv = vnew(g, get64(b + 48), get64(b + 56));
         ix = as_temp(g, idx);
-        gen_bounds_check_v(g, ix, lenv, line);
+        if (proven == 0) { gen_bounds_check_v(g, ix, lenv, line); }
     } else {
         let n = g_tc_arr_len(g, c, line);
         if (n != 0) {
             // The index expression is evaluated only once: the same temporary is used for both the check and the address computation.
             ix = as_temp(g, idx);
-            gen_bounds_check(g, ix, n, line);
+            if (proven == 0) { gen_bounds_check(g, ix, n, line); }
         }
     }
     var off = ix;
@@ -6766,6 +6850,7 @@ fn loop_push(g, again, done) {
     let loop = get64(g + 72) + depth * 16;
     put64(loop, again);
     put64(loop + 8, done);
+    proof_clear(g, depth);
     put64(g + 80, depth + 1);
     return 0;
 }
@@ -6832,6 +6917,7 @@ fn gen_for(g, s) {
     }
     put64(get64(g + 72) + get64(g + 80) * 16, ls);       // continue → step
     put64(get64(g + 72) + get64(g + 80) * 16 + 8, lx);   // break → exit
+    proof_clear(g, get64(g + 80));
     put64(g + 80, get64(g + 80) + 1);
     gen_stmt(g, n_kid(s, 3));            // body
     put64(g + 80, get64(g + 80) - 1);
@@ -6865,7 +6951,7 @@ fn gen_for_range(g, s) {
     let index = gen_range_bound(g, n_kid(s, 0));
     let limit = gen_range_bound(g, n_kid(s, 1));
     scope_enter(g);
-    declare(g, n_name(s), n_namelen(s), 1, VN(index), 0, 4, 0, 0);
+    let ib = declare(g, n_name(s), n_namelen(s), 1, VN(index), 0, 4, 0, 0);
     let lc = new_lab(g);
     let lb = new_lab(g);
     let ls = new_lab(g);
@@ -6882,7 +6968,9 @@ fn gen_for_range(g, s) {
     let loop = get64(g + 72) + get64(g + 80) * 16;
     put64(loop, ls);
     put64(loop + 8, lx);
+    proof_clear(g, get64(g + 80));
     put64(g + 80, get64(g + 80) + 1);
+    proof_record_range(g, s, ib);
     // The immutable index and immediate declarations share a scope.
     gen_block_children(g, n_kid(s, 2));
     put64(g + 80, get64(g + 80) - 1);
@@ -6973,6 +7061,7 @@ fn gen_switch(g, s) {
     }
     put64(get64(g + 72) + get64(g + 80) * 16, 0 - 1);       // continue: transparent
     put64(get64(g + 72) + get64(g + 80) * 16 + 8, lend);    // break: leave the switch
+    proof_clear(g, get64(g + 80));
     put64(g + 80, get64(g + 80) + 1);
     c = n_sib(n_kid(s, 0));
     while (c != 0) {
@@ -8142,6 +8231,9 @@ fn gen_concrete_fn(g, sig) {
     put64(g + 56, 0);                    // depth
     put64(GSB(g), 0);                    // sb[0] = 0 (written into the array, not over the array pointer)
     put64(g + 80, 0);                    // nloop
+    // Defense in depth: binding records and loop depths restart per function,
+    // so no proof from the previous function may survive into this one.
+    zcr_memset(get64(g + PROOF_ENTRY), 0, PROOF_BYTES);
     zcr_memset(get64(g + 32), 0, OWNED_BYTES);   // clear the claimed bitmap
     let rt = fn_ret(fnode);
     if (rt == LANG_F64) { fp_enable(g, n_line(fnode)); }
@@ -8608,6 +8700,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 64, alloc(SCOPES_BYTES));
     put64(g + 72, alloc(LOOPS_BYTES));
     put64(g + 80, 0);
+    put64(g + PROOF_ENTRY, alloc(PROOF_BYTES));
     put64(g + 96, 0);
     put64(g + 104, 0);
     put64(g + 128, 0);

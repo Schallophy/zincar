@@ -391,7 +391,7 @@ The allocation path creates a new instruction loop that emits by home, reusing t
 |---|---|
 | `Const t0 = K` | `mov rd, #K`; if rd is spilled → `mov x0,#K; stur x0,slot` |
 | `Copy t0 = t1` | `mov rd, ra` (0 instructions when rd==ra); if either side is spilled, the old path |
-| `Binop t0 = a op b` | one `op rd, ra, rb` (comparisons: `cmp ra,rb; cset rd,cond`; `%` uses x2: `sdiv x2,ra,rb; msub rd,x2,rb,ra`; `u64.ushr`/`u64.udiv`/`u64.urem`: `lsrv`/`udiv`/`udiv x2`+`msub`); a spilled operand is loaded into x0/x1 first |
+| `Binop t0 = a op b` | one `op rd, ra, rb` (comparisons: `cmp ra,rb; cset rd,cond`; `%` uses x2: `sdiv x2,ra,rb; msub rd,x2,rb,ra`; `u64.ushr`/`u64.udiv`/`u64.urem`/`u64.ult`: `lsrv`/`udiv`/`udiv x2`+`msub`/`cmp`+`cset lo`); a spilled operand is loaded into x0/x1 first |
 | `Load t0 = load[t1 + k]` | `ldr rd, [ra, #k]` (width 1 uses `ldrb wd`; when k is not a scale/range match, `mov x9; add` first) |
 | `Store[t1 + k] = t2` | `str rb, [ra, #k]` |
 | `Branch cond, L1, L2` | `cbnz rcond, L1; b L2`; a spilled cond is loaded into x0 first |
