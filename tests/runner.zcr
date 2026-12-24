@@ -434,6 +434,22 @@ fn runner_alloc(bytes) i64 {
     return mem;
 }
 
+// Dispatch independent suites by measured cost, without changing the public
+// suite table, selection rules, or stable report order. Linux's build driver
+// owns two internal lanes; start that alongside the longest native suites.
+fn suite_priority(name, target) i64 {
+    if (!eq_str(target, "linux-x86_64")) { return 8; }
+    if (eq_str(name, "build")) { return 0; }
+    if (eq_str(name, "native_driver")) { return 1; }
+    if (eq_str(name, "asm")) { return 2; }
+    if (eq_str(name, "driver")) { return 3; }
+    if (eq_str(name, "parse")) { return 4; }
+    if (eq_str(name, "regalloc")) { return 5; }
+    if (eq_str(name, "codegen")) { return 6; }
+    if (eq_str(name, "zincaras") || eq_str(name, "windows")) { return 7; }
+    return 8;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 7) { return usage(); }
@@ -870,6 +886,20 @@ fn main(hp, sp) i64 {
     var slots = 0;
     var next = 0;
     var running = 0;
+    let order = runner_alloc(count * 8);
+    var order_n = 0;
+    var rank = 0;
+    while (rank <= 8) {
+        i = 0;
+        while (i < count) {
+            if (get64(selected + i * 8) != 0 && suite_priority(nbuf + i * 64, target) == rank) {
+                put64(order + order_n * 8, i);
+                order_n = order_n + 1;
+            }
+            i = i + 1;
+        }
+        rank = rank + 1;
+    }
 
     // Bootstrap self-host was spawned before the pool. Put it in the same pid table so the pool's
     // wait4(-1) does not reap it behind our back; kind 2 only records its status.
@@ -880,15 +910,12 @@ fn main(hp, sp) i64 {
     }
 
     tst_out("\n");
-    while (next < count) {
-        if (get64(selected + next * 8) == 0) {
-            next = next + 1;
-            continue;
-        }
+    while (next < order_n) {
         if (running >= jobs) { break; }
-        put64(suite_start + next * 8, sys_monotonic_ns());
+        let dispatch = get64(order + next * 8);
+        put64(suite_start + dispatch * 8, sys_monotonic_ns());
         let before = slots;
-        slots = start(ctx, next, slots);
+        slots = start(ctx, dispatch, slots);
         if (slots > before) { running = running + 1; }
         next = next + 1;
     }
@@ -937,15 +964,12 @@ fn main(hp, sp) i64 {
                     put64(suite_elapsed + idx * 8, ended - began);
                 }
                 running = running - 1;
-                while (next < count) {
-                    if (get64(selected + next * 8) == 0) {
-                        next = next + 1;
-                        continue;
-                    }
+                while (next < order_n) {
                     if (running >= jobs) { break; }
-                    put64(suite_start + next * 8, sys_monotonic_ns());
+                    let dispatch = get64(order + next * 8);
+                    put64(suite_start + dispatch * 8, sys_monotonic_ns());
                     let before = slots;
-                    slots = start(ctx, next, slots);
+                    slots = start(ctx, dispatch, slots);
                     if (slots > before) {
                         running = running + 1;
                         live = live + 1;
