@@ -110,17 +110,32 @@ printf '%s\n' '  Checking and staging text sources...'
     xargs -0 -P 4 -n 32 sh -eu -c '
         staged=$1
         shift
+        batch=$(mktemp "$staged/../.source-text.XXXXXXXX")
+        cleanup() { rm -f -- "$batch"; }
+        trap cleanup EXIT
         for file do
             [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
             parent="$staged/${file%/*}"
             [ -d "$parent" ] || mkdir -p "$parent"
             cp "$file" "$staged/$file"
-            if ! iconv -f UTF-8 -t UTF-8 "$staged/$file" >/dev/null 2>&1 ||
-               ! tr -d "\000" < "$staged/$file" | cmp -s - "$staged/$file"; then
-                echo "Expected UTF-8 text: $file" >&2
-                exit 1
-            fi
+            cat "$staged/$file" >> "$batch"
+            # An ASCII newline cannot complete a partial UTF-8 sequence.
+            # It preserves each file boundary and adds no zero bytes.
+            printf "\n" >> "$batch"
         done
+        if ! iconv -f UTF-8 -t UTF-8 "$batch" >/dev/null 2>&1 ||
+           ! tr -d "\000" < "$batch" | cmp -s - "$batch"; then
+            # Preserve the original filename diagnostic on invalid text.
+            for file do
+                if ! iconv -f UTF-8 -t UTF-8 "$staged/$file" >/dev/null 2>&1 ||
+                   ! tr -d "\000" < "$staged/$file" | cmp -s - "$staged/$file"; then
+                    echo "Expected UTF-8 text: $file" >&2
+                    exit 1
+                fi
+            done
+            echo "Source text batch validation failed" >&2
+            exit 1
+        fi
     ' sh "$staged" < "$work/hash-inputs"
     # The native source bridge resolves manifest entries from its source
     # root. Ensure declared inputs are themselves in this isolated tree.
