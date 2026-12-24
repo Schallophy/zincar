@@ -48,11 +48,11 @@ fn dce_pure(x){
   }
   return 0;
 }
-fn dce_count(x,uc){
+fn dce_mark_uses(x,marks,epoch){
   var s=0;
   while(s<3){
     if(vtag(x+32,s)==1){
-      put64(uc+vnum(x+32,s)*8,get64(uc+vnum(x+32,s)*8)+1);
+      put64(marks+vnum(x+32,s)*8,epoch);
     }
     s=s+1;
   }
@@ -63,28 +63,29 @@ fn dce_count(x,uc){
     while(j<i_nargs(x)){
       if(get64(ap+j*16)==1){
         let n=get64(ap+j*16+8);
-        put64(uc+n*8,get64(uc+n*8)+1);
+        put64(marks+n*8,epoch);
       }
       j=j+1;
     }
   }
   return 0;
 }
-// Intra-function dead temp elimination. "Whole-function use count" is the conservative
+// Intra-function dead temp elimination. Whole-function use presence is the conservative
 // criterion: a pure definition's dst is kept as long as it has any use; after deletion
 // the next round recomputes, so dead chains (a used only by b, b used by none) are
 // collected round by round. Loop back-edge uses count too, so back-edge values survive.
-fn dce_func_insns(f){
-  let uc=alloc(TMP_MAX*8);
+// One epoch per round distinguishes both removed uses and function-local temp IDs.
+fn dce_func_insns(f,marks,epoch){
+  var stamp=epoch;
   var changed=1;
   var round=0;
   while(changed!=0&&round<8){
     changed=0;
-    var i=0;
-    while(i<TMP_MAX){put64(uc+i*8,0);i=i+1;}
+    stamp=stamp+1;
+    if(stamp==0){zcr_memset(marks,0,TMP_MAX*8);stamp=1;}
     var x=fn_head(f);
     while(x!=0){
-      dce_count(x,uc);
+      dce_mark_uses(x,marks,stamp);
       if(x==fn_tail(f)){break;}
       x=i_next(x);
     }
@@ -93,7 +94,7 @@ fn dce_func_insns(f){
     while(x!=0){
       let nx=i_next(x);
       let d=i_dst(x);
-      if(d>=0&&dce_pure(x)!=0&&get64(uc+d*8)==0){
+      if(d>=0&&dce_pure(x)!=0&&get64(marks+d*8)!=stamp){
         if(prev==0){put64(f+24,nx);}
         else{put64(prev+104,nx);}
         if(fn_tail(f)==x){put64(f+32,prev);}
@@ -105,7 +106,7 @@ fn dce_func_insns(f){
     }
     round=round+1;
   }
-  return 0;
+  return stamp;
 }
 fn dce_build_table(h,table,mask)i64{
   var f=fns(h);
@@ -199,9 +200,13 @@ fn dce_module(h){
   fn_meta_free(q,n*8);
   fn_meta_free(table,slots*8);
   // Intra-function dead temps (pure definitions with no use in the whole function).
+  // A single zeroed scratch table serves every function and elimination round.
+  let uses=alloc(TMP_MAX*8);
+  zcr_memset(uses,0,TMP_MAX*8);
+  var epoch=0;
   f=fns(h);
   while(f!=0){
-    dce_func_insns(f);
+    epoch=dce_func_insns(f,uses,epoch);
     f=get64(f);
   }
   // Data section: keep only symbols referenced by a `Global` instruction of a **reachable**
