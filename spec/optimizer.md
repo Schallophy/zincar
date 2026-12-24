@@ -10,6 +10,8 @@
 > (`compiler/ind.zcr`, part of the same `--opt`, with `--no-ind` turning just that off);
 > function-level + intra-function dead code elimination **is implemented** (`compiler/dce.zcr`, `--no-dce` turning just that off).
 > The matching register allocation now **picks the spill candidates by loop weight** (`compiler/regalloc.zcr`).
+> Bounds-check elision for proven range loops **is implemented in lowering** (`compiler/codegen.zcr`): it is not a
+> `--opt` rewrite and it never weakens a check it cannot prove (see §5.2).
 > Date: 2026-12-12 (register allocation, inlining, constant folding, LICM, address induction and DCE landed on 2026-12-13)
 > Scope: which layer the optimizations live in, in what order they are done, and what the first increment is.
 > Prototype: `experiments/opt_proto/` (implemented in zincar, see §7).
@@ -317,6 +319,16 @@ fails, treat it as a semantic bug and do not merge.
   all break.
 - `--emit=ir --opt` is the only entry point to inspect the optimization result; the IR it outputs is not a literal translation of the source,
   and this must be stated clearly in the documentation and in the test names.
+- **One deliberate exception, in lowering:** a proven range loop omits its redundant index check. The frontend still performs no
+  algebraic rewrite; it records a per-loop proof (index binding, base binding, kind, bound) and `gen_index_addr_var` skips the check
+  only when the indexed base and index are exactly that loop's base and induction binding. The proof is accepted only for
+  `for i in 0..len(a)` (with `a` a fixed `[N]T` or a non-`var` slice binding) and `for i in 0..N` over a fixed `[N]T` of exactly
+  that length, with the lower bound the literal `0`. Mutable slice bindings, a different base, an index other than the binding
+  (`i+1`), and any other range keep the check and the trap. Each loop push clears its proof slot and each function starts with an
+  empty table; a slot is consulted only for a depth below the current loop count, so a reused binding record can never inherit a
+  stale proof. Because the check is removed rather than weakened, the interpreter and all backends see the same
+  checked semantics for every access the compiler cannot prove; `tests/opt.zcr` pins both the elided and the retained shapes,
+  including a mutable slice that is shortened inside the loop and must still trap.
 - The current IR text parser has a boundary: `load[immediate + 0]`, `store[immediate + 0]`
   and `br immediate, L1, L2` are rejected (the syntax table allows them, but the implementation of `parse_inst` only accepts
   `tN/pN`). The optimizer must avoid these three shapes, otherwise the `print → parse` round-trip fails.
