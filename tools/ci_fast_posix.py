@@ -201,6 +201,38 @@ def prepare_installed(root, target, payload):
     FROZEN["BOOT"]["publish_posix_install"](root, target, compiler, assembler)
 
 
+def extra_driver_bytes(root):
+    """Read the same-run installed driver and its manifest as regular files."""
+    cache = root / ".build"
+    names = ("zincar-native", "native-driver.json")
+    if not any(os.path.lexists(cache / name) for name in names):
+        return {}
+    return {name: FROZEN["read_regular"](cache / name, limit)
+            for name, limit in zip(names, (FROZEN["MAX_TOOL"], FROZEN["MAX_MANIFEST"]))}
+
+
+def prepare_extra(root, installed_root, target, payload):
+    """Isolate extra tests without recompiling the already installed driver."""
+    materialize(root, target, payload)
+    files = extra_driver_bytes(installed_root)
+    if files:
+        # The source of this driver is the verified current payload and this
+        # run's installation, never a previous PR or shared writable cache.
+        validate = runpy.run_path(str(ROOT / "bin/zincar"))["validate_native_driver"]
+        _, status, detail = validate(installed_root, installed_root / ".build", target)
+        if status != "ok" or extra_driver_bytes(installed_root) != files:
+            raise ValueError(f"extra regressions require a stable installed driver: {status}: {detail}")
+        for name, data in files.items():
+            path = root / ".build" / name
+            with path.open("xb") as output:
+                output.write(data)
+            path.chmod(0o700 if name == "zincar-native" else 0o600)
+        _, status, detail = validate(root, root / ".build", target)
+        if status != "ok" or extra_driver_bytes(root) != files:
+            raise ValueError(f"extra regression driver copy did not validate: {status}: {detail}")
+    return files
+
+
 def check_unchanged(before, root, target, message):
     if before != snapshot(root, target):
         raise ValueError(message)
@@ -314,6 +346,8 @@ def main():
     p.add_argument("--source-root", type=Path,
                    help="clean exact-HEAD checkout used for source recipe staging")
     p.add_argument("--installed-root", type=Path)
+    p.add_argument("--extra-root", type=Path,
+                   help="independent exact-HEAD Linux checkout for all extra regressions")
     p.add_argument("--base-sha", default="")
     p.add_argument("--jobs", type=int, default=4)
     args = p.parse_args()
@@ -340,6 +374,14 @@ def main():
         if args.installed_root == args.strict_root or args.installed_root == args.source_root:
             raise ValueError("installation proof needs an independent clean checkout")
         check_checkout(args.installed_root, expected)
+    if args.extra_root is not None:
+        if (target != "linux-x86_64" or args.installed_root is None
+                or os.path.lexists(args.source_root / "bootstrap.lock")):
+            raise ValueError("parallel extra regressions require the native Linux install route")
+        args.extra_root = args.extra_root.resolve(strict=True)
+        if args.extra_root in (args.source_root, args.strict_root, args.installed_root):
+            raise ValueError("extra regressions need an independent clean checkout")
+        check_checkout(args.extra_root, expected)
     start = perf_counter()
     payload = baseline_inputs(args, target)
     if target == WINDOWS:
@@ -358,6 +400,9 @@ def main():
         prepare_installed(args.installed_root, target, payload)
         strict_before = snapshot(args.strict_root, target)
         installed_before = snapshot(args.installed_root, target)
+        if args.extra_root is not None:
+            extra_driver = prepare_extra(args.extra_root, args.installed_root, target, payload)
+            extra_before = snapshot(args.extra_root, target)
         # The independent lanes spend substantial time waiting on subprocesses.
         # Keep the full configured strict pool while installed shards run in
         # parallel; neither lane omits tests or shares a writable checkout.
@@ -375,13 +420,27 @@ def main():
                                "accept", target], args.installed_root,
                               logs / "installed.log"),
             }
+            if args.extra_root is not None:
+                commands["extra"] = (["bash", "tools/ci_posix_extra.sh", target, str(strict_jobs)],
+                                     args.extra_root, logs / "extra.log")
             run_supervised(commands)
-        print(f"FAST DAILY: concurrent strict({strict_jobs}) + installed lanes "
+        extra_label = " + extra" if args.extra_root is not None else ""
+        print(f"FAST DAILY: concurrent strict({strict_jobs}) + installed{extra_label} lanes "
               f"({perf_counter()-lanes_start:.3f}s)", flush=True)
         check_unchanged(strict_before, args.strict_root, target,
                         "strict tests rebuilt or changed a prepared current tool")
         check_unchanged(installed_before, args.installed_root, target,
                         "native install tests rebuilt or changed a prepared current tool")
+        if args.extra_root is not None:
+            check_unchanged(extra_before, args.extra_root, target,
+                            "extra tests rebuilt or changed a prepared current tool")
+            if (extra_driver_bytes(args.extra_root) != extra_driver
+                    or extra_driver_bytes(args.installed_root) != extra_driver):
+                raise ValueError("extra or installed lane changed the copied native driver")
+            if (revision(args.extra_root) != expected or subprocess.check_output(
+                    ["git", "status", "--porcelain", "--untracked-files=all"], cwd=args.extra_root)):
+                raise ValueError("extra regressions changed the exact checkout")
+            print("FAST DAILY: all extra native, LLVM, ABI and contract tests passed", flush=True)
     print(f"FAST DAILY: {target}; current tools unchanged ({perf_counter()-start:.3f}s)",
           flush=True)
 
