@@ -796,23 +796,37 @@ jobs:
           esac
           installed=../installed-source
           reusable=true
-          if [[ ! -d .build || -L .build || ! -d "$installed/.build" || -L "$installed/.build" ||
-                -e .build/zincar-native || -L .build/zincar-native ||
-                -e .build/native-driver.json || -L .build/native-driver.json ||
-                ! -f "$installed/.build/zincar-native" || -L "$installed/.build/zincar-native" ||
-                ! -f "$installed/.build/native-driver.json" || -L "$installed/.build/native-driver.json" ||
-                "$(git rev-parse HEAD)" != "$GITHUB_SHA" ||
-                "$(git -C "$installed" rev-parse HEAD)" != "$GITHUB_SHA" ||
-                -n "$(git status --porcelain --untracked-files=all)" ||
-                -n "$(git -C "$installed" status --porcelain --untracked-files=all)" ]]; then
+          reason=
+          if [[ ! -d .build || -L .build ]]; then
+            reason=strict-cache-missing-or-unsafe
+          elif [[ ! -d "$installed/.build" || -L "$installed/.build" ]]; then
+            reason=installed-cache-missing-or-unsafe
+          elif [[ -e .build/zincar-native || -L .build/zincar-native ||
+                  -e .build/native-driver.json || -L .build/native-driver.json ]]; then
+            reason=strict-driver-already-present
+          elif [[ ! -f "$installed/.build/zincar-native" || -L "$installed/.build/zincar-native" ||
+                  ! -f "$installed/.build/native-driver.json" || -L "$installed/.build/native-driver.json" ]]; then
+            reason=installed-driver-or-manifest-missing-or-unsafe
+          elif [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ||
+                  "$(git -C "$installed" rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            reason=checkout-head-mismatch
+          elif [[ -n "$(git status --porcelain --untracked-files=all)" ||
+                  -n "$(git -C "$installed" status --porcelain --untracked-files=all)" ]]; then
+            reason=checkout-not-clean
+          fi
+          if [[ -n "$reason" ]]; then
             reusable=false
           fi
           if [[ "$reusable" == true ]]; then
             for tool in "zincar1$suffix" "zincar1.base$suffix" "zincar-as$suffix" \
                         test/zincar1 test/zincar-as test/zincar-be; do
               if [[ ! -f ".build/$tool" || -L ".build/$tool" ||
-                    ! -f "$installed/.build/$tool" || -L "$installed/.build/$tool" ]] ||
-                 ! cmp -s ".build/$tool" "$installed/.build/$tool"; then
+                    ! -f "$installed/.build/$tool" || -L "$installed/.build/$tool" ]]; then
+                reason="comparison-tool-missing-or-unsafe:$tool"
+                reusable=false
+                break
+              elif ! cmp -s ".build/$tool" "$installed/.build/$tool"; then
+                reason="comparison-tool-byte-mismatch:$tool"
                 reusable=false
                 break
               fi
@@ -824,7 +838,7 @@ jobs:
             cp -p "$installed/.build/zincar-native" "$installed/.build/native-driver.json" .build/
             echo "Reused same-run installed native driver for extra regressions ($CI_TARGET)"
           else
-            echo "No eligible same-run installed driver; using the existing extra regression route"
+            echo "No eligible same-run installed driver ($CI_TARGET; $reason); using the existing extra regression route"
           fi
           bash tools/ci_posix_extra.sh "$CI_TARGET" 4
 

@@ -1,0 +1,261 @@
+#!/bin/sh
+# experiments/clbg/run.sh — build, verify and time the CLBG batch.
+#
+# POSIX shell only. No GPU, no network, no Python. Everything is written into
+# a temporary directory that is removed on exit (including on failure).
+#
+# Usage:
+#   sh experiments/clbg/run.sh
+#
+# Knobs (environment):
+#   CLBG_OFFICIAL=1   also run the official sizes once: nbody N=50000000 and
+#                     mandelbrot N=16000 against the C reference. This adds
+#                     roughly five minutes on a typical x86-64 machine.
+#   CLBG_RAW=1        additionally build nbody with --opt --raw and verify the
+#                     same N=1000 output, as a raw-mode parity check.
+#   CC=clang          C compiler for the references (default: cc).
+#   ZINCAR=...        Zincar launcher (default: ./bin/zincar).
+#
+# The timing table uses scaled sizes so five interleaved runs stay practical.
+# Official-size results for the small-output programs are recorded separately
+# by CLBG_OFFICIAL=1. See README.md for why, plus the nbody output note.
+
+set -eu
+
+case "$0" in
+    */*) here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) ;;
+    *) here=$(pwd) ;;
+esac
+root=$(CDPATH= cd -- "$here/../.." && pwd)
+cd "$root"
+
+ZINCAR=${ZINCAR:-./bin/zincar}
+CC=${CC:-cc}
+OFFICIAL=${CLBG_OFFICIAL:-0}
+RAW=${CLBG_RAW:-0}
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/clbg.XXXXXX")
+cleanup() { rm -rf "$tmp"; }
+trap cleanup EXIT HUP INT TERM
+
+say() { printf '%s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+# --- build ----------------------------------------------------------------
+
+say "== building (temp dir: $tmp)"
+
+build_zincar() { # name, mode-flag (or empty)
+    name=$1
+    mode=$2
+    out="$tmp/$name.z"
+    if [ -n "$mode" ]; then
+        # shellcheck disable=SC2086
+        "$ZINCAR" build --opt $mode "experiments/clbg/$name.zcr" -o "$out" \
+            || fail "zincar build $name.zcr ($mode)"
+    else
+        "$ZINCAR" build --opt "experiments/clbg/$name.zcr" -o "$out" \
+            || fail "zincar build $name.zcr"
+    fi
+}
+
+build_c() { # name, extra flags
+    name=$1
+    # shellcheck disable=SC2086
+    "$CC" -O2 -o "$tmp/$name.c" "experiments/clbg/c/$name.c" -lm $2 \
+        || fail "$CC -O2 $name.c"
+}
+
+build_zincar nbody ""
+build_zincar spectralnorm ""
+build_zincar fannkuchredux ""
+build_zincar mandelbrot ""
+if [ "$RAW" = "1" ]; then
+    build_zincar nbody "--raw" && mv "$tmp/nbody.z" "$tmp/nbody.raw" \
+        && build_zincar nbody ""
+fi
+
+build_c nbody ""
+build_c spectralnorm ""
+build_c fannkuchredux ""
+build_c mandelbrot ""
+
+say "   built 4 Zincar programs and 4 C references"
+
+# --- correctness ----------------------------------------------------------
+
+say ""
+say "== correctness"
+
+printf '%s\n' "-0.169075164" "-0.169087605" > "$tmp/nbody.expected"
+printf '%s\n' "1.274224153" > "$tmp/spectralnorm.expected"
+printf '%s\n' "3968050" "Pfannkuchen(12) = 65" > "$tmp/fannkuchredux.expected"
+
+# nbody: the published output file is for N=1000. Verify the exact text, and
+# verify that the C reference agrees at the same size.
+CLBG_N=1000 "$tmp/nbody.z" > "$tmp/nbody.1000.out" || fail "nbody N=1000 exit"
+cmp -s "$tmp/nbody.1000.out" "$tmp/nbody.expected" \
+    || fail "nbody N=1000 does not match the published output"
+"$tmp/nbody.c" 1000 > "$tmp/nbody.c.1000.out"
+cmp -s "$tmp/nbody.1000.out" "$tmp/nbody.c.1000.out" \
+    || fail "nbody N=1000 differs from the C reference"
+say "   nbody          N=1000       exact published text + C match"
+
+# spectralnorm: official N, official output text.
+CLBG_N=5500 "$tmp/spectralnorm.z" > "$tmp/spectralnorm.out" \
+    || fail "spectralnorm N=5500 exit"
+cmp -s "$tmp/spectralnorm.out" "$tmp/spectralnorm.expected" \
+    || fail "spectralnorm N=5500 does not match the official output"
+"$tmp/spectralnorm.c" 5500 > "$tmp/spectralnorm.c.out"
+cmp -s "$tmp/spectralnorm.out" "$tmp/spectralnorm.c.out" \
+    || fail "spectralnorm N=5500 differs from the C reference"
+say "   spectralnorm   N=5500       exact official text + C match"
+
+# fannkuchredux: official N, both official lines.
+"$tmp/fannkuchredux.z" > "$tmp/fannkuchredux.out" \
+    || fail "fannkuchredux N=12 exit"
+cmp -s "$tmp/fannkuchredux.out" "$tmp/fannkuchredux.expected" \
+    || fail "fannkuchredux N=12 does not match the official output"
+"$tmp/fannkuchredux.c" 12 > "$tmp/fannkuchredux.c.out"
+cmp -s "$tmp/fannkuchredux.out" "$tmp/fannkuchredux.c.out" \
+    || fail "fannkuchredux N=12 differs from the C reference"
+say "   fannkuchredux  N=12         both official lines + C match"
+
+# mandelbrot: byte-for-byte PBM against the C reference at small sizes.
+for n in 7 200 1000; do
+    CLBG_N=$n "$tmp/mandelbrot.z" > "$tmp/mandelbrot.$n.out" \
+        || fail "mandelbrot N=$n exit"
+    "$tmp/mandelbrot.c" "$n" > "$tmp/mandelbrot.c.$n.out"
+    cmp -s "$tmp/mandelbrot.$n.out" "$tmp/mandelbrot.c.$n.out" \
+        || fail "mandelbrot N=$n differs from the C reference"
+    bytes=$(wc -c < "$tmp/mandelbrot.$n.out" | tr -d ' ')
+    say "   mandelbrot     N=$n PBM identical ($bytes bytes)"
+done
+
+# Bad overrides must be rejected with a nonzero exit and a stderr message.
+for bad in 0 abc 12x ""; do
+    if CLBG_N="$bad" "$tmp/mandelbrot.z" > /dev/null 2> "$tmp/bad.err"; then
+        fail "mandelbrot accepted CLBG_N='$bad'"
+    fi
+    [ -s "$tmp/bad.err" ] || fail "mandelbrot rejected CLBG_N='$bad' without a message"
+done
+if CLBG_N=999999999 "$tmp/spectralnorm.z" > /dev/null 2> "$tmp/bad.err"; then
+    fail "spectralnorm accepted CLBG_N above its maximum"
+fi
+[ -s "$tmp/bad.err" ] || fail "spectralnorm over-max rejection had no message"
+say "   CLBG_N         malformed/zero/over-max rejected with stderr"
+
+if [ "$RAW" = "1" ]; then
+    CLBG_N=1000 "$tmp/nbody.raw" > "$tmp/nbody.raw.out" \
+        || fail "raw nbody N=1000 exit"
+    cmp -s "$tmp/nbody.raw.out" "$tmp/nbody.expected" \
+        || fail "raw nbody N=1000 does not match the published output"
+    say "   nbody --raw    N=1000       same published text"
+fi
+
+# --- official-size cross-checks (optional) --------------------------------
+
+if [ "$OFFICIAL" = "1" ]; then
+    say ""
+    say "== official sizes against the C reference (one run each)"
+    "$tmp/nbody.z" > "$tmp/nbody.50m.out" || fail "nbody official N exit"
+    "$tmp/nbody.c" 50000000 > "$tmp/nbody.c.50m.out"
+    cmp -s "$tmp/nbody.50m.out" "$tmp/nbody.c.50m.out" \
+        || fail "nbody official N differs from the C reference"
+    say "   nbody N=50000000 output: $(tr '\n' ' ' < "$tmp/nbody.50m.out")"
+
+    "$tmp/mandelbrot.z" > "$tmp/mandelbrot.16000.out" \
+        || fail "mandelbrot official N exit"
+    "$tmp/mandelbrot.c" 16000 > "$tmp/mandelbrot.c.16000.out"
+    cmp -s "$tmp/mandelbrot.16000.out" "$tmp/mandelbrot.c.16000.out" \
+        || fail "mandelbrot official N differs from the C reference"
+    say "   mandelbrot N=16000 sha256: $(sha256sum "$tmp/mandelbrot.16000.out" | cut -d' ' -f1)"
+    say "   mandelbrot N=16000 bytes:  $(wc -c < "$tmp/mandelbrot.16000.out" | tr -d ' ')"
+else
+    say ""
+    say "   (official-size nbody/mandelbrot runs skipped; set CLBG_OFFICIAL=1)"
+fi
+
+# --- timing ---------------------------------------------------------------
+
+say ""
+say "== timing (5 interleaved runs each, /usr/bin/time -f '%U %S %M')"
+
+NBODY_N=${CLBG_NBODY_N:-2000000}
+SPECTRAL_N=${CLBG_SPECTRAL_N:-1000}
+FANNKUCH_N=${CLBG_FANNKUCH_N:-10}
+MANDELBROT_N=${CLBG_MANDELBROT_N:-2000}
+say "   sizes: nbody=$NBODY_N spectralnorm=$SPECTRAL_N fannkuchredux=$FANNKUCH_N mandelbrot=$MANDELBROT_N"
+
+time_one() { # log, command...
+    log=$1
+    shift
+    /usr/bin/time -f '%U %S %M' -o "$tmp/.one" "$@" > /dev/null
+    cat "$tmp/.one" >> "$log"
+}
+
+median() {
+    sort -n | awk '
+        { v[NR] = $1 }
+        END {
+            if (NR == 0) { print "0.000"; exit }
+            if (NR % 2 == 1) { printf "%.3f\n", v[(NR + 1) / 2] }
+            else { printf "%.3f\n", (v[NR / 2] + v[NR / 2 + 1]) / 2 }
+        }'
+}
+
+: > "$tmp/nbody.z.t"
+: > "$tmp/nbody.c.t"
+: > "$tmp/spectralnorm.z.t"
+: > "$tmp/spectralnorm.c.t"
+: > "$tmp/fannkuchredux.z.t"
+: > "$tmp/fannkuchredux.c.t"
+: > "$tmp/mandelbrot.z.t"
+: > "$tmp/mandelbrot.c.t"
+
+i=0
+while [ "$i" -lt 5 ]; do
+    time_one "$tmp/nbody.z.t" env CLBG_N=$NBODY_N "$tmp/nbody.z"
+    time_one "$tmp/nbody.c.t" "$tmp/nbody.c" "$NBODY_N"
+    time_one "$tmp/spectralnorm.z.t" env CLBG_N=$SPECTRAL_N "$tmp/spectralnorm.z"
+    time_one "$tmp/spectralnorm.c.t" "$tmp/spectralnorm.c" "$SPECTRAL_N"
+    time_one "$tmp/fannkuchredux.z.t" env CLBG_N=$FANNKUCH_N "$tmp/fannkuchredux.z"
+    time_one "$tmp/fannkuchredux.c.t" "$tmp/fannkuchredux.c" "$FANNKUCH_N"
+    time_one "$tmp/mandelbrot.z.t" env CLBG_N=$MANDELBROT_N "$tmp/mandelbrot.z"
+    time_one "$tmp/mandelbrot.c.t" "$tmp/mandelbrot.c" "$MANDELBROT_N"
+    i=$((i + 1))
+done
+
+cpu_median() { awk '{ print $1 + $2 }' "$1" | median; }
+rss_median() { awk '{ print $3 }' "$1" | median; }
+
+say ""
+printf '%-14s %10s %10s %10s %10s %10s %10s\n' \
+    task N z_cpu c_cpu z_rss c_rss ratio
+printf '%-14s %10s %10s %10s %10s %10s %10s\n' \
+    -------------- ---------- ---------- ---------- ---------- ---------- ----------
+
+timing_row() { # task, N, zincar log, c log
+    zc=$(cpu_median "$3")
+    cc=$(cpu_median "$4")
+    zr=$(rss_median "$3")
+    cr=$(rss_median "$4")
+    awk -v t="$1" -v n="$2" -v zc="$zc" -v cc="$cc" -v zr="$zr" -v cr="$cr" '
+        BEGIN {
+            r = (cc > 0) ? zc / cc : 0
+            printf "%-14s %10d %10.3f %10.3f %10d %10d %8.2f\n",
+                   t, n, zc, cc, zr, cr, r
+        }'
+}
+
+timing_row nbody "$NBODY_N" "$tmp/nbody.z.t" "$tmp/nbody.c.t"
+timing_row spectralnorm "$SPECTRAL_N" "$tmp/spectralnorm.z.t" "$tmp/spectralnorm.c.t"
+timing_row fannkuchredux "$FANNKUCH_N" "$tmp/fannkuchredux.z.t" "$tmp/fannkuchredux.c.t"
+timing_row mandelbrot "$MANDELBROT_N" "$tmp/mandelbrot.z.t" "$tmp/mandelbrot.c.t"
+
+say ""
+say "z_cpu/c_cpu = median (user+sys) CPU seconds, z_rss/c_rss = median max RSS KB,"
+say "ratio = Zincar CPU seconds / C CPU seconds. Local reproduction only."
+
+say ""
+say "== done (temp dir removed)"

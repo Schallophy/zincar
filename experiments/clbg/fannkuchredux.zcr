@@ -1,0 +1,133 @@
+use std.io;
+// fannkuchredux.zcr — pancake-flipping permutation checksum.
+//
+// Official task:
+//   https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/fannkuchredux.html
+// Default N: 12.
+//
+// This follows the Benchmarks Game C entry's permutation-index order and
+// flip loop. The C reference uses one block (the whole of n!) so the checksum
+// and maximum flip count are deterministic; this port does the same.
+//
+// N is capped at 12 because 12! is the official size and a larger override
+// would run for hours. The arrays are sized for the supported range.
+
+include "clbg_util.zcr";
+
+const FANNKUCH_MAX_N = 12;
+
+fn fannkuch_factorial(n: i64) i64 {
+    var value = 1;
+    var i = 2;
+    while (i <= n) {
+        value = value * i;
+        i = i + 1;
+    }
+    return value;
+}
+
+fn fannkuch_run(n: i64) i64 {
+    var count: [FANNKUCH_MAX_N + 1]i64 = [];
+    var temp: [FANNKUCH_MAX_N + 1]u8 = [];
+    var current: [FANNKUCH_MAX_N + 1]u8 = [];
+
+    var i = 0;
+    while (i < n) {
+        current[i] = i.trunc_u8();
+        count[i] = 0;
+        i = i + 1;
+    }
+    count[0] = 0;
+
+    let total = fannkuch_factorial(n);
+    var checksum = 0;
+    var maximum_flip_count = 0;
+    var permutation_index = 0;
+
+    while (permutation_index < total) {
+        if (current[0] > 0) {
+            i = 1;
+            while (i < n) {
+                temp[i] = current[i];
+                i = i + 1;
+            }
+
+            var flip_count = 1;
+            var first_value: i64 = current[0];
+            while (temp[first_value] > 0) {
+                let new_first_value: i64 = temp[first_value];
+                temp[first_value] = first_value.trunc_u8();
+
+                if (first_value > 2) {
+                    var low_index = 1;
+                    var high_index = first_value - 1;
+                    while (1) {
+                        let t = temp[high_index];
+                        temp[high_index] = temp[low_index];
+                        temp[low_index] = t;
+
+                        let low_before = low_index;
+                        let high_before = high_index;
+                        low_index = low_index + 1;
+                        high_index = high_index - 1;
+                        if (!(low_before + 3 <= high_before && low_index < 16)) {
+                            break;
+                        }
+                    }
+                }
+
+                first_value = new_first_value;
+                flip_count = flip_count + 1;
+            }
+
+            if (permutation_index % 2 == 0) {
+                checksum = checksum + flip_count;
+            } else {
+                checksum = checksum - flip_count;
+            }
+            if (flip_count > maximum_flip_count) {
+                maximum_flip_count = flip_count;
+            }
+        }
+
+        permutation_index = permutation_index + 1;
+        if (permutation_index >= total) { break; }
+
+        var first_value: i64 = current[1];
+        current[1] = current[0];
+        current[0] = first_value.trunc_u8();
+
+        var level = 1;
+        while (1) {
+            count[level] = count[level] + 1;
+            if (count[level] <= level) { break; }
+            count[level] = 0;
+
+            level = level + 1;
+            let new_first_value: i64 = current[1];
+            current[0] = new_first_value.trunc_u8();
+
+            var j = 1;
+            while (j < level) {
+                current[j] = current[j + 1];
+                j = j + 1;
+            }
+            current[level] = first_value.trunc_u8();
+            first_value = new_first_value;
+        }
+    }
+
+    if (clbg_write_i64(io::STDOUT, checksum) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, "\nPfannkuchen(") != 0) { return 3; }
+    if (clbg_write_i64(io::STDOUT, n) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, ") = ") != 0) { return 3; }
+    if (clbg_write_i64(io::STDOUT, maximum_flip_count) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, "\n") != 0) { return 3; }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let n = clbg_n(sp, 12, FANNKUCH_MAX_N, "fannkuchredux");
+    if (n < 0) { return 2; }
+    return fannkuch_run(n);
+}
