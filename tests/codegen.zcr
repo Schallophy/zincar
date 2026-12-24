@@ -358,6 +358,49 @@ fn cg_scale(st, flat, gen, ir, src, flatout, irfile, role, main_call, env, out, 
     return 0;
 }
 
+// A large literal pool must preserve first-appearance ordinals, exact bytes
+// (including embedded NULs), collisions and reuse across table growth.
+fn cg_literal_pool(st, gen, scratch, env) i64 {
+    let src=alloc(1024);
+    tst_path(src,scratch,"literal-pool.zcr");
+    let text=alloc(65536);
+    let want=alloc(65536);
+    var off=tst_append(text,0,"fn sink(x: str) i64 { return 0; }\nfn main() i64 {\n");
+    var size=0;
+    var i=0;
+    while(i<300){
+        off=tst_append(text,off,"sink(\"value-");
+        off=tst_append_dec(text,off,i);
+        off=tst_append(text,off,"\\x00-tail\");\n");
+        size=tst_append(want,size,"data .str");
+        size=tst_append_dec(want,size,i);
+        size=tst_append(want,size," \"value-");
+        size=tst_append_dec(want,size,i);
+        size=tst_append(want,size,"\\x00-tail\\x00\"\n");
+        i=i+1;
+    }
+    // Aa and B@ collide under the polynomial byte hash, but are not equal.
+    off=tst_append(text,off,"sink(\"Aa\");\nsink(\"B@\");\nsink(\"value-0\\x00-tail\");\nsink(\"B@\");\nsink(\"Aa\");\nreturn 0;\n}\n");
+    size=tst_append(want,size,"data .str300 \"Aa\\x00\"\ndata .str301 \"B@\\x00\"\n");
+    if(tst_write_n(src,text,off,env)!=0){
+        tst_bad(st,"cannot write literal pool fixture");
+        return 0;
+    }
+    let argv=alloc(3*8);
+    put64(argv,gen);put64(argv+8,src);put64(argv+16,0);
+    let out=alloc(OUT_CAP);
+    let r=tst_capture(argv,env,out,OUT_CAP-1);
+    let n=tst_len(r);
+    if(tst_code(r)==0&&n>size&&tst_eq(out,size,want,size)==1&&
+       tst_find(out,n,"data .str302 ")<0&&
+       tst_find(out,n,"t302 = global .str0\n  call sink(t302)\n  t303 = global .str301\n  call sink(t303)\n  t304 = global .str300\n")>=0){
+        tst_ok(st,"literal pool ordinals, embedded NUL, collision, growth and reuse");
+    }else{
+        tst_bad(st,"literal pool changed ordinal, bytes or reuse after growth");
+    }
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -408,6 +451,7 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "codegen");
     }
     tst_ok(st, "Fallback layer tool ready");
+    cg_literal_pool(st,gen,scratch,env);
 
     let flatout = alloc(1024);
     tst_path(flatout, scratch, "flat.zcr");
