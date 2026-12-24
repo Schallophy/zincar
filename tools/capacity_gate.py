@@ -1,5 +1,6 @@
 """Exercise and report live capacity with the freshly bootstrapped native pair."""
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import re
 from pathlib import Path
 import struct
@@ -66,9 +67,18 @@ def parse_report(output, kind):
     return result
 
 
-def assembler_usage(assembler, cas, flag, cwd, *options):
+def assembler_usage(assembler, cas, flag, cwd, *options, parallel=False):
     argv = [assembler, cas.name, flag, *options]
-    info = parse_report(invoke([*argv, "--capacity-report"], cwd=cwd).stdout, "assembler")
+    if parallel:
+        # Both commands read the same immutable CAS and write only stdout.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            report_job = pool.submit(invoke, [*argv, "--capacity-report"], cwd=cwd)
+            image_job = pool.submit(invoke, argv, cwd=cwd)
+            report = report_job.result().stdout
+            image = image_job.result().stdout
+    else:
+        report = invoke([*argv, "--capacity-report"], cwd=cwd).stdout
+    info = parse_report(report, "assembler")
     if info["input_bytes"][0] != cas.stat().st_size:
         raise ValueError("assembler report did not count all raw input bytes")
     # Independent fixture check: every distinct definition is stored in one
@@ -77,7 +87,8 @@ def assembler_usage(assembler, cas, flag, cwd, *options):
               if (m := re.fullmatch(rb"([A-Za-z_.][A-Za-z0-9_.]*):", line.strip()))}
     if not labels or info["symbol_slots"] != (len(labels), None):
         raise ValueError(f"assembler symbol occupancy does not match definitions: {flag}")
-    image = invoke(argv, cwd=cwd).stdout
+    if not parallel:
+        image = invoke(argv, cwd=cwd).stdout
     if info["image_bytes"][0] != len(image):
         raise ValueError("assembler reports an image size different from the emitted binary")
     if ("import_slots" in info) != (flag == "--target=windows-x86_64"):
@@ -89,7 +100,22 @@ def verify(target, compiler, assembler):
     flag = f"--target={target}"
     modules = invoke([sys.executable, "-I", "-B", "tools/tool_policy.py",
                       "--live-main-module-args"]).stdout.decode("ascii").splitlines()
-    result = invoke([compiler, "compiler/main.zcr", flag, "--capacity-usage", *modules])
+    capacity_argv = [compiler, "compiler/main.zcr", flag, "--capacity-usage", *modules]
+    ir_argv = [compiler, "compiler/main.zcr", flag, "--ir-arena-usage", *modules]
+    self_argv = [compiler, "compiler/main.zcr", flag, *modules]
+    parallel = target == "linux-x86_64"
+    if parallel:
+        # Keep three independent compiler invocations and their exact
+        # reports; only overlap the read-only translations.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            capacity_job = pool.submit(invoke, capacity_argv)
+            ir_job = pool.submit(invoke, ir_argv)
+            self_job = pool.submit(invoke, self_argv)
+            result = capacity_job.result()
+            ir_result = ir_job.result()
+            self_cas = self_job.result().stdout
+    else:
+        result = invoke(capacity_argv)
     stats = parse_usage(result.stdout)
 
     if stats[7] is not None or stats[6] <= 0:
@@ -101,8 +127,9 @@ def verify(target, compiler, assembler):
     print(f"Compiler capacity: live AST nodes {stats[4]} (dynamic)", flush=True)
     # The live stress fixtures below retain the former token, AST and
     # function boundaries independently of historical compiler snapshots.
-    ir_argv = [compiler, "compiler/main.zcr", flag, "--ir-arena-usage", *modules]
-    ir = parse_report(invoke(ir_argv).stdout, "ir")
+    if not parallel:
+        ir_result = invoke(ir_argv)
+    ir = parse_report(ir_result.stdout, "ir")
     used, budget = ir["lowering_arena_bytes"]
     if not 0 < used < budget or used % 8:
         raise ValueError(f"invalid aligned compiler IR watermark: {used}/{budget}")
@@ -200,9 +227,10 @@ def verify(target, compiler, assembler):
         cas = work / "self.cas"
         # Keep the source root relative to the repository cwd, as for ir_argv.
         # Native Windows include resolution expects the same relative form.
-        self_cas = invoke([compiler, "compiler/main.zcr", flag, *modules]).stdout
+        if not parallel:
+            self_cas = invoke(self_argv).stdout
         cas.write_bytes(self_cas)
-        info = assembler_usage(assembler, cas, flag, work)
+        info = assembler_usage(assembler, cas, flag, work, parallel=parallel)
         for key, (count, limit) in info.items():
             print(f"Assembler capacity ({target}): {key} {count}/{limit if limit is not None else '-'}",
                   flush=True)
