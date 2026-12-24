@@ -34,12 +34,14 @@ run_task() {
             sh tools/check-llvm-narrow-width.sh .build/test/zincar1 "$CI_TARGET"
             ;;
         linux-generics)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -I -B tests/generic_functions.py
             python3 -B tests/generic_enums.py
             python3 -B tests/ast_chunks.py
             python3 -B tests/generic_enum_templates.py
             ;;
         linux-values)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -B tests/option_result.py
             python3 -B tests/value_semantics.py
             python3 -B tests/value_region.py
