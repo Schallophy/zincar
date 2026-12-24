@@ -271,7 +271,22 @@ Ordinary `f64` and `f32` scalar values are available across the four-platform
 matrix (Linux x86-64, Intel macOS, macOS arm64 and Windows x86-64) on native
 and LLVM backends, as described in [`spec/f64.md`](../spec/f64.md) and
 [`spec/f32.md`](../spec/f32.md). They do not mix implicitly with integers,
-`bool`, each other, or aggregates; use the explicit typed conversion builtins.
+`bool` or each other; use the explicit typed conversion builtins. Fixed arrays
+(`[N]f64`) and views (`f64[]` / `readonly f64[]`) are ordinary standalone
+types, so numeric loops can index them directly instead of storing bit
+patterns:
+
+```zincar
+fn mean(xs: readonly f64[]) f64 {
+    var total = f64_from_i64(0);
+    var i = 0;
+    while (i < len(xs)) {
+        total = total + xs[i];
+        i = i + 1;
+    }
+    return total / f64_from_i64(len(xs));
+}
+```
 Both format in f-string placeholders on their supported targets through the
 canonical bit-pattern kernels `lib/f64_format.zcr` and `lib/f32_format.zcr`.
 For deterministic bit-pattern parsing use `use std.f64_parse` /

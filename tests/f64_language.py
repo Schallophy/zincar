@@ -158,6 +158,23 @@ def f64(work):
                 assert p.returncode == 0, p
                 p = run(exe)
                 assert p.returncode == 1 and b"i64_from_f64 out of range" in p.stderr, p
+    # Ordinary fixed arrays and views of f64/f32.
+    for backend in ("native", "llvm"):
+        for opt_index, opt in enumerate(([], ["--opt"])):
+            built = executable(work, f"arrays-{backend}-{opt_index}")
+            args = [DRIVER, "build", "--safe", f"--backend={backend}", *opt,
+                    "-o", built, ROOT / "tests/fixtures/f64/arrays.zcr"]
+            p = run(*args)
+            assert p.returncode == 0, (args, p)
+            p = run(built)
+            assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (args, p)
+            oob = executable(work, f"array-oob-{backend}-{opt_index}")
+            args = [DRIVER, "build", "--safe", f"--backend={backend}", *opt,
+                    "-o", oob, ROOT / "tests/fixtures/f64/array_oob.zcr"]
+            p = run(*args)
+            assert p.returncode == 0, (args, p)
+            p = run(oob)
+            assert p.returncode == 1 and b"index out of bounds" in p.stderr, (args, p)
     # Target-independent bit-pattern kernel through native and LLVM, plus
     # actual f64 runtime values through the same public API.
     for backend in ("native", "llvm"):
@@ -184,7 +201,6 @@ def f64_diagnostics(work):
         "fn f(x:f64) f64{if(x==f64_from_i64(1)){return x;}} fn main() i64{return 0;}",
         "var g:f64=0; fn main() i64{return 0;}",
         "struct S{x:f64} fn main() i64{return 0;}",
-        "fn main() i64{let a:[2]f64=[];return 0;}",
     ):
         path.write_text(source)
         p = run(DRIVER, "check", path)
@@ -320,12 +336,8 @@ def f32_diagnostics(work):
         ("struct S{x:f32} fn main() i64{return 0;}", b"f32 fields are not supported"),
         ("var g:f64=0; fn main() i64{return 0;}", b"f64 globals are not supported"),
         ("struct S{x:f64} fn main() i64{return 0;}", b"f64 fields are not supported"),
-        ("fn main() i64{let a:[2]f64=[];return 0;}", b"Unknown type f64"),
-        ("fn main() i64{let p:f64[]=0;return 0;}", b"f64 views are not supported"),
         ("enum E { V(f32) } fn main() i64{return 0;}", b"f32 payloads are not supported"),
-        ("fn main() i64{let a:[2]f32=[];return 0;}", b"Unknown type f32"),
         ("fn main() i64{let p:*f32=0;return 0;}", b"C float pointers require emit-c-abi"),
-        ("fn main() i64{let p:f32[]=0;return 0;}", b"f32 views are not supported"),
         ("fn id<T>(x:T) T{return x;} fn main() i64{let x=id(f32_from_i64(1));return 0;}",
          b"requires a known scalar argument"),
         ("fn main() i64{var a=f32_from_i64(1);let b=f64_from_i64(2);a=b;return 0;}",
