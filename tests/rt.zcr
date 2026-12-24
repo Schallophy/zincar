@@ -99,6 +99,46 @@ fn rt_run_ir(st, zbe, zas, ir, want, tflag, env, buf, caspath, binpath) i64 {
     return 0;
 }
 
+// Check the byte-for-byte contract, including alignment, tails and the
+// existing forward-copy behavior when two valid ranges overlap.
+fn rt_memory_words() i64 {
+    let actual = alloc(96);
+    let expected = alloc(96);
+    var src = 8;
+    while (src < 16) {
+        var dst = 4;
+        while (dst < 24) {
+            var n = 0;
+            while (n < 33) {
+                var i = 0;
+                while (i < 96) {
+                    put8(actual + i, (i * 3 + 5) & 255);
+                    put8(expected + i, (i * 3 + 5) & 255);
+                    i = i + 1;
+                }
+                zcr_memcpy(actual + dst, actual + src, n);
+                i = 0;
+                while (i < n) {
+                    put8(expected + dst + i, get8(expected + src + i));
+                    i = i + 1;
+                }
+                if (tst_eq(actual, 96, expected, 96) == 0) { return 0; }
+                zcr_memset(actual + dst, 0x1a5, n);
+                i = 0;
+                while (i < n) {
+                    put8(expected + dst + i, 0xa5);
+                    i = i + 1;
+                }
+                if (tst_eq(actual, 96, expected, 96) == 0) { return 0; }
+                n = n + 1;
+            }
+            dst = dst + 1;
+        }
+        src = src + 1;
+    }
+    return 1;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -112,6 +152,8 @@ fn main(hp, sp) i64 {
     let py = zcr_argv(sp, 5);
     let st = alloc(16);
     tst_reset(st);
+    if (rt_memory_words()) { tst_ok(st, "runtime memory copy/fill match forward byte reference"); }
+    else { tst_bad(st, "runtime memory copy/fill differ from byte reference"); }
 
     let envb = alloc(4096);
     let env = alloc(16);
