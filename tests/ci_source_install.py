@@ -44,18 +44,18 @@ def parallel_cold(host, sha, installed, strict, cold312, py39, py312):
 
     signal.signal(signal.SIGTERM, cancelled)
     with tempfile.TemporaryDirectory(prefix="zincar-posix-cold-") as directory:
-        commands, deadlines = {}, {}
+        cold_commands, acceptance_commands, deadlines = {}, {}, {}
         receipts = None
         if linux:
             # Use both original cold workers directly so a failure or
             # cancellation cannot leave a nested process-group supervisor.
-            commands, receipts, native = harness["prepare_lanes"](
+            cold_commands, receipts, native = harness["prepare_lanes"](
                 sha, roots[0], roots[3], py39, py312, directory)
             if not native:
                 raise ValueError("expected independent native cold workers")
-            deadlines = {name: 300 for name in commands}
+            deadlines = {name: 300 for name in cold_commands}
 
-        def add(name, root, phase):
+        def add(commands, name, root, phase):
             scratch = Path(directory) / f"{name}-tmp"
             scratch.mkdir()
             env = dict(os.environ)
@@ -64,22 +64,27 @@ def parallel_cold(host, sha, installed, strict, cold312, py39, py312):
                               env, Path(directory) / f"{name}.log")
 
         if not linux:
-            add("cold", roots[0], "cold")
-        add("installed", roots[1], "installed")
-        add("strict", roots[2], "strict")
+            add(cold_commands, "cold", roots[0], "cold")
+        add(acceptance_commands, "installed", roots[1], "installed")
+        add(acceptance_commands, "strict", roots[2], "strict")
         try:
-            elapsed = harness["supervise"](commands, parallel=True, timeout=1800,
-                                           lane_timeouts=deadlines)
+            # Preserve the independent cold-pair/zscan deadline on small
+            # runners. Overlap the two acceptance lanes after the cold proof
+            # finishes instead of competing with four simultaneous builds.
+            cold_elapsed = harness["supervise"](cold_commands, parallel=True, timeout=1800,
+                                                lane_timeouts=deadlines)
             if receipts is not None:
                 harness["compare_pairs"](receipts[9], receipts[12], both_native=True)
+            print(f"POSIX independent cold proof passed ({cold_elapsed:.3f}s)", flush=True)
+            acceptance_elapsed = harness["supervise"](acceptance_commands, parallel=True, timeout=1800)
             for root in roots:
                 actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
                 status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=root)
                 if actual != sha or status:
                     raise ValueError(f"cold acceptance changed the source checkout: {root}")
         finally:
-            harness["print_logs"](commands)
-        print(f"POSIX COLD PHASES PASS: {elapsed:.3f} s total", flush=True)
+            harness["print_logs"]({**cold_commands, **acceptance_commands})
+        print(f"POSIX COLD PHASES PASS: {cold_elapsed + acceptance_elapsed:.3f} s total", flush=True)
 
 
 def posix_installed(host, *, prepared=False):
