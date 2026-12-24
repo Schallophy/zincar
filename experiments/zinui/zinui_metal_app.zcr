@@ -121,6 +121,8 @@ extern "C" struct HostState {
     key_mods: i64,
     debug_mode: i64,
     fps_visible: i64,
+    selftest: i64,
+    synth: i64,
     status: i64,
     err_len: i64,
     err_buf: [512]u8
@@ -1061,6 +1063,9 @@ unsafe fn run_selftest() i32 {
     var window: *HostState = 0;
     unsafe { window = zinui_metal_window_create(app, device, 320, 200, "Zinui Metal selftest"); }
     if (window == 0) { report_error(app); return 23; }
+    // Real hardware input must not override the posted events below: a moved
+    // physical mouse would otherwise land in the queue after the synthetic one.
+    window.selftest = 1;
     let wlogical_w: i64 = win_width(window);
     let wlogical_h: i64 = win_height(window);
     let wdraw_w: i64 = win_drawable_width(window);
@@ -3185,6 +3190,7 @@ unsafe fn zinui_metal_wait_events_for(hs: *HostState, milliseconds: i32) {
 unsafe fn zinui_metal_test_mouse(hs: *HostState, kind: i32, x: i32, y: i32) {
     unsafe {
         if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
+        hs.synth = 1;
         let pool = objc_autoreleasePoolPush();
         var wpt: [2]i64 = [0, 0];
         zinui_msg_view_to_window(hs.view, x.trunc_i64(), y.trunc_i64(),
@@ -3210,6 +3216,7 @@ unsafe fn zinui_metal_test_mouse(hs: *HostState, kind: i32, x: i32, y: i32) {
                 zinui_send1_void_id(hs.view, "rightMouseUp:", up);
             }
         }
+        hs.synth = 0;
         objc_autoreleasePoolPop(pool);
     }
 }
@@ -3246,6 +3253,7 @@ unsafe fn zinui_utf8_encode(cp: i64, buf: u8[]) i64 {
 unsafe fn zinui_metal_test_key(hs: *HostState, keycode: i32, codepoint: i32, mods: i32) {
     unsafe {
         if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
+        hs.synth = 1;
         let pool = objc_autoreleasePoolPush();
         var wpt: [2]i64 = [0, 0];
         zinui_msg_view_to_window(hs.view, 0, 0, wpt);
@@ -3272,6 +3280,7 @@ unsafe fn zinui_metal_test_key(hs: *HostState, keycode: i32, codepoint: i32, mod
         zinui_send1_void_id(hs.view, "keyDown:", down);
         zinui_send1_void_id(hs.view, "keyUp:", up);
         if chars != 0 { objc_release(chars); }
+        hs.synth = 0;
         objc_autoreleasePoolPop(pool);
     }
 }
@@ -3816,6 +3825,10 @@ export "C" fn zinui_cb_view_responder(self: ObjCRef, cmd: ObjCRef, event: ObjCRe
     unsafe {
         let hs = zinui_get_host_state();
         if hs == 0 || event == 0 { return; }
+        // The inline self-test drives input through its own NSEvents. Drop live
+        // hardware events while it runs so the physical mouse cannot move hover
+        // out from under an assertion between the post and the drain.
+        if (hs.selftest != 0 && hs.synth == 0) { return; }
         if cmd == zinui_sel("keyDown:") {
             let mods = zinui_event_mods(event);
             let keycode = zinui_send0_u64(event, "keyCode");
