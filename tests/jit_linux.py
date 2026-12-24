@@ -287,11 +287,8 @@ def native_dispatch_and_cache_acceptance(work, installed, target, existing):
     print("  ok installed native dispatch, validation fallback and opt-in run cache")
 
 
-def native_driver_acceptance(work, installed, target, existing):
-    """Build the standalone native driver and exercise its clean `run` path."""
-    if target != "linux-x86_64":
-        print("  note: standalone native single-binary run proof covers Linux x86-64")
-        return
+def build_native_driver(work, installed, target, existing):
+    """Independently build the hosted driver from source for the cold proof."""
     must = existing["must"]
     clang = shutil.which("clang")
     must(clang, "clang is required to build the standalone native driver")
@@ -318,12 +315,47 @@ def native_driver_acceptance(work, installed, target, existing):
          str(installed / "tools/native_driver_host.c"), str(asm), "-o", str(driver)],
         cwd=work, timeout=180)
     must(link.returncode == 0, "native driver link failed", link)
+    return driver
+
+
+def native_driver_acceptance(work, installed, target, existing, *, reuse_verified=False):
+    """Exercise the standalone driver in a clean isolated installation."""
+    if target != "linux-x86_64":
+        print("  note: standalone native single-binary run proof covers Linux x86-64")
+        return
+    must = existing["must"]
+    if reuse_verified:
+        # The daily install phase has just built this driver from the verified
+        # current pair. Validate the unchanged release binary before copying
+        # it; the cold route and strict native_driver suite still build from
+        # source independently, and all clean-user tests below run unchanged.
+        cache = installed / ".build"
+        manifest = cache / "native-driver.json"
+        must(cache.is_dir() and not cache.is_symlink() and manifest.is_file()
+             and not manifest.is_symlink(), "prepared driver manifest is not regular")
+        pinned_manifest = manifest.read_bytes()
+        validate = runpy.run_path(str(installed / "bin/zincar"))["validate_native_driver"]
+        driver, status, detail = validate(installed, cache, target)
+        must(status == "ok" and driver is not None, "prepared native driver validation failed", detail)
+        driver = Path(driver)
+        must(driver.is_file() and not driver.is_symlink(), "prepared driver is not regular")
+        pinned_driver = driver.read_bytes()
+    else:
+        driver = build_native_driver(work, installed, target, existing)
 
     native_bin = work / "native bin"
     native_bin.mkdir()
     native_cli = native_bin / "zincar"
     shutil.copyfile(driver, native_cli)
     os.chmod(native_cli, 0o755)
+    if reuse_verified:
+        expected = json.loads(pinned_manifest)["tool"]
+        import hashlib
+        must(manifest.read_bytes() == pinned_manifest and driver.read_bytes() == pinned_driver
+             and native_cli.read_bytes() == pinned_driver and len(pinned_driver) == expected["size"]
+             and hashlib.sha256(pinned_driver).hexdigest() == expected["sha256"],
+             "prepared native driver changed while copying")
+        print("  reused verified same-run installed driver for clean-user acceptance")
     must(sorted(os.listdir(native_bin)) == ["zincar"],
          "clean native bin directory has unexpected files", list(native_bin.iterdir()))
 
@@ -418,6 +450,8 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--installed-root", type=Path,
                         help="disposable source-installed checkout to reuse instead of reinstalling")
+    parser.add_argument("--reuse-verified-driver", action="store_true",
+                        help="reuse the freshly installed and validated driver in the prepared daily lane")
     args = parser.parse_args(argv)
     machine = platform.machine()
     target = {"x86_64": "linux-x86_64", "aarch64": "linux-aarch64"}.get(machine)
@@ -426,6 +460,8 @@ def main(argv):
         return
     if target == "linux-aarch64" and args.installed_root is None:
         parser.error("AArch64 needs --installed-root with verified cross-installed tools")
+    if args.reuse_verified_driver and (target != "linux-x86_64" or args.installed_root is None):
+        parser.error("--reuse-verified-driver requires a prepared Linux x86-64 installation")
     existing = runpy.run_path(str(ROOT / "tests/jit.py"))
     run = existing["run"]
     must = existing["must"]
@@ -503,7 +539,8 @@ def main(argv):
         existing["test_arguments_and_binary_stdio"](work, installed)
         existing["test_compile_error_crash_ctrl_c"](work, installed)
         native_dispatch_and_cache_acceptance(work, installed, target, existing)
-        native_driver_acceptance(work, installed, target, existing)
+        native_driver_acceptance(work, installed, target, existing,
+                                 reuse_verified=args.reuse_verified_driver)
     print(f"INSTALLED LINUX JIT PASS ({target})")
 
 
