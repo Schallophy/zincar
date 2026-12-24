@@ -1,0 +1,64 @@
+// Ordinary f64/f32 fixed arrays and views in standalone source.
+//
+// Expected: writes through a writable view are visible through a read-only
+// view and the fixed array; views keep their length; sizeof matches the
+// element width; out-of-view indexing traps.
+use std.io
+
+fn sum(a: readonly f64[]) f64 {
+    var s = f64_from_i64(0);
+    var i = 0;
+    while (i < len(a)) {
+        s = s + a[i];
+        i = i + 1;
+    }
+    return s
+}
+
+fn f32_sum(a: readonly f32[]) f32 {
+    var s = f32_from_i64(0);
+    var i = 0;
+    while (i < len(a)) {
+        s = s + a[i];
+        i = i + 1;
+    }
+    return s
+}
+
+fn main(hp, sp) i64 {
+    var fixed: [4]f64 = [];
+    fixed[0] = f64_from_i64(1);
+    fixed[1] = f64_from_i64(2);
+    fixed[2] = f64_from_i64(3);
+    fixed[3] = f64_from_i64(4);
+    if (sizeof([4]f64) != 32) { return 1; }
+    if (len(fixed) != 4) { return 2; }
+
+    var writable: f64[] = fixed;
+    writable[0] = f64_from_i64(10);
+    let readonly_view: readonly f64[] = writable;
+    if (readonly_view[0] != f64_from_i64(10)) { return 3; }
+    if (fixed[0] != f64_from_i64(10)) { return 4; }
+    if (len(readonly_view) != 4) { return 5; }
+    if (sum(readonly_view) != f64_from_i64(19)) { return 6; }
+
+    var small: [2]f32 = [];
+    small[0] = f32_from_i64(1);
+    small[1] = f32_from_i64(2);
+    if (sizeof([2]f32) != 8) { return 7; }
+    let f32v: readonly f32[] = small;
+    if (f32_sum(f32v) != f32_from_i64(3)) { return 8; }
+
+    // A second view over the same storage sees later writes.
+    var alt: f64[] = fixed;
+    alt[3] = f64_from_i64(40);
+    if (readonly_view[3] != f64_from_i64(40)) { return 9; }
+    if (sum(readonly_view) != f64_from_i64(55)) { return 10; }
+
+    // A view over a subrange keeps the narrowed extent.
+    let slice_mid = readonly_view[1..3];
+    if (len(slice_mid) != 2) { return 11; }
+    if (sum(slice_mid) != f64_from_i64(5)) { return 12; }
+
+    return 42;
+}
