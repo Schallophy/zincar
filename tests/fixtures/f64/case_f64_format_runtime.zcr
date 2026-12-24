@@ -1,0 +1,43 @@
+module case_f64_format_runtime;
+// Runtime f64-to-decimal sanity on targets that support ordinary f64.
+// Formats actual f64 arithmetic and bit-pattern edge values through the kernel.
+use f64_format
+
+fn same(buf: u8[], n: i64, want: scoped readonly u8[]) i64 {
+    if (n != len(want)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (buf[i] != want[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn check(value: f64, want: scoped readonly u8[]) i64 {
+    var buf: [25]u8 = [];
+    let view = buf[0..len(buf)];
+    let n = f64_format::format_bits(f64_to_bits(value), view);
+    if (n <= 0) { return 0; }
+    return self::same(view, n, want);
+}
+
+pub fn run_case() i64 {
+    let zero = f64_from_i64(0);
+    let one = f64_from_i64(1);
+    let ten = f64_from_i64(10);
+    let max_bits: u64 = 9218868437227405311;   // 0x7fefffffffffffff
+    let tiny_bits: u64 = 1;                     // min subnormal
+
+    if (!self::check(f64_from_i64(42) / ten, "4.2")) { return 1; }
+    if (!self::check(one / f64_from_i64(3), "0.3333333333333333")) { return 2; }
+    if (!self::check(f64_from_i64(100) * f64_from_i64(100), "10000")) { return 3; }
+    if (!self::check(-zero, "-0")) { return 4; }
+    if (!self::check(one / zero, "inf")) { return 5; }
+    if (!self::check((zero - one) / zero, "-inf")) { return 6; }
+    if (!self::check(zero / zero, "nan")) { return 7; }
+    if (!self::check(f64_from_bits(tiny_bits), "5e-324")) { return 8; }
+    if (!self::check(f64_from_bits(max_bits), "1.7976931348623157e+308")) { return 9; }
+    if (!self::check(-f64_from_bits(max_bits), "-1.7976931348623157e+308")) { return 10; }
+    if (!self::check(f64_from_i64(9007199254740993), "9007199254740992")) { return 11; }
+    return 42;
+}

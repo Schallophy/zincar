@@ -46,6 +46,7 @@ CHECKED = (
 )
 DECIMAL = FIXTURES / "decimal.zcr"
 F64_FORMAT = FIXTURES / "f64/format.zcr"
+F64_FORMAT_CASE = FIXTURES / "f64/case_f64_format.zcr"
 F64_PARSE = FIXTURES / "f64/parse.zcr"
 F32_TYPED = FIXTURES / "f32/typed.zcr"
 F32_FORMAT = FIXTURES / "f32/format.zcr"
@@ -88,7 +89,7 @@ SOURCE_MODULES = {
     FSTRING_F64.as_posix(): (FSTRING_MODULES[2].as_posix(),),
     FSTRING_GROUP.as_posix(): tuple(module.as_posix() for module in FSTRING_MODULES),
     "tests/fixtures/checked-int.zcr": ("lib/checked_int.zcr",),
-    "tests/fixtures/f64/format.zcr": ("lib/f64_format.zcr",),
+    "tests/fixtures/f64/format.zcr": ("lib/f64_format.zcr", F64_FORMAT_CASE.as_posix()),
     "tests/fixtures/f32/format.zcr": ("lib/f32_format.zcr",),
     "tests/fixtures/f64/parse.zcr": ("lib/f64_parse.zcr", NUMERIC_MODULES[1].as_posix()),
     "tests/fixtures/f32/parse.zcr": ("lib/f32_parse.zcr", NUMERIC_MODULES[0].as_posix()),
@@ -136,7 +137,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
             FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
-            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, F32_TYPED, F64_FORMAT, Path("lib/f64_format.zcr"), F32_FORMAT, Path("lib/f32_format.zcr"), Path("lib/shortest_decimal.zcr"), F64_PARSE, F32_PARSE, MATH_FIXTURE, TRANSCEND_FIXTURE, NUMERIC_GROUP, *NUMERIC_MODULES, Path("lib/f64_parse.zcr"), Path("lib/f32_parse.zcr"), Path("lib/float_parse.zcr"), Path("lib/float_bigint.zcr"), Path("lib/math.zcr"), Path("lib/transcend.zcr"), U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
+            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, F32_TYPED, F64_FORMAT, F64_FORMAT_CASE, Path("lib/f64_format.zcr"), F32_FORMAT, Path("lib/f32_format.zcr"), Path("lib/shortest_decimal.zcr"), F64_PARSE, F32_PARSE, MATH_FIXTURE, TRANSCEND_FIXTURE, NUMERIC_GROUP, *NUMERIC_MODULES, Path("lib/f64_parse.zcr"), Path("lib/f32_parse.zcr"), Path("lib/float_parse.zcr"), Path("lib/float_bigint.zcr"), Path("lib/math.zcr"), Path("lib/transcend.zcr"), U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             FIXTURES / "encoding.zcr",
