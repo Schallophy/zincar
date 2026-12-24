@@ -155,8 +155,37 @@ fn bol(g,s){bo_beg(g);bo(g,s);bo_end(g);return 0;}
 //
 // Slot number = order of first appearance, arguments before temps. The order is the number;
 // no sorting -- sorting needs a comparison rule, and that rule is another convention to keep.
-// zincar has no hash table, so scan backwards: the latest binding hits, and shadowing comes for free.
+// Keep the ordered slot table as the canonical layout. Large functions additionally
+// index the exact (tag, number) pair, using an epoch so each function starts empty.
+const SLOT_INDEX_THRESHOLD=32;
+const SLOT_INDEX_COUNT=VAL_MAX*2;
+const SLOT_INDEX_BYTES=SLOT_INDEX_COUNT*16;
+fn kindex_slot(g,tag,num){
+  let table=get64(g+240);
+  let epoch=get64(g+248);
+  let b=get64(g+8);
+  let mask=SLOT_INDEX_COUNT-1;
+  var k=((num^(num>>13)^(num>>27))*2+tag)&mask;
+  while(1){
+    let p=table+k*16;
+    if(get64(p)!=epoch){return p;}
+    let i=get64(p+8);
+    if(get64(b+i*16)==tag&&get64(b+i*16+8)==num){return p;}
+    k=(k+1)&mask;
+  }
+  return 0;
+}
+fn kindex_add(g,tag,num,i){
+  let p=kindex_slot(g,tag,num);
+  put64(p+8,i);
+  put64(p,get64(g+248));
+}
 fn kfind(g,tag,num){
+  if(get64(g+240)>0&&get64(g+16)>=SLOT_INDEX_THRESHOLD){
+    let p=kindex_slot(g,tag,num);
+    if(get64(p)==get64(g+248)){return get64(p+8);}
+    return 0-1;
+  }
   let b=get64(g+8);
   var i=get64(g+16)-1;
   while(i>=0){
@@ -181,6 +210,22 @@ fn kadd(g,tag,num){
   put64(b+n*16,tag);
   put64(b+n*16+8,num);
   put64(g+16,n+1);
+  if(n+1==SLOT_INDEX_THRESHOLD&&get64(g+240)==0){
+    let index=sys_mem_alloc(SLOT_INDEX_BYTES);
+    if(index>0){
+      zcr_memset(index,0,SLOT_INDEX_BYTES);
+      put64(g+240,index);put64(g+248,1);
+    }else{put64(g+240,0-1);}
+  }
+  if(get64(g+240)>0){
+    if(n+1==SLOT_INDEX_THRESHOLD){
+      var i=0;
+      while(i<=n){
+        kindex_add(g,get64(b+i*16),get64(b+i*16+8),i);
+        i=i+1;
+      }
+    }else if(n+1>SLOT_INDEX_THRESHOLD){kindex_add(g,tag,num,n);}
+  }
   return 0;
 }
 // Load an operand into a register. tag 0=immediate 1=tN 2=pN
@@ -419,6 +464,13 @@ fn addval(g,x,slot){
 }
 fn collect_slots(g,f){
   put64(g+16,0);
+  if(get64(g+240)>0){
+    if(get64(g+248)==9223372036854775807){
+      zcr_memset(get64(g+240),0,SLOT_INDEX_BYTES);
+      put64(g+248,0);
+    }
+    put64(g+248,get64(g+248)+1);
+  }
   var i=0;
   while(i<fn_np(f)){
     kadd(g,2,i);
@@ -3606,6 +3658,8 @@ fn e_c_header(g,h){
 }
 fn be_run(h,mainf,stack,model,guard,sink){
   let g=alloc(256);
+  put64(g+240,0);
+  put64(g+248,0);
   put64(g,h);
   put64(g+224,sink);
   put64(g+8,alloc(VAL_BYTES));// slot table: VAL_MAX x (tag + number)
@@ -3668,6 +3722,8 @@ fn be_run(h,mainf,stack,model,guard,sink){
   e_data(g);
   if(c_abi(h)&& !is_windows(h)&& !is_arm_target(h)&& !macho_intel_text(g)){bo(g,".section .note.GNU-stack,\"\",@progbits\n");}
   bo_flush(g);
+  let slot_index=get64(g+240);
+  if(slot_index>0){fn_meta_free(slot_index,SLOT_INDEX_BYTES);}
   return 0;
 }
 fn be_emit(h,stack,report,explicit,guard){
