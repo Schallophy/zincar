@@ -88,6 +88,8 @@ pub const MAX_INSTANCES = 1000000;
 pub const BATCH_SDF = 0;
 pub const BATCH_GLYPH = 1;
 pub const BATCH_IMAGE = 2;
+pub const BATCH_GROUP_BEGIN = 3;
+pub const BATCH_GROUP_END = 4;
 
 pub const SHAPE_RECT = 0;
 pub const SHAPE_ROUNDED = 1;
@@ -154,6 +156,7 @@ pub const B_INST_COUNT = 9;
 pub const B_FIRST_CMD = 10;
 pub const B_TEX_OFF = 11;
 pub const B_TEX_DIMS = 12;
+pub const B_LAYER_MODE = 13;
 
 // Instance word offsets.
 pub const I_X = 0;
@@ -204,6 +207,7 @@ const H_LAYER_DEPTH = 27;
 const H_CLIP_DEPTH = 28;
 const H_OFF_DEPTH = 29;
 const H_CMD_INDEX = 30;
+const H_LAYER_MODE = 31;
 
 pub struct Rect {
     x: i64,
@@ -681,7 +685,42 @@ fn batch_matches(state: i64[], kind: i64, tex_off: i64, tex_dims: i64) bool {
     if (state[base + self::B_OPACITY] != state[self::H_ALPHA]) { return false; }
     if (state[base + self::B_TEX_OFF] != tex_off) { return false; }
     if (state[base + self::B_TEX_DIMS] != tex_dims) { return false; }
+    if (state[base + self::B_LAYER_MODE] != state[self::H_LAYER_MODE]) { return false; }
     return true;
+}
+
+// A group begin/end marker is its own zero-instance batch. Its scissor words
+// carry the group bounds; B_OPACITY carries the group opacity for the final
+// composite. Markers never merge with neighbouring draw batches.
+fn emit_group_marker(state: i64[], kind: i64, layer_id: i64, depth: i64,
+                     opacity: i64) i64 {
+    if (state[self::H_ERROR] != 0) { return 0; }
+    if (state[self::H_BATCH_COUNT] >= state[self::H_BATCH_CAP]) {
+        return self::fail(state, self::ERR_FULL);
+    }
+    let bi = state[self::H_BATCH_COUNT];
+    let base = self::batch_base(state, bi);
+    var z = 0;
+    while (z < self::BATCH_WORDS) {
+        state[base + z] = 0;
+        z = z + 1;
+    }
+    state[base + self::B_KIND] = kind;
+    state[base + self::B_CLIP_X0] = state[self::H_CUR_X0];
+    state[base + self::B_CLIP_Y0] = state[self::H_CUR_Y0];
+    state[base + self::B_CLIP_X1] = state[self::H_CUR_X1];
+    state[base + self::B_CLIP_Y1] = state[self::H_CUR_Y1];
+    state[base + self::B_LAYER_ID] = layer_id;
+    state[base + self::B_LAYER_DEPTH] = depth;
+    state[base + self::B_OPACITY] = opacity;
+    state[base + self::B_FIRST_INST] = state[self::H_INST_COUNT];
+    state[base + self::B_INST_COUNT] = 0;
+    state[base + self::B_FIRST_CMD] = state[self::H_CMD_INDEX];
+    state[base + self::B_TEX_OFF] = 0;
+    state[base + self::B_TEX_DIMS] = 0;
+    state[base + self::B_LAYER_MODE] = state[self::H_LAYER_MODE];
+    state[self::H_BATCH_COUNT] = bi + 1;
+    return 1;
 }
 
 fn fail(state: i64[], code: i64) i64 {
@@ -733,6 +772,7 @@ fn emit_instance(state: i64[], inst: u8[], kind: i64,
         state[base + self::B_FIRST_CMD] = state[self::H_CMD_INDEX];
         state[base + self::B_TEX_OFF] = b_tex_off;
         state[base + self::B_TEX_DIMS] = b_tex_dims;
+        state[base + self::B_LAYER_MODE] = state[self::H_LAYER_MODE];
         state[self::H_BATCH_COUNT] = bi + 1;
     }
     let ib = ic * self::INST_BYTES;
@@ -942,6 +982,7 @@ pub fn encode_tex(state: i64[], inst: u8[], cmds: readonly i64[], text: readonly
     state[self::H_ALPHA] = 255;
     state[self::H_LAYER_ID] = self::LAYER_NONE;
     state[self::H_LAYER_DEPTH] = 0;
+    state[self::H_LAYER_MODE] = zinui_draw::LAYER_MODE_ALPHA;
     state[self::H_CLIP_DEPTH] = 0;
     state[self::H_OFF_DEPTH] = 0;
     self::clamp_damage(state, damage_x, damage_y, damage_w, damage_h);
@@ -951,6 +992,9 @@ pub fn encode_tex(state: i64[], inst: u8[], cmds: readonly i64[], text: readonly
     var layer_clip: [64]i64 = [];
     var layer_alpha: [16]i64 = [];
     var layer_ids: [16]i64 = [];
+    var layer_modes: [16]i64 = [];
+    var layer_opacities: [16]i64 = [];
+    var group_depth = 0;
 
     let count = len(cmds) / zinui_draw::CMD_WORDS;
     var i = 0;
@@ -1027,6 +1071,12 @@ pub fn encode_tex(state: i64[], inst: u8[], cmds: readonly i64[], text: readonly
             if (depth >= self::MAX_LAYERS) { self::fail(state, self::ERR_DEPTH); break; }
             let opacity = cmds[b + 6];
             if (opacity < 0 || opacity > 255) { self::fail(state, self::ERR_RANGE); break; }
+            let mode = cmds[b + 7];
+            if (mode != zinui_draw::LAYER_MODE_ALPHA &&
+                mode != zinui_draw::LAYER_MODE_GROUP) {
+                self::fail(state, self::ERR_RANGE);
+                break;
+            }
             let sb = depth * 4;
             layer_clip[sb] = state[self::H_CUR_X0];
             layer_clip[sb + 1] = state[self::H_CUR_Y0];
@@ -1034,14 +1084,34 @@ pub fn encode_tex(state: i64[], inst: u8[], cmds: readonly i64[], text: readonly
             layer_clip[sb + 3] = state[self::H_CUR_Y1];
             layer_alpha[depth] = state[self::H_ALPHA];
             layer_ids[depth] = state[self::H_LAYER_ID];
+            layer_modes[depth] = state[self::H_LAYER_MODE];
+            layer_opacities[depth] = opacity;
             state[self::H_LAYER_DEPTH] = depth + 1;
             state[self::H_LAYER_ID] = cmds[b + 1];
-            state[self::H_ALPHA] = (state[self::H_ALPHA] * opacity) / 255;
+            state[self::H_LAYER_MODE] = mode;
             self::intersect_clip(state, cmds[b + 2], cmds[b + 3], cmds[b + 4], cmds[b + 5]);
+            if (mode == zinui_draw::LAYER_MODE_GROUP) {
+                if (group_depth >= self::MAX_LAYERS) {
+                    self::fail(state, self::ERR_DEPTH);
+                    break;
+                }
+                group_depth = group_depth + 1;
+                let rc = self::emit_group_marker(state, self::BATCH_GROUP_BEGIN,
+                    cmds[b + 1], depth + 1, opacity);
+                if (rc < 0) { break; }
+            } else {
+                state[self::H_ALPHA] = (state[self::H_ALPHA] * opacity) / 255;
+            }
         } else if (op == zinui_draw::OP_LAYER_POP) {
             let depth = state[self::H_LAYER_DEPTH];
             if (depth == 0) { self::fail(state, self::ERR_STACK); break; }
             let nd = depth - 1;
+            if (state[self::H_LAYER_MODE] == zinui_draw::LAYER_MODE_GROUP) {
+                group_depth = group_depth - 1;
+                let rc = self::emit_group_marker(state, self::BATCH_GROUP_END,
+                    state[self::H_LAYER_ID], nd + 1, layer_opacities[nd]);
+                if (rc < 0) { break; }
+            }
             state[self::H_LAYER_DEPTH] = nd;
             let sb = nd * 4;
             state[self::H_CUR_X0] = layer_clip[sb];
@@ -1050,6 +1120,7 @@ pub fn encode_tex(state: i64[], inst: u8[], cmds: readonly i64[], text: readonly
             state[self::H_CUR_Y1] = layer_clip[sb + 3];
             state[self::H_ALPHA] = layer_alpha[nd];
             state[self::H_LAYER_ID] = layer_ids[nd];
+            state[self::H_LAYER_MODE] = layer_modes[nd];
         } else if (op == zinui_draw::OP_TEXT) {
             let x = self::sat_add(cmds[b + 1], state[self::H_OFF_X]);
             let y = self::sat_add(cmds[b + 2], state[self::H_OFF_Y]);
