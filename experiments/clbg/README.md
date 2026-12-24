@@ -142,22 +142,24 @@ seconds; RSS is median maximum resident set size in KiB.
 ```text
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
-nbody             2000000      1.290      0.280       1892       1900     4.61
-spectralnorm         1000      0.900      0.070       1828       2484    12.86
-fannkuchredux          10      0.610      0.250       1828       1900     2.44
-mandelbrot           2000      1.050      0.470       1828       1900     2.23
+nbody             2000000      0.960      0.270       1892       1900     3.56
+spectralnorm         1000      0.520      0.070       1828       2496     7.43
+fannkuchredux          10      0.500      0.240       1828       1900     2.08
+mandelbrot           2000      0.930      0.450       1828       1900     2.07
 ```
 
-These are checked Zincar `--opt` builds against GCC `-O2` C. The ratios are
-large because the current native backend keeps checked array bounds and a
-stack-oriented expression lowering; this benchmark exercises those paths rather
-than the official multi-threaded/SIMD C entries.
+These are checked Zincar `--opt` builds against GCC `-O2` C. The ratios still
+reflect checked-mode overhead and the native backend's register/ABI paths, but
+redundant bounds checks disappear from the hot range loops and signed
+divide/modulo by powers of two uses shifts. The benchmark exercises those
+checked paths rather than the official multi-threaded/SIMD C entries.
 
 RSS is measured with the child replacing the measuring shell (`sh -c 'exec …'`).
 Wrapping the program in `env` measures the wrapper instead, which reports a few
 hundred KiB and hides the real footprint; do not use that form. The n-body row
 uses the `sqrt` builtin and direct xmm-register f64 operations; it was 18.15×
-before the sqrt instruction landed and 12.18× before the xmm path.
+before the sqrt instruction landed, 12.18× before the xmm path, and 4.61×
+before the latest bounds-proof and register-allocation work.
 
 The elapsed run used smaller sizes than the official timed sizes so five
 interleaved runs stayed practical; the ratios are for orientation, not a claim
@@ -165,10 +167,10 @@ about the official sizes. Official-size single runs were:
 
 | task | N | Zincar output / result | C agreement |
 | --- | --- | --- | --- |
-| nbody | 50,000,000 | `-0.169075164`, `-0.169059907` | byte-identical (122 CPU s, 1,956 KiB RSS) |
-| spectralnorm | 5,500 | `1.274224153` | byte-identical (about 43 CPU s) |
-| fannkuchredux | 12 | `3968050`, `Pfannkuchen(12) = 65` | byte-identical (about 319 CPU s) |
-| mandelbrot | 16,000 | PBM below | byte-identical (121 CPU s, 7,844 KiB RSS) |
+| nbody | 50,000,000 | `-0.169075164`, `-0.169059907` | byte-identical (24.31 CPU s, 1,892 KiB RSS) |
+| spectralnorm | 5,500 | `1.274224153` | byte-identical (16.43 CPU s, 1,892 KiB RSS) |
+| fannkuchredux | 12 | `3968050`, `Pfannkuchen(12) = 65` | byte-identical (93.04 CPU s, 1,828 KiB RSS) |
+| mandelbrot | 16,000 | PBM below | byte-identical (61.11 CPU s, 1,828 KiB RSS) |
 
 The official mandelbrot run is 32,000,015 bytes:
 
@@ -185,10 +187,14 @@ The C reference took about 30 CPU s for the same image.
   is reading the borrowed environment string in `clbg_util.zcr::clbg_n`: v0 has
   no checked view of arbitrary environment text, so the parser reads one byte
   at a time inside a small `unsafe` block and accepts digits only.
-- **No f64 views.** v0 rejects `f64[]` parameters. The numeric working arrays
-  therefore store f64 bit patterns in `u64` arrays; `f64_from_bits` and
-  `f64_to_bits` are bitcasts, so the arithmetic, loops and checked indexing stay
-  ordinary checked Zincar.
+- **Ordinary f64 arrays and views.** The working arrays are fixed `[N]f64`
+  arrays and the kernels take ordinary `readonly f64[]` / `f64[]` slices, so
+  elements load as f64 directly. n-body keeps its pair loop in `main` over
+  compile-time `[5]f64` bases; spectral-norm narrows its runtime slices with
+  `u[0..n]` and loops over `len(...)`. Those shapes let the compiler prove and
+  elide the redundant bounds checks. fannkuch-redux indexes by data-dependent
+  values and mandelbrot stores through a computed byte index, so their bounds
+  checks stay in checked mode.
 - **Fixed-nine formatting.** `std.io` f-strings print the shortest decimal.
   `clbg_util.zcr::clbg_fixed9` scales by exactly 1e9, rounds with `+0.5` and
   prints the integer and nine zero-padded fraction digits. n-body and
@@ -203,15 +209,14 @@ The C reference took about 30 CPU s for the same image.
   `std.math::f64_sqrt` big-integer kernel, which was far too slow for
   500,000,000 calls. The two energy evaluations still use `std.math::f64_sqrt`
   and are outside the timed loop.
-- **n-body official-size time.** The official N=50,000,000 single run took about
-  32 CPU seconds here with the `sqrt` builtin and direct xmm f64 operations
-  (about 2 MB RSS), down from ~86 s with the sqrt builtin alone and ~122 s with
-  the old Newton iteration. It is validated once rather than repeated five
-  times. The timing table uses N=2,000,000.
-- **fannkuch-redux time.** N=12 is 479,001,600 permutations and took about 109
-  CPU seconds in checked Zincar here, versus about 44 seconds for the C
-  reference. The timing table uses N=10; the official N=12 output is still
-  verified once.
+- **n-body official-size time.** The official N=50,000,000 single run took 24.31
+  CPU seconds here with the `sqrt` builtin, direct xmm f64 operations and
+  proven range loops (1,892 KiB RSS), down from ~86 s with the sqrt builtin
+  alone and ~122 s with the old Newton iteration. It is validated once rather
+  than repeated five times. The timing table uses N=2,000,000.
+- **fannkuch-redux time.** N=12 is 479,001,600 permutations and took 93.04 CPU
+  seconds in checked Zincar here. The timing table uses N=10; the official N=12
+  output is still verified once.
 - **mandelbrot output size.** At N=16,000 the PBM is 15 header bytes plus
   32,000,000 pixel bytes. Rows are packed in one caller-owned 2000-byte buffer
   and written with one `io::write_all` per row, not one write per byte or pixel.

@@ -11,9 +11,12 @@ use std.io;
 // and u holding the vectors used by the closing ratio.
 //
 // Language notes:
-//   * v0 has no f64 slice/view type. The working arrays hold f64 bit patterns
-//     in u64 storage; f64_from_bits/f64_to_bits are bitcasts, so the
-//     arithmetic and checked indexing remain ordinary checked Zincar.
+//   * The working arrays are ordinary `[5500]f64`; the kernels take native
+//     `readonly f64[]` / `f64[]` views, so elements load as f64 directly.
+//   * N is a runtime size, so each kernel narrows its slice with `u[0..n]` and
+//     then loops over `len(...)`. That makes `i`/`j` exactly the loop induction
+//     bindings of an immutable view, which is the form the compiler can prove,
+//     and the per-element bounds checks disappear from the two hot kernels.
 //   * A(i, j) is computed inline in the two kernels. The formula and the
 //     summation order are exactly the C entry's; inlining only avoids one
 //     non-inlined Zincar call per matrix element.
@@ -23,41 +26,37 @@ use std.math;
 
 const SPECTRAL_MAX_N = 5500;
 
-fn spectral_a_times_u(n: i64, u: readonly u64[], au: u64[]) {
-    var i = 0;
-    while (i < n) {
+fn spectral_a_times_u(n: i64, u: readonly f64[], au: f64[]) {
+    let us = u[0..n];
+    let aus = au[0..n];
+    let one = f64_from_i64(1);
+    for i in 0..len(aus) {
         var sum = f64_from_i64(0);
-        var j = 0;
-        while (j < n) {
+        for j in 0..len(us) {
             let s = i + j;
             let denominator = (s * (s + 1)) / 2 + i + 1;
-            sum = sum + f64_from_i64(1) / f64_from_i64(denominator) *
-                f64_from_bits(u[j]);
-            j = j + 1;
+            sum = sum + one / f64_from_i64(denominator) * us[j];
         }
-        au[i] = f64_to_bits(sum);
-        i = i + 1;
+        aus[i] = sum;
     }
 }
 
-fn spectral_at_times_u(n: i64, u: readonly u64[], au: u64[]) {
-    var i = 0;
-    while (i < n) {
+fn spectral_at_times_u(n: i64, u: readonly f64[], au: f64[]) {
+    let us = u[0..n];
+    let aus = au[0..n];
+    let one = f64_from_i64(1);
+    for i in 0..len(aus) {
         var sum = f64_from_i64(0);
-        var j = 0;
-        while (j < n) {
+        for j in 0..len(us) {
             let s = j + i;
             let denominator = (s * (s + 1)) / 2 + j + 1;
-            sum = sum + f64_from_i64(1) / f64_from_i64(denominator) *
-                f64_from_bits(u[j]);
-            j = j + 1;
+            sum = sum + one / f64_from_i64(denominator) * us[j];
         }
-        au[i] = f64_to_bits(sum);
-        i = i + 1;
+        aus[i] = sum;
     }
 }
 
-fn spectral_ata(n: i64, u: readonly u64[], out: u64[], scratch: u64[]) {
+fn spectral_ata(n: i64, u: readonly f64[], out: f64[], scratch: f64[]) {
     spectral_a_times_u(n, u, scratch);
     spectral_at_times_u(n, scratch, out);
 }
@@ -66,30 +65,26 @@ fn main(hp, sp) i64 {
     let n = clbg_n(sp, 5500, SPECTRAL_MAX_N, "spectralnorm");
     if (n < 0) { return 2; }
 
-    var u: [SPECTRAL_MAX_N]u64 = [];
-    var v: [SPECTRAL_MAX_N]u64 = [];
-    var scratch: [SPECTRAL_MAX_N]u64 = [];
+    var u: [SPECTRAL_MAX_N]f64 = [];
+    var v: [SPECTRAL_MAX_N]f64 = [];
+    var scratch: [SPECTRAL_MAX_N]f64 = [];
 
-    var i = 0;
-    while (i < n) {
-        u[i] = f64_to_bits(f64_from_i64(1));
-        i = i + 1;
+    for i in 0..n {
+        u[i] = f64_from_i64(1);
     }
 
-    i = 0;
-    while (i < 10) {
+    for i in 0..10 {
         spectral_ata(n, u, v, scratch);
         spectral_ata(n, v, u, scratch);
-        i = i + 1;
     }
 
+    let us = u[0..n];
+    let vs = v[0..n];
     var vbv = f64_from_i64(0);
     var vv = f64_from_i64(0);
-    i = 0;
-    while (i < n) {
-        vbv = vbv + f64_from_bits(u[i]) * f64_from_bits(v[i]);
-        vv = vv + f64_from_bits(v[i]) * f64_from_bits(v[i]);
-        i = i + 1;
+    for i in 0..len(vs) {
+        vbv = vbv + us[i] * vs[i];
+        vv = vv + vs[i] * vs[i];
     }
 
     let norm = f64_from_bits(math::f64_sqrt(f64_to_bits(vbv / vv)));
