@@ -15,6 +15,7 @@ This has to agree with the rules in spec/ — off by a little and self-hosting g
 from __future__ import annotations
 
 import errno
+import math
 import os
 import select
 import socket
@@ -269,6 +270,73 @@ def _f64_from_f32_bits(bits: int) -> int:
     return (sign << 63) | ((exp + 896) << 52) | (frac << 29)
 
 
+def _f64_sqrt(bits: int) -> int:
+    """Correctly rounded binary64 square root, ties-to-even.
+
+    Matches the hardware instruction's value for every input. NaN payload and
+    sign follow the ordinary-arithmetic rule in spec/f64.md ("unspecified"):
+    a quiet NaN is returned, and cross-backend comparisons use the value, not
+    the payload bits.
+    """
+    sign, kind, value = _f64_decode(bits)
+    if kind == "nan":
+        return F64_QNAN
+    if kind == "zero":
+        return bits & MASK
+    if sign:
+        # Negative finite or -inf: invalid, quiet NaN.
+        return F64_QNAN
+    if kind == "inf":
+        return bits & MASK
+    return _f64_round_sqrt(value.numerator, value.denominator)
+
+
+def _f64_round_sqrt(num: int, den: int) -> int:
+    """Round sqrt(num/den) to binary64 nearest-even for positive num/den."""
+    # Find e such that 2^e <= sqrt(num/den) < 2^(e+1).
+    # Compare sqrt(num/den) with 2^e  <=>  num/den with 2^(2e).
+    e = (num.bit_length() - den.bit_length()) // 2
+    def ge_pow2(k: int) -> bool:
+        # sqrt(num/den) >= 2^k  <=>  num/den >= 2^(2k)
+        if 2 * k >= 0:
+            return num >= (den << (2 * k))
+        return (num << (-2 * k)) >= den
+    while not ge_pow2(e):
+        e -= 1
+    while ge_pow2(e + 1):
+        e += 1
+
+    def scaled_round(shift: int) -> int:
+        # q = floor(sqrt(num/den) * 2^shift), then round ties to even on the
+        # remainder by comparing sqrt with the midpoint q+1/2.
+        if shift >= 0:
+            n, d = num << (2 * shift), den
+        else:
+            n, d = num, den << (-2 * shift)
+        q = math.isqrt(n // d)
+        # Compare sqrt(n/d) with q + 1/2: sqrt(n/d) > q+1/2 <=> n/d > (q+1/2)^2.
+        lhs = 4 * n
+        rhs = d * (4 * q * q + 4 * q + 1)
+        if lhs > rhs or (lhs == rhs and (q & 1)):
+            q += 1
+        return q
+
+    if e >= -1022:
+        q = scaled_round(52 - e)
+        if q == (1 << 53):
+            q >>= 1
+            e += 1
+        if e > 1023:
+            return 0x7FF << 52
+        return ((e + 1023) << 52) | (q - (1 << 52))
+    q = scaled_round(1074)
+    if q == 0:
+        return 0
+    if q >= (1 << 52):
+        return 1 << 52
+    return q
+
+
 def _apply_f32_op(op: str, a: int, b: int) -> int:
     if op == "f32.i64":
         n = i64(a)
@@ -394,6 +462,8 @@ def _apply_f64_op(op: str, a: int, b: int) -> int:
         return i64(q)
     if op == "f64.from_f32":
         return i64(_f64_from_f32_bits(a))
+    if op == "f64.sqrt":
+        return _f64_sqrt(a)
     if op in ("f64.lt", "f64.le", "f64.gt", "f64.ge", "f64.eq", "f64.ne"):
         fa = _f64_to_float(a)
         fb = _f64_to_float(b)

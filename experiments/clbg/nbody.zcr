@@ -40,29 +40,7 @@ fn nbody_neg(magnitude_bits: u64) f64 {
 }
 
 fn nbody_sqrt(x: f64) f64 {
-    return f64_from_bits(math::f64_sqrt(f64_to_bits(x)));
-}
-
-// sqrt for the hot pair loop.
-//
-// std.math::f64_sqrt is a deterministic correctly-rounded big-integer kernel.
-// It is exact and backend-independent, but the official 50,000,000-step run
-// performs 500,000,000 square roots; using the big-integer path in the pair loop
-// put the official-size run at roughly 14 minutes by extrapolation (1,000,000
-// steps took 16.7 s locally). This four-step Newton iteration starts from the
-// usual exponent-halving bit estimate. On this workload it produced the same
-// energy text as the hardware/std sqrt at both N=1000 and N=50,000,000 (checked
-// against the C reference), while the two energy evaluations keep using the
-// exact std.math kernel. See README.md for the caveat.
-fn nbody_fast_sqrt(x: f64) f64 {
-    let bits = f64_to_bits(x);
-    var y = f64_from_bits((bits >> 1) + 0x1ff8000000000000u64);
-    let half = f64_from_bits(0x3fe0000000000000u64);
-    y = half * (y + x / y);
-    y = half * (y + x / y);
-    y = half * (y + x / y);
-    y = half * (y + x / y);
-    return y;
+    return sqrt(x);
 }
 
 fn nbody_init(x: u64[], y: u64[], z: u64[], vx: u64[], vy: u64[], vz: u64[],
@@ -138,7 +116,7 @@ fn nbody_advance(dt: f64, x: u64[], y: u64[], z: u64[], vx: u64[], vy: u64[],
             let dy = f64_from_bits(y[i]) - f64_from_bits(y[j]);
             let dz = f64_from_bits(z[i]) - f64_from_bits(z[j]);
             let d2 = dx * dx + dy * dy + dz * dz;
-            let mag = dt / (d2 * nbody_fast_sqrt(d2));
+            let mag = dt / (d2 * nbody_sqrt(d2));
             let mi = f64_from_bits(mass[i]);
             let mj = f64_from_bits(mass[j]);
             vx[i] = f64_to_bits(f64_from_bits(vx[i]) - dx * mj * mag);

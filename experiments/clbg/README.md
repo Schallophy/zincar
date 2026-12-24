@@ -142,16 +142,21 @@ seconds; RSS is median maximum resident set size in KiB.
 ```text
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
-nbody             2000000      4.900      0.270       7868       1900    18.15
-spectralnorm         1000      1.440      0.080       7856       2580    18.00
-fannkuchredux          10      1.640      0.250       7940       1900     6.56
-mandelbrot           2000      1.910      0.490       7928       1900     3.90
+nbody             2000000      3.410      0.280       1892       1900    12.18
+spectralnorm         1000      1.410      0.070       1828       2500    20.14
+fannkuchredux          10      1.640      0.250       1828       1900     6.56
+mandelbrot           2000      1.880      0.470       1892       1900     4.00
 ```
 
 These are checked Zincar `--opt` builds against GCC `-O2` C. The ratios are
 large because the current native backend keeps checked array bounds and a
 stack-oriented expression lowering; this benchmark exercises those paths rather
 than the official multi-threaded/SIMD C entries.
+
+RSS is measured with the child replacing the measuring shell (`sh -c 'exec …'`).
+Wrapping the program in `env` measures the wrapper instead, which reports a few
+hundred KiB and hides the real footprint; do not use that form. The n-body row
+uses the `sqrt` builtin; it was 18.15× before the instruction landed.
 
 The elapsed run used smaller sizes than the official timed sizes so five
 interleaved runs stayed practical; the ratios are for orientation, not a claim
@@ -188,20 +193,19 @@ The C reference took about 30 CPU s for the same image.
   prints the integer and nine zero-padded fraction digits. n-body and
   spectral-norm text matches C's `printf("%0.9f\n", ...)` byte for byte at the
   sizes checked.
-- **n-body square root.** `std.math::f64_sqrt` is a deterministic,
-  correctly-rounded big-integer kernel. It is exact and backend-independent,
-  but the official 50,000,000-step run performs 500,000,000 square roots; using
-  it in the pair loop put the official-size run at roughly 14 minutes by
-  extrapolation (1,000,000 steps took 16.7 s locally). The hot loop uses a
-  four-step Newton iteration started from the standard exponent-halving bit
-  estimate, while the two energy evaluations still use `std.math::f64_sqrt`. On
-  this workload the fast path produced exactly the same text as the hardware/std
-  square root at N=1000 and N=50,000,000 (verified against C). This is the one
-  deliberate numerical shortcut; it is isolated in `nbody_fast_sqrt` and
-  documented there.
+- **n-body square root.** The hot pair loop now calls the `sqrt(f64) f64`
+  builtin, which lowers to one correctly rounded hardware instruction (`sqrtsd`
+  on x86-64, `fsqrt` on arm64, `llvm.sqrt.f64` on LLVM). This is the same
+  operation as the C reference's `sqrt`, so the output matches byte for byte by
+  construction, not by a numerical shortcut. Before the builtin existed the loop
+  used a hand-written four-step Newton iteration to avoid the exact
+  `std.math::f64_sqrt` big-integer kernel, which was far too slow for
+  500,000,000 calls. The two energy evaluations still use `std.math::f64_sqrt`
+  and are outside the timed loop.
 - **n-body official-size time.** The official N=50,000,000 single run took about
-  122 CPU seconds here (RSS about 2 MB), so it is validated once rather than
-  repeated five times. The timing table uses N=2,000,000.
+  86 CPU seconds here with the `sqrt` builtin (about 2 MB RSS), down from ~122 s
+  with the Newton iteration, so it is validated once rather than repeated five
+  times. The timing table uses N=2,000,000.
 - **fannkuch-redux time.** N=12 is 479,001,600 permutations and took about five
   minutes in checked Zincar here, versus about 44 seconds for the C reference.
   The timing table uses N=10; the official N=12 output is still verified once.

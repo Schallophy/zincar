@@ -1331,7 +1331,7 @@ fn fp_kind_of(g, e) {
         if (name_is(p, n, "f32_from_bits", 13) || name_is(p, n, "f32_from_i64", 12) ||
             name_is(p, n, "f32_from_f64", 12)) { return LANG_F32; }
         if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12) ||
-            name_is(p, n, "f64_from_f32", 12)) { return LANG_F64; }
+            name_is(p, n, "f64_from_f32", 12) || name_is(p, n, "sqrt", 4)) { return LANG_F64; }
         let sig = sig_slot(g, p, n);
         if (sig) {
             let t = fn_ret(get64(sig + 48));
@@ -1400,6 +1400,7 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "__zcr_arg_text", 14)) { return STR_TYPE; }
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12) ||
         name_is(p, n, "f64_from_f32", 12)) { return LANG_F64; }
+    if (name_is(p, n, "sqrt", 4)) { return LANG_F64; }
     if (name_is(p, n, "f32_from_bits", 13) || name_is(p, n, "f32_from_i64", 12) ||
         name_is(p, n, "f32_from_f64", 12)) { return LANG_F32; }
     if (name_is(p, n, "f64_to_bits", 11)) { return 8; }
@@ -3898,6 +3899,7 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "__zcr_args_snapshot", 19) ||
         name_is(p, n, "__zcr_hosted_envp", 17)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
+    if (name_is(p, n, "sqrt", 4)) { return 4; }
     if (name_is(p, n, "len", 3)) { return 4; }
     if (name_is(p, n, "slice_copy", 10)) { return 20; }
     if (name_is(p, n, "slice_overlaps", 14)) { return 8; }
@@ -4877,6 +4879,15 @@ fn fp_intrinsic(g, e, p, n) {
     let f64_to_bits = name_is(p, n, "f64_to_bits", 11);
     let i64_from_f64 = name_is(p, n, "i64_from_f64", 12);
     let f64_from_f32 = name_is(p, n, "f64_from_f32", 12);
+    let sqrt = name_is(p, n, "sqrt", 4);
+    if (sqrt) {
+        let line = n_line(e);
+        fp_enable(g, line);
+        if (n_kids(e) != 1) { g_fail(g, line, "sqrt takes one f64 argument"); }
+        let a = n_kid(e, 0);
+        if (!fp64(expr_type(g, a))) { g_fail(g, line, "sqrt requires an f64 argument"); }
+        return fp_value(g, IR_F64_SQRT, gen_fp(g, a), vnew(g, 0, 0));
+    }
     let f32_from_bits = name_is(p, n, "f32_from_bits", 13);
     let f32_from_i64 = name_is(p, n, "f32_from_i64", 12);
     let f32_from_f64 = name_is(p, n, "f32_from_f64", 12);
