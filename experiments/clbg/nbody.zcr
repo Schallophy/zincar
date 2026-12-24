@@ -1,0 +1,217 @@
+use std.io;
+// nbody.zcr — five-body Jovian solar-system simulation.
+//
+// Official task:
+//   https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/nbody.html
+// Default N: 50,000,000 steps of 0.01 days.
+//
+// The update order and the pair loop follow Christoph Bauer's classic C entry:
+// update every pair's velocities from the current positions, then move every
+// body. The expression `dt / (d2 * sqrt(d2))` matches that entry, not the SSE
+// reciprocal-sqrt variant (whose last decimal digits differ).
+//
+// Language notes:
+//   * v0 has no decimal float literal, so the published constants are written
+//     as the exact binary64 bit patterns produced by the C reference.
+//   * v0 has no f64 slice/view type. The five bodies therefore live in u64
+//     arrays holding the f64 bit patterns; f64_from_bits/f64_to_bits are
+//     bitcasts, so the arithmetic and checked indexing are unchanged.
+//
+// Note: the published nbody output file (-0.169075164 / -0.169087605) is the
+// correctness output for N = 1000. At the performance N = 50,000,000 the same
+// algorithm prints -0.169075164 / -0.169059907. run.sh checks both.
+
+include "clbg_util.zcr";
+use std.math;
+
+const NBODY_COUNT = 5;
+
+fn nbody_get(a: readonly u64[], i: i64) f64 {
+    return f64_from_bits(a[i]);
+}
+
+fn nbody_set(a: u64[], i: i64, value: f64) {
+    a[i] = f64_to_bits(value);
+}
+
+// Binary64 bit pattern of a negative literal, from its positive magnitude.
+fn nbody_neg(magnitude_bits: u64) f64 {
+    return f64_from_i64(0) - f64_from_bits(magnitude_bits);
+}
+
+fn nbody_sqrt(x: f64) f64 {
+    return f64_from_bits(math::f64_sqrt(f64_to_bits(x)));
+}
+
+// sqrt for the hot pair loop.
+//
+// std.math::f64_sqrt is a deterministic correctly-rounded big-integer kernel.
+// It is exact and backend-independent, but the official 50,000,000-step run
+// performs 500,000,000 square roots; using the big-integer path in the pair loop
+// put the official-size run at roughly 14 minutes by extrapolation (1,000,000
+// steps took 16.7 s locally). This four-step Newton iteration starts from the
+// usual exponent-halving bit estimate. On this workload it produced the same
+// energy text as the hardware/std sqrt at both N=1000 and N=50,000,000 (checked
+// against the C reference), while the two energy evaluations keep using the
+// exact std.math kernel. See README.md for the caveat.
+fn nbody_fast_sqrt(x: f64) f64 {
+    let bits = f64_to_bits(x);
+    var y = f64_from_bits((bits >> 1) + 0x1ff8000000000000u64);
+    let half = f64_from_bits(0x3fe0000000000000u64);
+    y = half * (y + x / y);
+    y = half * (y + x / y);
+    y = half * (y + x / y);
+    y = half * (y + x / y);
+    return y;
+}
+
+fn nbody_init(x: u64[], y: u64[], z: u64[], vx: u64[], vy: u64[], vz: u64[],
+              mass: u64[]) {
+    let pi = f64_from_bits(0x400921fb54442d18u64);       // 3.141592653589793
+    let solar_mass = f64_from_i64(4) * pi * pi;
+    let days_per_year = f64_from_bits(0x4076d3d70a3d70a4u64);  // 365.24
+
+    nbody_set(x, 0, f64_from_i64(0));
+    nbody_set(y, 0, f64_from_i64(0));
+    nbody_set(z, 0, f64_from_i64(0));
+    nbody_set(vx, 0, f64_from_i64(0));
+    nbody_set(vy, 0, f64_from_i64(0));
+    nbody_set(vz, 0, f64_from_i64(0));
+    nbody_set(mass, 0, solar_mass);
+
+    nbody_set(x, 1, f64_from_bits(0x40135da0343cd92cu64));     // 4.84143144246472090e+00
+    nbody_set(y, 1, nbody_neg(0x3ff290abc01fdb7cu64));         // -1.16032004402742839e+00
+    nbody_set(z, 1, nbody_neg(0x3fba86f96c25ebf0u64));         // -1.03622044471123109e-01
+    nbody_set(vx, 1, f64_from_bits(0x3f5b32ddb8ec9209u64) * days_per_year);
+    nbody_set(vy, 1, f64_from_bits(0x3f7f88ff93f670b6u64) * days_per_year);
+    nbody_set(vz, 1, nbody_neg(0x3f12199946debd80u64) * days_per_year);
+    nbody_set(mass, 1, f64_from_bits(0x3f4f49601333c135u64) * solar_mass);
+
+    nbody_set(x, 2, f64_from_bits(0x4020afcdc332ca67u64));     // 8.34336671824457987e+00
+    nbody_set(y, 2, f64_from_bits(0x40107fcb31de01b0u64));     // 4.12479856412430479e+00
+    nbody_set(z, 2, nbody_neg(0x3fd9d353e1eb467cu64));         // -4.03523417114321381e-01
+    nbody_set(vx, 2, nbody_neg(0x3f66abb60a8e1d76u64) * days_per_year);
+    nbody_set(vy, 2, f64_from_bits(0x3f747956257578b8u64) * days_per_year);
+    nbody_set(vz, 2, f64_from_bits(0x3ef829379cad4ac0u64) * days_per_year);
+    nbody_set(mass, 2, f64_from_bits(0x3f32bc5eeff5e6f8u64) * solar_mass);
+
+    nbody_set(x, 3, f64_from_bits(0x4029c9eacea7d9cfu64));     // 1.28943695621391310e+01
+    nbody_set(y, 3, nbody_neg(0x402e38e8d626667eu64));         // -1.51111514016986312e+01
+    nbody_set(z, 3, nbody_neg(0x3fcc9557be257da0u64));         // -2.23307578892655734e-01
+    nbody_set(vx, 3, f64_from_bits(0x3f6849383e87d954u64) * days_per_year);
+    nbody_set(vy, 3, f64_from_bits(0x3f637c044ac0ace1u64) * days_per_year);
+    nbody_set(vz, 3, nbody_neg(0x3eff1983fedbfaa0u64) * days_per_year);
+    nbody_set(mass, 3, f64_from_bits(0x3f06e44607a13bd6u64) * solar_mass);
+
+    nbody_set(x, 4, f64_from_bits(0x402ec267a905572au64));     // 1.53796971148509165e+01
+    nbody_set(y, 4, nbody_neg(0x4039eb5833c8a220u64));         // -2.59193146099879641e+01
+    nbody_set(z, 4, f64_from_bits(0x3fc6f1f393abe540u64));     // 1.79258772950371181e-01
+    nbody_set(vx, 4, f64_from_bits(0x3f65f5c9e51b4320u64) * days_per_year);
+    nbody_set(vy, 4, f64_from_bits(0x3f5aad5736999d88u64) * days_per_year);
+    nbody_set(vz, 4, nbody_neg(0x3f18f2070b7f9750u64) * days_per_year);
+    nbody_set(mass, 4, f64_from_bits(0x3f0b0213ca2d0eecu64) * solar_mass);
+
+    var px = f64_from_i64(0);
+    var py = f64_from_i64(0);
+    var pz = f64_from_i64(0);
+    var i = 0;
+    while (i < NBODY_COUNT) {
+        px = px + nbody_get(vx, i) * nbody_get(mass, i);
+        py = py + nbody_get(vy, i) * nbody_get(mass, i);
+        pz = pz + nbody_get(vz, i) * nbody_get(mass, i);
+        i = i + 1;
+    }
+    nbody_set(vx, 0, (f64_from_i64(0) - px) / solar_mass);
+    nbody_set(vy, 0, (f64_from_i64(0) - py) / solar_mass);
+    nbody_set(vz, 0, (f64_from_i64(0) - pz) / solar_mass);
+}
+
+fn nbody_advance(dt: f64, x: u64[], y: u64[], z: u64[], vx: u64[], vy: u64[],
+                 vz: u64[], mass: u64[]) {
+    var i = 0;
+    while (i < NBODY_COUNT) {
+        var j = i + 1;
+        while (j < NBODY_COUNT) {
+            // Direct bitcast indexing here: nbody_get/nbody_set calls are not
+            // inlined by the current backend, and this is the hot pair loop.
+            let dx = f64_from_bits(x[i]) - f64_from_bits(x[j]);
+            let dy = f64_from_bits(y[i]) - f64_from_bits(y[j]);
+            let dz = f64_from_bits(z[i]) - f64_from_bits(z[j]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let mag = dt / (d2 * nbody_fast_sqrt(d2));
+            let mi = f64_from_bits(mass[i]);
+            let mj = f64_from_bits(mass[j]);
+            vx[i] = f64_to_bits(f64_from_bits(vx[i]) - dx * mj * mag);
+            vy[i] = f64_to_bits(f64_from_bits(vy[i]) - dy * mj * mag);
+            vz[i] = f64_to_bits(f64_from_bits(vz[i]) - dz * mj * mag);
+            vx[j] = f64_to_bits(f64_from_bits(vx[j]) + dx * mi * mag);
+            vy[j] = f64_to_bits(f64_from_bits(vy[j]) + dy * mi * mag);
+            vz[j] = f64_to_bits(f64_from_bits(vz[j]) + dz * mi * mag);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while (i < NBODY_COUNT) {
+        x[i] = f64_to_bits(f64_from_bits(x[i]) + dt * f64_from_bits(vx[i]));
+        y[i] = f64_to_bits(f64_from_bits(y[i]) + dt * f64_from_bits(vy[i]));
+        z[i] = f64_to_bits(f64_from_bits(z[i]) + dt * f64_from_bits(vz[i]));
+        i = i + 1;
+    }
+}
+
+fn nbody_energy(x: readonly u64[], y: readonly u64[], z: readonly u64[],
+                vx: readonly u64[], vy: readonly u64[], vz: readonly u64[],
+                mass: readonly u64[]) f64 {
+    var e = f64_from_i64(0);
+    var i = 0;
+    while (i < NBODY_COUNT) {
+        e = e + f64_from_bits(4602678819172646912u64) * nbody_get(mass, i) *
+            (nbody_get(vx, i) * nbody_get(vx, i) +
+             nbody_get(vy, i) * nbody_get(vy, i) +
+             nbody_get(vz, i) * nbody_get(vz, i));
+        var j = i + 1;
+        while (j < NBODY_COUNT) {
+            let dx = nbody_get(x, i) - nbody_get(x, j);
+            let dy = nbody_get(y, i) - nbody_get(y, j);
+            let dz = nbody_get(z, i) - nbody_get(z, j);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            e = e - nbody_get(mass, i) * nbody_get(mass, j) / nbody_sqrt(d2);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return e;
+}
+
+fn main(hp, sp) i64 {
+    let n = clbg_n(sp, 50000000, 1000000000, "nbody");
+    if (n < 0) { return 2; }
+
+    var x: [NBODY_COUNT]u64 = [];
+    var y: [NBODY_COUNT]u64 = [];
+    var z: [NBODY_COUNT]u64 = [];
+    var vx: [NBODY_COUNT]u64 = [];
+    var vy: [NBODY_COUNT]u64 = [];
+    var vz: [NBODY_COUNT]u64 = [];
+    var mass: [NBODY_COUNT]u64 = [];
+
+    nbody_init(x, y, z, vx, vy, vz, mass);
+
+    let before = nbody_energy(x, y, z, vx, vy, vz, mass);
+    if (clbg_fixed9(before) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, "\n") != 0) { return 3; }
+
+    let dt = f64_from_bits(4576918229304087675u64);  // 0.01
+    var step = 0;
+    while (step < n) {
+        nbody_advance(dt, x, y, z, vx, vy, vz, mass);
+        step = step + 1;
+    }
+
+    let after = nbody_energy(x, y, z, vx, vy, vz, mass);
+    if (clbg_fixed9(after) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, "\n") != 0) { return 3; }
+    return 0;
+}
