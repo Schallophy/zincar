@@ -4,8 +4,10 @@ set -euo pipefail
 target=${1:?expected native target}
 shift
 case "$target" in
-    linux-x86_64) specific=(linux-generics linux-native-safety cabi-declaration-errors cabi-ffi-errors
-                             linux-values linux-storage linux-objects linux-contracts linux-codegen linux-cross
+    linux-x86_64) specific=(linux-generic-functions linux-generic-enums linux-ast-chunks linux-generic-enum-templates
+                             linux-native-safety cabi-declaration-errors cabi-ffi-errors
+                             linux-values linux-storage linux-elf-compat linux-intel-macho linux-zjq
+                             linux-contracts linux-codegen linux-cross
                              cabi-common cabi-native-plain cabi-native-opt cabi-llvm-plain cabi-llvm-opt
                              cabi-hosted cabi-float) ;;
     # Balance independent groups without increasing the shared worker budget.
@@ -36,11 +38,20 @@ run_task() {
             sh tools/check-llvm-address.sh .build/test/zincar1 "$CI_TARGET"
             sh tools/check-llvm-narrow-width.sh .build/test/zincar1 "$CI_TARGET"
             ;;
-        linux-generics)
+        linux-generic-functions)
             export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -I -B tests/generic_functions.py
+            ;;
+        linux-generic-enums)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -B tests/generic_enums.py
+            ;;
+        linux-ast-chunks)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -B tests/ast_chunks.py
+            ;;
+        linux-generic-enum-templates)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -B tests/generic_enum_templates.py
             ;;
         linux-values)
@@ -72,9 +83,13 @@ run_task() {
             python3 -I -B tests/scoped_bytes.py
             python3 -I -B tests/json_writer.py
             ;;
-        linux-objects)
+        linux-elf-compat)
             python3 -I -B tests/elf_asm_compat.py --self-build .build/test/zincar1 .build/test/zincar-as
+            ;;
+        linux-intel-macho)
             python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --cross-assembly-only --cross-clang clang
+            ;;
+        linux-zjq)
             python3 tests/zjq_smoke.py
             ;;
         linux-codegen)
@@ -172,7 +187,8 @@ trap 'exit 1' HUP INT TERM
 # their platform-specific ordering and every worker reports its real status.
 dispatch=("${specific[@]}" "${common[@]}")
 if [[ "$target" == linux-x86_64 ]]; then
-    priority=(cabi-hosted llvm linux-generics float-f64 linux-native-safety linux-objects linux-storage linux-cross linux-values)
+    priority=(cabi-hosted linux-generic-functions llvm float-f64 linux-native-safety linux-elf-compat
+              linux-storage linux-cross linux-values linux-intel-macho linux-generic-enum-templates)
     dispatch=("${priority[@]}")
     for name in "${specific[@]}" "${common[@]}"; do
         found=0
