@@ -4,11 +4,13 @@
  * zinui_gl_app.zcr object without GLFW/OpenGL development packages, records the
  * FFI calls, injects deterministic GLFW callbacks (cursor, button, key, char,
  * scroll, resize, close) and validates the shader sources, pipeline setup,
- * instance uploads and draw calls the Zincar backend makes.
+ * instance uploads, offscreen group targets and draw calls the Zincar backend
+ * makes.
  *
  * Success exits from glfwTerminate() with status 0; any mismatch prints a
  * diagnostic and exits with a distinct nonzero code.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,7 +61,14 @@ static char clipboard[256];
 static int32_t cursor_shape;
 static int cursor_objects;
 
-int32_t glfwInit(void) { return 1; }
+int32_t glfwInit(void) {
+    /* Drive one deterministic group-layer pass in the gallery smoke so the
+     * offscreen framebuffer/blend entry points below are exercised without a
+     * rasterizer. The pixel-level group checks run only in the real Linux GL
+     * validation path. */
+    setenv("ZINUI_GROUP_SMOKE", "1", 1);
+    return 1;
+}
 void glfwWindowHint(int32_t hint, int32_t value) {
     if (hint_index == 0 && (hint != 0x00022002 || value != 3)) fail(1);
     if (hint_index == 1 && (hint != 0x00022003 || value != 3)) fail(2);
@@ -182,6 +191,7 @@ static int vertex_shaders;
 static int sdf_fragments;
 static int glyph_fragments;
 static int image_fragments;
+static int group_fragments;
 static int program_count;
 static int links;
 static int textures;
@@ -208,12 +218,34 @@ static int saw_sdf_draw;
 static int saw_glyph_draw;
 static int saw_image_draw;
 static int image_draws;
+static int group_composite_draws;
 static int latest_instances;
 static int latest_shape;
 static int clear_color_ok;
+static int clear_color_transparent_ok;
+static int saw_opaque_clear;
+static int saw_transparent_clear;
 static int active_program;
 static int active_texture_ok;
 static uint32_t current_texture;
+
+static uint32_t atlas_tex_id;
+static uint32_t image_tex_ids[8];
+static int image_tex_count;
+static uint32_t group_tex_ids[8];
+static int group_tex_count;
+
+static uint32_t framebuffers;
+static uint32_t framebuffers_deleted;
+static int framebuffer_attaches;
+static int framebuffer_status_checks;
+static int framebuffer_binds;
+static uint32_t bound_framebuffer;
+static uint32_t pending_framebuffer;
+static int pending_framebuffer_attached;
+static int saw_fbo_content_blend;
+static int saw_group_composite_blend;
+static int blend_func_separate_calls;
 
 static uint32_t gl_get_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -222,9 +254,16 @@ static uint32_t gl_get_u32(const uint8_t *p) {
 
 void glClearColor(float r, float g, float b, float a) {
     if (!(r >= 0.0f && r <= 1.0f && g >= 0.0f && g <= 1.0f &&
-          b >= 0.0f && b <= 1.0f && a == 1.0f)) fail(30);
-    if (!(r > 0.0f && g > 0.0f && b > 0.0f)) fail(31);
-    clear_color_ok = 1;
+          b >= 0.0f && b <= 1.0f && (a == 1.0f || a == 0.0f))) fail(30);
+    if (a == 1.0f) {
+        if (!(r > 0.0f && g > 0.0f && b > 0.0f)) fail(31);
+        clear_color_ok = 1;
+        return;
+    }
+    /* Transparent clear for a group target: rgba(0, 0, 0, 0). */
+    if (r != 0.0f || g != 0.0f || b != 0.0f) fail(31);
+    if (bound_framebuffer == 0) fail(138);
+    clear_color_transparent_ok = 1;
 }
 
 void glShaderSource(uint32_t shader, int32_t count,
@@ -243,6 +282,9 @@ void glShaderSource(uint32_t shader, int32_t count,
     } else if (str_has(src, "texelFetch(u_image") && str_has(src, "u_image") &&
                str_has(src, "v_params.y")) {
         image_fragments++;
+    } else if (str_has(src, "texelFetch(u_group") && str_has(src, "u_group") &&
+               str_has(src, "th - 1 - sy")) {
+        group_fragments++;
     } else {
         fail(34);
     }
@@ -283,6 +325,7 @@ int32_t glGetUniformLocation(uint32_t program, const char *name) {
     if (strcmp(name, "u_viewport") == 0) return 100;
     if (strcmp(name, "u_atlas") == 0) return 200;
     if (strcmp(name, "u_image") == 0) return 300;
+    if (strcmp(name, "u_group") == 0) return 400;
     fail(44);
     return -1;
 }
@@ -291,8 +334,12 @@ void glUseProgram(uint32_t program) {
     active_program = (int)program;
 }
 void glUniform1i(int32_t location, int32_t value) {
-    if ((location != 200 && location != 300) || value != 0 || active_program == 0) fail(46);
-    gl_uniform1i_calls++;
+    if (value != 0 || active_program == 0) fail(46);
+    if (location == 200 || location == 300 || location == 400) {
+        gl_uniform1i_calls++;
+        return;
+    }
+    fail(46);
 }
 void glUniform2i(int32_t location, int32_t x, int32_t y) {
     if (location != 100 || x <= 0 || y <= 0 || active_program == 0) fail(47);
@@ -319,6 +366,18 @@ void glDisable(uint32_t cap) {
 void glBlendFunc(uint32_t src, uint32_t dst) {
     if (src != 0x0302 || dst != 0x0303) fail(52);
 }
+void glBlendFuncSeparate(uint32_t src_rgb, uint32_t dst_rgb,
+                         uint32_t src_alpha, uint32_t dst_alpha) {
+    if (src_alpha != 0x0001 || dst_alpha != 0x0303) fail(139);
+    if (src_rgb == 0x0302 && dst_rgb == 0x0303) {
+        saw_fbo_content_blend = 1;   /* straight rgb + premultiplied alpha */
+    } else if (src_rgb == 0x0001 && dst_rgb == 0x0303) {
+        saw_group_composite_blend = 1; /* premultiplied source-over */
+    } else {
+        fail(140);
+    }
+    blend_func_separate_calls++;
+}
 void glScissor(int32_t x, int32_t y, int32_t width, int32_t height) {
     if (x < 0 || y < 0 || width < 0 || height < 0) fail(53);
     if ((uint32_t)x + (uint32_t)width > cur_vw ||
@@ -326,8 +385,16 @@ void glScissor(int32_t x, int32_t y, int32_t width, int32_t height) {
     gl_scissor_calls++;
 }
 void glClear(uint32_t mask) {
-    if (mask != 0x00004000 || !clear_color_ok) fail(55);
-    clear_color_ok = 0;
+    if (mask != 0x00004000) fail(55);
+    if (clear_color_ok) {
+        clear_color_ok = 0;
+        saw_opaque_clear = 1;
+    } else if (clear_color_transparent_ok) {
+        clear_color_transparent_ok = 0;
+        saw_transparent_clear = 1;
+    } else {
+        fail(55);
+    }
     gl_clear_calls++;
 }
 void glPixelStorei(uint32_t pname, int32_t param) {
@@ -351,6 +418,55 @@ void glDeleteTextures(int32_t count, uint32_t *ids) {
     if (count != 1 || ids == NULL || ids[0] < 301u) fail(133);
     textures_deleted++;
 }
+void glGenFramebuffers(int32_t count, uint32_t *out) {
+    if (count != 1 || out == NULL) fail(142);
+    framebuffers++;
+    *out = 600u + framebuffers;
+    pending_framebuffer = *out;
+    pending_framebuffer_attached = 0;
+}
+void glBindFramebuffer(uint32_t target, uint32_t framebuffer) {
+    if (target != 0x8D40) fail(144);
+    if (framebuffer != 0) {
+        int known = 0;
+        for (uint32_t i = 1; i <= framebuffers; i++) {
+            if (framebuffer == 600u + i) known = 1;
+        }
+        if (!known) fail(145);
+    }
+    bound_framebuffer = framebuffer;
+    framebuffer_binds++;
+}
+void glFramebufferTexture2D(uint32_t target, uint32_t attachment,
+                            uint32_t textarget, uint32_t texture, int32_t level) {
+    if (target != 0x8D40 || attachment != 0x8CE0 ||
+        textarget != 0x0DE1 || level != 0) fail(146);
+    int group_tex = 0;
+    for (int i = 0; i < group_tex_count; i++) {
+        if (group_tex_ids[i] == texture) group_tex = 1;
+    }
+    if (!group_tex) fail(147);
+    if (bound_framebuffer == 0 || bound_framebuffer != pending_framebuffer) fail(148);
+    pending_framebuffer_attached = 1;
+    framebuffer_attaches++;
+}
+uint32_t glCheckFramebufferStatus(uint32_t target) {
+    if (target != 0x8D40 || bound_framebuffer == 0 ||
+        bound_framebuffer != pending_framebuffer || !pending_framebuffer_attached) {
+        fail(149);
+    }
+    framebuffer_status_checks++;
+    return 0x8CD5; /* GL_FRAMEBUFFER_COMPLETE */
+}
+void glDeleteFramebuffers(int32_t count, uint32_t *ids) {
+    if (count != 1 || ids == NULL) fail(150);
+    int known = 0;
+    for (uint32_t i = 1; i <= framebuffers; i++) {
+        if (ids[0] == 600u + i) known = 1;
+    }
+    if (!known) fail(151);
+    framebuffers_deleted++;
+}
 void glTexParameteri(uint32_t target, uint32_t pname, int32_t param) {
     if (target != 0x0DE1) fail(60);
     if (pname == 0x2801 || pname == 0x2800) {
@@ -365,8 +481,9 @@ void glTexParameteri(uint32_t target, uint32_t pname, int32_t param) {
 void glTexImage2D(uint32_t target, int32_t level, int32_t internal,
                   int32_t width, int32_t height, int32_t border,
                   uint32_t format, uint32_t kind, const void *pixels) {
-    if (target != 0x0DE1 || level != 0 || border != 0 || pixels == NULL) fail(64);
+    if (target != 0x0DE1 || level != 0 || border != 0) fail(64);
     if (internal == 0x8229) {
+        if (pixels == NULL) fail(64);
         if (width != 128 || height != 48 || format != 0x1903 ||
             kind != 0x1401) fail(64);
         const uint8_t *p = (const uint8_t *)pixels;
@@ -378,17 +495,25 @@ void glTexImage2D(uint32_t target, int32_t level, int32_t internal,
         if (nonzero < 200) fail(66);
         if (p[0] != 0 || p[7] != 0 || p[7 * 128 + 7] != 0) fail(67);
         if (p[10] != 255) fail(68); /* '!' glyph cell (8,0), column 2, row 0 */
+        atlas_tex_id = current_texture;
         gl_tex_image_ok = 1;
         return;
     }
-    if (internal != 0x8058 || width != 2 || height != 2 ||
-        format != 0x1908 || kind != 0x1401) fail(126);
-    static const uint8_t demo_tex[16] = {
-        255, 0, 0, 255, 0, 255, 0, 255,
-        0, 0, 255, 255, 255, 255, 255, 255
-    };
-    if (memcmp(pixels, demo_tex, sizeof(demo_tex)) != 0) fail(127);
-    image_tex_images++;
+    if (internal != 0x8058 || format != 0x1908 || kind != 0x1401) fail(126);
+    if (width == 2 && height == 2) {
+        if (pixels == NULL) fail(126);
+        static const uint8_t demo_tex[16] = {
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 255, 255
+        };
+        if (memcmp(pixels, demo_tex, sizeof(demo_tex)) != 0) fail(127);
+        if (image_tex_count < 8) { image_tex_ids[image_tex_count++] = current_texture; }
+        image_tex_images++;
+        return;
+    }
+    /* Full-viewport premultiplied offscreen group target (allocation only). */
+    if (pixels != NULL || width != fb_w || height != fb_h) fail(141);
+    if (group_tex_count < 8) { group_tex_ids[group_tex_count++] = current_texture; }
 }
 void glGenVertexArrays(int32_t count, uint32_t *out) {
     if (count != 1 || out == NULL) fail(69);
@@ -459,11 +584,24 @@ void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
     if (mode != 0x0004 || first != 0 || count != 6 || instances <= 0) fail(82);
     if (instances != latest_instances) fail(83);
     if (!active_texture_ok) fail(84);
-    if (latest_shape == 3 && current_texture != 301u) fail(130);
-    if (latest_shape == 4 && (current_texture != 302u || image_tex_images <= 0)) {
-        fail(131);
+    if (latest_shape == 3 && current_texture != atlas_tex_id) fail(130);
+    if (latest_shape == 4) {
+        int group_tex = 0;
+        for (int i = 0; i < group_tex_count; i++) {
+            if (group_tex_ids[i] == current_texture) group_tex = 1;
+        }
+        if (group_tex) {
+            /* Composite of a finished group target into its parent. */
+            group_composite_draws++;
+        } else {
+            int image_tex = 0;
+            for (int i = 0; i < image_tex_count; i++) {
+                if (image_tex_ids[i] == current_texture) image_tex = 1;
+            }
+            if (!image_tex || image_tex_images <= 0) fail(131);
+            image_draws++;
+        }
     }
-    if (latest_shape == 4) { image_draws++; }
     gl_draw_calls++;
 }
 void glDeleteBuffers(int32_t count, uint32_t *buffers) {
@@ -495,21 +633,31 @@ static void validate_and_exit(void) {
     if (!saw_swap_interval) fail(91);
     if (hint_index != 4) fail(92);
     if (vertex_shaders != 1 || sdf_fragments != 1 || glyph_fragments != 1 ||
-        image_fragments != 1) fail(93);
-    if (program_count != 3 || links != 3) fail(94);
-    if (textures != 2 || vaos != 1 || vbos != 1) fail(95);
+        image_fragments != 1 || group_fragments != 1) fail(93);
+    if (program_count != 4 || links != 4) fail(94);
+    if (textures != 4 || vaos != 1 || vbos != 1) fail(95);
     if (gl_buffer_data_calls != 1) fail(96);
-    if (!gl_pixel_store_ok || !gl_tex_image_ok || gl_tex_params != 8) fail(97);
+    if (!gl_pixel_store_ok || !gl_tex_image_ok || gl_tex_params != 16) fail(97);
     if (gl_attrib_divisors != 7u) fail(112);
     if (!active_texture_ok || !gl_blend_set) fail(98);
-    if (gl_uniform1i_calls != 3) fail(99);
+    if (gl_uniform1i_calls != 4) fail(99);
     if (!saw_viewport_640 || !saw_viewport_800) fail(100);
     if (gl_viewport_calls < 2) fail(101);
     if (!saw_sdf_draw || !saw_glyph_draw || !saw_image_draw) fail(102);
     /* The persistent texture cache must upload the unchanged gallery image
      * exactly once across the frames driven by inject_events(). */
     if (image_draws < 2 || image_tex_images != 1) fail(132);
-    if (textures_deleted != 2) fail(134);
+    if (textures_deleted != 4) fail(134);
+    /* Group targets: two nested full-viewport FBOs created, attached, status
+     * checked, composited (inner into outer, outer into the window) and deleted
+     * once on the 800x480 resize (they are not needed again afterwards). */
+    if (framebuffers != 2 || framebuffers_deleted != 2) fail(152);
+    if (framebuffer_attaches != 2 || framebuffer_status_checks != 2) fail(153);
+    if (framebuffer_binds < 4) fail(154);
+    if (group_composite_draws != 2) fail(155);
+    if (!saw_fbo_content_blend || !saw_group_composite_blend) fail(156);
+    if (blend_func_separate_calls < 3) fail(157);
+    if (!saw_opaque_clear || !saw_transparent_clear) fail(158);
     if (gl_draw_calls < 3 || gl_buffer_subdata_calls < 3) fail(103);
     if (gl_clear_calls < 2) fail(104);
     if (gl_scissor_calls < 2) fail(105);
