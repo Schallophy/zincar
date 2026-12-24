@@ -1,8 +1,8 @@
 """Choose native PR platforms from a verified merge-tree delta.
 
-Kept in the base checkout when invoked by Actions. Only exact paths with
-audited native owners can narrow acceptance. In particular, compiler/,
-frozen inputs, shared tooling and all unknown paths imply every platform.
+Kept in the base checkout for PRs. Ordinary shared language sources select
+Linux; exact paths with audited native owners add their affected hosts.
+Bootstrap-critical inputs and unclassified changes still select every host.
 """
 import argparse
 import os
@@ -25,6 +25,17 @@ NATIVE_ONLY = {
     b"tools/jit_windows.c": ("windows",),
     b"tests/jit_windows.py": ("windows",),
     b"tests/c_abi_windows.py": ("windows",),
+}
+
+# Shared source changes that have a specifically affected native backend.
+# Linux still exercises the common compiler and cross-target generation.
+SHARED_NATIVE = {
+    b"compiler/backend_windows.zcr": ("windows",),
+    b"compiler/win_build_cache.zcr": ("windows",),
+    b"compiler/backend_arm64.zcr": ("macos_arm64",),
+    b"compiler/as_arm64.zcr": ("macos_arm64",),
+    b"compiler/a64_codec.zcr": ("macos_arm64",),
+    b"tests/windows_dir.zcr": ("windows",),
 }
 
 # Audited narrative-only documents, neither executable examples nor embedded
@@ -122,8 +133,12 @@ def changed_paths(base, head, merge):
         raise ValueError("PR merge commit parents do not match the event")
     # Treat renames as delete + add. Both old and new paths contribute,
     # without depending on similarity guesses or GitHub API page limits.
+    return tree_delta(base, merge)
+
+
+def tree_delta(base, revision):
     data = git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff",
-               "--no-textconv", "--ignore-submodules=none", base, merge, "--")
+               "--no-textconv", "--ignore-submodules=none", base, revision, "--")
     if not data or not data.endswith(b"\0"):
         raise ValueError("empty or incomplete change list")
     paths = data[:-1].split(b"\0")
@@ -132,7 +147,53 @@ def changed_paths(base, head, merge):
     return paths
 
 
+def daily_source(path):
+    return (re.fullmatch(rb"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)+", path)
+            and not any(part.startswith(b".") for part in path.split(b"/"))
+            and (path.startswith((b"compiler/", b"lib/", b"examples/", b"tests/"))
+                 and path.endswith((b".zcr", b".modules"))
+                 or path in INTEL_DOWNSTREAM_TESTS))
+
+
+def select_paths(paths, base, revision):
+    if any(cold_path(path) for path in paths):
+        return set(PLATFORMS), "bootstrap-critical change: full native verification"
+    shared = {path for path in paths if path not in NATIVE_ONLY}
+    if any(not daily_source(path) for path in shared):
+        return set(PLATFORMS), "unclassified change: full native verification"
+    # A deletion, symlink, executable or unexpected tree entry is not an
+    # ordinary source edit. Additions are allowed only as regular blobs.
+    if shared and (regular_blobs(revision, shared) != shared
+                   or regular_blobs(base, shared) is None):
+        return set(PLATFORMS), "non-regular or removed source: full native verification"
+    selected = {platform for path in paths for platform in NATIVE_ONLY.get(path, ())}
+    if shared:
+        selected.add("linux")
+        selected.update(platform for path in shared for platform in SHARED_NATIVE.get(path, ()))
+        return selected, "daily Linux and affected native hosts"
+    return selected, "verified native-only paths"
+
+
 def choose(event, base=None, head=None, merge=None):
+    if event == "push":
+        # This schedules fresh checks, never reuses or asserts a PR result.
+        # Restrict narrowing to a verified single-revision upstream main push.
+        try:
+            if (os.environ.get("GITHUB_REPOSITORY_ID") != "1500105818"
+                    or os.environ.get("GITHUB_REF") != "refs/heads/main"
+                    or os.environ.get("GITHUB_SHA") != merge
+                    or not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, merge))
+                    or git("rev-parse", "HEAD").strip() != merge.encode("ascii")
+                    or os.environ.get("CI_FORCE_COLD") == "true"):
+                raise ValueError("unverified main push")
+            header = git("cat-file", "commit", merge).split(b"\n\n", 1)[0]
+            parents = [row[7:] for row in header.splitlines() if row.startswith(b"parent ")]
+            if not parents or parents[0] != base.encode("ascii"):
+                raise ValueError("push is not one first-parent revision")
+            platforms, reason = select_paths(tree_delta(base, merge), base, merge)
+            return platforms, "main push, fresh cold checks: " + reason
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return set(PLATFORMS), "unverified main push: full native verification"
     if event != "pull_request":
         return set(PLATFORMS), "non-PR: full native verification"
     if os.environ.get("CI_FORCE_COLD") == "true":
@@ -148,9 +209,10 @@ def choose(event, base=None, head=None, merge=None):
         return set(PLATFORMS), "unverified PR diff: full native verification"
     if not paths:
         return set(), "verified narrative-only edits: native checks not run"
-    if any(path not in NATIVE_ONLY for path in paths):
-        return set(PLATFORMS), "shared, frozen, or unclassified change: full native verification"
-    return {platform for path in paths for platform in NATIVE_ONLY[path]}, "verified native-only paths"
+    try:
+        return select_paths(paths, base, merge)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return set(PLATFORMS), "unverified source types: full native verification"
 
 
 def regular_blobs(revision, paths):

@@ -2,9 +2,9 @@ name: Trusted frozen anchors
 
 on:
   workflow_dispatch:
-  # Produce a predecessor for every pushed main revision, not only for
-  # bootstrap path changes. PR jobs can then find an artifact whose head_sha
-  # is their exact base SHA; a missing/running producer falls back to cold CI.
+  # Produce the daily Linux predecessor for every pushed main revision.
+  # Manual dispatch produces all four hosts. Missing predecessors still
+  # fall back to the independent cold route on the affected native host.
   push:
     branches: [main]
 
@@ -26,11 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {target: linux-x86_64, runner: ubuntu-24.04, python: '3.9'}
-          - {target: macos-aarch64, runner: macos-15, python: '3.12'}
-          - {target: macos-x86_64, runner: macos-15-intel, python: '3.12'}
-          - {target: windows-x86_64, runner: windows-2025, python: '3.12'}
+        include: ${{ fromJSON(github.event_name == 'push' && '[{"target":"linux-x86_64","runner":"ubuntu-24.04","python":"3.9"}]' || '[{"target":"linux-x86_64","runner":"ubuntu-24.04","python":"3.9"},{"target":"macos-aarch64","runner":"macos-15","python":"3.12"},{"target":"macos-x86_64","runner":"macos-15-intel","python":"3.12"},{"target":"windows-x86_64","runner":"windows-2025","python":"3.12"}]') }}
     name: Freeze ${{ matrix.target }}
     steps:
       - name: Preserve source bytes
