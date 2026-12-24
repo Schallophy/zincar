@@ -207,6 +207,7 @@ static int saw_viewport_800;
 static int saw_sdf_draw;
 static int saw_glyph_draw;
 static int saw_image_draw;
+static int image_draws;
 static int latest_instances;
 static int latest_shape;
 static int clear_color_ok;
@@ -462,6 +463,7 @@ void glDrawArraysInstanced(uint32_t mode, int32_t first, int32_t count,
     if (latest_shape == 4 && (current_texture != 302u || image_tex_images <= 0)) {
         fail(131);
     }
+    if (latest_shape == 4) { image_draws++; }
     gl_draw_calls++;
 }
 void glDeleteBuffers(int32_t count, uint32_t *buffers) {
@@ -504,7 +506,9 @@ static void validate_and_exit(void) {
     if (!saw_viewport_640 || !saw_viewport_800) fail(100);
     if (gl_viewport_calls < 2) fail(101);
     if (!saw_sdf_draw || !saw_glyph_draw || !saw_image_draw) fail(102);
-    if (image_tex_images < 1) fail(132);
+    /* The persistent texture cache must upload the unchanged gallery image
+     * exactly once across the frames driven by inject_events(). */
+    if (image_draws < 2 || image_tex_images != 1) fail(132);
     if (textures_deleted != 2) fail(134);
     if (gl_draw_calls < 3 || gl_buffer_subdata_calls < 3) fail(103);
     if (gl_clear_calls < 2) fail(104);

@@ -139,7 +139,8 @@ extern "C" struct HostFrame {
     tex_h: i64,
     presented: i64,
     offscreen: i64,
-    uploaded_textures: ObjCRef
+    retired_len: i64,
+    retired: [32]i64
 }
 
 extern "C" fn getenv(name: str) cstr;
@@ -189,6 +190,8 @@ struct GalleryRuntime {
     buffer: ObjCRef,
     capacity: i64,
     tex: readonly u8[],
+    tex_cache: i64[],
+    tex_revision: i64,
     last_w: i64,
     last_h: i64,
     rendering: i64
@@ -226,6 +229,20 @@ fn make_instance_buffer(device: ObjCRef, max_instances: i64) ObjCRef {
     var buffer: ObjCRef = 0;
     unsafe { buffer = zinui_metal_buffer_create(device, max_instances * zinui_gpu::INST_BYTES); }
     return buffer;
+}
+
+// Release every texture retained by a persistent image-texture cache. Called
+// once during host teardown, after the last present has completed.
+unsafe fn destroy_tex_cache(cache: i64[]) {
+    let slots = zinui_gpu::tex_cache_slots(cache);
+    var i = 0;
+    while (i < slots) {
+        let handle = zinui_gpu::tex_cache_handle(cache, i);
+        if (handle != 0) {
+            zinui_metal_texture_destroy(c_ptrcast(handle, ObjCRef));
+        }
+        i = i + 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -325,8 +342,8 @@ fn metal_write_rect_instance(inst: u8[], idx: i64, x: i64, y: i64,
 // a negative METAL_ERR_*.
 unsafe fn metal_render(fc: MetalFrameCtx, pipe_image: ObjCRef, atlas: ObjCRef,
                 buffer: ObjCRef, capacity: i64, window: *HostState, target: ObjCRef,
-                state: i64[], inst: u8[], tex: readonly u8[],
-                logical_w: i64, logical_h: i64, partial: i64) i64 {
+                state: i64[], inst: u8[], tex: readonly u8[], cache: i64[],
+                revision: i64, logical_w: i64, logical_h: i64, partial: i64) i64 {
     var frame: *HostFrame = 0;
     unsafe { frame = alloc(sizeof(HostFrame)); }
     if (frame == 0) { return METAL_ERR_RES; }
@@ -425,18 +442,10 @@ unsafe fn metal_render(fc: MetalFrameCtx, pipe_image: ObjCRef, atlas: ObjCRef,
             } else if (pipe == zinui_metal_plan::PIPELINE_IMAGE) {
                 let tex_off = zinui_gpu::batch_word(state, bi, zinui_gpu::B_TEX_OFF);
                 let dims = zinui_gpu::batch_word(state, bi, zinui_gpu::B_TEX_DIMS);
-                let tw = zinui_draw::image_src_w(dims);
-                let th = zinui_draw::image_src_h(dims);
-                let bytes = tw * th * 4;
-                if (tw <= 0 || th <= 0 || tex_off < 0 || tex_off > len(tex) ||
-                    bytes > len(tex) - tex_off) {
-                    unsafe { zinui_metal_frame_destroy(frame); }
-                    return METAL_ERR_STATE;
-                }
                 var brc = 0;
                 unsafe {
-                    brc = zinui_metal_frame_bind_image_rgba8(frame, fc.device,
-                        tw.trunc_i32(), th.trunc_i32(), tex[tex_off..tex_off + bytes]);
+                    brc = zinui_metal_frame_bind_image_cached(frame, fc.device,
+                        cache, tex, tex_off, dims, revision);
                 }
                 if (brc != 0) {
                     unsafe { zinui_metal_frame_destroy(frame); }
@@ -639,7 +648,8 @@ unsafe fn zinui_gallery_render_now() i64 {
         let gfc = MetalFrameCtx { device: ctx.device, queue: ctx.queue,
             pipe_sdf: ctx.pipe_sdf, pipe_glyph: ctx.pipe_glyph };
         let rr = metal_render(gfc, ctx.pipe_image, ctx.atlas, ctx.buffer, ctx.capacity,
-            ctx.window, 0, ctx.gs, ctx.inst, ctx.tex, cur_w, cur_h, 0);
+            ctx.window, 0, ctx.gs, ctx.inst, ctx.tex, ctx.tex_cache,
+            ctx.tex_revision, cur_w, cur_h, 0);
         if (rr == METAL_SKIP) { zinui_core::invalidate(ctx.ui); }
         else if (rr != METAL_OK) { rc = rr; }
     }
@@ -1094,6 +1104,10 @@ unsafe fn run_selftest() i32 {
         0, 0, 255, 255,    255, 255, 255, 255
     ];
     let image_view: readonly u8[] = image_tex;
+    var tex_cache_mem: [zinui_gpu::TEX_CACHE_WORDS]i64 = [];
+    let tex_cache = zinui_gpu::tex_cache_init(tex_cache_mem,
+        zinui_gpu::TEX_CACHE_DEFAULT_SLOTS);
+    if (len(tex_cache) == 0) { say("FAIL: texture cache"); return 27; }
     report_i64("selftest: phys_footprint after Metal setup = ", phys_footprint());
 
     // ---- Offscreen scene: geometry, border, clip, opacity, glyph ----
@@ -1118,8 +1132,18 @@ unsafe fn run_selftest() i32 {
         return 32;
     }
     let r1 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, target,
-        pgs, inst, image_view, 220, 80, 0);
+        pgs, inst, image_view, tex_cache, 0, 220, 80, 0);
     if (r1 != METAL_OK) { report_error(app); return 33; }
+    // A second identical frame must hit the persistent image texture cache and
+    // reuse the uploaded texture instead of creating/uploading another one.
+    let cache_hits = zinui_gpu::tex_cache_hits(tex_cache);
+    let r1b = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, target,
+        pgs, inst, image_view, tex_cache, 0, 220, 80, 0);
+    if (r1b != METAL_OK) { report_error(app); return 33; }
+    if (zinui_gpu::tex_cache_hits(tex_cache) <= cache_hits) {
+        say("FAIL: image texture cache did not reuse an uploaded texture");
+        return 55;
+    }
 
     let clear = zinui_draw::rgba(16, 20, 26, 255);
     let red = zinui_draw::rgba(200, 40, 40, 255);
@@ -1181,7 +1205,7 @@ unsafe fn run_selftest() i32 {
         report_i64("FAIL: image tint pixel got ", px);
         return 54;
     }
-    say("PASS: Metal image texture upload, nearest scaling and tint pixels");
+    say("PASS: Metal image texture upload, nearest scaling, tint and persistent cache");
 
     // Glyph: compare against the software renderer oracle at glyph pixels
     // and at background pixels inside the same label rectangle.
@@ -1235,7 +1259,7 @@ unsafe fn run_selftest() i32 {
         say("FAIL: damage frame 1 encode");
         return 61;
     }
-    let d1 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, target, dgs, inst, image_view, 220, 80, 0);
+    let d1 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, target, dgs, inst, image_view, tex_cache, 0, 220, 80, 0);
     if (d1 != METAL_OK) { say("FAIL: damage frame 1 render"); return 62; }
     if (target_pixel(target, 15, 15) != red || target_pixel(target, 70, 25) != magenta ||
         target_pixel(target, 100, 50) != blue) {
@@ -1256,7 +1280,7 @@ unsafe fn run_selftest() i32 {
         say("FAIL: damage frame 2 is not partial");
         return 65;
     }
-    let d2 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, target, dgs, inst, image_view, 220, 80, 1);
+    let d2 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, target, dgs, inst, image_view, tex_cache, 0, 220, 80, 1);
     if (d2 != METAL_OK) { report_error(app); return 66; }
     if (target_pixel(target, 15, 15) != red) {
         report_i64("FAIL: outside-damage pixel was overwritten ", target_pixel(target, 15, 15));
@@ -1301,10 +1325,10 @@ unsafe fn run_selftest() i32 {
         say("FAIL: window scene encode");
         return 84;
     }
-    let wr0 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, win_target, wgs, inst, image_view, 320, 200, 0);
+    let wr0 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, win_target, wgs, inst, image_view, tex_cache, 0, 320, 200, 0);
     if (wr0 != METAL_OK) { report_error(app); return 85; }
     // Present at least one real drawable frame on the window.
-    let wp0 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, 0, wgs, inst, image_view, 320, 200, 0);
+    let wp0 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, 0, wgs, inst, image_view, tex_cache, 0, 320, 200, 0);
     if (wp0 != METAL_OK && wp0 != METAL_SKIP) { report_error(app); return 86; }
 
     let rb0 = zinui_core::node_rect(ui, ids[0]);
@@ -1342,7 +1366,7 @@ unsafe fn run_selftest() i32 {
     wdmg = zinui_core::last_damage(ui);
     zinui_gpu::encode_tex(wgs, inst, zinui_core::draw_cmds(ui), text, image_view,
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
-    metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, win_target, wgs, inst, image_view, 320, 200, 0);
+    metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, win_target, wgs, inst, image_view, tex_cache, 0, 320, 200, 0);
     let hover_px = target_pixel(win_target, bx, by);
     if (hover_px == accent) { say("FAIL: hover overlay is not visible"); return 92; }
 
@@ -1359,7 +1383,7 @@ unsafe fn run_selftest() i32 {
     wdmg = zinui_core::last_damage(ui);
     zinui_gpu::encode_tex(wgs, inst, zinui_core::draw_cmds(ui), text, image_view,
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
-    metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, win_target, wgs, inst, image_view, 320, 200, 0);
+    metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, win_target, wgs, inst, image_view, tex_cache, 0, 320, 200, 0);
     let focus_px = target_pixel(win_target, rb0.x + 1, rb0.y + rb0.h / 2);
     if (focus_px != focus_color) {
         report_i64("FAIL: focus ring pixel got ", focus_px);
@@ -1373,7 +1397,7 @@ unsafe fn run_selftest() i32 {
     wdmg = zinui_core::last_damage(ui);
     zinui_gpu::encode_tex(wgs, inst, zinui_core::draw_cmds(ui), text, image_view,
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
-    metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, win_target, wgs, inst, image_view, 320, 200, 0);
+    metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, win_target, wgs, inst, image_view, tex_cache, 0, 320, 200, 0);
     let away_px = target_pixel(win_target, bx, by);
     if (away_px == hover_px) { say("FAIL: hover overlay did not clear"); return 96; }
     update_cursor(ui, 10, 190);
@@ -1567,7 +1591,7 @@ unsafe fn run_selftest() i32 {
     wdmg = zinui_core::last_damage(ui);
     zinui_gpu::encode_tex(wgs, inst, zinui_core::draw_cmds(ui), text, image_view,
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
-    let wr1 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, 0, wgs, inst, image_view, 400, 240, 0);
+    let wr1 = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, 0, wgs, inst, image_view, tex_cache, 0, 400, 240, 0);
     if (wr1 != METAL_OK && wr1 != METAL_SKIP) { report_error(app); return 117; }
     report_i64("drawable width after resize = ", draw_w);
     say("PASS: Metal resize, Retina drawable and layout reflow");
@@ -1587,7 +1611,7 @@ unsafe fn run_selftest() i32 {
     wdmg = zinui_core::last_damage(ui);
     zinui_gpu::encode_tex(wgs, inst, zinui_core::draw_cmds(ui), text, image_view,
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
-    let rmin = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, 0, wgs, inst, image_view, 400, 240, 0);
+    let rmin = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, 0, wgs, inst, image_view, tex_cache, 0, 400, 240, 0);
     if (rmin != METAL_SKIP && rmin != METAL_OK) { report_error(app); return 142; }
     unsafe { zinui_metal_test_miniaturize(window, 0); }
     tries = 0;
@@ -1602,7 +1626,7 @@ unsafe fn run_selftest() i32 {
     wdmg = zinui_core::last_damage(ui);
     zinui_gpu::encode_tex(wgs, inst, zinui_core::draw_cmds(ui), text, image_view,
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
-    let rback = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, 0, wgs, inst, image_view, 400, 240, 0);
+    let rback = metal_render(fc, pipe_image, atlas_tex, buffer, capacity, window, 0, wgs, inst, image_view, tex_cache, 0, 400, 240, 0);
     if (rback != METAL_OK) { report_error(app); return 144; }
     say("PASS: Metal minimize/restore visibility and drawable recovery");
 
@@ -1620,6 +1644,7 @@ unsafe fn run_selftest() i32 {
     unsafe { zinui_metal_target_destroy(win_target); }
     unsafe { zinui_metal_target_destroy(target); }
     unsafe { zinui_gallery_ctx_bits = 0; }
+    unsafe { destroy_tex_cache(tex_cache); }
     unsafe { zinui_metal_buffer_destroy(buffer); }
     unsafe { zinui_metal_texture_destroy(atlas_tex); }
     unsafe { zinui_metal_pipeline_destroy(pipe_sdf); }
@@ -1689,6 +1714,10 @@ unsafe fn run_app(smoke_frames: i64) i32 {
         0, 0, 255, 255,    255, 255, 255, 255
     ];
     let image_view: readonly u8[] = image_tex;
+    var tex_cache_mem: [zinui_gpu::TEX_CACHE_WORDS]i64 = [];
+    let tex_cache = zinui_gpu::tex_cache_init(tex_cache_mem,
+        zinui_gpu::TEX_CACHE_DEFAULT_SLOTS);
+    if (len(tex_cache) == 0) { say("zinui: texture cache"); return 18; }
 
     var ui_mem: [12000]i64 = [];
     var text: [4096]u8 = [];
@@ -1723,6 +1752,8 @@ unsafe fn run_app(smoke_frames: i64) i32 {
     gctx.buffer = buffer;
     gctx.capacity = capacity;
     gctx.tex = image_view;
+    gctx.tex_cache = tex_cache;
+    gctx.tex_revision = 0;
     gctx.last_w = window.last_w;
     gctx.last_h = window.last_h;
     gctx.rendering = 0;
@@ -1807,7 +1838,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
                         running = 0;
                     } else {
                         let rr = metal_render(fc, pipe_image, atlas_tex, buffer, capacity,
-                            window, 0, gs, inst, image_view, cur_w, cur_h, 0);
+                            window, 0, gs, inst, image_view, tex_cache, 0, cur_w, cur_h, 0);
                         if (rr == METAL_OK) {
                             rendered = rendered + 1;
                             if (window.fps_visible != 0) { fps_frames = fps_frames + 1; }
@@ -1845,6 +1876,7 @@ unsafe fn run_app(smoke_frames: i64) i32 {
         }
     }
     unsafe { zinui_gallery_ctx_bits = 0; }
+    unsafe { destroy_tex_cache(tex_cache); }
     unsafe { zinui_metal_buffer_destroy(buffer); }
     unsafe { zinui_metal_texture_destroy(atlas_tex); }
     unsafe { zinui_metal_pipeline_destroy(pipe_sdf); }
@@ -2886,7 +2918,7 @@ unsafe fn zinui_frame_clear(frame: *HostFrame) {
     frame.tex_h = 0;
     frame.presented = 0;
     frame.offscreen = 0;
-    frame.uploaded_textures = 0;
+    frame.retired_len = 0;
 }
 
 unsafe fn zinui_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRef,
@@ -3009,37 +3041,67 @@ unsafe fn zinui_metal_frame_bind_atlas(frame: *HostFrame, texture: ObjCRef) {
     }
 }
 
-// Upload one RGBA8 image batch into a frame-scoped Metal texture and bind it
-// to the fragment stage. Textures stay retained until frame_destroy.
-unsafe fn zinui_metal_frame_bind_image_rgba8(frame: *HostFrame, device: ObjCRef,
-        width: i32, height: i32, pixels: readonly u8[]) i32 {
+// Resolve one image key through the caller-owned persistent texture cache and
+// bind the resulting Metal texture to the fragment stage. A hit binds the
+// retained texture without creating or uploading anything; a miss creates (or
+// reuses) the slot's texture, uploads the RGBA8 bytes once, and keeps the
+// texture alive across frames. Textures displaced by eviction are released
+// after this frame completes, when no command buffer can still sample them.
+unsafe fn zinui_metal_frame_bind_image_cached(frame: *HostFrame, device: ObjCRef,
+        cache: i64[], tex: readonly u8[], tex_off: i64, dims: i64,
+        revision: i64) i32 {
     unsafe {
-        if frame == 0 || frame.encoder == 0 || device == 0 ||
-            width < 1 || height < 1 || width > 16384 || height > 16384 {
+        if frame == 0 || frame.encoder == 0 || device == 0 { return -1; }
+        let tw = zinui_draw::image_src_w(dims);
+        let th = zinui_draw::image_src_h(dims);
+        if (tw <= 0 || th <= 0 || tw > 16384 || th > 16384) { return -1; }
+        let w = tw;
+        let h = th;
+        let bytes = w * h * 4;
+        if (tex_off < 0 || tex_off > len(tex) || bytes > len(tex) - tex_off) {
             return -1;
         }
-        let w = width.trunc_i64();
-        let h = height.trunc_i64();
-        if w * h * 4 > len(pixels) { return -1; }
-        let pool = objc_autoreleasePoolPush();
-        let desc = zinui_send_texdesc(70, width.trunc_u64(), height.trunc_u64(), 0);
-        zinui_send1_void_u64(desc, "setUsage:", 1);
-        zinui_send1_void_u64(desc, "setStorageMode:", 0);
-        let texture = zinui_send1_id(device, "newTextureWithDescriptor:", desc);
-        if texture == 0 {
+        let slot = zinui_gpu::tex_cache_acquire(cache, tex_off, dims, revision);
+        if (slot < 0) { return -1; }
+        let evicted = zinui_gpu::tex_cache_evicted(cache);
+        if (evicted != 0) {
+            if (frame.retired_len < 32) {
+                frame.retired[frame.retired_len] = evicted;
+                frame.retired_len = frame.retired_len + 1;
+            } else {
+                // Bounded retirement list: fall back to an immediate release.
+                // The frame waits for completion in present, so no command
+                // buffer that sampled the texture is still in flight there.
+                zinui_metal_texture_destroy(c_ptrcast(evicted, ObjCRef));
+            }
+        }
+        var handle = zinui_gpu::tex_cache_handle(cache, slot);
+        if (zinui_gpu::tex_cache_hit(cache) != 0 && handle != 0) {
+            zinui_send2_void_obj_u64(frame.encoder, "setFragmentTexture:atIndex:",
+                c_ptrcast(handle, ObjCRef), 0);
+            return 0;
+        }
+        var texture: ObjCRef = 0;
+        if (handle != 0) {
+            texture = c_ptrcast(handle, ObjCRef);
+        } else {
+            let pool = objc_autoreleasePoolPush();
+            let desc = zinui_send_texdesc(70, w.trunc_u64(), h.trunc_u64(), 0);
+            zinui_send1_void_u64(desc, "setUsage:", 1);
+            zinui_send1_void_u64(desc, "setStorageMode:", 0);
+            texture = zinui_send1_id(device, "newTextureWithDescriptor:", desc);
             objc_autoreleasePoolPop(pool);
-            return -1;
+            if (texture == 0) { return -1; }
+            handle = c_ptrcast(texture, i64);
+            if (zinui_gpu::tex_cache_set_handle(cache, slot, handle) != 0) {
+                zinui_metal_texture_destroy(texture);
+                return -1;
+            }
         }
-        zinui_msg_replace_region(texture, 0, 0, w, h, pixels, w * 4);
-        if frame.uploaded_textures == 0 {
-            let arr = zinui_send0(zinui_cls("NSMutableArray"), "array");
-            frame.uploaded_textures = objc_retain(arr);
-        }
-        zinui_send1_void_id(frame.uploaded_textures, "addObject:", texture);
+        zinui_msg_replace_region(texture, 0, 0, w, h, tex[tex_off..tex_off + bytes],
+            w * 4);
         zinui_send2_void_obj_u64(frame.encoder, "setFragmentTexture:atIndex:",
             texture, 0);
-        objc_release(texture);
-        objc_autoreleasePoolPop(pool);
         return 0;
     }
 }
@@ -3093,7 +3155,14 @@ unsafe fn zinui_metal_frame_destroy(frame: *HostFrame) {
         if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
         if frame.drawable != 0 { objc_release(frame.drawable); }
         if frame.target_texture != 0 { objc_release(frame.target_texture); }
-        if frame.uploaded_textures != 0 { objc_release(frame.uploaded_textures); }
+        // Evicted cache textures are released only after the frame has been
+        // presented (present waits until completion), so no command buffer that
+        // sampled them can still be in flight.
+        var i = 0;
+        while (i < frame.retired_len) {
+            zinui_metal_texture_destroy(c_ptrcast(frame.retired[i], ObjCRef));
+            i = i + 1;
+        }
         zinui_frame_clear(frame);
     }
 }

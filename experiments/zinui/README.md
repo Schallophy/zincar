@@ -30,7 +30,8 @@ clipboard, native IME event handling, `cursor_at`, text-input caret sync and a d
 the Linux GLFW/OpenGL host also wires the shared history arena, clipboard command layer,
 undo/redo, cursor policy, readonly suppression, shared-core IME composition and an optional
 accessibility-tree dump. Image nodes (`OP_IMAGE`/`image_add`) render on both native hosts:
-each backend uploads the caller's RGBA8 texture arena into a GPU texture per image batch and
+each backend keeps a bounded persistent per-key texture cache (eight slots by default),
+uploads a caller's RGBA8 texture only when its key or caller revision changes, and
 samples it with nearest-neighbor integer texel fetches and multiplicative tint. Windows, WebGPU/wasm, hardware-GPU Linux RSS and the **50 MB GPU RSS
 target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS baseline and the macOS
 Metal measurements are recorded below, and neither is a claim that the 50 MB target is met. On
@@ -46,7 +47,7 @@ footprint / 86.6-91.6 MB max RSS across runs.
 | `zinui_font.zcr` | Built-in 5x7 bitmap font for printable ASCII 32..126 (column-major, bit 0 = top row). |
 | `zinui_core.zcr` | Arena header, retained tree, flex layout, style, hit testing, focus, input queue, frame/damage state, scroll/input/control widgets, shared editing/polish APIs, accessibility/cursor queries and draw-list emission. |
 | `zinui_sw.zcr` | Integer-only software rasterizer for `zinui_draw` command lists into an RGBA8888 framebuffer. |
-| `zinui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, image texture keys and batch splitting, damage flags and bounded capacities. |
+| `zinui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, image texture keys, persistent texture-cache table and batch splitting, damage flags and bounded capacities. |
 | `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, widgets, software renderer and GPU encoder. |
 | `demo.zcr` | Runnable frame-stepping example with deterministic log, checksum and optional binary PPM output. |
 | `zinui_gallery.zcr` | Shared control-gallery scene (input fields, buttons, toggles, slider ticks, disabled control, scrollable list and status) used by the Metal/GL demos and the headless showcase. |
@@ -57,12 +58,12 @@ footprint / 86.6-91.6 MB max RSS across runs.
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
 | `zinui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection (SDF/glyph/image), host event kinds (including IME preedit/commit/cancel) and macOS key-code mapping. |
 | `zinui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`, `fs_image`) and entry-point names. |
-| `zinui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad and RGBA8 image texture uploads, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, direct typed `objc_msgSend` struct/float calls, Metal objects, transient per-frame image textures retained until present, encoder/present, readback), shared gallery scene via `zinui_gallery`, inline self-test and frame loop. |
+| `zinui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad and RGBA8 image texture uploads, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, direct typed `objc_msgSend` struct/float calls, Metal objects, bounded persistent image-texture cache, encoder/present, readback), shared gallery scene via `zinui_gallery`, inline self-test and frame loop. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/zinui.zcr` | headless UI suite registered in `tests/runner.zcr` as `zinui` (473 items, including coalesced/lifecycle resize and fixed-control layout checks). |
 | `tests/zinui_widgets.zcr` | widget/interaction companion suite registered as `zinui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/zinui_editing.zcr` | shared editing/polish companion suite registered as `zinui_editing` (164 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor, image nodes/software sampling/GPU image encoding and batch splitting and GPU compatibility; no golden files). |
-| `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (110 structural/behavioral items, no golden files). |
+| `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (125 structural/behavioral items, including the persistent texture-cache table; no golden files). |
 | `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (80 items: MSL source invariants including the image shader, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/zinui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, RGBA8 image uploads/bindings, deletes, draws and callback bridge without a GPU. |
 
@@ -834,14 +835,14 @@ The Linux GL prototype fixes all storage at startup in `hosted_entry`:
 | GPU state (`[1024]i64`, 544 used) | 8,192 bytes (4,352 used) |
 | Instance buffer (2048 × 48 B) | 98,304 bytes |
 | Glyph atlas (128 × 48 R8) | 6,144 bytes |
-| GL context words (`[32]i64`) | 256 bytes |
+| GL context words + texture cache (`[92]i64`) | 736 bytes |
 | GPU instance VBO capacity | 98,304 bytes |
 | Glyph texture | 6,144 bytes |
-| Image texture | one reusable RGBA8 texture object; storage is re-specified per image batch (16 bytes for the 2x2 demo texture) |
+| Image textures | up to 8 cached RGBA8 texture objects, created lazily and reused across frames (one 16-byte 2x2 demo texture in the gallery) |
 | Demo image arena (`[16]u8`) | 16 bytes |
 | Validation readback strip (`[8 * 640 * 4]u8`, only with `ZINUI_VALIDATE=1`) | 20,480 bytes on stack |
 
-That is about 146 KB of explicit CPU state plus ~104 KB of GPU resources before
+That is about 147 KB of explicit CPU state plus ~104 KB of GPU resources before
 the platform/GL/driver baseline; no hidden per-frame allocations occur. The
 host-stub executable (pure-Zincar app + C shim + test stub, **not a GPU or
 window system**) measured **2,076 KB maximum RSS** locally with
@@ -897,9 +898,11 @@ The plan to stay inside the budget once real backends run:
 - Limit platform resources explicitly: Linux GLFW/OpenGL context baseline;
   macOS `CAMetalLayer.maximumDrawableCount = 2`, shared `MTLBuffer`s, fixed
   SDF/glyph/image pipelines, no per-frame host allocations beyond the frame
-  encoder and drawable, and an autorelease pool per frame. Image uploads are
-  transient per image batch and retained only until the frame completes; there
-  is no persistent image-texture cache yet.
+  encoder and drawable, and an autorelease pool per frame. Image uploads use a
+  bounded eight-slot cache keyed by arena offset/dimensions plus a caller
+  revision; a texture is created and uploaded only on a miss, and evicted
+  textures are released after the frame completes. There is no texture
+  atlasing, mipmapping or linear filtering yet.
 - Account for the GPU/display driver baseline separately from UI/GPU buffers.
   Measure peak RSS on a fixed scene and input script with `/usr/bin/time -v`
   on Linux, `/usr/bin/time -l` plus `task_vm_info.phys_footprint` on macOS and
@@ -927,11 +930,14 @@ zinui_gpu::encode_tex(state, inst, cmds, text, tex, damage_x, damage_y, damage_w
 
 Public API highlights: `arena_words(max_batches)`, `instance_bytes(n)`,
 `init(mem, inst, width, height, max_batches)`, `resize(state, w, h)`,
-`build_atlas(atlas)`, `encode(...)`, `encode_tex(...)`, plus read-only accessors
-(`valid`, `batch_count`, `instance_count`, `batch_word`, `instance_i32`,
-`damage`, `damage_flags`, `has_clear`, `clear_color`, `last_error`,
-`viewport_w/h`). `encode(...)` is the original text-only entry point and passes
-an empty texture arena, so image draw lists require `encode_tex(...)`.
+`build_atlas(atlas)`, `encode(...)`, `encode_tex(...)`, texture-cache sizing and
+lookup (`tex_cache_words`, `tex_cache_init`, `tex_cache_acquire`,
+`tex_cache_handle`, `tex_cache_set_handle`, `tex_cache_evicted`), plus read-only
+accessors (`valid`, `batch_count`, `instance_count`, `batch_word`,
+`instance_i32`, `damage`, `damage_flags`, `has_clear`, `clear_color`,
+`last_error`, `viewport_w/h`). `encode(...)` is the original text-only entry
+point and passes an empty texture arena, so image draw lists require
+`encode_tex(...)`.
 Errors: `ERR_INVALID = -1`, `ERR_FULL = -2`, `ERR_RANGE = -3`,
 `ERR_DEPTH = -4`, `ERR_STACK = -5`, `ERR_SEQUENCE = -6`.
 
@@ -956,10 +962,10 @@ For `SHAPE_IMAGE`, words 4/5 hold the texture arena byte offset and packed
 15-bit source dimensions `(width << 16) | height` (each dimension must be
 1..32767); `encode_tex(...)` validates the RGBA8 texture arena and emits
 `BATCH_IMAGE` instances whose batch record repeats the same texture key.
-Backends upload each image batch's source bytes as an RGBA8 texture and sample
-it with nearest-neighbor integer fetches. `encode(...)` keeps its original
-signature and passes an empty arena, so image draw lists require the
-texture-aware entry point.
+Backends upload each image batch's source bytes as an RGBA8 texture on a cache
+miss and sample it with nearest-neighbor integer fetches. `encode(...)` keeps
+its original signature and passes an empty arena, so image draw lists require
+the texture-aware entry point.
 
 The data stays integral so the encoder never needs hosted float arithmetic:
 backends convert coordinates/colors to floats in the vertex/fragment shader or
@@ -998,6 +1004,32 @@ and must precede geometry (`ERR_SEQUENCE` otherwise), which matches the core's
 draw-list contract. Damage rectangles are clamped to the viewport and
 classified as `DAMAGE_NONE`, `DAMAGE_PARTIAL` or `DAMAGE_FULL`; they do not
 alter batching.
+
+### Persistent image-texture cache
+
+`zinui_gpu` exposes a backend-neutral, caller-owned cache table so hosts reuse
+uploaded image textures across frames instead of re-uploading every batch:
+
+- `tex_cache_words(slots)` / `tex_cache_init(mem, slots)` size and initialize an
+  `i64[]` arena (`TEX_CACHE_MAX_SLOTS = 64`; the hosts use 8 slots = 60 words =
+  480 bytes). `TEX_CACHE_WORDS` is the default arena size for `i64[]` storage.
+- `tex_cache_acquire(cache, arena_offset, dims, revision)` returns a slot index.
+  An identical key/revision is a hit and keeps the stored backend handle. A
+  miss reuses the slot for the same offset/dimensions when only `revision`
+  changed, claims a free slot, or evicts the least-recently-used slot.
+  `tex_cache_hit(cache)` distinguishes hits; `tex_cache_evicted(cache)` returns
+  the displaced handle (0 when none) so the host can release it;
+  `tex_cache_evictions(cache)` counts evictions.
+- `tex_cache_handle` / `tex_cache_set_handle` store the host's `GLuint` or
+  `MTLTexture` pointer. `revision` is caller-owned: pass 0 for an immutable
+  arena region, or bump it whenever bytes at the same offset/dimensions change.
+- All cache operations are checked-safe integer logic with no GPU, OS or
+  allocator calls. Accessors reject invalid arenas, slots and handles.
+
+The GL and Metal hosts keep the arena in caller-owned storage, create textures
+lazily, upload only on a miss, bind the cached handle on a hit, and release
+evicted/teardown handles. The cache is bounded: a working set larger than the
+slot count round-trips through LRU eviction rather than growing without limit.
 
 ### Glyph atlas
 
@@ -1200,7 +1232,7 @@ portable; the Linux prototype files are untouched.
 | `zinui_metal_plan.zcr` | Checked-safe planning: full vs partial clear mode, damage clear quad, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
 | `zinui_metal_shaders.zcr` | MSL source: `vs_main` (six-vertex quad from `[[vertex_id]]`, 12-word instance load by `[[instance_id]]`, logical viewport uniform), `fs_sdf` (rounded-box SDF, smoothstep AA, border inset), `fs_glyph` (`texture2d<float, access::read>` R8 atlas), `fs_image` (`texture2d<float, access::read>` RGBA8 image + tint). |
 | `zinui_metal_app.zcr` | Pure-Zincar entry: FFI declarations, resource setup, `metal_render` (plan -> frame begin -> buffer upload -> clear quad -> per-batch scissor/pipeline/texture upload/draw -> present), event translation, scenes, inline self-test and `hosted_entry`. |
-| `zinui_metal_app.zcr` (host section) | Pure-Zincar runtime host: `NSApplication`/`NSWindow`, layer-backed `CAMetalLayer` view, Retina `drawableSize`, event pump/ring, direct typed `objc_msgSend` wrappers, Metal object creation, transient per-frame RGBA8 image uploads, frame encoder/present and one-pixel target readback. |
+| `zinui_metal_app.zcr` (host section) | Pure-Zincar runtime host: `NSApplication`/`NSWindow`, layer-backed `CAMetalLayer` view, Retina `drawableSize`, event pump/ring, direct typed `objc_msgSend` wrappers, Metal object creation, bounded persistent RGBA8 image-texture cache, frame encoder/present and one-pixel target readback. |
 | `run_metal_macos.sh` | Build (clang + frameworks), no-OpenGL/GLFW link check, inline self-test, 3- and 60-frame smoke with `/usr/bin/time -l` memory output. |
 
 ### Build and run
@@ -1300,8 +1332,10 @@ ZINUI_DEBUG=1 ZINUI_FPS=1 /tmp/zinui_metal  # start with FPS overlay visible
   Zincar callbacks can recover the host state from their `self`/`_cmd` IMP context.
 - Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, three
   pipelines from scalar options (`BGRA8Unorm`, source-alpha blending), R8 atlas `replaceRegion`,
-  transient per-image-batch `RGBA8Unorm` textures uploaded with `replaceRegion` and retained on
-  the frame until present, shared `MTLBuffer` create/write, offscreen `BGRA8Unorm` target, render pass descriptor,
+  a bounded persistent image-texture cache (`zinui_gpu::tex_cache_*`) whose `RGBA8Unorm`
+  textures are created and uploaded on a cache miss with `replaceRegion`, reused across frames
+  on a hit, and released after the presenting frame completes when evicted; shared `MTLBuffer`
+  create/write, offscreen `BGRA8Unorm` target, render pass descriptor,
   `MTLViewport` (drawable pixels), `MTLScissorRect` (logical rectangles scaled by
   drawable/logical ratio and clamped inside the host), `MTLClearColor` from packed RGBA8,
   `setVertexBytes` viewport uniform, instanced `drawPrimitives`, `presentDrawable`/
@@ -1322,7 +1356,9 @@ ZINUI_DEBUG=1 ZINUI_FPS=1 /tmp/zinui_metal  # start with FPS overlay visible
 Environment: macOS 27.2.1 (26B131), Apple A18 Pro (arm64, Metal 4, built-in Retina display,
 `backingScaleFactor` 2), Apple clang 21.0.0, `MTLCreateSystemDefaultDevice` name "Apple A18 Pro".
 Run on 2026-12-24 with `experiments/zinui/run_metal_macos.sh` at the current head
-(image texture upload and sampling included):
+(image texture upload and sampling included). The persistent texture cache landed after that run;
+the current self-test additionally renders the same scene twice and fails unless the second frame
+reuses the uploaded texture, so a fresh hardware run is still required.
 
 - **Image textures** (220x80 target): a 2x2 RGBA8 demo texture drawn as a 14-px quad returns the
   red, green, blue and white quadrant colors at nearest-neighbor sample points, and the tinted
@@ -1381,11 +1417,13 @@ drawables already costs ~53.6 MB peak footprint / ~75.6 MB max RSS here. The pur
 59.6-63.4 MB footprint (drawable/driver allocation variation; the 3-frame footprint stayed at
 59.6-59.8 MB across runs). **The 50 MB footprint target is not met**; on this machine it is below
 the minimal AppKit + CAMetalLayer floor. Zincar-side buffers are small
-(gallery scene: 96 KB UI arena, 4 KB text, 98 KB instance buffer, 6 KB atlas, 16 KB GPU arena;
-self-test adds one 70 KB software framebuffer and a 12.8 KB pixel-scene arena). The image path
-adds one 16-byte demo arena and transient 2x2 RGBA8 textures retained per frame until present;
-the 2026-12-24 run on the same machine measured 89.2-90.5 MB RSS / 60.1-60.7 MB footprint for
-3 frames and 88.9-90.7 MB / 60.2-64.4 MB for 60 frames, inside the ranges above.
+(gallery scene: 96 KB UI arena, 4 KB text, 98 KB instance buffer, 6 KB atlas, 16 KB GPU arena,
+480 bytes texture-cache table; self-test adds one 70 KB software framebuffer and a 12.8 KB
+pixel-scene arena). The image path adds one 16-byte demo arena and up to eight cached 2x2 RGBA8
+textures created once per key and released after the presenting frame when evicted; the
+2026-12-24 run on the same machine measured 89.2-90.5 MB RSS / 60.1-60.7 MB footprint for
+3 frames and 88.9-90.7 MB / 60.2-64.4 MB for 60 frames, inside the ranges above. The cache change
+came after that measurement and has not been re-measured on hardware.
 
 ### Desktop integration (second cut)
 
@@ -1505,7 +1543,7 @@ The GPU contract is the batch table + 48-byte instance stream + R8 glyph atlas
 | Viewport | `ivec2` uniform | `constant int2` buffer/argument | uniform/storage buffer integer viewport |
 | SDF shapes | rounded-box SDF smoothstep coverage; border inset | same algorithm in MSL fragment function | same shader math in SPIR-V/HLSL/WGSL |
 | Glyphs | R8 atlas + `texelFetch` | R8Unorm texture + `read`/nearest sample | R8 texture + integer texel fetch/nearest sample |
-| Images | per-image-batch `GL_RGBA8` upload + `texelFetch`/tint | transient `RGBA8Unorm` upload retained per frame + `read`/tint | RGBA8 texture + integer texel fetch/tint |
+| Images | cached `GL_RGBA8` upload per texture key + `texelFetch`/tint | cached `RGBA8Unorm` upload per texture key + `read`/tint | RGBA8 texture + integer texel fetch/tint |
 | Clip/layer | per-batch scissor + opacity in instance | `setScissorRect` + opacity in instance | scissor rect per batch, opacity attribute |
 | Clear/damage | clear color + optional scissor | clear color from RGBA8 + optional damage rect | clear value + scissor/partial pass |
 | Layer opacity | per-instance alpha (matches `zinui_sw`) | per-instance alpha; optional bounded offscreen later | same |
@@ -1540,10 +1578,11 @@ integration as well. Shared image commands, core image nodes, nearest-neighbor
 software rendering, GPU image batch/instance encoding and actual GL/Metal
 texture upload + shader sampling are implemented (`OP_IMAGE`,
 `zinui_sw::render_ex`, `zinui_gpu::encode_tex`, `BATCH_IMAGE`/`SHAPE_IMAGE`,
-`PIPELINE_IMAGE`, `fs_image`, GL `GL_RGBA8` uploads). Images still upload per
-image batch each frame (no persistent texture cache, mipmaps or linear
-filtering), and each source dimension is limited to 15 bits by the packed
-`dims` word. Concrete next steps:
+`PIPELINE_IMAGE`, `fs_image`, GL `GL_RGBA8` uploads, and the backend-neutral
+persistent texture cache with LRU eviction). Backends now reuse uploaded image
+textures across frames; remaining gaps are texture atlasing, mipmaps and linear
+filtering, and each source dimension is limited to 15 bits by the packed `dims`
+word. Concrete next steps:
 
 1. **Done in this cut:** the entire macOS AppKit/Metal host lives in pure
    Zincar (no C or Objective-C host source), with `c_fncast`, direct Objective-C
@@ -1560,9 +1599,8 @@ filtering), and each source dimension is limited to 15 bits by the packed
    50 MB target remain open until measured on their native backends.
 3. Keep the hosted C ABI and Linux GL shim minimal as remaining platform seams
    are ported.
-4. Expand the widget subset with text measurement/dynamic atlas, persistent
-   image texture caching/atlasing, rounded clipping masks and true offscreen
-   layers when needed.
+4. Expand the widget subset with text measurement/dynamic atlas, texture
+   atlasing, rounded clipping masks and true offscreen layers when needed.
 5. Validate WebGPU/wasm once a wasm C ABI/host-import target is available,
    keeping `zinui_sw` as the pixel oracle and `tests/zinui_gpu.zcr` as the structural
    contract.
