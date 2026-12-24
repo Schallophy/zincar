@@ -462,7 +462,8 @@ fn brace_depth(depth: i64, byte: i64) i64 {
 // local binding registry start/end, allocation registry start/end,
 // explicit unsafe depth, total native frame bytes, unsafe function flag,
 // global string table start/end and emitted data size (first record),
-// and entry stub call offset (entry record).
+// entry stub call offset (entry record), loop head/break slots,
+// and a name fingerprint used only to prefilter exact symbol comparisons.
 // All source offsets are i64; only native rel32 displacements have a
 // representational limit. The registry precedes the emitted image.
 fn record(name: i64, end: i64, body: i64, tail: i64, argc: i64) i64 {
@@ -491,7 +492,8 @@ fn record(name: i64, end: i64, body: i64, tail: i64, argc: i64) i64 {
     if bootstrap_io::append_word(0) < 0 { return -2 }
     if bootstrap_io::append_word(0) < 0 { return -2 }
     if bootstrap_io::append_word(0) < 0 { return -2 }
-    return bootstrap_io::append_word(0)
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    return bootstrap_io::append_word(self::name_fingerprint(name, end))
 }
 
 fn times_256(value: i64) i64 {
@@ -668,7 +670,7 @@ fn generate(first: i64, registry: i64, code: i64, active: i64, runtime: i64) i64
     while rec < registry {
         status = self::generate_record(first, registry, code, active, runtime, rec)
         if status != 0 { return status }
-        rec = rec + 208
+        rec = rec + 216
     }
     return 0
 }
@@ -758,25 +760,6 @@ fn patch_call(pos: i64, target: i64) i64 {
     if distance < -2147483648 { return -1 }
     if distance < 0 { return self::set_u32(at, wrapped) }
     return self::set_u32(at, distance)
-}
-
-// Remaining scalar arithmetic helpers use bounded repeated subtraction.
-fn digit(value: i64, place: i64) i64 {
-    var rest: i64 = value
-    var count: i64 = 0
-    while rest >= place {
-        rest = rest - place
-        count = count + 1
-    }
-    return count
-}
-
-fn remainder(value: i64, place: i64) i64 {
-    var rest: i64 = value
-    while rest >= place {
-        rest = rest - place
-    }
-    return rest
 }
 
 fn set_u32(pos: i64, value: i64) i64 {
@@ -931,12 +914,11 @@ fn frame_value(index: i64, rec: i64, op: i64) i64 {
 }
 
 fn append_u32(value: i64) i64 {
-    let hi: i64 = self::digit(value, 16777216)
-    let r1: i64 = self::remainder(value, 16777216)
-    let m2: i64 = self::digit(r1, 65536)
-    let r2: i64 = self::remainder(r1, 65536)
-    let m1: i64 = self::digit(r2, 256)
-    let lo: i64 = self::remainder(r2, 256)
+    if value < 0 || value > 4294967295 { return -2 }
+    let hi: i64 = (value >> 24) & 255
+    let m2: i64 = (value >> 16) & 255
+    let m1: i64 = (value >> 8) & 255
+    let lo: i64 = value & 255
     if bootstrap_io::append_byte(lo) < 0 { return -2 }
     if bootstrap_io::append_byte(m1) < 0 { return -2 }
     if bootstrap_io::append_byte(m2) < 0 { return -2 }
@@ -2770,17 +2752,27 @@ fn public_flag(pos: i64, limit: i64) i64 {
     return 0
 }
 
+fn name_fingerprint(name: i64, end: i64) i64 {
+    let a: i64 = bootstrap_io::buffer_at(name)
+    let b: i64 = bootstrap_io::buffer_at(end - 1)
+    return ((a << 3) ^ b ^ (end - name)) & 255
+}
+
 fn find_local_name(name: i64, end: i64, first: i64, last: i64, unit: i64) i64 {
+    if name < 0 || end <= name { return -1 }
+    let fingerprint: i64 = self::name_fingerprint(name, end)
     var rec: i64 = first
     var a: i64 = 0
     var b: i64 = 0
     var slot: i64 = 0
     while rec < last {
-        a = self::word_at(rec)
-        slot = rec + 8
-        b = self::word_at(slot)
-        if self::record_unit(rec) == unit && self::same_name(name, end, a, b) == 1 { return rec }
-        rec = rec + 208
+        if bootstrap_io::buffer_at(rec + 208) == fingerprint {
+            a = self::word_at(rec)
+            slot = rec + 8
+            b = self::word_at(slot)
+            if self::same_name(name, end, a, b) == 1 && self::record_unit(rec) == unit { return rec }
+        }
+        rec = rec + 216
     }
     return -1
 }
@@ -2829,16 +2821,20 @@ fn after_uses(first: i64, limit: i64) i64 {
 fn find_module_unit(name: i64, end: i64, first: i64, last: i64) i64 {
     var rec: i64 = first
     var unit: i64 = 0
+    var previous: i64 = -1
     var limit: i64 = 0
     var a: i64 = 0
     var b: i64 = 0
     while rec < last {
         unit = self::record_unit(rec)
-        limit = self::record_unit_end(rec)
-        a = self::module_name(unit, limit)
-        b = self::identifier(a, limit)
-        if a >= 0 && self::same_name(name, end, a, b) == 1 { return unit }
-        rec = rec + 208
+        if unit != previous {
+            limit = self::record_unit_end(rec)
+            a = self::module_name(unit, limit)
+            b = self::identifier(a, limit)
+            if a >= 0 && self::same_name(name, end, a, b) == 1 { return unit }
+            previous = unit
+        }
+        rec = rec + 216
     }
     return -1
 }
@@ -2919,7 +2915,7 @@ fn validate_imports(source: i64, registry: i64) i64 {
         limit = self::record_unit_end(rec)
         if self::validate_unit_imports(unit, limit, source, registry, previous) < 0 { return -1 }
         previous = unit
-        rec = rec + 208
+        rec = rec + 216
     }
     return 0
 }
@@ -3024,7 +3020,7 @@ fn first_unit_record(unit: i64, source: i64, registry: i64) i64 {
     var rec: i64 = source
     while rec < registry {
         if self::record_unit(rec) == unit { return rec }
-        rec = rec + 208
+        rec = rec + 216
     }
     return -1
 }
@@ -3329,7 +3325,7 @@ fn prepare_bindings(source: i64, registry: i64) i64 {
     while rec < registry {
         status = self::prepare_function_bindings(rec)
         if status < 0 { return status }
-        rec = rec + 208
+        rec = rec + 216
     }
     return 0
 }
@@ -4362,7 +4358,7 @@ fn collect_string_sites(source: i64, registry: i64) i64 {
     while rec < registry {
         status = self::collect_function_strings(rec)
         if status < 0 { return status }
-        rec = rec + 208
+        rec = rec + 216
     }
     return 0
 }
@@ -5400,7 +5396,7 @@ fn audit_map(entry: i64) i64 {
     var rec: i64 = self::record_source_end(entry)
     while rec < end {
         if self::audit_record(rec) < 0 { return 3 }
-        rec = rec + 208
+        rec = rec + 216
     }
     if self::audit_decimal(runtime) < 0 { return 3 }
     if bootstrap_io::write_byte(9) < 0 { return 3 }

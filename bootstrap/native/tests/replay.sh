@@ -132,6 +132,24 @@ replay() (
     native ./self-driver valid.zcr > valid
     chmod 755 valid
     rc=0; native ./valid || rc=$?; test "$rc" -eq 42
+    # Distinct names with equal fingerprints, plus equal names in separate modules.
+    cat > first_names.zcr <<'ZCR'
+module first_names;
+pub fn alpha() i64 { return 5 }
+pub fn alppa() i64 { return 7 }
+ZCR
+    cat > second_names.zcr <<'ZCR'
+module second_names;
+pub fn alpha() i64 { return 11 }
+ZCR
+    cat > names.zcr <<'ZCR'
+use first_names;
+use second_names;
+fn main() i64 { return first_names::alpha() + first_names::alppa() + second_names::alpha() + 19 }
+ZCR
+    native ./self-driver names.zcr --module-source first_names.zcr --module-source second_names.zcr > names
+    chmod 755 names
+    rc=0; native ./names || rc=$?; test "$rc" -eq 42
     bash "$root/tests/production.sh" "$(pwd)/self-driver" "$production" "$(pwd)/production"
     sh "$root/tests/production_cross.sh" "$(pwd)/production/main/main" "$(pwd)/production/main/as" "$production" "$(pwd)/win-production" --target=windows-x86_64 exe
     sh "$root/tests/production_cross.sh" "$(pwd)/production/main/main" "$(pwd)/production/main/as" "$production" "$(pwd)/intel-production" --target=macos-x86_64 pre
@@ -143,7 +161,7 @@ if [ -n "${ZINCAR_NATIVE_EXPORT:-}" ]; then
     exit 0
 fi
 replay second
-for f in hex0 seed0-linux seed0-linux-rebuilt seed0-linux-map.tsv compile1 compile2 compile3 compile4 pe-image/writer1 pe-image/small.exe pe-image/large.exe self-driver literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0-arm.pre seed0-arm-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
+for f in hex0 seed0-linux seed0-linux-rebuilt seed0-linux-map.tsv compile1 compile2 compile3 compile4 pe-image/writer1 pe-image/small.exe pe-image/large.exe self-driver names literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0-arm.pre seed0-arm-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
     cmp "$work/first/$f" "$work/second/$f"
 done
 if [ -n "${ZINCAR_BOOTSTRAP_A64_OUTPUT:-}" ]; then
