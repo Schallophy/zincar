@@ -495,14 +495,7 @@ fn record(name: i64, end: i64, body: i64, tail: i64, argc: i64) i64 {
 }
 
 fn times_256(value: i64) i64 {
-    let a: i64 = value + value
-    let b: i64 = a + a
-    let c: i64 = b + b
-    let d: i64 = c + c
-    let e: i64 = d + d
-    let f: i64 = e + e
-    let g: i64 = f + f
-    return g + g
+    return value << 8
 }
 
 fn word_at(offset: i64) i64 {
@@ -511,7 +504,7 @@ fn word_at(offset: i64) i64 {
     var byte: i64 = 0
     while pos >= offset {
         byte = bootstrap_io::buffer_at(pos)
-        value = self::times_256(value) + byte
+        value = (value << 8) + byte
         pos = pos - 1
     }
     return value
@@ -767,8 +760,7 @@ fn patch_call(pos: i64, target: i64) i64 {
     return self::set_u32(at, distance)
 }
 
-// Byte extraction uses bounded repeated subtraction (at most 255 times
-// per byte) so this stage does not need division or bitwise operations.
+// Remaining scalar arithmetic helpers use bounded repeated subtraction.
 fn digit(value: i64, place: i64) i64 {
     var rest: i64 = value
     var count: i64 = 0
@@ -794,12 +786,10 @@ fn set_u32(pos: i64, value: i64) i64 {
 }
 
 fn set_u32_bytes(pos: i64, value: i64) i64 {
-    let hi: i64 = self::digit(value, 16777216)
-    let r1: i64 = self::remainder(value, 16777216)
-    let m2: i64 = self::digit(r1, 65536)
-    let r2: i64 = self::remainder(r1, 65536)
-    let m1: i64 = self::digit(r2, 256)
-    let lo: i64 = self::remainder(r2, 256)
+    let hi: i64 = (value >> 24) & 255
+    let m2: i64 = (value >> 16) & 255
+    let m1: i64 = (value >> 8) & 255
+    let lo: i64 = value & 255
     let p1: i64 = pos + 1
     let p2: i64 = pos + 2
     let p3: i64 = pos + 3
@@ -812,14 +802,11 @@ fn set_u32_bytes(pos: i64, value: i64) i64 {
 // The nonnegative i64 workspace offset is independent of rel32. Limit
 // relative displacements only at actual call sites, not registry offsets.
 fn set_offset(pos: i64, value: i64) i64 {
-    let b7: i64 = self::digit(value, 72057594037927936)
-    let r7: i64 = self::remainder(value, 72057594037927936)
-    let b6: i64 = self::digit(r7, 281474976710656)
-    let r6: i64 = self::remainder(r7, 281474976710656)
-    let b5: i64 = self::digit(r6, 1099511627776)
-    let r5: i64 = self::remainder(r6, 1099511627776)
-    let b4: i64 = self::digit(r5, 4294967296)
-    let r4: i64 = self::remainder(r5, 4294967296)
+    let b7: i64 = (value >> 56) & 255
+    let b6: i64 = (value >> 48) & 255
+    let b5: i64 = (value >> 40) & 255
+    let b4: i64 = (value >> 32) & 255
+    let r4: i64 = value & 4294967295
     let p7: i64 = pos + 7
     let p6: i64 = pos + 6
     let p5: i64 = pos + 5
