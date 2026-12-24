@@ -63,8 +63,8 @@ footprint / 86.6-91.6 MB max RSS across runs.
 | `tests/zinui.zcr` | headless UI suite registered in `tests/runner.zcr` as `zinui` (482 items, including coalesced/lifecycle resize, group-layer compositing and fixed-control layout checks). |
 | `tests/zinui_widgets.zcr` | widget/interaction companion suite registered as `zinui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/zinui_editing.zcr` | shared editing/polish companion suite registered as `zinui_editing` (164 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor, image nodes/software sampling/GPU image encoding and batch splitting and GPU compatibility; no golden files). |
-| `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (125 structural/behavioral items, including the persistent texture-cache table; no golden files). |
-| `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (80 items: MSL source invariants including the image shader, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
+| `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (136 structural/behavioral items, including the persistent texture-cache table and group marker batches; no golden files). |
+| `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (81 items: MSL source invariants including the image shader, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/zinui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, RGBA8 image uploads/bindings, deletes, draws and callback bridge without a GPU. |
 
 All modules are local (`use zinui_core` etc.) and must be listed explicitly when
@@ -998,15 +998,23 @@ maps these exact i32 fields to Metal/Vulkan/D3D12/WebGPU integer attributes.
 | 10 | first draw-list command index that created an instance |
 | 11 | image texture arena byte offset (`B_TEX_OFF`; non-image: 0) |
 | 12 | image packed source dimensions (`B_TEX_DIMS`; non-image: 0) |
-| 13–15 | reserved 0 |
+| 13 | innermost layer mode (`B_LAYER_MODE`: 0 alpha, 1 group) |
+| 14–15 | reserved 0 |
 
 A new batch starts when kind, clip, layer id, layer depth or opacity changes;
 image batches also split when their texture byte offset or packed source
 dimensions change, so each image batch binds exactly one uploaded texture.
 Tint and layer opacity remain per-instance fields inside that batch.
-Stack pushes/pops that emit no visible instance never create empty batches.
+Stack pushes/pops that emit no visible instance never create empty batches,
+except group-mode layers: those emit zero-instance `BATCH_GROUP_BEGIN` and
+`BATCH_GROUP_END` marker batches whose clip words hold the group bounds, whose
+`B_OPACITY` is the group opacity, and whose layer id/depth identify the nesting
+level. Content batches between the markers carry `B_LAYER_MODE = 1` and leave
+the group opacity out of instance alpha. The GL and Metal hosts currently
+reject marker batches with a host error rather than drawing them as opaque;
+wiring the markers to bounded offscreen targets is the next backend step.
 `CLIP_PUSH`/`LAYER_PUSH` intersect the active clip; `OFFSET_PUSH` folds into
-instance coordinates; layer opacity multiplies with truncating integer
+instance coordinates; alpha-mode layer opacity multiplies with truncating integer
 division (`(alpha * opacity) / 255`) matching `zinui_sw`; text uses the 5x7 font,
 maps non-printable bytes to `?`, advances `6 * scale` per byte and skips fully
 clipped glyphs without skipping the pen advance. Degenerate/transparent/fully
@@ -1593,9 +1601,11 @@ texture upload + shader sampling are implemented (`OP_IMAGE`,
 `zinui_sw::render_ex`, `zinui_gpu::encode_tex`, `BATCH_IMAGE`/`SHAPE_IMAGE`,
 `PIPELINE_IMAGE`, `fs_image`, GL `GL_RGBA8` uploads, and the backend-neutral
 persistent texture cache with LRU eviction). Group-mode layers now have a
-draw-list contract and a software oracle (`LAYER_MODE_GROUP`,
-`zinui_sw::render_ex_layers`); the GPU hosts still need bounded offscreen
-targets and group begin/end plumbing. Backends reuse uploaded image textures
+draw-list contract, a software oracle (`LAYER_MODE_GROUP`,
+`zinui_sw::render_ex_layers`) and GPU batch markers
+(`BATCH_GROUP_BEGIN`/`BATCH_GROUP_END`); the GPU hosts still need bounded
+offscreen targets, so they reject marker batches instead of misrendering them.
+Backends reuse uploaded image textures
 across frames; remaining gaps are texture atlasing, mipmaps and linear
 filtering, and each source dimension is limited to 15 bits by the packed `dims`
 word. Concrete next steps:
@@ -1615,9 +1625,9 @@ word. Concrete next steps:
    50 MB target remain open until measured on their native backends.
 3. Keep the hosted C ABI and Linux GL shim minimal as remaining platform seams
    are ported.
-4. Expand the widget subset with text measurement/dynamic atlas, texture
-   atlasing and rounded clipping masks, and wire group-mode layers to bounded
-   GPU offscreen targets in both hosts when needed.
+4. Expand the widget subset with text measurement/dynamic atlas and texture
+   atlasing, wire GPU group markers to bounded offscreen targets in both hosts,
+   and add rounded clipping masks when needed.
 5. Validate WebGPU/wasm once a wasm C ABI/host-import target is available,
    keeping `zinui_sw` as the pixel oracle and `tests/zinui_gpu.zcr` as the structural
    contract.
