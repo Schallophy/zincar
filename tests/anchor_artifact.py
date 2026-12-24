@@ -451,7 +451,7 @@ def prove_native_predecessor():
                 "--archive-sha256", MODE["sha"](archive.read_bytes()),
                 "--manifest-sha256", MODE["sha"]((artifact / "manifest.json").read_bytes()),
                 "--source-root", str(current), "--strict-root", str(current),
-                "--base-sha", base, "--jobs", "2"]
+                "--base-sha", base, "--jobs", "4" if extra is not None else "2"]
         if installed is not None:
             args += ["--installed-root", str(installed)]
         if extra is not None:
