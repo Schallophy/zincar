@@ -202,22 +202,16 @@ fn build_program(z1, zas, src, tflag, out, env) i64 {
         next = next + 1;
     }
     put64(av + next * 8, 0);
-    let casbuf = alloc(CAP);
-    var r = tst_capture(av, env, casbuf, CAP - 1);
-    if (tst_code(r) != 0) { return 1; }
     let cas = alloc(1024);
     tst_cat(cas, out, ".cas");
-    if (tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 1; }
+    if (tst_output(av, env, cas) != 0) { return 1; }
 
     let aav = alloc(4 * 8);
     put64(aav + 0, zas);
     put64(aav + 8, cas);
     put64(aav + 16, tflag);
     put64(aav + 24, 0);
-    let binbuf = alloc(CAP);
-    r = tst_capture(aav, env, binbuf, CAP - 1);
-    if (tst_code(r) != 0) { return 1; }
-    if (tst_write_n(out, binbuf, tst_len(r), env) != 0) { return 1; }
+    if (tst_output(aav, env, out) != 0) { return 1; }
     if (tst_chmod_x(out) != 0) { return 1; }
     return 0;
 }
@@ -287,7 +281,7 @@ fn runner_finish(code, scratch, env, keep) i64 {
 // Context block: keeps start() to three arguments.
 // +0 nbuf +8 abuf +16 kinds +24 scratch +32 logs +40 outs +48 sdirs +56 tools
 // +64 pids +72 pkind +80 pidx +88 z1 +96 zas +104 tflag +112 target +120 path
-// +128 python +136 update +144 env
+// +128 python +136 update +144 env +152 prepared_build_only +160 status
 // Run argv with stdout/stderr appended to logp. The file must already exist (an empty
 // file is enough); sys_open here only opens it for writing. Returns the child pid.
 fn spawn_logged(argv, env, logp) i64 {
@@ -352,35 +346,16 @@ fn start(ctx, i, slots) i64 {
     put8(sd + q, 0);
     sys_mkdir(sd, 511);
 
-    let fds = alloc(8);
-    if (sys_pipe(fds) != 0) { return slots; }
-    let rfd = get64(fds) & 4294967295;
-    let wfd = (get64(fds) >> 32) & 4294967295;
-
-    let tpid = zcr_fork();
-    if (tpid == 0) {
-        sys_close(wfd);
-        sys_dup2(rfd, 0);
-        sys_close(rfd);
-        let dn = sys_open("/dev/null", 1);
-        if (dn >= 0) {
-            sys_dup2(dn, 1);
-            if (dn != 1) { sys_close(dn); }
-        }
-        let tav = alloc(3 * 8);
-        put64(tav + 0, "/usr/bin/tee");
-        put64(tav + 8, lp);
-        put64(tav + 16, 0);
-        sys_execve("/usr/bin/tee", tav, env);
-        sys_exit(127);
-    }
-
+    // The log is private to this attempt. No pipe or forwarding process is
+    // needed: stdout and stderr share the same open file description.
     let jpid = zcr_fork();
     if (jpid == 0) {
-        sys_close(rfd);
-        sys_dup2(wfd, 1);
-        sys_dup2(wfd, 2);
-        sys_close(wfd);
+        let removed = sys_unlink(lp);
+        if (removed < 0 && removed != 0 - 2) { sys_exit(127); }
+        let fd = sys_create(lp, 420);
+        if (fd < 0) { sys_exit(127); }
+        if (sys_dup2(fd, 1) < 0 || sys_dup2(fd, 2) < 0) { sys_exit(127); }
+        if (fd != 1 && fd != 2) { sys_close(fd); }
 
         let name = nbuf + i * 64;
         let arg = abuf + i * 64;
@@ -441,13 +416,14 @@ fn start(ctx, i, slots) i64 {
         sys_exit(127);
     }
 
-    sys_close(wfd);
-    var s2 = register(tpid, 0, i, pids, pkind, pidx, slots);
-    s2 = register(jpid, 1, i, pids, pkind, pidx, s2);
-    return s2;
+    if (jpid < 0) {
+        put64(get64(ctx + 160) + i * 8, 127);
+        return slots;
+    }
+    return register(jpid, 1, i, pids, pkind, pidx, slots);
 }
 
-// Test table cardinality is the bound; a suite can spawn two children per
+// Test table cardinality is the bound; a suite can spawn one child per
 // attempt with up to three retries, plus one independent bootstrap child.
 fn runner_alloc(bytes) i64 {
     let mem = sys_mem_alloc(bytes);
@@ -868,7 +844,7 @@ fn main(hp, sp) i64 {
     let suite_elapsed = runner_alloc(count * 8);
     zcr_memset(suite_start, 0, count * 8);
     zcr_memset(suite_elapsed, 0, count * 8);
-    let ctx = alloc(20 * 8);
+    let ctx = alloc(21 * 8);
     put64(ctx + 0, nbuf);
     put64(ctx + 8, abuf);
     put64(ctx + 16, kinds);
@@ -889,6 +865,7 @@ fn main(hp, sp) i64 {
     put64(ctx + 136, update);
     put64(ctx + 144, env);
     put64(ctx + 152, prepared_build_only);
+    put64(ctx + 160, status);
 
     var slots = 0;
     var next = 0;
@@ -910,8 +887,9 @@ fn main(hp, sp) i64 {
         }
         if (running >= jobs) { break; }
         put64(suite_start + next * 8, sys_monotonic_ns());
+        let before = slots;
         slots = start(ctx, next, slots);
-        running = running + 1;
+        if (slots > before) { running = running + 1; }
         next = next + 1;
     }
 
@@ -939,13 +917,19 @@ fn main(hp, sp) i64 {
         }
         if (kind == 1) {
             let code = zcr_wait_code(get64(st));
+            var restarted = 0;
             if (code > 128 && code < 193 && get64(retries + idx * 8) < 3) {
                 // macOS kills a fresh executable during its first exec scan now and then.
                 put64(retries + idx * 8, get64(retries + idx * 8) + 1);
+                let before = slots;
                 slots = start(ctx, idx, slots);
-                // The retried suite already owns its running slot.
-                live = live + 2;
-            } else {
+                if (slots > before) {
+                    // The retried suite already owns its running slot.
+                    live = live + 1;
+                    restarted = 1;
+                }
+            }
+            if (restarted == 0) {
                 put64(status + idx * 8, code);
                 let began = get64(suite_start + idx * 8);
                 let ended = sys_monotonic_ns();
@@ -960,9 +944,12 @@ fn main(hp, sp) i64 {
                     }
                     if (running >= jobs) { break; }
                     put64(suite_start + next * 8, sys_monotonic_ns());
+                    let before = slots;
                     slots = start(ctx, next, slots);
-                    running = running + 1;
-                    live = live + 2;
+                    if (slots > before) {
+                        running = running + 1;
+                        live = live + 1;
+                    }
                     next = next + 1;
                 }
             }
