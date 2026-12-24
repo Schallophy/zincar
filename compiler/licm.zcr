@@ -55,16 +55,18 @@ fn licm_find_label(f,stop,name){
 // forward targets. The key is the exact IR symbol pointer, not its spelling.
 // A fresh epoch starts each function and every restart after a rewrite.
 const LICM_LABEL_SLOTS=1024;
-const LICM_LABEL_BYTES=16+LICM_LABEL_SLOTS*16;
-fn licm_labels_init(table){
+const LICM_LABEL_BYTES=24+LICM_LABEL_SLOTS*16;
+fn licm_labels_init_sized(table,cap){
   put64(table,0);
+  put64(table+16,cap);
   var i=0;
-  while(i<LICM_LABEL_SLOTS){
-    put64(table+16+i*16,0);
+  while(i<cap){
+    put64(table+24+i*16,0);
     i=i+1;
   }
   return 0;
 }
+fn licm_labels_init(table){return licm_labels_init_sized(table,LICM_LABEL_SLOTS);}
 fn licm_labels_restart(table){
   put64(table,get64(table)+1);
   put64(table+8,0);
@@ -72,10 +74,10 @@ fn licm_labels_restart(table){
 }
 fn licm_label_slot(table,name){
   let epoch=get64(table);
-  let mask=LICM_LABEL_SLOTS-1;
+  let mask=get64(table+16)-1;
   var k=((name>>3)^(name>>13))&mask;
   while(1){
-    let slot=table+16+k*16;
+    let slot=table+24+k*16;
     if(get64(slot)!=epoch||i_f1(get64(slot+8))==name){return slot;}
     k=(k+1)&mask;
   }
@@ -83,7 +85,7 @@ fn licm_label_slot(table,name){
 }
 fn licm_label_remember(table,label){
   let count=get64(table+8);
-  if(count>=LICM_LABEL_SLOTS/2){return 0;}
+  if(count>=get64(table+16)/2){return 0;}
   let slot=licm_label_slot(table,i_f1(label));
   let epoch=get64(table);
   // Keep the first node even for a malformed prefix with duplicate labels.
@@ -99,7 +101,7 @@ fn licm_label_before(table,f,stop,name){
   if(get64(slot)==get64(table)){return get64(slot+8);}
   // The scratch capacity is not a language limit. An index miss after
   // saturation must search the prefix, including labels we did not index.
-  if(get64(table+8)>=LICM_LABEL_SLOTS/2){return licm_find_label(f,stop,name);}
+  if(get64(table+8)>=get64(table+16)/2){return licm_find_label(f,stop,name);}
   return 0;
 }
 // The last control instruction that targets L. Structured loops have several back
@@ -261,8 +263,8 @@ fn licm_ok(f,l,b,c,defs,lpos){
   if(d<0||licm_one_def(defs,f,c,d)==0){return 0;}
   // A pure Binop defines d; with exactly one global definition a second
   // definition in this loop is impossible.
-  // dst read-then-written in the loop = a loop-carried value; it cannot be hoisted.
-  if(licm_used_before(f,l,c,d)!=0){return 0;}
+  // Reject non-invariant operands with the indexed definition lookup before
+  // walking the loop prefix. Both conditions are still required to hoist.
   var s=0;
   while(s<3){
     if(vtag(c+32,s)==1){
@@ -272,6 +274,8 @@ fn licm_ok(f,l,b,c,defs,lpos){
     }
     s=s+1;
   }
+  // dst read-then-written in the loop = a loop-carried value; it cannot be hoisted.
+  if(licm_used_before(f,l,c,d)!=0){return 0;}
   return 1;
 }
 fn licm_insert(f,c,after){
@@ -473,15 +477,46 @@ fn licm_func(h,f,labels,defs){
   }
   return 0;
 }
+// LICM moves existing instructions and may add constants, but does not add
+// labels. Size the reusable prefix index from the largest actual function
+// instead of repeatedly scanning long prefixes once a fixed table fills.
+fn licm_label_capacity(h){
+  var largest=0;
+  var f=fns(h);
+  while(f!=0){
+    var count=0;
+    var x=fn_head(f);
+    while(x!=0){if(ik(x)==6){count=count+1;}x=i_next(x);}
+    if(count>largest){largest=count;}
+    f=get64(f);
+  }
+  var cap=LICM_LABEL_SLOTS;
+  while(cap/2<largest){
+    // Keep the allocation size representable in a signed 64-bit byte count.
+    if(cap>288230376151711743){return LICM_LABEL_SLOTS;}
+    cap=cap*2;
+  }
+  return cap;
+}
 fn licm_module(h){
-  let labels=alloc(LICM_LABEL_BYTES);
-  licm_labels_init(labels);
+  let fallback=alloc(LICM_LABEL_BYTES);
+  var cap=licm_label_capacity(h);
+  var labels=fallback;
+  if(cap>LICM_LABEL_SLOTS){
+    let table=sys_mem_alloc(24+cap*16);
+    if(table>0){labels=table;}else{cap=LICM_LABEL_SLOTS;}
+  }
+  // Allocation failure retains the existing prefix-scan fallback.
+  licm_labels_init_sized(labels,cap);
   let defs=alloc(LICM_DEF_BYTES);
   licm_defs_init(defs);
   var f=fns(h);
   while(f!=0){
     licm_func(h,f,labels,defs);
     f=get64(f);
+  }
+  if(labels!=fallback&&sys_mem_free(labels,24+cap*16)!=0){
+    fail(h,"cannot release LICM label index");
   }
   return 0;
 }
