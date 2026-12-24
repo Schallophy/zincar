@@ -648,6 +648,7 @@ jobs:
           fi
 
       - name: Fast trusted-predecessor rebuild, strict suite and installed acceptance
+        id: fast-posix
         if: ${{ steps.decision.outputs.mode == 'fast' && env.CI_TARGET != 'windows-x86_64' }}
         working-directory: trusted-base
         shell: bash
@@ -658,11 +659,21 @@ jobs:
           PR_BASE: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          extra=()
+          # The verifier is intentionally from the trusted base. Until that
+          # base supports the extra lane, retain the ordinary downstream step.
+          if [[ "$CI_TARGET" == linux-x86_64 && ! -e ../strict-source/bootstrap.lock ]] &&
+             grep -Fq -- '--extra-root' tools/ci_fast_posix.py; then
+            extra=(--extra-root ../cold-source)
+          fi
           python -I -B tools/ci_fast_posix.py \
             --archive "$PRED_ARCHIVE" --archive-sha256 "$PRED_ARCHIVE_SHA" \
             --manifest-sha256 "$PRED_MANIFEST" \
             --source-root ../strict-source --strict-root ../strict-source \
-            --installed-root ../installed-source --base-sha "$PR_BASE" --jobs 4
+            --installed-root ../installed-source --base-sha "$PR_BASE" --jobs 4 "${extra[@]}"
+          if [[ ${#extra[@]} != 0 ]]; then
+            echo 'extra_completed=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Fast trusted-predecessor Windows rebuild and installed acceptance
         if: ${{ steps.decision.outputs.mode == 'fast' && env.CI_TARGET == 'windows-x86_64' }}
@@ -780,7 +791,7 @@ jobs:
         run: python -I -B tests/ci_intel_reuse.py strict
 
       - name: Shared POSIX extra native, LLVM, ABI and contract tests
-        if: ${{ runner.os != 'Windows' }}
+        if: ${{ runner.os != 'Windows' && steps.fast-posix.outputs.extra_completed != 'true' }}
         working-directory: strict-source
         shell: bash
         run: |

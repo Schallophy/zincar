@@ -429,6 +429,7 @@ def prove_native_predecessor():
         subprocess.run(["git", "add", "examples/fib.zcr"], cwd=current, check=True)
         head = commit(current, "test(bootstrap): rebuild a different source revision")
         installed = None if target == "windows-x86_64" else clone(current, "installed")
+        extra = clone(current, "extra") if target == "linux-x86_64" else None
 
         # This is a private fixture, not an upstream-main producer run.
         # Discard Actions run identity for local subprocess acceptance only.
@@ -450,9 +451,11 @@ def prove_native_predecessor():
                 "--archive-sha256", MODE["sha"](archive.read_bytes()),
                 "--manifest-sha256", MODE["sha"]((artifact / "manifest.json").read_bytes()),
                 "--source-root", str(current), "--strict-root", str(current),
-                "--base-sha", base, "--jobs", "2"]
+                "--base-sha", base, "--jobs", "4" if extra is not None else "2"]
         if installed is not None:
             args += ["--installed-root", str(installed)]
+        if extra is not None:
+            args += ["--extra-root", str(extra)]
         subprocess.run(args, cwd=verifier, env=env, check=True)
         print(f"NATIVE PREDECESSOR LOCAL PROOF PASS: {target}; {base} -> {head}")
 
