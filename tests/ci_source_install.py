@@ -94,7 +94,7 @@ def main():
     elif host == "macos-aarch64":
         # Reuse one fresh, relocated install for the shared core and all
         # original Apple JIT runner/sandbox tests.
-        run("tests/jit.py", "--with-core")
+        run("tests/jit.py", "--with-core", "--retain-verified-driver")
     else:
         run("tools/bootstrap.py", "--install")
         posix_installed(host)
