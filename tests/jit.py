@@ -654,13 +654,65 @@ def verify_installed_tree(work, installed, with_core):
                          native_fixture_driver=True, workers=3)
 
 
+def retain_verified_driver(installed):
+    """Retain only the already tested native driver and its comparison pair.
+
+    The source install still takes place in the clean staged tree and is
+    relocated before the complete acceptance. Never share mutable state or
+    copy arbitrary cache entries into the pristine CI source checkout.
+    """
+    dest = ROOT / ".build"
+    names = (
+        "zincar-native", "native-driver.json",
+        "zincar1.aarch64", "zincar1.base.aarch64", "zincar-as.aarch64",
+        "test/zincar1", "test/zincar-as", "test/zincar-be",
+    )
+    if os.path.lexists(dest):
+        print("  native driver retention unavailable: destination already exists")
+        return
+    source = installed / ".build"
+    if not source.is_dir() or source.is_symlink():
+        print("  native driver retention unavailable: source cache missing or unsafe")
+        return
+    for name in names:
+        p = source / name
+        if not p.is_file() or p.is_symlink() or p.parent.is_symlink():
+            print("  native driver retention unavailable: missing or unsafe " + name)
+            return
+    launcher = runpy.run_path(str(ROOT / "bin/zincar"))
+    driver, status, detail = launcher["validate_native_driver"](ROOT, source, "macos-aarch64")
+    must(status == "ok" and driver is not None,
+         "tested native driver cannot be validated for retention", (status, detail))
+    stage = pathlib.Path(tempfile.mkdtemp(prefix=".ci-approved-tools-", dir=ROOT))
+    try:
+        for name in names:
+            target = stage / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / name, target)
+            must(launcher["_native_sha256"](source / name) == launcher["_native_sha256"](target),
+                 "retained tool bytes differ: " + name)
+        driver, status, detail = launcher["validate_native_driver"](ROOT, stage, "macos-aarch64")
+        must(status == "ok" and driver is not None,
+             "retained driver cannot be validated", (status, detail))
+        must(not os.path.lexists(dest), "retained tool destination appeared")
+        stage.rename(dest)
+        print("  retained independently tested Apple Silicon native driver and comparison tools")
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--with-core", action="store_true",
                         help="reuse the freshly installed pair for native core acceptance")
     parser.add_argument("--prepared-root", type=pathlib.Path,
                         help="relocate and test an already prepared exact-HEAD install")
+    parser.add_argument("--retain-verified-driver", action="store_true",
+                        help="after a fresh complete acceptance, retain only verified CI tools")
     args = parser.parse_args()
+    if args.retain_verified_driver and (not args.with_core or args.prepared_root is not None):
+        parser.error("--retain-verified-driver requires a fresh install with --with-core")
     skip_if_not_apple_silicon()
     with tempfile.TemporaryDirectory(prefix="zincar-installed-jit-") as d:
         work = pathlib.Path(d)
@@ -678,6 +730,8 @@ def main():
             original = install_checkout(stage_checkout(work / "installed"))
             installed = original.rename(work / "relocated installed tree").resolve()
             verify_installed_tree(work, installed, args.with_core)
+            if args.retain_verified_driver:
+                retain_verified_driver(installed)
     print("INSTALLED JIT PASS")
 
 
