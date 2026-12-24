@@ -1255,20 +1255,28 @@ fn e_rg_enabled(g){
     get64(h+144)!=0&&get64(h+152)!=0;
 }
 fn e_rg_ok(g,f){
-  if(fn_np(f)>NREG_ARGS){return 0;}
+
  var x=fn_head(f);var r=2;
   while(x!=0){
     let k=ik(x);
-    if(k<1||k>12){return 0;}
+    if(k<1||k>12){
+      // A trap (write+exit) can keep the function registered: the generic
+      // syscall path below loads its arguments through homes like everything
+      // else. Anything else falls back to the stack emitter unchanged.
+      if(k==13){
+        let nm=sdata(i_f1(x));
+        if(zcr_strcmp(nm,"write")!=0&&zcr_strcmp(nm,"exit")!=0){return 0;}
+      }else{
+        return 0;
+      }
+    }
   if(k==3){
    let op=i_f1(x);
-   // A float Binop still lets the function keep integer homes: the float
-   // instruction itself is emitted through the stack path (see e_inst_rg),
-   // while the integer values around it stay in registers. This alone is most
-   // of the win for mixed integer/float code, which previously fell back to a
-   // pure stack machine because of a single float operation.
-   if(ir_float(op)){r=1;}
-   else{
+   // A float Binop still lets the function keep register homes: the f64
+   // arithmetic/comparison/sqrt ops run directly in xmm via e_rg_xld/e_rg_xst,
+   // while conversions and f32 fall back to the GPR path. A single float op no
+   // longer drops the whole function to the stack emitter.
+   if(ir_float(op)==0){
     if(op<1||op>19){return 0;}
     if(op==4||op==5||op==IR_U64_UDIV||op==IR_U64_UREM){r=1;}
    }
@@ -1368,6 +1376,35 @@ fn e_rg_fst(g,dst,reg){
     }
   }else{
     bo_beg(g);bo_num(g,"mov [rbp-",e_rg_slot_off(g,1,dst));bo(g,"], ");bo(g,reg);bo_end(g);
+  }
+  return 0;
+}
+// Float operands can be read straight into an xmm register and a result stored
+// straight back from it, without the extra GPR hop the generic e_binop path
+// takes. `e_rg_xld` reads an operand (home/stack/immediate) into xmm N;
+// `e_rg_xst` writes xmm N to the destination's home or stack slot.
+fn e_rg_xld(g,xr,tag,num){
+  if(tag==0){
+    bo_beg(g);bo(g,"mov rax, ");bon(g,num);bo_end(g);
+    bo_beg(g);bo(g,"movq ");bo(g,xr);bo(g,", rax");bo_end(g);
+    return 0;
+  }
+  let hv=e_rg_home(g,tag,num);
+  if(hv>=0){
+    bo_beg(g);bo(g,"movq ");bo(g,xr);bo(g,", ");bo(g,e_rg_name(hv));bo_end(g);
+  }else{
+    bo_beg(g);bo_num(g,"mov rax, [rbp-",e_rg_slot_off(g,tag,num));bo(g,"]");bo_end(g);
+    bo_beg(g);bo(g,"movq ");bo(g,xr);bo(g,", rax");bo_end(g);
+  }
+  return 0;
+}
+fn e_rg_xst(g,dst,xr){
+  let hv=e_rg_home(g,1,dst);
+  if(hv>=0){
+    bo_beg(g);bo(g,"movq ");bo(g,e_rg_name(hv));bo(g,", ");bo(g,xr);bo_end(g);
+  }else{
+    bo_beg(g);bo(g,"movq rax, ");bo(g,xr);bo_end(g);
+    bo_beg(g);bo_num(g,"mov [rbp-",e_rg_slot_off(g,1,dst));bo(g,"], rax");bo_end(g);
   }
   return 0;
 }
@@ -1959,14 +1996,42 @@ fn e_inst_rg(g,f,x){
   }
   if(k==3){// Binop
     let fl=get64(x+112);
-    if(ir_float(i_f1(x))){
-      // A float operation is emitted through the stack-agnostic helpers above.
-      // The result is not homed as a float (there is no xmm allocator), but
-      // reading operands from integer homes removes the load/store traffic the
-      // pure stack path paid for every float value that is only passed through.
+    let bop=i_f1(x);
+    if(ir_f64(bop)&&bop!=42&&bop!=43){
+      // f64 arithmetic, comparisons and sqrt: operate directly on xmm
+      // registers instead of round-tripping through rax/rcx.
+      e_rg_xld(g,"xmm0",vtag(x+32,0),vnum(x+32,0));
+      if(bop==IR_F64_SQRT){
+        bol(g,"sqrtsd xmm0, xmm0");
+        e_rg_xst(g,i_dst(x),"xmm0");
+        return 0;
+      }
+      e_rg_xld(g,"xmm1",vtag(x+32,1),vnum(x+32,1));
+      if(bop<IR_F64_CMP){
+        bo_beg(g);bo(g,op_text(bop)+4);bo(g,"sd xmm0, xmm1");bo_end(g);
+        e_rg_xst(g,i_dst(x),"xmm0");
+        return 0;
+      }
+      bo_beg(g);bo(g,"ucomisd xmm0, xmm1");bo_end(g);
+      bo_beg(g);bo(g,"set");
+      if(bop==36){bo(g,"b");}
+      else if(bop==37){bo(g,"be");}
+      else if(bop==38){bo(g,"a");}
+      else if(bop==39){bo(g,"ae");}
+      else if(bop==40){bo(g,"e");}
+      else{bo(g,"ne");}
+      bo(g," al");bo_end(g);
+      if(bop==41){bol(g,"setp cl");bol(g,"or al, cl");}
+      else{bol(g,"setnp cl");bol(g,"and al, cl");}
+      bol(g,"movzx rax, al");
+      e_rg_fst(g,i_dst(x),"rax");
+      return 0;
+    }
+    if(ir_float(bop)){
+      // Conversions (f64.i64 / f64.to_i64) and f32 stay on the GPR path.
       e_rg_fld(g,"rax",vtag(x+32,0),vnum(x+32,0));
       e_rg_fld(g,"rcx",vtag(x+32,1),vnum(x+32,1));
-      e_binop(g,i_f1(x));
+      e_binop(g,bop);
       e_rg_fst(g,i_dst(x),"rax");
       return 0;
     }
@@ -2005,6 +2070,20 @@ fn e_inst_rg(g,f,x){
   if(k==12){// Global
     e_global_address(g,i_f1(x));
     e_rg_put_rax(g,i_dst(x));
+    return 0;
+  }
+  if(k==13){// Syscall: e_rg_ok admitted only the write/exit trap subset.
+    let h=get64(g);
+    let ap=i_argp(x);
+    var ai=0;
+    while(ai<i_nargs(x)){
+      e_rg_load_fixed(g,sysreg(ai),get64(ap+ai*16),get64(ap+ai*16+8));
+      ai=ai+1;
+    }
+    bo_beg(g);bo_num(g,"mov rax, ",sys_num_of(h,i_f1(x)));bo_end(g);
+    bol(g,"syscall");
+    if(is_macos(h)&&zcr_strcmp(sdata(i_f1(x)),"exit")!=0){e_norm_sys(g);}
+    if(i_dst(x)>=0){e_rg_put_rax(g,i_dst(x));}
     return 0;
   }
   if(k==7){// Jump

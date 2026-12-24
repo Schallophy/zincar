@@ -142,10 +142,10 @@ seconds; RSS is median maximum resident set size in KiB.
 ```text
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
-nbody             2000000      3.410      0.280       1892       1900    12.18
-spectralnorm         1000      1.410      0.070       1828       2500    20.14
-fannkuchredux          10      1.640      0.250       1828       1900     6.56
-mandelbrot           2000      1.880      0.470       1892       1900     4.00
+nbody             2000000      1.290      0.270       1828       1900     4.78
+spectralnorm         1000      0.890      0.070       1828       2360    12.71
+fannkuchredux          10      0.620      0.260       1892       1900     2.38
+mandelbrot           2000      1.060      0.470       1828       1900     2.26
 ```
 
 These are checked Zincar `--opt` builds against GCC `-O2` C. The ratios are
@@ -156,7 +156,8 @@ than the official multi-threaded/SIMD C entries.
 RSS is measured with the child replacing the measuring shell (`sh -c 'exec …'`).
 Wrapping the program in `env` measures the wrapper instead, which reports a few
 hundred KiB and hides the real footprint; do not use that form. The n-body row
-uses the `sqrt` builtin; it was 18.15× before the instruction landed.
+uses the `sqrt` builtin and direct xmm-register f64 operations; it was 18.15×
+before the sqrt instruction landed and 12.18× before the xmm path.
 
 The elapsed run used smaller sizes than the official timed sizes so five
 interleaved runs stayed practical; the ratios are for orientation, not a claim
@@ -203,12 +204,14 @@ The C reference took about 30 CPU s for the same image.
   500,000,000 calls. The two energy evaluations still use `std.math::f64_sqrt`
   and are outside the timed loop.
 - **n-body official-size time.** The official N=50,000,000 single run took about
-  86 CPU seconds here with the `sqrt` builtin (about 2 MB RSS), down from ~122 s
-  with the Newton iteration, so it is validated once rather than repeated five
+  32 CPU seconds here with the `sqrt` builtin and direct xmm f64 operations
+  (about 2 MB RSS), down from ~86 s with the sqrt builtin alone and ~122 s with
+  the old Newton iteration. It is validated once rather than repeated five
   times. The timing table uses N=2,000,000.
-- **fannkuch-redux time.** N=12 is 479,001,600 permutations and took about five
-  minutes in checked Zincar here, versus about 44 seconds for the C reference.
-  The timing table uses N=10; the official N=12 output is still verified once.
+- **fannkuch-redux time.** N=12 is 479,001,600 permutations and took about 109
+  CPU seconds in checked Zincar here, versus about 44 seconds for the C
+  reference. The timing table uses N=10; the official N=12 output is still
+  verified once.
 - **mandelbrot output size.** At N=16,000 the PBM is 15 header bytes plus
   32,000,000 pixel bytes. Rows are packed in one caller-owned 2000-byte buffer
   and written with one `io::write_all` per row, not one write per byte or pixel.
