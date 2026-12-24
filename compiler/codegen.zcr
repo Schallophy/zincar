@@ -3521,15 +3521,66 @@ pass = pass + 1;
 return 0;
 }
 // String pool: deduplicated symbols in first-appearance order; literals keep a trailing 0.
+// The linked arena list remains authoritative. The optional table only
+// accelerates exact lookups and the next ordinal, and is disabled for
+// template-bearing modules whose validation can roll that list back.
+const LITERAL_INDEX_OFFSET=CODEGEN_STATE_BYTES+32;
+fn literal_index_release(g){
+    let index=g+LITERAL_INDEX_OFFSET;
+    let table=get64(index);
+    if(table!=0&&sys_mem_free(table,get64(index+8)*8)!=0){
+        zcr_eprintln("cannot release literal index");
+        zcr_exit(1);
+    }
+    zcr_memset(index,0,24);
+    return 0;
+}
+fn literal_index_resize(g,cap){
+    let index=g+LITERAL_INDEX_OFFSET;
+    if(cap<=0||cap>1152921504606846975){
+        literal_index_release(g);put64(index+24,0);return 0;
+    }
+    let table=sys_mem_alloc(cap*8);
+    if(table<=0){
+        literal_index_release(g);put64(index+24,0);return 0;
+    }
+    zcr_memset(table,0,cap*8);
+    var s=get64(g+104);
+    var count=0;
+    while(s!=0){
+        var slot=ir_name_hash(get64(s+16),get64(s+8),cap);
+        while(get64(table+slot*8)!=0){slot=(slot+1)&(cap-1);}
+        put64(table+slot*8,s);
+        count=count+1;
+        s=get64(s);
+    }
+    literal_index_release(g);
+    put64(index,table);
+    put64(index+8,cap);
+    put64(index+16,count);
+    return 1;
+}
 fn intern(g, p, n) {
-    var s = get64(g + 104);
+    let index=g+LITERAL_INDEX_OFFSET;
+    let cap=get64(index+8);
     var k = 0;
-    while (s != 0) {
-        if (get64(s + 8) == n && zcr_strncmp(get64(s + 16), p, n) == 0) {
-            return get64(s + 24);
+    var slot=0;
+    if(cap!=0){
+        let table=get64(index);
+        slot=ir_name_hash(p,n,cap);
+        while(get64(table+slot*8)!=0){
+            let s=get64(table+slot*8);
+            if(get64(s+8)==n&&zcr_strncmp(get64(s+16),p,n)==0){return get64(s+24);}
+            slot=(slot+1)&(cap-1);
         }
-        s = get64(s + 0);
-        k = k + 1;
+        k=get64(index+16);
+    }else{
+        var s=get64(g+104);
+        while(s!=0){
+            if(get64(s+8)==n&&zcr_strncmp(get64(s+16),p,n)==0){return get64(s+24);}
+            s=get64(s);
+            k=k+1;
+        }
     }
     let sym = numbered_symbol(g, ".str", k);
     let z = halloc(GH(g), n + 1);
@@ -3539,9 +3590,19 @@ fn intern(g, p, n) {
     let e = halloc(GH(g), 32);
     put64(e + 0, get64(g + 104));
     put64(e + 8, n);
-    put64(e + 16, p);
+    put64(e + 16, z); // Match the immutable bytes emitted into the literal pool.
     put64(e + 24, sym);
     put64(g + 104, e);
+    if(cap!=0){
+        if(k+1>=cap/2){literal_index_resize(g,cap*2);}
+        else{
+            put64(get64(index)+slot*8,e);
+            put64(index+16,k+1);
+        }
+    }else if(get64(index+24)!=0&&k+1>=64){
+        // Small modules retain the simple scan; a large pool grows as needed.
+        literal_index_resize(g,fn_slot_count(k+2));
+    }
     return sym;
 }
 // ---------------------------------------------------------------------------
@@ -8479,6 +8540,7 @@ fn gen_program(g, prog) {
     // lookup for any template-bearing module rather than retaining pointers
     // across those transactions. This is a performance choice, not a limit.
     if (!has_templates && signatures >= 32) { lowering_name_rebuild(g); }
+    if(!has_templates){put64(g+LITERAL_INDEX_OFFSET+24,1);}
     // Append an instance before lowering its body so recursive calls reuse
     // the same signature. C imports have signatures but never bodies.
     var idx = 0;
@@ -8490,6 +8552,7 @@ fn gen_program(g, prog) {
         idx = idx + 1;
     }
     ir_name_index_release(GH(g), g + CODEGEN_STATE_BYTES);
+    literal_index_release(g);
     fn_meta_free(get64(g + 88), get64(g + 120) * 56);
     fn_meta_free(get64(g + 264), (get64(g + 112) + 1) * 8);
     return 0;
@@ -8521,8 +8584,8 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     }
     let prog = parse_program(p, c_abi(h) != 0);
     // The lowering state (the layout is at the top of this file)
-    let g = alloc(CODEGEN_STATE_BYTES + 32);        // +216 return type; +224 safe mode; +232 unsafe context
-    zcr_memset(g + CODEGEN_STATE_BYTES, 0, 32);      // optional permanent-body name table
+    let g = alloc(CODEGEN_STATE_BYTES + 64);        // +216 return type; +224 safe mode; +232 unsafe context
+    zcr_memset(g + CODEGEN_STATE_BYTES, 0, 64);      // optional permanent-body name and literal indexes
     put64(g + 0, h);
     put64(g + 8, 0);
     put64(g + 16, 0);
