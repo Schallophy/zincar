@@ -200,15 +200,17 @@ def f64(work):
     # actual f64 runtime values through the same public API.
     for backend in ("native", "llvm"):
         for index, opt in enumerate(([], ["--opt"])):
-            for label, fixture in (("format", "tests/fixtures/f64/format.zcr"),
-                                   ("format-runtime", "tests/fixtures/f64/format_runtime.zcr")):
-                built = executable(work, f"{label}-{backend}-{index}")
-                p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
-                        "--module-source", "lib/f64_format.zcr",
-                        "-o", built, ROOT / fixture)
-                assert p.returncode == 0, p
-                p = subprocess.run([built], cwd=work, env=WINDOWS_ENV, capture_output=True, timeout=120)
-                assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (fixture, p)
+            built = executable(work, f"format-group-{backend}-{index}")
+            p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
+                    "--module-source", "lib/f64_format.zcr",
+                    "--module-source", "lib/bytes.zcr",
+                    "--module-source", "tests/fixtures/f64/case_f64_format.zcr",
+                    "--module-source", "tests/fixtures/f64/case_f64_format_runtime.zcr",
+                    "-o", built, ROOT / "tests/fixtures/f64/format_group.zcr")
+            assert p.returncode == 0, p
+            for case in ("vectors", "runtime"):
+                p = subprocess.run([built, case], cwd=work, env=WINDOWS_ENV, capture_output=True, timeout=120)
+                assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (backend, opt, case, p)
 
 
 def f64_diagnostics(work):
