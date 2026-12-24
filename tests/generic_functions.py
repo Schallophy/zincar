@@ -82,7 +82,9 @@ def semantic_argv(args):
     if (os.environ.get("ZINCAR_TEST_INSTALLED_SEMANTICS") != "1" or
             os.environ.get("ZINCAR_NO_NATIVE_DISPATCH") == "1" or
             len(args) < 3 or Path(args[0]) != CLI or
-            args[1] not in ("build", "check") or str(args[2]).startswith("-")):
+            args[1] not in ("build", "check", "emit-c-abi") or str(args[2]).startswith("-")):
+        return args
+    if args[1] == "emit-c-abi" and "--backend=native" not in args:
         return args
     i = 3
     while i < len(args):
@@ -103,10 +105,15 @@ def semantic_argv(args):
     return (driver, *args[1:], "--stdlib-root=" + str(ROOT / "lib"))
 
 
-def run(*args, code=0):
+def semantic_test_argv(args):
     argv = semantic_argv(args)
     if os.environ.get("ZINCAR_TEST_INSTALLED_SEMANTICS") == "1" and Path(args[0]) == CLI:
         _semantic_counts["source" if argv is args else "installed"] += 1
+    return argv
+
+
+def run(*args, code=0):
+    argv = semantic_test_argv(args)
     p = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=90)
     assert p.returncode == code, (args, p.returncode, p.stdout[:1000], p.stderr[:1000])
     return p
