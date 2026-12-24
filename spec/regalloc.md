@@ -21,7 +21,18 @@ live across a call gets a callee-saved home or its existing stack slot.
 
 The stack emitter remains the fallback for unoptimized code, `--no-regalloc`,
 Windows, C ABI, the stack guard (which reserves r15 and r11), and functions
-with more than six incoming arguments, syscalls or unsupported operations.
+with unsupported syscalls or operations. Functions with more than six incoming
+arguments are covered: the prologue still lands the stack-passed arguments in
+their slots, and the allocator homes them like any other parameter. A function
+whose only syscalls are the `write`/`exit` trap pair is also covered; the trap
+is emitted with its arguments loaded from homes.
+
+Binary64 `+`/`-`/`*`/`/`, comparisons and `sqrt` are emitted directly in xmm
+registers (`e_rg_xld`/`e_rg_xst`), reading an operand from its home or stack
+slot and writing the result back, with xmm0/xmm1 as scratch. f32 and the
+`f64.i64` / `f64.to_i64.in_range` conversions stay on the GPR path, and no
+float value itself gets an xmm home: this removes the GPR round-trip per
+operation without adding a new register class.
 Calls from allocated functions to a callee with stack arguments still follow
 SysV stack layout. This changes neither IR nor default compilation.
 
