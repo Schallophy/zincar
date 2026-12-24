@@ -676,6 +676,35 @@ fn opt_pow2(v){
   }
   return k;
 }
+// Exact compile-time signed i64 -> binary64 bit pattern for constant folding.
+fn opt_f64_bits_from_i64(n){
+  if(n==0){return 0;}
+  let min_i64=0-9223372036854775807-1;
+  if(n==min_i64){return min_i64|(1086<<52);}
+  var neg=0;
+  var m=n;
+  if(n<0){neg=1;m=0-n;}
+  var p=0;
+  var t=m;
+  while(t>1){t=t>>1;p=p+1;}
+  let mask52=4503599627370495;
+  var exp=1023+p;
+  var frac=0;
+  if(p<=52){
+    frac=(m<<(52-p))&mask52;
+  }else{
+    let sh=p-52;
+    var top=m>>sh;
+    let rem=m&((1<<sh)-1);
+    let half=1<<(sh-1);
+    if(rem>half||(rem==half&&(top&1)!=0)){top=top+1;}
+    if(top==(1<<53)){top=top>>1;p=p+1;exp=1023+p;}
+    frac=top&mask52;
+  }
+  var bits=(exp<<52)|frac;
+  if(neg!=0){bits=bits|min_i64;}
+  return bits;
+}
 fn opt_to_const(x,v){
   put64(x+0,1);
   put64(x+16,0);
@@ -708,6 +737,7 @@ fn opt_fold_const(x){
   if(a0!=0||a1!=0){return 0;}
   let n0=vnum(x+32,0);
   let n1=vnum(x+32,1);
+  if(op==42){opt_to_const(x,opt_f64_bits_from_i64(n0));return 1;}
   if(op==1){opt_to_const(x,n0+n1);return 1;}
   if(op==2){opt_to_const(x,n0-n1);return 1;}
   if(op==3){opt_to_const(x,n0*n1);return 1;}
@@ -868,7 +898,8 @@ fn opt_bool(f){
    let op=i_f1(x);
    let p=i_f1(prev);let pd=i_dst(prev);
    if(vtag(x+32,1)==0&&vnum(x+32,1)==0&&opt_read_slot(x,0,pd)!=0&&
-    p>=11&&p<=16&&opt_read_slot(prev,0,pd)==0&&opt_read_slot(prev,1,pd)==0){
+    opt_read_slot(prev,0,pd)==0&&opt_read_slot(prev,1,pd)==0&&
+    ((p>=11&&p<=16)||(op==16&&((p>=36&&p<=41)||(p>=48&&p<=53))))){
     var nop=p;
     if(op==15){nop=31-p;if(p<=14){nop=25-p;}}
     put64(x+16,nop);put64(x+32,get64(prev+32));put64(x+40,get64(prev+40));
