@@ -45,7 +45,7 @@ run_display() {
     fi
 }
 if run_display env ZINUI_VALIDATE=1 "$tmp/zinui_gl"; then
-    echo "PASS: Linux GL rendered-output validation (pixels, clipping, glyphs, layer alpha, image textures, repeated frame, input, resize, close)"
+    echo "PASS: Linux GL rendered-output validation (pixels, clipping, glyphs, layer alpha, group layers, image textures, repeated frame, input, resize, close)"
 else
     rc=$?
     echo "FAIL: Linux GL rendered-output validation exited $rc"
