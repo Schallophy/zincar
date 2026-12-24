@@ -1,7 +1,9 @@
 """First ordinary scalar f64/f32 slices: actual native and LLVM driver entry points."""
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import os
 import platform
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,7 @@ F32_TRAPS = tuple(ROOT / "tests/fixtures/f32" / name for name in (
 WINDOWS_CLI = None
 WINDOWS_COMPILER = None
 WINDOWS_ENV = None
+_semantic_entry = None
 
 
 def configure_windows(root, cli, compiler, env):
@@ -72,6 +75,14 @@ def run(*args):
         args = (WINDOWS_COMPILER, checkout_arg(args[1]), *args[2:],
                 "--stdlib-root=" + (ROOT / "lib").as_posix(),
                 "--source-cwd=" + ROOT.as_posix() + "/")
+    elif _semantic_entry is not None and args[0] == DRIVER:
+        # The installed CLI takes the entry before its flags; the legacy
+        # float matrix puts build flags first. Keep unsupported LLVM builds
+        # and cross-target commands on their original source entry.
+        ordered = (*args[:2], args[-1], *args[2:-1]) if args[1] == "build" else args
+        resolved = _semantic_entry(ordered)
+        if resolved is not ordered:
+            args = resolved
     return subprocess.run(args, cwd=ROOT, env=WINDOWS_ENV, capture_output=True, timeout=120)
 
 
@@ -416,9 +427,16 @@ GROUPS = {
 
 
 def run_groups(selected, workers=1):
+    global _semantic_entry
     if selected and (len(set(selected)) != len(selected) or
                      any(name not in GROUPS for name in selected)):
         raise SystemExit("usage: f64_language.py [" + " | ".join(GROUPS) + "] ...")
+    if (not WINDOWS_CLI and os.environ.get("ZINCAR_TEST_INSTALLED_SEMANTICS") == "1"
+            and os.environ.get("ZINCAR_NO_NATIVE_DISPATCH") != "1"):
+        semantic = runpy.run_path(str(ROOT / "tests/generic_functions.py"))
+        # Validate and privately copy the release before any workers start.
+        semantic["semantic_driver"]()
+        _semantic_entry = semantic["semantic_test_argv"]
     def group(name):
         with tempfile.TemporaryDirectory(prefix="zincar-f64-language-", dir=ROOT if WINDOWS_CLI else None) as directory:
             GROUPS[name](Path(directory))

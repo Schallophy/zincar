@@ -23,7 +23,13 @@ script="$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")"
 
 run_task() {
     case "$1" in
-        float-*) python3 -I -B tests/f64_language.py "${1#float-}" ;;
+        float-*)
+            if [[ "$CI_TARGET" == linux-x86_64 ]]; then
+                ZINCAR_TEST_INSTALLED_SEMANTICS=1 python3 -I -B tests/f64_language.py "${1#float-}"
+            else
+                python3 -I -B tests/f64_language.py "${1#float-}"
+            fi
+            ;;
         cabi-native-*|cabi-llvm-*|cabi-float|cabi-declaration-errors|cabi-ffi-errors)
             ZINCAR_TEST_INSTALLED_SEMANTICS=1 python3 -I -B tests/c_abi_linux.py --group "${1#cabi-}"
             ;;
