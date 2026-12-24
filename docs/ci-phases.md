@@ -1,7 +1,9 @@
 # CI phases
 
 The platform inventory is Linux x86-64, macOS arm64, macOS x86-64 and
-Windows x64. Normal pull requests get one visible `Zincar CI` job for each.
+Windows x64. Normal shared-source pull requests run Linux x86-64 as the daily
+native host. Affected native hosts are added for platform-specific changes;
+the remaining jobs are visibly skipped without allocating runners.
 The workflow separates two layers:
 
 - **Normal PR fast path.** A trusted predecessor artifact is produced from an
@@ -12,8 +14,10 @@ The workflow separates two layers:
   fixture still covers a genuinely empty checkout.
 - **Layered cold proof.** The full native source-only cold bootstrap, independent
   reconstruction, trust suite and clean source installation run on nightly and
-  manual `workflow_dispatch` runs, unverified or direct pushes to `main`, and PRs
-  that touch bootstrap-critical inputs. If the trusted predecessor is missing,
+  manual `workflow_dispatch` runs, unverified pushes to `main`, and PRs
+  that touch bootstrap-critical inputs. Verified ordinary main pushes run fresh
+  cold checks on selected hosts unless there is an existing full exact-tree
+  proof. If the trusted predecessor is missing,
   expired, not yet produced, offline, or a bootstrap-critical recipe changes, the affected PR job prints a workflow notice and falls
   back to this cold/source path.
 
@@ -33,9 +37,11 @@ run with all four native jobs and the scope job successful in the same attempt.
 The PR scope records these coordinates after checking the actual merge ref.
 Changes to the bootstrap root, workflow, launcher or verification inputs,
 partial or skipped PR checks, missing or ambiguous evidence, direct pushes, and
-any tree mismatch fall back to the full main workflow. The main summary links
+any tree mismatch cannot reuse a full PR proof. The main workflow instead
+selects fresh cold checks using the verified push delta (all four when
+unverified or bootstrap-critical). The main summary links
 the reused run coordinates and explicitly marks native jobs as not rerun; the
-independent trusted predecessor producer still runs on every main push and
+independent Linux trusted predecessor producer still runs on every main push and
 nightly/manual cold CI remains unchanged.
 
 ## Normal PR fast path
@@ -268,24 +274,27 @@ Actions run Summary and the router's notices show **Skipped (not run)** or
 **Scheduled (not a test result)** for each platform, plus the exact merge base
 used. Check the native job itself for its actual result and fast/cold route.
 
-Only the exact native-only files listed in
+The exact native-only files listed in
 [`tools/ci_platforms.py`](../tools/ci_platforms.py) can narrow CI. For example,
 editing the standalone Windows JIT runner runs Windows; editing the Apple
 Silicon JIT runner runs macOS arm64. macOS-wide changes select both macOS
 arm64 and macOS x86-64. A fixture used exclusively by the native Intel seed
 parity check selects macOS x86-64; shared Mach-O and Rosetta inputs are not
-made Intel-only. Changes to shared compiler sources (even a backend with a
-platform in its filename), source bootstrapping, frozen inputs, workflow or
-router files, or unknown paths run all four. A missing router, failed fetch,
+made Intel-only. Ordinary regular compiler, library, example and test source
+edits select Linux; explicit shared backend owners add Windows or macOS arm64.
+Source bootstrapping, frozen inputs, workflow or router files, or unknown
+paths run all four. A missing router, failed fetch,
 moved PR merge ref or unverified diff also runs all four with the cold proof.
-Pushes to main, scheduled runs and manual workflow runs still run full cold
-proof on all four. The Linux AArch64 pilot remains separate with its existing
+Verified single-revision main pushes use the same path policy, but execute
+fresh cold proof on selected hosts when full exact-tree reuse is unavailable.
+Scheduled and manual workflow runs still run full cold proof on all four.
+The Linux AArch64 pilot remains separate with its existing
 narrow path-filtered PR and manual triggers.
 
 ## Trusted predecessor production and provenance
 
-`trusted-anchor.yml` runs on every push to `main` (no path filter) and on
-manual dispatch, with a concurrency group keyed by the exact revision so every
+`trusted-anchor.yml` runs Linux on every push to `main` (no path filter) and
+all four hosts on manual dispatch, with a concurrency group keyed by the exact revision so every
 pushed main revision gets a run. Its producer job is restricted to repository
 id `1500105818`, `refs/heads/main`, and `push`/`workflow_dispatch`; PRs and
 forks have no authority to publish. Pinned action SHAs and artifact upload
