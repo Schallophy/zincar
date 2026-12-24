@@ -607,5 +607,40 @@ class NativeRootRouting(unittest.TestCase):
             self.assertIn("remains unavailable", decision["reason"])
 
 
+def run_parallel(jobs):
+    """Run the discovered independent Git fixtures in separate processes."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def cases(suite):
+        for item in suite:
+            if isinstance(item, unittest.TestSuite):
+                yield from cases(item)
+            else:
+                yield item.id().removeprefix("__main__.")
+
+    names = list(cases(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])))
+    if not names or len(names) != len(set(names)):
+        raise RuntimeError("routing test discovery is empty or ambiguous")
+
+    def run(name):
+        return subprocess.run([sys.executable, "-I", "-B", __file__, "-v", name],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True)
+
+    failed = False
+    with ThreadPoolExecutor(max_workers=jobs) as workers:
+        for name, result in zip(names, workers.map(run, names)):
+            print(f"--- Routing test {name} (exit {result.returncode}) ---", flush=True)
+            print(result.stdout, end="", flush=True)
+            failed |= result.returncode != 0
+    print(f"Routing: {len(names)} discovered cases executed", flush=True)
+    return int(failed)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--jobs":
+        jobs = int(sys.argv[2])
+        if jobs < 1:
+            raise SystemExit("--jobs must be positive")
+        raise SystemExit(run_parallel(jobs))
     unittest.main()
