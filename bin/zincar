@@ -1694,6 +1694,25 @@ def main(argv):
         if not host:
             sys.stderr.write("zincar: cannot detect host toolchain for emit-c-abi\n")
             sys.exit(2)
+        # Use the installed standalone emitter only after the same native
+        # driver content/manifest validation as build and check. An explicit
+        # bootstrap request and oversized module lists retain the source driver.
+        if not bootstrap_explicit and host in NATIVE_TARGETS and len(module_sources) <= 512:
+            native, action, detail = native_dispatch_target(host)
+            if action == "error":
+                sys.exit(report_corrupt_native_driver(detail))
+            if action == "dispatch":
+                nav = [native, "emit-c-abi", src, "--target=" + target,
+                       "--backend=" + backend, stdlib_arg(),
+                       "--safe" if safe else "--raw", *module_sources]
+                if opt:
+                    nav.append("--opt")
+                if c_entry:
+                    nav.append("--c-entry")
+                try:
+                    os.execv(native, nav)
+                except OSError:
+                    pass
         tools = Tools(host, bootstrap)
         tools.ensure_tools()
         mode = "--emit=llvm" if backend == "llvm" else (

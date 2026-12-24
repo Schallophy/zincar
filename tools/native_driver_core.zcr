@@ -19,7 +19,7 @@ const ND_CHUNK = 65536;
 const ND_FILE_RUN = 493;
 
 // Parsed option state. Allocated once in main's persistent frame.
-const ND_ST_CMD = 0;        // 0 build, 1 check
+const ND_ST_CMD = 0;        // 0 build, 1 check, 2 emit-c-abi
 const ND_ST_SRC = 8;
 const ND_ST_OUT = 16;
 const ND_ST_OPT = 24;       // bit 0: --opt
@@ -29,7 +29,8 @@ const ND_ST_MODS = 48;      // array of --module-source=... strings
 const ND_ST_NMODS = 56;
 const ND_ST_STACK = 64;     // full --stack=... argument or 0
 const ND_ST_GUARD = 72;
-const ND_ST_SIZE = 80;
+const ND_ST_CENTRY = 80;
+const ND_ST_SIZE = 88;
 
 fn nd_alloc(n) i64 {
     var p = 0;
@@ -60,6 +61,7 @@ fn nd_usage(success, target) i64 {
     if (success != 0) {
         zcr_print(self::nd_cat(self::nd_cat("usage: zincar build FILE [-o OUT] [", target), "] [--opt] [--safe|--raw]\n"));
         zcr_print(self::nd_cat(self::nd_cat("       zincar check FILE [", target), "] [--safe|--raw] [--opt]\n"));
+        zcr_print("       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n");
         zcr_print(self::nd_cat(self::nd_cat("       zincar run FILE [", target), "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n"));
         zcr_print("       --module-source PATH        register an explicit local module source\n");
         zcr_print("       --stack=NMiB|compiler|auto   native stack reserve\n");
@@ -69,6 +71,7 @@ fn nd_usage(success, target) i64 {
     }
     zcr_eprint(self::nd_cat(self::nd_cat("usage: zincar build FILE [-o OUT] [", target), "] [--opt] [--safe|--raw]\n"));
     zcr_eprint(self::nd_cat(self::nd_cat("       zincar check FILE [", target), "] [--safe|--raw] [--opt]\n"));
+    zcr_eprint("       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n");
     zcr_eprint(self::nd_cat(self::nd_cat("       zincar run FILE [", target), "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n"));
     zcr_eprint("       --module-source PATH        register an explicit local module source\n");
     zcr_eprint("       --stack=NMiB|compiler|auto   native stack reserve\n");
@@ -408,6 +411,7 @@ fn nd_run(opt, cwd_arg, target, emit) i64 {
     let nmods = get64(opt + self::ND_ST_NMODS);
     let stack = get64(opt + self::ND_ST_STACK);
     let guard = get64(opt + self::ND_ST_GUARD);
+    let c_entry = get64(opt + self::ND_ST_CENTRY);
 
     // Build the compiler argv.
     let av = self::nd_alloc(8 * self::ND_ARG_MAX);
@@ -420,6 +424,10 @@ fn nd_run(opt, cwd_arg, target, emit) i64 {
         ac = self::nd_reserve_arg(av, ac, "--emit=ir");
     } else {
         ac = self::nd_reserve_arg(av, ac, emit);
+    }
+    if (cmd == 2) {
+        ac = self::nd_reserve_arg(av, ac, "--c-abi");
+        if (c_entry != 0) { ac = self::nd_reserve_arg(av, ac, "--c-entry"); }
     }
     if (stdlib != 0) {
         ac = self::nd_reserve_arg(av, ac, stdlib);
@@ -442,13 +450,19 @@ fn nd_run(opt, cwd_arg, target, emit) i64 {
     let cc = self::nd_run_compiler(av, ac, asmbuf, 1);
     if (cc != 0) {
         self::nd_buf_free(asmbuf);
-        if (cmd == 1) { return cc; }
+        if (cmd == 1 || cmd == 2) { return cc; }
         zcr_eprint("zincar: compile failed: ");
         zcr_eprintln(src);
         return 1;
     }
     if (cmd == 1) {
         self::nd_buf_free(asmbuf);
+        return 0;
+    }
+    if (cmd == 2) {
+        let rc = self::nd_write_all(1, get64(asmbuf), get64(asmbuf + 8));
+        self::nd_buf_free(asmbuf);
+        if (rc != 0) { return self::nd_fail("cannot write output to stdout", 0); }
         return 0;
     }
 
@@ -498,6 +512,9 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
         } else if (zcr_strcmp(a, "check") == 0) {
             cmd = 1;
             ai = ai + 1;
+        } else if (zcr_strcmp(a, "emit-c-abi") == 0) {
+            cmd = 2;
+            ai = ai + 1;
         } else if (zcr_strcmp(a, "run") == 0) {
             return self::nd_bad("run requires the native driver host built from tools/native_driver_host.c", 0);
         }
@@ -508,12 +525,17 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
     var saw_stack = 0;
     var src = 0;
     var out = 0;
+    var emit_target = target;
+    var emit_mode = emit;
+    var llvm = 0;
+    if (cmd == 2) { emit_target = "--target=linux-x86_64"; }
     while (ai < argc) {
         let a = zcr_argv(sp, ai);
         if (zcr_strcmp(a, "-h") == 0 || zcr_strcmp(a, "--help") == 0) {
             return self::nd_usage(1, target);
         }
         if (zcr_strcmp(a, "-o") == 0) {
+            if (cmd == 2) { return self::nd_bad("emit-c-abi writes to stdout", 0); }
             ai = ai + 1;
             if (ai >= argc) { return self::nd_usage(0, target); }
             out = zcr_argv(sp, ai);
@@ -525,8 +547,10 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
         } else if (zcr_strcmp(a, "--raw") == 0) {
             if (safety_mode == 1) { return self::nd_bad("--safe and --raw are mutually exclusive", 0); }
             safety_mode = 2;
+        } else if (cmd == 2 && zcr_strncmp(a, "--target=", 9) == 0) {
+            emit_target = a;
         } else if (zcr_strcmp(a, target) == 0) {
-            // default and only supported host target
+            // default and only supported host target for build/check
         } else if (zcr_strncmp(a, "--target=", 9) == 0) {
             return self::nd_bad(self::nd_cat("standalone driver target is ", target + 9), a + 9);
         } else if (zcr_strcmp(a, "--module-source") == 0) {
@@ -556,10 +580,14 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
             saw_stack = 1;
         } else if (zcr_strcmp(a, "--stack-guard") == 0) {
             put64(opt + self::ND_ST_GUARD, 1);
+        } else if (zcr_strcmp(a, "--c-entry") == 0) {
+            if (cmd != 2) { return self::nd_bad("--c-entry requires emit-c-abi", 0); }
+            put64(opt + self::ND_ST_CENTRY, 1);
         } else if (zcr_strcmp(a, "--backend=native") == 0) {
-            // accepted for CLI parity
+            llvm = 0;
         } else if (zcr_strcmp(a, "--backend=llvm") == 0) {
-            return self::nd_bad("--backend=llvm requires external Clang and is outside the single-file native proof", 0);
+            if (cmd != 2) { return self::nd_bad("--backend=llvm requires external Clang and is outside the single-file native proof", 0); }
+            llvm = 1;
         } else if (zcr_strncmp(a, "--backend=", 10) == 0) {
             return self::nd_bad("unknown --backend (expected native)", a + 10);
         } else if (zcr_strncmp(a, "--", 2) == 0) {
@@ -574,6 +602,22 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
 
     if (safety_mode == 2) { put64(opt + self::ND_ST_SAFE, 0); }
     if (src == 0) { return self::nd_usage(0, target); }
+    if (cmd == 2) {
+        if (saw_stack != 0 || get64(opt + self::ND_ST_GUARD) != 0) {
+            return self::nd_bad("emit-c-abi needs Linux/Windows x86-64 or macOS, no stack or linker options", 0);
+        }
+        if (zcr_strcmp(emit_target, "--target=linux-x86_64") == 0) { emit_mode = "--emit=elf-asm"; }
+        else if (zcr_strcmp(emit_target, "--target=windows-x86_64") == 0) { emit_mode = "--emit=coff-asm"; }
+        else if (zcr_strcmp(emit_target, "--target=macos-x86_64") == 0) { emit_mode = "--emit=macho-intel-asm"; }
+        else if (zcr_strcmp(emit_target, "--target=macos-aarch64") == 0) { emit_mode = "--emit=asm"; }
+        else { return self::nd_bad("emit-c-abi needs Linux/Windows x86-64 or macOS, no stack or linker options", 0); }
+        if (get64(opt + self::ND_ST_CENTRY) != 0 &&
+            (llvm != 0 || (zcr_strcmp(emit_target, "--target=linux-x86_64") != 0
+                           && zcr_strcmp(emit_target, "--target=macos-aarch64") != 0))) {
+            return self::nd_bad("emit-c-abi --c-entry needs native Linux x86-64 or macOS arm64 output", 0);
+        }
+        if (llvm != 0) { emit_mode = "--emit=llvm"; }
+    }
     put64(opt + self::ND_ST_SRC, src);
 
     if (out == 0) {
@@ -598,5 +642,5 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
             mi = mi + 1;
         }
     }
-    return self::nd_run(opt, cwd_arg, target, emit);
+    return self::nd_run(opt, cwd_arg, emit_target, emit_mode);
 }
