@@ -777,8 +777,37 @@ jobs:
       - name: Full test suite and trust chain
         if: ${{ steps.decision.outputs.mode == 'cold' && runner.os != 'Windows' && (env.CI_TARGET != 'macos-x86_64' || steps.route-select.outputs.native_root == 'true') }}
         working-directory: strict-source
+        shell: bash
         run: |
+          set -euo pipefail
           python -I -B tests/ci_source_install.py verify ${{ env.CI_TARGET }}
+          if [[ "$CI_TARGET" == linux-x86_64 && ! -e bootstrap.lock ]]; then
+            # The immediately preceding clean install reconstructed its
+            # checkout tools from the native source root in this same job.
+            # Copy only those exact verified inputs into the clean test tree.
+            # The test runner still executes the independent --trust proof
+            # and its complete empty-checkout, invalidation and CLI lanes.
+            installed=../installed-source
+            test "$(git -C "$installed" rev-parse HEAD)" = "$GITHUB_SHA"
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            test -z "$(git -C "$installed" status --porcelain --untracked-files=all)"
+            test -z "$(git status --porcelain --untracked-files=all)"
+            (cd "$installed"; sh tools/checkout-bootstrap-cache.sh check)
+            mkdir -p .build/test
+            for name in zincar1 zincar1.base zincar-as test/zincar1 test/zincar-as test/zincar-be; do
+              for file in "$name" "$name.origin"; do
+                test -f "$installed/.build/$file" && test ! -L "$installed/.build/$file"
+                cp -p "$installed/.build/$file" ".build/$file"
+              done
+            done
+            for ext in sources sha256; do
+              file="native-checkout.linux-x86_64.$ext"
+              test -f "$installed/.build/$file" && test ! -L "$installed/.build/$file"
+              cp -p "$installed/.build/$file" ".build/$file"
+            done
+            sh tools/checkout-bootstrap-cache.sh check
+            echo "Prepared test tools from the same-run clean native installation; independent trust and cold build proofs remain enabled."
+          fi
           ./bin/zincar test --trust -j 4
 
       # native_driver is already part of the mandatory full POSIX suite in
