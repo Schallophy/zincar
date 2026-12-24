@@ -1311,18 +1311,22 @@ ZINUI_DEBUG=1 ZINUI_FPS=1 /tmp/zinui_metal  # start with FPS overlay visible
   `objc_msgSend` calls and deliver them through the same dynamic responder methods and direct `NSTextInputClient` IMPs
   (deterministic even when the unbundled process is not frontmost), resize/close/miniaturize
   the real window, or inject one ring event for kinds AppKit cannot easily synthesize (scroll).
+  While the inline self-test runs, the responder drops live hardware events (the posted events
+  set a `synth` flag for their own synchronous dispatch), so a moving physical mouse cannot land
+  in the ring after a synthetic move and break an assertion.
   `phys_footprint` diagnostics are currently 0 in the pure-Zincar host; memory is measured with
   `/usr/bin/time -l`.
 
 ### Verified on real hardware
 
-The hardware run and memory numbers below were recorded before image texture
-upload/sampling was added to the Metal host; the updated self-test adds image
-quadrant/tint pixel assertions and needs a fresh run on real macOS hardware.
-
 Environment: macOS 27.2.1 (26B131), Apple A18 Pro (arm64, Metal 4, built-in Retina display,
 `backingScaleFactor` 2), Apple clang 21.0.0, `MTLCreateSystemDefaultDevice` name "Apple A18 Pro".
-Run on 2026-12-22/23 with `experiments/zinui/run_metal_macos.sh`:
+Run on 2026-12-24 with `experiments/zinui/run_metal_macos.sh` at the current head
+(image texture upload and sampling included):
+
+- **Image textures** (220x80 target): a 2x2 RGBA8 demo texture drawn as a 14-px quad returns the
+  red, green, blue and white quadrant colors at nearest-neighbor sample points, and the tinted
+  quad matches `rgba(128, 0, 0, 255)` within 1 per channel — PASS.
 
 - **Offscreen pixel readback** (220x80 target, full frame, 0xRRGGBBAA values): clear color at (1,1);
   solid rect interior = exact RGBA; rounded-rect center = exact RGBA and corner pixel = clear;
@@ -1364,8 +1368,8 @@ noted:
 
 | Run | Maximum RSS | Peak memory footprint |
 | --- | --- | --- |
-| 3 frames (640x360 window, pure-Zincar host) | 86.6-91.3 MB | 59.6-60.5 MB |
-| 60 frames (640x360 window, pure-Zincar host) | 89.0-91.5 MB | 59.7-63.4 MB |
+| 3 frames (640x360 window, pure-Zincar host) | 86.6-91.3 MB | 59.6-60.7 MB |
+| 60 frames (640x360 window, pure-Zincar host) | 88.9-91.5 MB | 59.7-64.4 MB |
 | Earlier C-hosted run (3/60 frames) | 84.8-85.1 MB | 57.8-58.2 MB |
 | Inline self-test (`phys_footprint` prints 0 in the pure-Zincar host) | - | - |
 | Optional baseline: minimal NSWindow + CAMetalLayer + device + 3 clear presents (no Zincar, no shaders) | 75.6 MB (75,612,160 B) | 53.6 MB (53,560,208 B) |
@@ -1380,7 +1384,8 @@ the minimal AppKit + CAMetalLayer floor. Zincar-side buffers are small
 (gallery scene: 96 KB UI arena, 4 KB text, 98 KB instance buffer, 6 KB atlas, 16 KB GPU arena;
 self-test adds one 70 KB software framebuffer and a 12.8 KB pixel-scene arena). The image path
 adds one 16-byte demo arena and transient 2x2 RGBA8 textures retained per frame until present;
-the memory figures above predate that addition and have not been re-measured.
+the 2026-12-24 run on the same machine measured 89.2-90.5 MB RSS / 60.1-60.7 MB footprint for
+3 frames and 88.9-90.7 MB / 60.2-64.4 MB for 60 frames, inside the ranges above.
 
 ### Desktop integration (second cut)
 
