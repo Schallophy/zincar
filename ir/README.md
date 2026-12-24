@@ -122,6 +122,12 @@ They must agree with `spec/`. Off by one, and bootstrapping blows up in some cor
 - `u64.ushr`: **logical shift right** of the 64-bit bit pattern (zero fill)
 - `u64.udiv` `u64.urem`: unsigned division and remainder of the 64-bit bit patterns;
   a zero divisor is an **error** like `/` `%`
+- `f64.sqrt`: unary binary64 square root of the first operand's bit pattern, correctly
+  rounded (ties to even); the second operand is ignored, matching `f64.i64`. A negative
+  finite, `-inf` or NaN operand yields a quiet NaN whose payload/sign are unspecified,
+  like ordinary IEEE arithmetic. It does **not** add a new instruction: it is a Binop
+  code point above the f32 registry, so `32..43` (f64) and `44..57` (f32) keep their
+  meanings.
 - shift amount of `<<` `>>` `u64.ushr`: take the low 6 bits
 - comparison result: `0` or `1`
 - memory: **little-endian**. `load`/`store` are 8 bytes; `load1`/`store1` are 1 byte,

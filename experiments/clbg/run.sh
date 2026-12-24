@@ -194,6 +194,17 @@ time_one() { # log, command...
     cat "$tmp/.one" >> "$log"
 }
 
+# Programs that read CLBG_N must exec into the measured child. Wrapping them in
+# `env VAR=value prog` makes /usr/bin/time report the env process's own RSS
+# (a few hundred KiB), which hides the program's real footprint.
+time_z() { # log, env assignment, program
+    log=$1
+    assign=$2
+    prog=$3
+    /usr/bin/time -f '%U %S %M' -o "$tmp/.one" sh -c "$assign exec \"\$0\"" "$prog" > /dev/null
+    cat "$tmp/.one" >> "$log"
+}
+
 median() {
     sort -n | awk '
         { v[NR] = $1 }
@@ -215,13 +226,13 @@ median() {
 
 i=0
 while [ "$i" -lt 5 ]; do
-    time_one "$tmp/nbody.z.t" env CLBG_N=$NBODY_N "$tmp/nbody.z"
+    time_z "$tmp/nbody.z.t" "CLBG_N=$NBODY_N" "$tmp/nbody.z"
     time_one "$tmp/nbody.c.t" "$tmp/nbody.c" "$NBODY_N"
-    time_one "$tmp/spectralnorm.z.t" env CLBG_N=$SPECTRAL_N "$tmp/spectralnorm.z"
+    time_z "$tmp/spectralnorm.z.t" "CLBG_N=$SPECTRAL_N" "$tmp/spectralnorm.z"
     time_one "$tmp/spectralnorm.c.t" "$tmp/spectralnorm.c" "$SPECTRAL_N"
-    time_one "$tmp/fannkuchredux.z.t" env CLBG_N=$FANNKUCH_N "$tmp/fannkuchredux.z"
+    time_z "$tmp/fannkuchredux.z.t" "CLBG_N=$FANNKUCH_N" "$tmp/fannkuchredux.z"
     time_one "$tmp/fannkuchredux.c.t" "$tmp/fannkuchredux.c" "$FANNKUCH_N"
-    time_one "$tmp/mandelbrot.z.t" env CLBG_N=$MANDELBROT_N "$tmp/mandelbrot.z"
+    time_z "$tmp/mandelbrot.z.t" "CLBG_N=$MANDELBROT_N" "$tmp/mandelbrot.z"
     time_one "$tmp/mandelbrot.c.t" "$tmp/mandelbrot.c" "$MANDELBROT_N"
     i=$((i + 1))
 done

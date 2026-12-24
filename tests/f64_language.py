@@ -175,6 +175,16 @@ def f64(work):
             assert p.returncode == 0, (args, p)
             p = run(oob)
             assert p.returncode == 1 and b"index out of bounds" in p.stderr, (args, p)
+    # Ordinary f64 square root: one correctly rounded hardware instruction.
+    for backend in ("native", "llvm"):
+        for opt_index, opt in enumerate(([], ["--opt"])):
+            root = executable(work, f"sqrt-{backend}-{opt_index}")
+            args = [DRIVER, "build", "--safe", f"--backend={backend}", *opt,
+                    "-o", root, ROOT / "tests/fixtures/f64/sqrt.zcr"]
+            p = run(*args)
+            assert p.returncode == 0, (args, p)
+            p = run(root, "1")
+            assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (args, p)
     # Target-independent bit-pattern kernel through native and LLVM, plus
     # actual f64 runtime values through the same public API.
     for backend in ("native", "llvm"):
@@ -209,6 +219,18 @@ def f64_diagnostics(work):
         path.write_text(f"fn {intrinsic}(n:i64) i64{{return n;}} fn main() i64{{return 0;}}")
         p = run(DRIVER, "check", path)
         assert p.returncode != 0 and not p.stdout and b"is a built-in function" in p.stderr, p
+    path.write_text("fn sqrt(x:f64) f64{return x;} fn main() i64{return 0;}")
+    p = run(DRIVER, "check", path)
+    assert p.returncode != 0 and not p.stdout and b"is a built-in function" in p.stderr, p
+    # sqrt requires exactly one f64 argument.
+    for source, want in (
+        ("fn main() i64{let x:i64=1;return i64_from_f64(sqrt(x));}", b"sqrt requires an f64 argument"),
+        ("fn main() i64{let f:f32=f32_from_i64(4);return i64_from_f64(sqrt(f));}", b"sqrt requires an f64 argument"),
+        ("fn main() i64{return i64_from_f64(sqrt(f64_from_i64(4),f64_from_i64(2)));}", b"sqrt takes one f64 argument"),
+    ):
+        path.write_text(source)
+        p = run(DRIVER, "check", path)
+        assert p.returncode != 0 and not p.stdout and want in p.stderr, (source, p)
     path.write_text("fn f(x:i64) f64{switch(x){case 1{return f64_from_i64(1);}}} fn main() i64{return 0;}")
     p = run(DRIVER, "check", path)
     assert p.returncode != 0 and not p.stdout and b"f64 function may not fall through" in p.stderr, p

@@ -1350,7 +1350,23 @@ fn ll_f64_convert(g, x, op, va) {
     return 0;
 }
 
+// A unary binary64 square root. The storage operand is an i64 word holding the
+// bit pattern, so bitcast to double, apply llvm.sqrt, bitcast back.
+fn ll_f64_sqrt(g, x, va) {
+    let a = ll_new(g);
+    let r = ll_new(g);
+    let z = ll_new(g);
+    bo_num(g, "  %v", a); bo(g, " = bitcast i64 ");
+    ll_val(g, x + 32, 0, va); bo(g, " to double\n");
+    bo_num(g, "  %v", r); bo_num(g, " = call double @llvm.sqrt.f64(double %v", a); bo(g, ")\n");
+    bo_num(g, "  %v", z); bo_num(g, " = bitcast double %v", r); bo(g, " to i64\n");
+    ll_st(g, i_dst(x), z);
+    put64(g + 264, 1);
+    return 0;
+}
+
 fn ll_f64(g, x, op, va, vb) {
+    if (op == IR_F64_SQRT) { return ll_f64_sqrt(g, x, va); }
     if (op >= 42) { return ll_f64_convert(g, x, op, va); }
     let a = ll_new(g);
     let b = ll_new(g);
@@ -3839,6 +3855,7 @@ fn ll_emit_module(h) {
     put64(g + 112, 0);
     put64(g + 120, 0);
     put64(g + 128, 0);
+    put64(g + 264, 0);
     put64(g + 160, alloc(LL_ROT_TMP_MAX * 32));
     put64(g + 176, alloc(LL_ADDR_TMP_MAX * 64));
     put64(g + 184, 1);
@@ -3904,6 +3921,7 @@ fn ll_emit_module(h) {
         f = get64(f);
     }
     if (get64(g + 120) != 0) { bo(g, "declare i32 @llvm.fshl.i32(i32, i32, i32)\n\n"); }
+    if (get64(g + 264) != 0) { bo(g, "declare double @llvm.sqrt.f64(double)\n\n"); }
     if (get64(g + 104) != 0) { ll_lock_helper(g); }
     if (get64(g + 112) != 0) { ll_monotonic_helper(g); }
     if (!c_abi(h)) { ll_start(g, mainf); }

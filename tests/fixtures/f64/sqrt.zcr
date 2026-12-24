@@ -1,0 +1,43 @@
+// Ordinary f64 square root: the `sqrt(f64) f64` builtin lowers to one correctly
+// rounded hardware instruction (sqrtsd / fsqrt / llvm.sqrt.f64). Every expected
+// bit pattern below is the exact IEEE result, so this also pins that the builtin
+// is not a Newton approximation.
+//
+// The loop count comes from the process argument, so the calls cannot be folded
+// away and the assertions exercise real instructions.
+fn accumulate(x: f64, step: f64) f64 { return x + step; }
+
+unsafe fn main(h, sp) i64 {
+    let rounds = get64(sp) * 4096;
+
+    if (f64_to_bits(sqrt(f64_from_i64(4))) != 4611686018427387904u64) { return 1; }   // 4 -> 2
+    if (f64_to_bits(sqrt(f64_from_i64(1))) != 4607182418800017408u64) { return 2; }   // 1 -> 1
+    if (f64_to_bits(sqrt(f64_from_i64(0))) != 0u64) { return 3; }                     // +0 -> +0
+    let neg_zero = -f64_from_i64(0);
+    if (f64_to_bits(sqrt(neg_zero)) != f64_to_bits(neg_zero)) { return 4; }           // -0 -> -0
+
+    // sqrt(2) = 0x3ff6a09e667f3bcd, the exact nearest binary64.
+    if (f64_to_bits(sqrt(f64_from_i64(2))) != 4609047870845172685u64) { return 5; }
+    // 0.25 -> 0.5
+    if (f64_to_bits(sqrt(f64_from_bits(4598175219545276416u64))) != 4602678819172646912u64) { return 6; }
+
+    // Idempotence over four exact squares, driven by the runtime count.
+    var acc = f64_from_i64(0);
+    var i = 0;
+    while (i < rounds) {
+        acc = accumulate(acc, sqrt(f64_from_i64(16)));   // always 4
+        i = i + 1;
+    }
+    if (i64_from_f64(acc) != rounds * 4) { return 7; }
+
+    // sqrt(x)*sqrt(x) recovers an exact square root product.
+    let r = sqrt(f64_from_i64(144));                     // 12
+    if (i64_from_f64(r) != 12) { return 8; }
+    if (i64_from_f64(r * r) != 144) { return 9; }
+
+    // A negative finite operand yields a quiet NaN (unordered against itself).
+    let bad = sqrt(f64_from_i64(-1));
+    if (bad == bad) { return 10; }
+
+    return 42;
+}

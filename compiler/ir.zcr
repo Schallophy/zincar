@@ -756,7 +756,11 @@ const IR_U64_UREM = 19;
 // Reserved disjoint typed f64 binary operations; storage operands are words.
 const IR_F64_FIRST = 32;
 const IR_F64_CMP = 36;
-fn ir_f64(op) { return op >= IR_F64_FIRST && op <= 43; }
+// Unary binary64 square root. It lives above the f32 registry so the existing
+// f64 (`32..43`) and f32 (`44..57`) code points keep their meanings. The second
+// operand slot is ignored, matching the one-operand conversion opcodes.
+const IR_F64_SQRT = 58;
+fn ir_f64(op) { return (op >= IR_F64_FIRST && op <= 43) || op == IR_F64_SQRT; }
 
 // Ordinary binary32 operations occupy a second disjoint registry.
 const IR_F32_FIRST = 44;
@@ -802,6 +806,7 @@ fn op_code(t, k) {
         let spelling = op_text(op);
         if (tk_eq(t, k, spelling, zcr_strlen(spelling))) { return op; }
     }
+    if (tk_eq(t, k, "f64.sqrt", 8)) { return IR_F64_SQRT; }
     return 0;
 }
 
@@ -849,6 +854,7 @@ fn op_text(c) {
     if (c == 55) { return "f32.to_i64.in_range"; }
     if (c == 56) { return "f32.from_f64"; }
     if (c == 57) { return "f64.from_f32"; }
+    if (c == IR_F64_SQRT) { return "f64.sqrt"; }
     return "!=";
 }
 
