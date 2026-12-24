@@ -585,6 +585,22 @@ fn main(hp, sp) i64 {
         tst_ok(st, "--opt --safe rebuild stays clean and keeps behavior");
     } else { tst_bad(st, "--opt --safe rebuild failed"); }
 
+    // The standalone emitter produces text without an assembler or linker.
+    let f_cabi = alloc(1024);
+    tst_path(f_cabi, work, "cabi.zcr");
+    tst_write_str(f_cabi, "export \"C\" fn twice(x: i64) i64 { return x * 2; }\n", env);
+    let ca = nd_run_shell("exec zincar emit-c-abi cabi.zcr", work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(ca) == 0 && tst_find(out, tst_len(ca), ".globl twice") >= 0) {
+        tst_ok(st, "standalone C ABI emits native text without helper tools");
+    } else { tst_bad(st, "standalone C ABI native emission failed"); }
+    let cl = nd_run_shell("exec zincar emit-c-abi cabi.zcr --backend=llvm --opt", work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(cl) == 0 && tst_find(out, tst_len(cl), "define i64 @\"twice\"") >= 0) {
+        tst_ok(st, "standalone C ABI emits LLVM text without helper tools");
+    } else { tst_bad(st, "standalone C ABI LLVM emission failed"); }
+    sys_unlink(f_cabi);
+    if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "C ABI text emission leaves no output files"); }
+    else { tst_bad(st, "C ABI text emission left unexpected files"); }
+
     tst_out("[6/13] check succeeds without creating files\n");
     let r4 = nd_run_shell("exec zincar check stdapp.zcr --module-source odd-name.zcr",
                           work, clean_env, out, ND_OUT_CAP - 1);

@@ -178,6 +178,7 @@ static int nd_usage(int success) {
     FILE *out = success ? stdout : stderr;
     fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--opt] [--safe|--raw]\n");
     fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--opt]\n");
+    fprintf(out, "       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n");
     fprintf(out, "       zincar fmt [--check|--write] [PATH...]\n");
 #ifndef ND_MACOS_INTEL
     fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
