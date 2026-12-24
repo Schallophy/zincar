@@ -13,7 +13,8 @@ software/GPU backends; new behavior is opt-in flags/APIs or a separate caller-ow
 arena so existing draw lists and tests stay unchanged. The GPU encoder adds a backend-neutral,
 checked-safe GPU instance encoder (`zinui_gpu.zcr`, 48-byte instances, scissor-aware batches, a
 128x48 R8 glyph atlas and damage handling) plus an **optional Linux GLFW + OpenGL 3.3
-prototype** (`zinui_gl_app.zcr` with a small C shim). The Linux prototype is compile-tested with
+prototype** (`zinui_gl_app.zcr` with a small C shim) that also renders group-mode
+layers into bounded offscreen framebuffers. The Linux prototype is compile-tested with
 the native and LLVM C ABI backends and executed against a deterministic host stub in CI. On
 Linux with GLFW/OpenGL and a display (or `xvfb-run`), `run_gl_linux.sh` also runs a real
 GLFW/OpenGL 3.3 rendered-output and interaction validation plus a bounded 3-frame present
@@ -53,7 +54,7 @@ footprint / 86.6-91.6 MB max RSS across runs.
 | `zinui_gallery.zcr` | Shared control-gallery scene (input fields, buttons, toggles, slider ticks, disabled control, scrollable list and status) used by the Metal/GL demos and the headless showcase. |
 | `showcase.zcr` | Headless 640x360 gallery renderer using the software backend; prints a checksum and optionally writes a PPM screenshot. |
 | `RESEARCH-resize-layout.md` | Primary-source notes on window resize, fixed intrinsic sizes, flexible regions, minimum sizes/scroll overflow and DPI separation in AppKit/SwiftUI, Qt, GTK, Flutter and WinUI. |
-| `zinui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, SDF/glyph/image shaders, pipeline, RGBA8 image texture uploads, shared history/clipboard/cursor/IME/a11y integration, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
+| `zinui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, SDF/glyph/image/group shaders, pipeline, RGBA8 image texture uploads, bounded offscreen group-layer framebuffers, shared history/clipboard/cursor/IME/a11y integration, `glReadPixels` validation (with inline pixel/region checks including group compositing and synthetic events) and `hosted_entry` in pure Zincar. |
 | `zinui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
 | `zinui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection (SDF/glyph/image), host event kinds (including IME preedit/commit/cancel) and macOS key-code mapping. |
@@ -65,7 +66,7 @@ footprint / 86.6-91.6 MB max RSS across runs.
 | `tests/zinui_editing.zcr` | shared editing/polish companion suite registered as `zinui_editing` (164 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor, image nodes/software sampling/GPU image encoding and batch splitting and GPU compatibility; no golden files). |
 | `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (136 structural/behavioral items, including the persistent texture-cache table and group marker batches; no golden files). |
 | `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (81 items: MSL source invariants including the image shader, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
-| `../../tests/fixtures/c-abi/zinui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, RGBA8 image uploads/bindings, deletes, draws and callback bridge without a GPU. |
+| `../../tests/fixtures/c-abi/zinui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, RGBA8 image uploads/bindings, offscreen group framebuffers/blends, deletes, draws and callback bridge without a GPU. |
 
 All modules are local (`use zinui_core` etc.) and must be listed explicitly when
 building:
@@ -850,6 +851,7 @@ The Linux GL prototype fixes all storage at startup in `hosted_entry`:
 | GPU instance VBO capacity | 98,304 bytes |
 | Glyph texture | 6,144 bytes |
 | Image textures | up to 8 cached RGBA8 texture objects, created lazily and reused across frames (one 16-byte 2x2 demo texture in the gallery) |
+| Group targets | up to 4 full-viewport RGBA8 FBO textures, created lazily per depth (3.6 MB total at 640x360 when all four levels are used) |
 | Demo image arena (`[16]u8`) | 16 bytes |
 | Validation readback strip (`[8 * 640 * 4]u8`, only with `ZINUI_VALIDATE=1`) | 20,480 bytes on stack |
 
@@ -902,12 +904,13 @@ The plan to stay inside the budget once real backends run:
 - Use fixed instance capacity and a single reusable GPU buffer (or a small
   ring of 2–3 buffers) matching `zinui_gpu::instance_bytes`; upload each batch
   with a buffer offset rather than growing storage.
-- Keep the glyph atlas as a 128×48 R8 texture (6,144 bytes) and prefer no MSAA
-  and no full-viewport offscreen layers. The software oracle supports group
-  layers with caller-owned offscreen scratch (`render_ex_layers`); the GPU hosts
-  still implement alpha-mode layers with per-instance alpha plus scissor, and
-  wiring group markers to bounded GPU offscreen targets is the next backend
-  step.
+- Keep the glyph atlas as a 128×48 R8 texture (6,144 bytes), prefer no MSAA, and
+  keep any offscreen layers bounded. The software oracle supports group
+  layers with caller-owned offscreen scratch (`render_ex_layers`); the Linux GL
+  host renders them into a bounded stack of four lazily created full-viewport
+  RGBA8 FBO targets, created on first use and released on resize/teardown, while
+  the Metal host still implements alpha-mode layers with per-instance alpha plus
+  scissor and rejects group markers.
 - Limit platform resources explicitly: Linux GLFW/OpenGL context baseline;
   macOS `CAMetalLayer.maximumDrawableCount = 2`, shared `MTLBuffer`s, fixed
   SDF/glyph/image pipelines, no per-frame host allocations beyond the frame
@@ -1010,9 +1013,10 @@ except group-mode layers: those emit zero-instance `BATCH_GROUP_BEGIN` and
 `BATCH_GROUP_END` marker batches whose clip words hold the group bounds, whose
 `B_OPACITY` is the group opacity, and whose layer id/depth identify the nesting
 level. Content batches between the markers carry `B_LAYER_MODE = 1` and leave
-the group opacity out of instance alpha. The GL and Metal hosts currently
-reject marker batches with a host error rather than drawing them as opaque;
-wiring the markers to bounded offscreen targets is the next backend step.
+the group opacity out of instance alpha. The Linux GL host implements the
+markers with bounded offscreen framebuffers (see "Group layers on GL" below);
+the Metal host still rejects marker batches with a host error rather than
+drawing them as opaque, so wiring the Mac targets is the remaining backend step.
 `CLIP_PUSH`/`LAYER_PUSH` intersect the active clip; `OFFSET_PUSH` folds into
 instance coordinates; alpha-mode layer opacity multiplies with truncating integer
 division (`(alpha * opacity) / 255`) matching `zinui_sw`; text uses the 5x7 font,
@@ -1092,8 +1096,15 @@ Shaders are compiled from pure-Zincar `str` sources in `zinui_gl_app.zcr`:
   `v_params.y`, maps local destination pixels to source texels with integer
   nearest-neighbor scaling, fetches the texel with `texelFetch(u_image, ...)`,
   multiplies RGB by the instance tint and alpha by `texel.a * tint.a *
-  layer_opacity`. Each image batch re-specifies the reusable `GL_RGBA8` texture
-  with `glTexImage2D` from the caller's RGBA8 arena before drawing.
+  layer_opacity`. Each image batch binds the cached `GL_RGBA8` texture for its
+  key, uploading it only on a cache miss.
+- **Group fragment shader**: composites a finished offscreen group target. The
+  quad always covers the full viewport so destination pixel (x,y) maps 1:1 to
+  texel (x,height-1-y) (the FBO stores rows bottom-up), and the fragment scales
+  premultiplied RGB and coverage by the group opacity. Blending with `GL_ONE` /
+  `GL_ONE_MINUS_SRC_ALPHA` then reproduces `zinui_sw::group_blend_pixel`
+  exactly; a scissor limits writes to the marker bounds intersected with the
+  damage rectangle.
 
 The loop polls GLFW, drains the callback event ring, maps keys/pointer/wheel/
 char/resize/close events into `zinui_core` input events, intercepts clipboard
@@ -1107,6 +1118,38 @@ shim from packed RGBA8; clipping, offset and layer opacity are resolved by
 full redraws (`partial = 0`) for swapchain correctness; `gl_render` also
 supports partial-damage scissoring when the caller guarantees the drawable is
 preserved.
+
+### Group layers on GL
+
+`gl_render` keeps an explicit group-target stack (`GL_MAX_GROUP_LAYERS = 4`):
+
+- `BATCH_GROUP_BEGIN` lazily creates (or reuses) a full-viewport `GL_RGBA8`
+  texture plus framebuffer at that depth, binds it, sets the full viewport and
+  scissor, clears to transparent and switches to
+  `glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+  GL_ONE_MINUS_SRC_ALPHA)` so content accumulates as premultiplied RGB with
+  coverage alpha. Draw batches inside the group are scissored exactly like
+  window batches (group clip intersected with damage).
+- `BATCH_GROUP_END` rebinds the parent framebuffer (the next outer group FBO or
+  framebuffer 0), composites the group texture once with its `B_OPACITY` through
+  the group fragment shader and scissor = marker bounds intersected with damage,
+  then restores the parent blend function, scissor and viewport. Nested groups
+  therefore composite inner into outer before the outer opacity applies.
+- Targets are recreated when the viewport size changes and deleted in
+  `gl_destroy`. A fifth simultaneous nesting level returns `GL_ERR_GROUP`
+  (`-16`) instead of drawing at full opacity.
+- Memory accounting: each level costs `viewport_w * viewport_h * 4` bytes for
+  the RGBA8 texture (plus the driver's framebuffer metadata), allocated only
+  when a group layer reaches that depth. At 640x360 that is 900 KB per level
+  and 3.6 MB for the full four-level bound; the gallery scene uses none and the
+  validation scene peaks at two levels (1.8 MB at 640x360).
+
+The offscreen pass inherits the FBO's bottom-up storage, so the composite
+shader flips the texel Y while the draw batches keep the window's scissor math.
+The fake GL stub in `tests/fixtures/c-abi/zinui_gl_stub.c` cannot read pixels;
+an environment-gated (`ZINUI_GROUP_SMOKE`, set by the stub) deterministic nested
+group pass instead exercises framebuffer creation, attachment, status, binds,
+transparent clears, both blend modes, the two composites and teardown there.
 
 Build and run on Linux x86-64 (requires GLFW/OpenGL development libraries and
 a display; not a CI requirement):
@@ -1140,11 +1183,13 @@ with `clang -O2 -c`, and link it with a tiny C host that forwards `main` to
 (`--c-entry`) and LLVM, checks required symbols and absence of direct
 `glShaderSource` in Zincar, assembles/compiles objects, and links/runs both
 against `tests/fixtures/c-abi/zinui_gl_stub.c`. The stub records shader sources
-(including `fs_image`), program links, `glVertexAttribDivisor` instancing setup,
-atlas upload, RGBA8 image texture upload/binding/deletion, VBO
-allocation/instance uploads, scissor and draw calls and injects
-cursor/button/key/char/scroll/resize/close callback events. This fake-host
-path needs no GLFW/OpenGL development packages and stays in CI.
+(including `fs_image` and `fs_group`), program links,
+`glVertexAttribDivisor` instancing setup, atlas upload, RGBA8 image texture
+upload/binding/deletion, offscreen group targets (framebuffer generation, bind,
+color attachment, completeness check, transparent clear, both blend functions
+and deletion), VBO allocation/instance uploads, scissor and draw calls and
+injects cursor/button/key/char/scroll/resize/close callback events. This
+fake-host path needs no GLFW/OpenGL development packages and stays in CI.
 
 `sh experiments/zinui/run_gl_linux.sh` is the optional real Linux path. It builds
 with `--safe --opt`, runs `ZINUI_VALIDATE=1` and then the bounded 3-frame
@@ -1166,20 +1211,27 @@ or display are absent it prints `SKIP` and exits 0. Wired-in validation
    nearest-neighbor image quadrants and tint multiplication, and per-pixel
    comparison of `H`, `i`, `A`/`B` glyph cells against `zinui_font` bitmaps.
    No golden or whole-frame snapshot files are stored.
-3. A repeated full-frame render after `zinui_core::invalidate` compared by
+3. Hand-built group-layer command lists encoded through `zinui_gpu` and drawn
+   by `gl_render`: two overlapping opaque children in a group at opacity 128
+   over the opaque background (the overlap must equal the top child blended
+   once), the same content as a legacy alpha layer (must differ), and a nested
+   group pair (inner then outer opacity). Pixels are compared against the
+   `zinui_sw` premultiplied model; the same block runs again after the resize to
+   verify FBO targets are recreated.
+4. A repeated full-frame render after `zinui_core::invalidate` compared by
    FNV-1a hash read back in bounded strips (self-consistency, not a committed
    hash), plus a clean-frame check that no redraw/encode/draw occurs.
-4. Synthetic interaction through the real callback bridge/shim event ring:
+5. Synthetic interaction through the real callback bridge/shim event ring:
    pointer move hover-over-button pixel blend, button press/release focus and
    click, TAB focus transfer, character callback appending `B` to the editable
    field with rendered `B` pixels checked, Ctrl+A/C/X/V clipboard commands,
    undo/redo history, readonly suppression, wheel event target/delta, cursor
    state (hand/I-beam/arrow), and hover clearing on move-away.
-5. Real `glfwSetWindowSize` 640x360 -> 400x240: framebuffer-size callback
+6. Real `glfwSetWindowSize` 640x360 -> 400x240: framebuffer-size callback
    through the shim ring updates `zinui_core`/`zinui_gpu` viewports, redraws at the
    new size and re-checks clear, rect, rounded corner, border fill, clip,
-   layer, image and field glyph pixels.
-6. Synthetic close callback consumed from the ring, close flag set, no
+   layer, image and field glyph pixels, plus the group scenes.
+7. Synthetic close callback consumed from the ring, close flag set, no
    redraw, then normal GL/window teardown.
 
 Real readback caught one pipeline bug the fake GL stub could not see: the
@@ -1567,7 +1619,7 @@ The GPU contract is the batch table + 48-byte instance stream + R8 glyph atlas
 | Images | cached `GL_RGBA8` upload per texture key + `texelFetch`/tint | cached `RGBA8Unorm` upload per texture key + `read`/tint | RGBA8 texture + integer texel fetch/tint |
 | Clip/layer | per-batch scissor + opacity in instance | `setScissorRect` + opacity in instance | scissor rect per batch, opacity attribute |
 | Clear/damage | clear color + optional scissor | clear color from RGBA8 + optional damage rect | clear value + scissor/partial pass |
-| Layer opacity | per-instance alpha (matches `zinui_sw`) | per-instance alpha; optional bounded offscreen later | same |
+| Layer opacity | per-instance alpha for alpha layers; bounded offscreen RGBA8 FBO stack + premultiplied group composite for group layers | per-instance alpha; bounded offscreen group targets still unimplemented | per-instance alpha; offscreen group targets |
 
 The software renderer remains the deterministic reference oracle; GPU
 rendering intentionally differs by anti-aliased coverage and normalized
@@ -1587,7 +1639,7 @@ No wasm/WebGPU code is implemented or tested here.
 ## Current scope limits and next steps
 
 These foundations deliberately still omit: Windows and WebGPU/wasm backends,
-hardware-GPU Linux RSS, a met 50 MB target, GPU-host offscreen group layers,
+hardware-GPU Linux RSS, a met 50 MB target, Metal offscreen group layers,
 text shaping/rich text, absolute positioning, rounded clip masks, scrollbar
 theming/momentum scrolling, multi-touch and native macOS/Linux accessibility
 bridges. Shared editing/history/IME/scrollbar/disabled-readonly/accessibility-query
@@ -1600,11 +1652,16 @@ software rendering, GPU image batch/instance encoding and actual GL/Metal
 texture upload + shader sampling are implemented (`OP_IMAGE`,
 `zinui_sw::render_ex`, `zinui_gpu::encode_tex`, `BATCH_IMAGE`/`SHAPE_IMAGE`,
 `PIPELINE_IMAGE`, `fs_image`, GL `GL_RGBA8` uploads, and the backend-neutral
-persistent texture cache with LRU eviction). Group-mode layers now have a
+persistent texture cache with LRU eviction). Group-mode layers have a full
 draw-list contract, a software oracle (`LAYER_MODE_GROUP`,
-`zinui_sw::render_ex_layers`) and GPU batch markers
-(`BATCH_GROUP_BEGIN`/`BATCH_GROUP_END`); the GPU hosts still need bounded
-offscreen targets, so they reject marker batches instead of misrendering them.
+`zinui_sw::render_ex_layers`), GPU batch markers
+(`BATCH_GROUP_BEGIN`/`BATCH_GROUP_END`) and real Linux GL offscreen rendering
+with a four-level bounded target stack and pixel-checked overlap/nested
+compositing; the Metal host still rejects marker batches instead of
+misrendering them, so bounded Metal offscreen targets remain the next backend
+step. The headless core tree still only emits `LAYER_MODE_ALPHA` for
+`FLAG_LAYER` nodes; group scenes are currently built as explicit draw lists
+(tests and the GL validation) until a node-level group flag lands.
 Backends reuse uploaded image textures
 across frames; remaining gaps are texture atlasing, mipmaps and linear
 filtering, and each source dimension is limited to 15 bits by the packed `dims`
@@ -1617,7 +1674,8 @@ word. Concrete next steps:
    NSEvent input/resize/close/minimize checks, coalesced live resize, debug F12
    FPS overlay, shared clipboard/history/IME/cursor integration and measured
    memory on macOS arm64. Next for macOS: native NSAccessibility bridge,
-   persistent drawable damage and an offline metallib.
+   persistent drawable damage, bounded offscreen group targets and an offline
+   metallib.
 2. Run the Linux GL prototype and its `ZINUI_VALIDATE=1` checks on real
    hardware GPU drivers (not only Xvfb/Mesa llvmpipe) and record the
    driver/hardware max RSS alongside the explicit buffer accounting; keep
@@ -1626,8 +1684,9 @@ word. Concrete next steps:
 3. Keep the hosted C ABI and Linux GL shim minimal as remaining platform seams
    are ported.
 4. Expand the widget subset with text measurement/dynamic atlas and texture
-   atlasing, wire GPU group markers to bounded offscreen targets in both hosts,
-   and add rounded clipping masks when needed.
+   atlasing, add a node-level group-layer flag so core trees can emit
+   `LAYER_MODE_GROUP`, port the bounded offscreen targets to Metal, and add
+   rounded clipping masks when needed.
 5. Validate WebGPU/wasm once a wasm C ABI/host-import target is available,
    keeping `zinui_sw` as the pixel oracle and `tests/zinui_gpu.zcr` as the structural
    contract.

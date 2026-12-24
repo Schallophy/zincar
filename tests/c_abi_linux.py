@@ -835,6 +835,10 @@ def zinui_gpu_backend(work, emit_only):
                  b".extern glfwSetWindowSize", b".extern glfwSetClipboardString",
                  b".extern glfwGetClipboardString", b".extern glfwSetCursor",
                  b".extern glfwCreateStandardCursor", b".extern zinui_gl_shader_source",
+                 b".extern glGenFramebuffers", b".extern glBindFramebuffer",
+                 b".extern glFramebufferTexture2D",
+                 b".extern glCheckFramebufferStatus", b".extern glDeleteFramebuffers",
+                 b".extern glBlendFuncSeparate",
                  b".extern zinui_host_push_key", b".extern zinui_host_push_move_px",
                  b".extern zinui_host_next_event", b".extern getenv"):
         assert want in native, want
@@ -848,6 +852,9 @@ def zinui_gpu_backend(work, emit_only):
                  b'@"glfwSetClipboardString"', b'@"glfwGetClipboardString"',
                  b'@"glfwSetCursor"', b'@"glfwCreateStandardCursor"',
                  b'@"zinui_gl_shader_source"',
+                 b'@"glGenFramebuffers"', b'@"glBindFramebuffer"',
+                 b'@"glFramebufferTexture2D"', b'@"glCheckFramebufferStatus"',
+                 b'@"glDeleteFramebuffers"', b'@"glBlendFuncSeparate"',
                  b'@"zinui_host_push_button"', b'@"zinui_host_push_move_px"',
                  b'@"zinui_host_next_event"', b'@"getenv"'):
         assert want in llvm, want
