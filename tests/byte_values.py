@@ -52,9 +52,10 @@ def exercise(compiler, root, target, work, *, build, env=None):
         return process([compiler, source.as_posix(), "--safe", "--emit=ir", "--target=" + target,
                         "--stdlib-root=" + (root / "lib").as_posix(), *flags], cwd=root)
 
-    def trace(ir, want, *fault):
-        p = process([sys.executable, "-I", "-B", TRACE, "--want", str(want), *fault],
-                    data=ir)
+    def traces(ir, *cases):
+        flags = [part for want, size, match in cases
+                 for part in ("--case", str(want), str(size), str(match))]
+        p = process([sys.executable, "-I", "-B", TRACE, *flags], data=ir)
         assert (p.returncode, p.stderr) == (0, b""), p
         return json.loads(p.stdout)
 
@@ -68,13 +69,15 @@ def exercise(compiler, root, target, work, *, build, env=None):
         prefix = [["alloc", 18], ["alloc", 20], ["free", 18], ["alloc", 24], ["free", 20]]
         # Retain/read and exclusive set/push within capacity add no mappings.
         # Two shared edits each detach once; final owners release each map.
-        assert trace(ir.stdout, 42) == prefix + [
+        normal, first_oom, shared_oom = traces(ir.stdout, (42, -1, 0),
+                                                (2, 18, 0), (7, 24, 2))
+        assert normal == prefix + [
             ["alloc", 24], ["alloc", 24], ["free", 24], ["free", 24], ["free", 24],
             ["alloc", 18], ["free", 18], ["alloc", 18],
             ["alloc", 19], ["alloc", 22], ["free", 19], ["free", 22], ["free", 18],
         ]
-        assert trace(ir.stdout, 2, "--oom-size", "18") == [["oom", 18]]
-        assert trace(ir.stdout, 7, "--oom-size", "24", "--oom-match", "2") == prefix + [
+        assert first_oom == [["oom", 18]]
+        assert shared_oom == prefix + [
             ["oom", 24], ["free", 24],
         ]
 
@@ -87,15 +90,16 @@ def exercise(compiler, root, target, work, *, build, env=None):
         ir = emit(RANGE, flags)
         assert (ir.returncode, ir.stderr) == (0, b"") and ir.stdout, ir
         prefix = [["alloc", 28], ["alloc", 28], ["free", 28], ["alloc", 17]]
-        observed = trace(ir.stdout, 42)
+        observed, first_oom, second_oom = traces(ir.stdout, (42, -1, 0),
+                                                 (7, 19, 0), (8, 20, 1))
         assert observed == prefix + [
             ["alloc", 19], ["alloc", 20], ["free", 17], ["free", 20], ["free", 19],
             ["free", 28], ["alloc", 20], ["alloc", 17], ["free", 17], ["free", 20],
         ], observed
-        assert trace(ir.stdout, 7, "--oom-size", "19") == prefix + [
+        assert first_oom == prefix + [
             ["oom", 19], ["free", 17], ["free", 28],
         ]
-        assert trace(ir.stdout, 8, "--oom-size", "20", "--oom-match", "1") == prefix + [
+        assert second_oom == prefix + [
             ["alloc", 19], ["oom", 20], ["free", 17], ["free", 19], ["free", 28],
         ]
     print("BYTE SNAPSHOT RANGE PASS: zero-copy retain, bounds, provenance, compact OOM")
