@@ -84,7 +84,8 @@ def semantic_argv(args):
             len(args) < 3 or Path(args[0]) != CLI or
             args[1] not in ("build", "check", "emit-c-abi") or str(args[2]).startswith("-")):
         return args
-    if args[1] == "emit-c-abi" and "--backend=native" not in args:
+    emit_abi = args[1] == "emit-c-abi"
+    if emit_abi and sum(flag in ("--backend=native", "--backend=llvm") for flag in args[3:]) != 1:
         return args
     i = 3
     while i < len(args):
@@ -93,6 +94,9 @@ def semantic_argv(args):
             if i + 1 >= len(args):
                 return args
             i += 2
+            continue
+        if emit_abi and flag == "--backend=llvm":
+            i += 1
             continue
         if (flag not in ("--safe", "--raw", "--opt", "--stack=compiler",
                          "--backend=native", "--target=linux-x86_64") and

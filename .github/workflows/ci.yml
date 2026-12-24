@@ -496,9 +496,10 @@ jobs:
           set -euo pipefail
           logs=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zincar-ci-units-XXXXXX")
           trap 'rm -rf -- "$logs"' EXIT
-          # Both groups use independent temporary fixtures. Wait for both
-          # before continuing to predecessor fetching or native acceptance.
-          python -I -B tests/ci_platforms.py > "$logs/routing.log" 2>&1 &
+          # Routing cases each own a temporary Git fixture. Three workers
+          # leave capacity for the independent artifact and phase group.
+          # Wait for both groups before fetching or native acceptance.
+          python -I -B tests/ci_platforms.py --jobs 3 > "$logs/routing.log" 2>&1 &
           routing=$!
           (
             set -e

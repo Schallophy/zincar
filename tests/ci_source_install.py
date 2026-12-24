@@ -14,13 +14,16 @@ def run(*args, env=None):
     subprocess.run([*PY, *args], cwd=ROOT, env=env, check=True)
 
 
-def posix_installed(host):
+def posix_installed(host, *, prepared=False):
     cache = ROOT / ".build"
     compiler = cache / "zincar1"
     assembler = cache / "zincar-as"
     if host == "linux-x86_64":
         # Prove first-run write denial before native core prepares caches.
-        run("tests/jit_linux.py", "--installed-root", str(ROOT))
+        args = ["tests/jit_linux.py", "--installed-root", str(ROOT)]
+        if prepared:
+            args.append("--reuse-verified-driver")
+        run(*args)
     elif host == "macos-x86_64":
         compiler = cache / "zincar1.macos"
         assembler = cache / "zincar-as.macos"
@@ -78,7 +81,7 @@ def main():
         elif host == "windows-x86_64":
             raise SystemExit("Windows fast acceptance uses tests/windows_install.py --prepared-pair")
         else:
-            posix_installed(host)
+            posix_installed(host, prepared=True)
         return
 
     if args.phase == "cold":
