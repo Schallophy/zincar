@@ -106,7 +106,7 @@ def signal_groups(active, how):
             pass
 
 
-def supervise(commands, *, parallel, timeout):
+def supervise(commands, *, parallel, timeout, lane_timeouts=None):
     """Each command owns a process group and independent output log."""
     active, all_started = {}, []
     started = time.monotonic()
@@ -116,7 +116,7 @@ def supervise(commands, *, parallel, timeout):
                 proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=out,
                                         stderr=subprocess.STDOUT, start_new_session=True)
             all_started.append(proc)
-            active[proc] = (name, time.monotonic() + timeout)
+            active[proc] = (name, time.monotonic() + (lane_timeouts or {}).get(name, timeout))
             if not parallel:
                 wait(active)
         wait(active)
@@ -145,7 +145,7 @@ def wait(active):
             time.sleep(0.05)
 
 
-def run_lanes(sha, cold39, cold312, py39, py312):
+def prepare_lanes(sha, cold39, cold312, py39, py312, directory):
     roots = {9: cold39.resolve(strict=True), 12: cold312.resolve(strict=True)}
     if (roots[9] == roots[12] or roots[9].is_relative_to(roots[12])
             or roots[12].is_relative_to(roots[9])):
@@ -158,32 +158,41 @@ def run_lanes(sha, cold39, cold312, py39, py312):
     native = not os.path.lexists(roots[9] / "bootstrap.lock")
     if native != (not os.path.lexists(roots[12] / "bootstrap.lock")):
         raise ValueError("cold lanes disagree on source-root selection")
+    commands = {}
+    receipts = {}
+    for minor, root in roots.items():
+        python = py[minor]
+        scratch = Path(directory) / f"py3{minor}-tmp"
+        scratch.mkdir()
+        receipts[minor] = scratch / "verified-pair"
+        log = Path(directory) / f"py3{minor}.log"
+        env = python_env(python, sha)
+        env.update({key: str(scratch) for key in ("TMPDIR", "TEMP", "TMP")})
+        name = ("Native source (Python 3.9 proof harness)" if native else
+                "Historical source (Python 3.9)") if minor == 9 else "Native source + Python 3.12 zscan"
+        commands[name] = (
+            [python, "-I", "-B", SCRIPT, "--worker", root, sha, python, str(minor), receipts[minor]],
+            root, env, log,
+        )
+    return commands, receipts, native
+
+
+def print_logs(commands):
+    for name, (_, _, _, log) in commands.items():
+        if log.exists():
+            print(f"--- {name} output ---")
+            for line in log.read_text(errors="replace").splitlines():
+                print(f"| {line}")
+
+
+def run_lanes(sha, cold39, cold312, py39, py312):
     with tempfile.TemporaryDirectory(prefix="zincar-linux-cold-") as directory:
-        commands = {}
-        receipts = {}
-        for minor, root in roots.items():
-            python = py[minor]
-            scratch = Path(directory) / f"py3{minor}-tmp"
-            scratch.mkdir()
-            receipts[minor] = scratch / "verified-pair"
-            log = Path(directory) / f"py3{minor}.log"
-            env = python_env(python, sha)
-            env.update({key: str(scratch) for key in ("TMPDIR", "TEMP", "TMP")})
-            name = ("Native source (Python 3.9 proof harness)" if native else
-                    "Historical source (Python 3.9)") if minor == 9 else "Native source + Python 3.12 zscan"
-            commands[name] = (
-                [python, "-I", "-B", SCRIPT, "--worker", root, sha, python, str(minor), receipts[minor]],
-                root, env, log,
-            )
+        commands, receipts, native = prepare_lanes(sha, cold39, cold312, py39, py312, directory)
         try:
             elapsed = supervise(commands, parallel=True, timeout=300)
             compare_pairs(receipts[9], receipts[12], both_native=native)
         finally:
-            for name, (_, _, _, log) in commands.items():
-                if log.exists():
-                    print(f"--- {name} output ---")
-                    for line in log.read_text(errors="replace").splitlines():
-                        print(f"| {line}")
+            print_logs(commands)
         print(f"LINUX COLD PHASES PASS: {elapsed:.3f} s total", flush=True)
 
 

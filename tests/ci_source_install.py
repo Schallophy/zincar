@@ -3,8 +3,10 @@ import argparse
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = [sys.executable, "-I", "-B"]
@@ -12,6 +14,72 @@ PY = [sys.executable, "-I", "-B"]
 
 def run(*args, env=None):
     subprocess.run([*PY, *args], cwd=ROOT, env=env, check=True)
+
+
+def independent_roots(roots):
+    roots = [root.resolve(strict=True) for root in roots]
+    for i, root in enumerate(roots):
+        if any(root == other or root in other.parents or other in root.parents
+               for other in roots[:i]):
+            raise ValueError("cold acceptance requires separate checkouts")
+    return roots
+
+
+def parallel_cold(host, sha, installed, strict, cold312, py39, py312):
+    """Keep all native cold proofs independent while overlapping their work."""
+    if host == "windows-x86_64" or not (sha and installed and strict):
+        raise ValueError("parallel cold acceptance requires a native POSIX target and exact checkouts")
+    linux = host == "linux-x86_64"
+    if linux != bool(cold312 or py39 or py312) or (linux and not all((cold312, py39, py312))):
+        raise ValueError("Linux cold acceptance requires both pinned Python lanes")
+    roots = independent_roots([ROOT, installed, strict] + ([cold312] if linux else []))
+    harness = runpy.run_path(str(ROOT / "tests/ci_linux_phases.py"))
+    for root in roots:
+        harness["validate_checkout"](root, sha)
+        if os.path.lexists(root / "bootstrap.lock"):
+            raise ValueError("parallel cold acceptance requires the native source root")
+
+    def cancelled(signum, frame):
+        raise KeyboardInterrupt(f"cancelled ({signum})")
+
+    signal.signal(signal.SIGTERM, cancelled)
+    with tempfile.TemporaryDirectory(prefix="zincar-posix-cold-") as directory:
+        commands, deadlines = {}, {}
+        receipts = None
+        if linux:
+            # Use both original cold workers directly so a failure or
+            # cancellation cannot leave a nested process-group supervisor.
+            commands, receipts, native = harness["prepare_lanes"](
+                sha, roots[0], roots[3], py39, py312, directory)
+            if not native:
+                raise ValueError("expected independent native cold workers")
+            deadlines = {name: 300 for name in commands}
+
+        def add(name, root, phase):
+            scratch = Path(directory) / f"{name}-tmp"
+            scratch.mkdir()
+            env = dict(os.environ)
+            env.update({key: str(scratch) for key in ("TMPDIR", "TEMP", "TMP")})
+            commands[name] = ([*PY, "tests/ci_source_install.py", phase, host], root,
+                              env, Path(directory) / f"{name}.log")
+
+        if not linux:
+            add("cold", roots[0], "cold")
+        add("installed", roots[1], "installed")
+        add("strict", roots[2], "strict")
+        try:
+            elapsed = harness["supervise"](commands, parallel=True, timeout=1800,
+                                           lane_timeouts=deadlines)
+            if receipts is not None:
+                harness["compare_pairs"](receipts[9], receipts[12], both_native=True)
+            for root in roots:
+                actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+                status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=root)
+                if actual != sha or status:
+                    raise ValueError(f"cold acceptance changed the source checkout: {root}")
+        finally:
+            harness["print_logs"](commands)
+        print(f"POSIX COLD PHASES PASS: {elapsed:.3f} s total", flush=True)
 
 
 def posix_installed(host, *, prepared=False):
@@ -46,9 +114,15 @@ def posix_installed(host, *, prepared=False):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("cold", "installed", "verify", "accept"))
+    parser.add_argument("phase", choices=("cold", "installed", "verify", "accept", "strict", "parallel"))
     parser.add_argument("target", choices=("linux-x86_64", "macos-aarch64",
                                            "macos-x86_64", "windows-x86_64"))
+    parser.add_argument("--sha")
+    parser.add_argument("--installed-root", type=Path)
+    parser.add_argument("--strict-root", type=Path)
+    parser.add_argument("--linux-312-root", type=Path)
+    parser.add_argument("--python39", type=Path)
+    parser.add_argument("--python312", type=Path)
     args = parser.parse_args()
 
     host = runpy.run_path(str(ROOT / "tools/bootstrap.py"))["host_target"]()
@@ -71,6 +145,16 @@ def main():
         raise SystemExit(f"CI {args.phase} requires a clean source checkout without {cache.name}/")
 
     if args.phase == "verify":
+        return
+
+    if args.phase == "strict":
+        subprocess.run([str(ROOT / "bin/zincar"), "test", "--trust", "-j", "4"],
+                       cwd=ROOT, check=True)
+        return
+
+    if args.phase == "parallel":
+        parallel_cold(host, args.sha, args.installed_root, args.strict_root,
+                      args.linux_312_root, args.python39, args.python312)
         return
 
     if args.phase == "accept":

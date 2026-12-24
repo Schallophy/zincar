@@ -63,7 +63,7 @@ class PhaseHarnessTest(unittest.TestCase):
     def test_deadline_kills_grandchildren(self):
         commands = {"hung": self.command("hung", self.child("time.sleep(60)"))}
         with self.assertRaisesRegex(TimeoutError, "hung exceeded its lane deadline"):
-            SUPERVISE(commands, parallel=True, timeout=1)
+            SUPERVISE(commands, parallel=True, timeout=5, lane_timeouts={"hung": 1})
         self.assert_stopped(int((self.root / "child").read_text()))
 
     def test_serial_failure_does_not_run_next_lane(self):
@@ -111,6 +111,24 @@ class PairComparisonTest(unittest.TestCase):
             (native / "zincar1").write_bytes(b"")
             with self.assertRaisesRegex(ValueError, "historical/native cold compiler mismatch"):
                 compare(historical, native)
+
+
+class PosixCheckoutTest(unittest.TestCase):
+    def test_parallel_native_acceptance_requires_distinct_roots(self):
+        check = runpy.run_path(str(ROOT / "tests/ci_source_install.py"))["independent_roots"]
+        with tempfile.TemporaryDirectory() as td:
+            first, second, third = (Path(td) / name for name in ("cold", "installed", "strict"))
+            for root in (first, second, third):
+                root.mkdir()
+            self.assertEqual(check([first, second, third]), [p.resolve() for p in (first, second, third)])
+            nested = first / "nested"
+            nested.mkdir()
+            alias = Path(td) / "alias"
+            alias.symlink_to(first, target_is_directory=True)
+            for other in (first, nested, alias):
+                with self.subTest(other=other):
+                    with self.assertRaisesRegex(ValueError, "separate checkouts"):
+                        check([first, other, third])
 
 
 if __name__ == "__main__":

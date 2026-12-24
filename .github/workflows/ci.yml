@@ -701,8 +701,28 @@ jobs:
           python-version: '3.12'
           update-environment: false
 
+      - name: Run independent native POSIX cold acceptance concurrently
+        id: cold-posix
+        if: ${{ steps.decision.outputs.mode == 'cold' && steps.route-select.outputs.native_root == 'true' && runner.os != 'Windows' }}
+        working-directory: cold-source
+        shell: bash
+        env:
+          PY39: ${{ steps.primary-python.outputs.python-path }}
+          PY312: ${{ steps.linux-python312.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          linux=()
+          if [[ "$CI_TARGET" == linux-x86_64 ]]; then
+            "$PY39" -I -B tests/ci_linux_phases_test.py
+            linux=(--linux-312-root ../linux-312-source --python39 "$PY39" --python312 "$PY312")
+          fi
+          python -I -B tests/ci_source_install.py parallel "$CI_TARGET" \
+            --sha "$GITHUB_SHA" --installed-root ../installed-source \
+            --strict-root ../strict-source "${linux[@]}"
+          echo 'completed=true' >> "$GITHUB_OUTPUT"
+
       - name: Compare independent Linux cold bootstraps; run zscan
-        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'linux-x86_64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'linux-x86_64' && steps.cold-posix.outputs.completed != 'true' }}
         working-directory: cold-source
         env:
           PY39: ${{ steps.primary-python.outputs.python-path }}
@@ -713,7 +733,7 @@ jobs:
           "$PY39" -I -B tests/ci_linux_phases.py "$GITHUB_SHA" . ../linux-312-source "$PY39" "$PY312"
 
       - name: Cold source bootstrap (discard all outputs)
-        if: ${{ steps.decision.outputs.mode == 'cold' && (env.CI_TARGET == 'macos-aarch64' || (env.CI_TARGET == 'macos-x86_64' && steps.route-select.outputs.native_root == 'true')) }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && steps.cold-posix.outputs.completed != 'true' && (env.CI_TARGET == 'macos-aarch64' || (env.CI_TARGET == 'macos-x86_64' && steps.route-select.outputs.native_root == 'true')) }}
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
 
@@ -752,7 +772,7 @@ jobs:
         run: python -I -B tests/anchor_artifact_native.py ${{ env.CI_TARGET }}
 
       - name: Clean source install, native core, CLI and supported JIT
-        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET != 'windows-x86_64' && (env.CI_TARGET != 'macos-x86_64' || steps.route-select.outputs.native_root == 'true') }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && steps.cold-posix.outputs.completed != 'true' && env.CI_TARGET != 'windows-x86_64' && (env.CI_TARGET != 'macos-x86_64' || steps.route-select.outputs.native_root == 'true') }}
         working-directory: installed-source
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
 
@@ -775,7 +795,7 @@ jobs:
         run: python -I -B tests/ci_windows_phases.py parallel ../cold-source .
 
       - name: Full test suite and trust chain
-        if: ${{ steps.decision.outputs.mode == 'cold' && runner.os != 'Windows' && (env.CI_TARGET != 'macos-x86_64' || steps.route-select.outputs.native_root == 'true') }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && steps.cold-posix.outputs.completed != 'true' && runner.os != 'Windows' && (env.CI_TARGET != 'macos-x86_64' || steps.route-select.outputs.native_root == 'true') }}
         working-directory: strict-source
         run: |
           python -I -B tests/ci_source_install.py verify ${{ env.CI_TARGET }}
