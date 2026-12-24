@@ -128,17 +128,6 @@ fn licm_defined(f,l,b,t){
   }
   return 0;
 }
-fn licm_dst_dup(f,l,b,c,d){
-  var x=i_next(l);
-  while(x!=0){
-    if(x!=c&&i_isdef(x)!=0&&i_dst(x)==d){
-      return 1;
-    }
-    if(x==b){break;}
-    x=i_next(x);
-  }
-  return 0;
-}
 fn licm_used_before(f,l,c,d){
   var x=i_next(l);
   while(x!=0&&x!=c){
@@ -172,6 +161,50 @@ fn licm_single_def(f,c,d){
     x=i_next(x);
   }
   return 1;
+}
+// Count definitions and remember their latest instruction position in the
+// current scan. Rebuild after every rewrite; epoch tags avoid clearing the
+// complete temporary space between functions. Out-of-range IDs use the
+// original scans rather than introducing a new language limit.
+const LICM_DEF_BYTES=8+TMP_MAX*24;
+fn licm_defs_init(table){
+  put64(table,0);
+  var i=0;
+  while(i<TMP_MAX){put64(table+8+i*24,0);i=i+1;}
+  return 0;
+}
+fn licm_defs_build(table,f){
+  let epoch=get64(table)+1;
+  put64(table,epoch);
+  var pos=0;
+  var x=fn_head(f);
+  while(x!=0){
+    if(i_isdef(x)!=0){
+      let d=i_dst(x);
+      if(d>=0&&d<TMP_MAX){
+        let row=table+8+d*24;
+        if(get64(row)!=epoch){
+          put64(row,epoch);
+          put64(row+8,0);
+        }
+        put64(row+8,get64(row+8)+1);
+        put64(row+16,pos);
+      }
+    }
+    pos=pos+1;
+    x=i_next(x);
+  }
+  return 0;
+}
+fn licm_one_def(table,f,c,d){
+  if(d<0||d>=TMP_MAX){return licm_single_def(f,c,d);}
+  let row=table+8+d*24;
+  return get64(row)==get64(table)&&get64(row+8)==1;
+}
+fn licm_def_after(table,f,l,b,t,pos){
+  if(t<0||t>=TMP_MAX){return licm_defined(f,l,b,t);}
+  let row=table+8+t*24;
+  return get64(row)==get64(table)&&get64(row+16)>pos;
 }
 fn licm_same_expr(y,c){
   if(ik(y)!=3||ik(c)!=3){return 0;}
@@ -222,17 +255,18 @@ fn licm_find_same(f,stop,c){
   }
   return cand;
 }
-fn licm_ok(f,l,b,c){
+fn licm_ok(f,l,b,c,defs,lpos){
   if(licm_pure(c)==0){return 0;}
   let d=i_dst(c);
-  if(d<0||licm_single_def(f,c,d)==0){return 0;}
-  if(licm_dst_dup(f,l,b,c,d)!=0){return 0;}
+  if(d<0||licm_one_def(defs,f,c,d)==0){return 0;}
+  // A pure Binop defines d; with exactly one global definition a second
+  // definition in this loop is impossible.
   // dst read-then-written in the loop = a loop-carried value; it cannot be hoisted.
   if(licm_used_before(f,l,c,d)!=0){return 0;}
   var s=0;
   while(s<3){
     if(vtag(c+32,s)==1){
-      if(licm_defined(f,l,b,vnum(c+32,s))!=0){
+      if(licm_def_after(defs,f,l,b,vnum(c+32,s),lpos)!=0){
         return 0;
       }
     }
@@ -271,15 +305,17 @@ fn licm_insert(f,c,after){
   return 0;
 }
 // Returns 1 if one instruction was moved; the caller rescans.
-fn licm_try(h,f,l,b){
+fn licm_try(h,f,l,b,defs){
   // Find L's predecessor to determine the preheader insertion point.
   var prev=0;
   var prev2=0;
   var x=fn_head(f);
+  var lpos=0;
   while(x!=0&&x!=l){
     prev2=prev;
     prev=x;
     x=i_next(x);
+    lpos=lpos+1;
   }
   if(x==0){return 0;}
   var after=0;
@@ -296,7 +332,7 @@ fn licm_try(h,f,l,b){
   if(prev!=0&&licm_is_ctrl(prev)){stop=prev;}
   var c=i_next(l);
   while(c!=0){
-    if(licm_ok(f,l,b,c)!=0){
+    if(licm_ok(f,l,b,c,defs,lpos)!=0){
       let prior=licm_find_same(f,stop,c);
       // Copy at the known preheader point: replacing every later use
       // with prior would be unsound if prior is subsequently redefined.
@@ -402,12 +438,13 @@ fn licm_hoist_consts(h,f,l,b,after){
   }
   return 1;
 }
-fn licm_func(h,f,labels){
+fn licm_func(h,f,labels,defs){
   var budget=LICM_BUDGET;
   var changed=1;
   while(changed!=0&&budget>0){
     changed=0;
     licm_labels_restart(labels);
+    var indexed=0;
     var b=fn_head(f);
     while(b!=0){
       let k=ik(b);
@@ -419,10 +456,15 @@ fn licm_func(h,f,labels){
         }
         if(l!=0){
           let last=licm_last_back(f,l);
-          if(b==last&&licm_try(h,f,l,last)!=0){
-            budget=budget-1;
-            changed=1;
-            break;
+          if(b==last){
+            // Straight-line functions and scans with no back edge need no
+            // definition table. A moved instruction restarts both indexes.
+            if(indexed==0){licm_defs_build(defs,f);indexed=1;}
+            if(licm_try(h,f,l,last,defs)!=0){
+              budget=budget-1;
+              changed=1;
+              break;
+            }
           }
         }
       }
@@ -434,9 +476,11 @@ fn licm_func(h,f,labels){
 fn licm_module(h){
   let labels=alloc(LICM_LABEL_BYTES);
   licm_labels_init(labels);
+  let defs=alloc(LICM_DEF_BYTES);
+  licm_defs_init(defs);
   var f=fns(h);
   while(f!=0){
-    licm_func(h,f,labels);
+    licm_func(h,f,labels,defs);
     f=get64(f);
   }
   return 0;
