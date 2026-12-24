@@ -67,6 +67,7 @@ fn metal_test_shaders(st) i64 {
     m_chk(st, m_has(src, "fragment float4 fs_sdf(") == 1, "SDF fragment entry point is declared");
     m_chk(st, m_has(src, "fragment float4 fs_glyph(") == 1, "glyph fragment entry point is declared");
     m_chk(st, m_has(src, "fragment float4 fs_image(") == 1, "image fragment entry point is declared");
+    m_chk(st, m_has(src, "fragment float4 fs_group(") == 1, "group fragment entry point is declared");
     m_chk(st, m_has(src, "[[vertex_id]]") == 1 && m_has(src, "[[instance_id]]") == 1,
           "vertex shader reads vertex_id and instance_id");
     m_chk(st, m_has(src, "[[buffer(0)]]") == 1 && m_has(src, "[[buffer(1)]]") == 1,
@@ -82,6 +83,16 @@ fn metal_test_shaders(st) i64 {
     m_chk(st, m_has(src, "image.read(") == 1 && m_has(src, "t.rgb * v.color.rgb") == 1 &&
               m_has(src, "o.image =") == 1,
           "image shader reads RGBA8 texels and applies the instance tint");
+    m_chk(st, m_has(src, "texture2d<float, access::read> group_tex [[texture(0)]]") == 1 &&
+              m_has(src, "group_tex.read(uint2((uint)sx, (uint)sy), 0)") == 1 &&
+              m_has(src, "th - 1 - sy") == 0,
+          "group shader binds its target at texture 0 and reads it 1:1 with Metal's top-left origin (no Y flip)");
+    m_chk(st, m_has(src, "float o = v.color.a;") == 1 &&
+              m_has(src, "float a = t.a * o;") == 1 &&
+              m_has(src, "return float4(t.rgb * o, a);") == 1,
+          "group shader scales premultiplied RGB and coverage by the group opacity");
+    m_chk(st, m_has(src, "if (a <= 0.0) { discard_fragment(); }") == 1,
+          "group shader discards zero-coverage composites");
     m_chk(st, m_has(src, "gl_Position") == 0 && m_has(src, "gl_VertexID") == 0 &&
               m_has(src, "#version 330") == 0, "MSL source carries no OpenGL/GLSL wording");
     m_chk(st, m_has(src, "vertex_fn") == 0 || m_has(src, zinui_metal_shaders::vertex_fn()) == 1,
@@ -89,8 +100,9 @@ fn metal_test_shaders(st) i64 {
     m_chk(st, m_has(src, zinui_metal_shaders::vertex_fn()) == 1 &&
               m_has(src, zinui_metal_shaders::sdf_fn()) == 1 &&
               m_has(src, zinui_metal_shaders::glyph_fn()) == 1 &&
-              m_has(src, zinui_metal_shaders::image_fn()) == 1,
-          "the four function-name constants appear in the source");
+              m_has(src, zinui_metal_shaders::image_fn()) == 1 &&
+              m_has(src, zinui_metal_shaders::group_fn()) == 1,
+          "the five function-name constants appear in the source");
     m_chk(st, zinui_metal_shaders::INSTANCE_WORDS == zinui_gpu::INST_WORDS &&
               zinui_metal_shaders::CORNERS == 6,
           "MSL layout constants match zinui_gpu (12-word instance, 6 corners)");
