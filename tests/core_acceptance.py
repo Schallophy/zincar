@@ -180,12 +180,18 @@ def checkout_output(root, output):
 CORE_SECTIONS = ("growing-reader-ir", "cli-and-ownership", "growing-filter-ir",
                  "streaming-and-contracts", "numeric-and-modules",
                  "public-and-values", "resources")
+CORE_LINUX_SECTIONS = (
+    "growing-reader-ir", "cli-and-ownership", "growing-filter-ir",
+    "streaming-and-contracts", "numeric", "modules", "public-and-values", "resources",
+)
 
 
 def run_installed_core_shards(root, cli, *, env, compiler, growing_ir_workers,
                               native_fixture_driver, workers):
     started = time.monotonic()
     root = Path(root).resolve()
+    daily_linux = sys.platform.startswith("linux") and platform.machine() == "x86_64"
+    sections = CORE_LINUX_SECTIONS if daily_linux else CORE_SECTIONS
     compiler = Path(compiler).resolve()
     compiler_relative = compiler.relative_to(root)
     assembler = compiler.with_name(compiler.name.replace("zincar1", "zincar-as", 1))
@@ -203,7 +209,7 @@ def run_installed_core_shards(root, cli, *, env, compiler, growing_ir_workers,
     with TemporaryDirectory(prefix="zincar-core-shards-") as directory:
         base = Path(directory).resolve()
         jobs = []
-        for section in CORE_SECTIONS:
+        for section in sections:
             staged = base / section
             # Ignore VCS metadata and interpreter bytecode only. In particular,
             # the real installed generation, manifests, sources and fixtures
@@ -238,8 +244,17 @@ def run_installed_core_shards(root, cli, *, env, compiler, growing_ir_workers,
             return result.returncode, time.monotonic() - start
 
         results = {}
+        dispatch = jobs
+        if daily_linux:
+            # Separate the independent numeric and module/encoding workloads
+            # (the previous longest local shard) and start long groups early.
+            # Reports still follow the section inventory, not completion order.
+            order = ("growing-reader-ir", "cli-and-ownership", "streaming-and-contracts",
+                     "numeric", "modules", "public-and-values", "resources",
+                     "growing-filter-ir")
+            dispatch = sorted(jobs, key=lambda job: order.index(job[0]))
         with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
-            pending = {job[0]: pool.submit(run_job, job) for job in jobs}
+            pending = {job[0]: pool.submit(run_job, job) for job in dispatch}
             for section, future in pending.items():
                 try:
                     results[section] = future.result()
@@ -254,13 +269,13 @@ def run_installed_core_shards(root, cli, *, env, compiler, growing_ir_workers,
         if any(status != 0 for status, _ in results.values()):
             raise AssertionError("one or more installed core shards failed")
     check_pair(root)
-    print(f"CORE all {len(CORE_SECTIONS)} installed shards passed "
+    print(f"CORE all {len(sections)} installed shards passed "
           f"({time.monotonic() - started:.2f}s elapsed)", flush=True)
 
 
 def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
              native_fixture_driver=False, workers=1, section=None):
-    if section is not None and section not in CORE_SECTIONS:
+    if section is not None and section not in CORE_SECTIONS + CORE_LINUX_SECTIONS:
         raise ValueError(f"unknown core section: {section}")
     if workers > 1 and section is None:
         if compiler is None:
@@ -612,7 +627,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 passed("developer-input-script")
                 exercise("pecheck_script.py")(root, cli, env=env)
                 passed("pecheck-script")
-        if section is None or section == "numeric-and-modules":
+        if section is None or section in ("numeric-and-modules", "numeric"):
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 verify(fixture_build("f64-format" + suffix, F64_FORMAT, *flags), status=42)
                 passed("f64-format" + suffix)
@@ -679,6 +694,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                     if not windows:
                         verify(fixture_build(name + "-llvm", F32_TYPED, "--backend=llvm", *flags), status=42)
                         passed(name + "-llvm (LLVM)")
+        if section is None or section in ("numeric-and-modules", "modules"):
             exercise("std_use.py")(compiler, root, target, work, build=build, env=env,
                                    relative=(lambda p: checkout_output(root, p)) if windows else (lambda p: p))
             passed("std-use")
@@ -829,7 +845,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--installed-shard"]:
-        if len(sys.argv) < 8 or sys.argv[4] not in CORE_SECTIONS:
+        if len(sys.argv) < 8 or sys.argv[4] not in CORE_SECTIONS + CORE_LINUX_SECTIONS:
             raise SystemExit("invalid installed core shard invocation")
         run_core(Path(sys.argv[2]).resolve(), sys.argv[7:], compiler=Path(sys.argv[3]).resolve(),
                  section=sys.argv[4], growing_ir_workers=int(sys.argv[5]),
