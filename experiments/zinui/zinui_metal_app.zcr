@@ -422,11 +422,18 @@ unsafe fn metal_render(fc: MetalFrameCtx, pipe_image: ObjCRef, atlas: ObjCRef,
     var rect: [4]i64 = [];
     var bi = 0;
     while (bi < batches) {
+        let kind = zinui_gpu::batch_word(state, bi, zinui_gpu::B_KIND);
+        let pipe = zinui_metal_plan::pipeline_for_batch(kind);
+        if (pipe == zinui_metal_plan::PIPELINE_NONE) {
+            // Group markers carry no instances, so batch_scissor would skip
+            // them; refuse the frame instead of drawing the enclosed content
+            // at full opacity and silently ignoring the group opacity.
+            unsafe { zinui_metal_frame_destroy(frame); }
+            return METAL_ERR_STATE;
+        }
         let vis = zinui_metal_plan::batch_scissor(state, bi, flags,
             dmg_x, dmg_y, dmg_w, dmg_h, rect);
         if (vis != 0) {
-            let kind = zinui_gpu::batch_word(state, bi, zinui_gpu::B_KIND);
-            let pipe = zinui_metal_plan::pipeline_for_batch(kind);
             if (pipe != current_pipe) {
                 var pstate: ObjCRef = fc.pipe_sdf;
                 if (pipe == zinui_metal_plan::PIPELINE_GLYPH) {

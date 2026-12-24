@@ -252,6 +252,78 @@ fn gpu_test(st) {
               zinui_gpu::batch_word(gs, 1, zinui_gpu::B_CLIP_X1) == 90 &&
               zinui_gpu::batch_word(gs, 1, zinui_gpu::B_CLIP_Y1) == 50, "inner layer pop restores outer layer state");
 
+    // Group layers emit begin/end marker batches and keep the group opacity
+    // out of instance alpha; a following alpha-mode layer still multiplies.
+    var gg: [24 * 8]i64 = [];
+    let ggc = gg[0..len(gg)];
+    g_cmd_put(ggc, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(ggc, 1, zinui_draw::OP_LAYER_PUSH, 7, 0, 0, 10, 10, 128,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_cmd_put(ggc, 2, zinui_draw::OP_RECT, 0, 0, 4, 4, red, 0, 0);
+    g_cmd_put(ggc, 3, zinui_draw::OP_LAYER_POP, 7, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(ggc, 4, zinui_draw::OP_LAYER_PUSH, 8, 0, 0, 10, 10, 128,
+              zinui_draw::LAYER_MODE_ALPHA);
+    g_cmd_put(ggc, 5, zinui_draw::OP_RECT, 0, 0, 4, 4, red, 0, 0);
+    g_cmd_put(ggc, 6, zinui_draw::OP_LAYER_POP, 8, 0, 0, 0, 0, 0, 0);
+    g_chk(st, zinui_gpu::encode(gs, gi, ggc[0..7 * 8], gtext, 0, 0, 100, 60) == 0,
+          "group-layer list encodes");
+    g_chk(st, zinui_gpu::batch_count(gs) == 4 && zinui_gpu::instance_count(gs) == 2,
+          "group boundaries add zero-instance batches without extra instances");
+    g_chk(st, zinui_gpu::batch_word(gs, 0, zinui_gpu::B_KIND) == zinui_gpu::BATCH_GROUP_BEGIN &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_INST_COUNT) == 0 &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_LAYER_ID) == 7 &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_LAYER_DEPTH) == 1 &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_OPACITY) == 128 &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_CLIP_X1) == 10 &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_CLIP_Y1) == 10,
+          "group begin marker carries bounds, id, depth and opacity");
+    g_chk(st, zinui_gpu::batch_word(gs, 1, zinui_gpu::B_KIND) == zinui_gpu::BATCH_SDF &&
+              zinui_gpu::batch_word(gs, 1, zinui_gpu::B_LAYER_MODE) ==
+                  zinui_draw::LAYER_MODE_GROUP &&
+              zinui_gpu::instance_i32(gi_ro, 0, zinui_gpu::I_OPACITY) == 255,
+          "group opacity stays out of enclosed instance alpha");
+    g_chk(st, zinui_gpu::batch_word(gs, 2, zinui_gpu::B_KIND) == zinui_gpu::BATCH_GROUP_END &&
+              zinui_gpu::batch_word(gs, 2, zinui_gpu::B_INST_COUNT) == 0 &&
+              zinui_gpu::batch_word(gs, 2, zinui_gpu::B_OPACITY) == 128,
+          "group end marker closes the offscreen range");
+    g_chk(st, zinui_gpu::batch_word(gs, 3, zinui_gpu::B_KIND) == zinui_gpu::BATCH_SDF &&
+              zinui_gpu::batch_word(gs, 3, zinui_gpu::B_LAYER_MODE) ==
+                  zinui_draw::LAYER_MODE_ALPHA &&
+              zinui_gpu::instance_i32(gi_ro, 1, zinui_gpu::I_OPACITY) == 128,
+          "alpha-mode layers after a group still multiply instance opacity");
+
+    // Nested groups emit nested begin/end markers with intersected bounds.
+    g_cmd_put(ggc, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(ggc, 1, zinui_draw::OP_LAYER_PUSH, 7, 0, 0, 10, 10, 128,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_cmd_put(ggc, 2, zinui_draw::OP_LAYER_PUSH, 8, 2, 2, 4, 4, 64,
+              zinui_draw::LAYER_MODE_GROUP);
+    g_cmd_put(ggc, 3, zinui_draw::OP_RECT, 2, 2, 4, 4, red, 0, 0);
+    g_cmd_put(ggc, 4, zinui_draw::OP_LAYER_POP, 8, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(ggc, 5, zinui_draw::OP_LAYER_POP, 7, 0, 0, 0, 0, 0, 0);
+    g_chk(st, zinui_gpu::encode(gs, gi, ggc[0..6 * 8], gtext, 0, 0, 100, 60) == 0 &&
+              zinui_gpu::batch_count(gs) == 5 &&
+              zinui_gpu::instance_count(gs) == 1,
+          "nested group layers emit two marker pairs and one draw batch");
+    g_chk(st, zinui_gpu::batch_word(gs, 0, zinui_gpu::B_KIND) == zinui_gpu::BATCH_GROUP_BEGIN &&
+              zinui_gpu::batch_word(gs, 0, zinui_gpu::B_LAYER_DEPTH) == 1 &&
+              zinui_gpu::batch_word(gs, 1, zinui_gpu::B_KIND) == zinui_gpu::BATCH_GROUP_BEGIN &&
+              zinui_gpu::batch_word(gs, 1, zinui_gpu::B_LAYER_DEPTH) == 2 &&
+              zinui_gpu::batch_word(gs, 1, zinui_gpu::B_CLIP_X0) == 2 &&
+              zinui_gpu::batch_word(gs, 1, zinui_gpu::B_CLIP_Y1) == 6,
+          "nested group markers nest with intersected bounds");
+    g_chk(st, zinui_gpu::batch_word(gs, 3, zinui_gpu::B_KIND) == zinui_gpu::BATCH_GROUP_END &&
+              zinui_gpu::batch_word(gs, 4, zinui_gpu::B_KIND) == zinui_gpu::BATCH_GROUP_END,
+          "nested group ends unroll in order");
+
+    g_chk(st, zinui_gpu::encode(gs, gi, ggc[0..4 * 8], gtext, 0, 0, 0, 0) ==
+              zinui_gpu::ERR_STACK,
+          "unclosed group layer is rejected");
+    g_cmd_put(ggc, 0, zinui_draw::OP_LAYER_PUSH, 7, 0, 0, 4, 4, 128, 2);
+    g_chk(st, zinui_gpu::encode(gs, gi, ggc[0..8], gtext, 0, 0, 0, 0) ==
+              zinui_gpu::ERR_RANGE,
+          "unknown layer mode is rejected by the encoder");
+
     g_cmd_put(gc, 0, zinui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
     g_cmd_put(gc, 1, zinui_draw::OP_OFFSET_PUSH, 5, 7, 0, 0, 0, 0, 0);
     g_cmd_put(gc, 2, zinui_draw::OP_CLIP_PUSH, 10, 10, 30, 20, 0, 0, 0);
