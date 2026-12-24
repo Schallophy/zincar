@@ -142,16 +142,41 @@ seconds; RSS is median maximum resident set size in KiB.
 ```text
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
-nbody             2000000      4.900      0.270       7868       1900    18.15
-spectralnorm         1000      1.440      0.080       7856       2580    18.00
-fannkuchredux          10      1.640      0.250       7940       1900     6.56
-mandelbrot           2000      1.910      0.490       7928       1900     3.90
+nbody             2000000      3.610      0.300       7872       1900    12.03
+spectralnorm         1000      1.380      0.080       7888       2500    17.25
+fannkuchredux          10      1.740      0.270       7912       1900     6.44
+mandelbrot           2000      2.030      0.510       7896       1900     3.98
 ```
 
-These are checked Zincar `--opt` builds against GCC `-O2` C. The ratios are
-large because the current native backend keeps checked array bounds and a
-stack-oriented expression lowering; this benchmark exercises those paths rather
-than the official multi-threaded/SIMD C entries.
+The previous revision of these ports (binary64 bit patterns in `u64` arrays and
+`while` loops throughout) measured on the same machine and sizes:
+
+| task | before `z_cpu` | before ratio | after `z_cpu` | after ratio |
+| --- | ---: | ---: | ---: | ---: |
+| nbody | 4.900 | 18.15 | 3.610 | 12.03 |
+| spectralnorm | 1.440 | 18.00 | 1.380 | 17.25 |
+| fannkuchredux | 1.640 | 6.56 | 1.740 | 6.44 |
+| mandelbrot | 1.910 | 3.90 | 2.030 | 3.98 |
+
+The machine is shared: this session's C medians were 0.30 / 0.08 / 0.27 / 0.51
+instead of 0.27 / 0.08 / 0.25 / 0.49, so every absolute second drifted up a
+little. The ratio is the more stable comparison. A separate interleaved run
+(old, new-source-with-checks, new-source-with-proof, round-robin in one loop)
+attributes the changes as:
+
+| task | native f64 + rewrite | elided bounds checks |
+| --- | ---: | ---: |
+| nbody | about −3% | about −29% |
+| spectralnorm | about −3% | about −7% |
+| fannkuchredux | no change | no change |
+| mandelbrot | no change | no change |
+
+The n-body and spectral-norm hot loops no longer load `u64` bit patterns or
+check every element; the remaining ratios are still dominated by the
+stack-oriented lowering and (for spectral-norm) by the per-element `f64`
+division, not by bounds checks. fannkuch-redux and mandelbrot index by
+data-dependent values (`temp[first_value]`, `row[byte_index]`), so their checks
+stay and their times are unchanged within noise.
 
 The elapsed run used smaller sizes than the official timed sizes so five
 interleaved runs stayed practical; the ratios are for orientation, not a claim
@@ -159,10 +184,10 @@ about the official sizes. Official-size single runs were:
 
 | task | N | Zincar output / result | C agreement |
 | --- | --- | --- | --- |
-| nbody | 50,000,000 | `-0.169075164`, `-0.169059907` | byte-identical (122 CPU s, 1,956 KiB RSS) |
-| spectralnorm | 5,500 | `1.274224153` | byte-identical (about 43 CPU s) |
-| fannkuchredux | 12 | `3968050`, `Pfannkuchen(12) = 65` | byte-identical (about 319 CPU s) |
-| mandelbrot | 16,000 | PBM below | byte-identical (121 CPU s, 7,844 KiB RSS) |
+| nbody | 50,000,000 | `-0.169075164`, `-0.169059907` | byte-identical (87 CPU s, 7,860 KiB RSS) |
+| spectralnorm | 5,500 | `1.274224153` | byte-identical (40 CPU s) |
+| fannkuchredux | 12 | `3968050`, `Pfannkuchen(12) = 65` | byte-identical (303 CPU s) |
+| mandelbrot | 16,000 | PBM below | byte-identical (124 CPU s, 7,796 KiB RSS) |
 
 The official mandelbrot run is 32,000,015 bytes:
 
@@ -179,10 +204,18 @@ The C reference took about 30 CPU s for the same image.
   is reading the borrowed environment string in `clbg_util.zcr::clbg_n`: v0 has
   no checked view of arbitrary environment text, so the parser reads one byte
   at a time inside a small `unsafe` block and accepts digits only.
-- **No f64 views.** v0 rejects `f64[]` parameters. The numeric working arrays
-  therefore store f64 bit patterns in `u64` arrays; `f64_from_bits` and
-  `f64_to_bits` are bitcasts, so the arithmetic, loops and checked indexing stay
-  ordinary checked Zincar.
+- **Native f64 arrays and views.** n-body and spectral-norm now use ordinary
+  `f64` fixed arrays and `readonly f64[]` / `f64[]` views; they no longer store
+  binary64 bit patterns in `u64` arrays. `f64_from_bits` and `f64_to_bits`
+  remain only for the published n-body constants.
+- **Proven range loops.** A `for i in 0..len(a)` whose base is a fixed `[N]T` or
+  an immutable slice binding, and a `for i in 0..N` over a `[N]T` with a
+  compile-time `N`, let the compiler omit the provably redundant `i < 0` and
+  `i >= len/N` checks. The index must be exactly the loop binding and the loop
+  must start at literal `0`; a mutable (`var`) slice, a different base, `i+1`,
+  or any other bound keeps the check. A mutable slice rebound to a shorter
+  slice inside the loop therefore still traps. `tests/opt.zcr` pins both the
+  elided and retained IR shapes and the runtime trap.
 - **Fixed-nine formatting.** `std.io` f-strings print the shortest decimal.
   `clbg_util.zcr::clbg_fixed9` scales by exactly 1e9, rounds with `+0.5` and
   prints the integer and nine zero-padded fraction digits. n-body and
@@ -200,8 +233,9 @@ The C reference took about 30 CPU s for the same image.
   deliberate numerical shortcut; it is isolated in `nbody_fast_sqrt` and
   documented there.
 - **n-body official-size time.** The official N=50,000,000 single run took about
-  122 CPU seconds here (RSS about 2 MB), so it is validated once rather than
-  repeated five times. The timing table uses N=2,000,000.
+  87 CPU seconds here (RSS about 7.7 MB), down from about 122 before the rewrite,
+  so it is validated once rather than repeated five times. The timing table uses
+  N=2,000,000.
 - **fannkuch-redux time.** N=12 is 479,001,600 permutations and took about five
   minutes in checked Zincar here, versus about 44 seconds for the C reference.
   The timing table uses N=10; the official N=12 output is still verified once.
