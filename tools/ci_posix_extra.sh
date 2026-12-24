@@ -60,12 +60,14 @@ run_task() {
             python3 -I -B tests/symbol_names.py
             ;;
         linux-native-safety)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -I -B tests/source_path_identity.py .build/test/zincar1 linux-x86_64
             python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as linux-x86_64
             python3 -I -B tests/safe_buffer.py
             python3 -I -B tests/borrow.py
             ;;
         linux-storage)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -I -B tests/owned_bytes.py
             python3 -I -B tests/scoped_bytes.py
             python3 -I -B tests/json_writer.py
@@ -87,12 +89,14 @@ run_task() {
             python3 -I -B tests/macho_intel_cross_build.py build .build/intel-cross-aot
             ;;
         mac-native)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -I -B tests/source_path_identity.py .build/test/zincar1 macos-aarch64
             python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as macos-aarch64
             python3 -I -B tests/safe_buffer.py
             python3 -I -B tests/borrow.py
             ;;
         mac-storage)
+            export ZINCAR_TEST_INSTALLED_SEMANTICS=1
             python3 -I -B tests/owned_bytes.py
             python3 -I -B tests/scoped_bytes.py
             python3 -I -B tests/json_writer.py
@@ -163,10 +167,21 @@ work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zincar-extra-XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 # The full strict suite has already prepared the shared native toolchain.
-# Schedule the expensive platform-specific lanes first, then independent
-# float and LLVM cases. Every task gets a real exit status and its own log.
+# Start the longest measured Linux lanes first. Keep the declared report
+# order and include each remaining task exactly once. Other hosts retain
+# their platform-specific ordering and every worker reports its real status.
+dispatch=("${specific[@]}" "${common[@]}")
+if [[ "$target" == linux-x86_64 ]]; then
+    priority=(cabi-hosted llvm linux-generics float-f64 linux-native-safety linux-objects linux-storage linux-cross linux-values)
+    dispatch=("${priority[@]}")
+    for name in "${specific[@]}" "${common[@]}"; do
+        found=0
+        for first in "${priority[@]}"; do [[ "$name" != "$first" ]] || found=1; done
+        if [[ $found == 0 ]]; then dispatch+=("$name"); fi
+    done
+fi
 fail=0
-printf '%s\n' "${specific[@]}" "${common[@]}" |
+printf '%s\n' "${dispatch[@]}" |
     xargs -n 1 -P "$workers" bash "$script" "$target" --worker "$work" || fail=1
 for task in "${tasks[@]}"; do
     if [[ -f "$work/$task.status" ]]; then
