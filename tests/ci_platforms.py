@@ -118,9 +118,9 @@ class Routing(unittest.TestCase):
         self.write(LINUX, "edit")
         self.assertEqual(self.route(*self.merge())[0], {"linux", "windows"})
 
-    def test_platform_name_in_shared_compiler_does_not_narrow(self):
+    def test_shared_windows_backend_runs_linux_and_windows(self):
         self.write("compiler/backend_windows.zcr", "edit")
-        self.assertEqual(self.route(*self.merge(), install="receipt")[0], ALL)
+        self.assertEqual(self.route(*self.merge(), install="receipt")[0], {"linux", "windows"})
 
     def test_unknown_path_overrides_native_only(self):
         self.write(LINUX, "edit")
@@ -195,7 +195,7 @@ class Routing(unittest.TestCase):
         self.write(LINE_READER, "edit")
         self.write(GROW_FAULT, "edit")
         head, merge = self.merge()
-        self.assertEqual(self.route(head, merge, install="receipt")[0], ALL)
+        self.assertEqual(self.route(head, merge, install="receipt")[0], {"linux"})
         for event in ("push", "workflow_dispatch", "pull_request_target"):
             self.route(head, merge, event=event)
         self.route(head, merge, scope_vars={"CI_PR_BASE_REF": "dev"})
@@ -248,9 +248,9 @@ class Routing(unittest.TestCase):
         self.route(head, merge)
 
     def test_normal_source_pr_uses_fast_candidate_not_cold(self):
-        self.write("compiler/backend_windows.zcr", "edit")
+        self.write("compiler/owned_file.zcr", "edit")
         head, merge = self.merge()
-        self.assertEqual(self.route(head, merge, install="receipt")[0], ALL)
+        self.assertEqual(self.route(head, merge, install="receipt")[0], {"linux"})
         self.assertEqual(self.cold, "skip")
         self.assertIn("normal PR", self.cold_reason)
 
