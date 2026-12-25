@@ -31,7 +31,7 @@ EOF
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH"
 full='["full"]'
-shards='["strict","installed-jit","installed-core-a","installed-core-b","extra"]'
+shards='["strict","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
 plan_case() {
     : > "$GITHUB_OUTPUT"
     GITHUB_EVENT_NAME="$1" LINUX="$2" COLD="$3" PREDECESSOR="$4" bash "$work/plan"
@@ -43,6 +43,20 @@ plan_case pull_request run run pin "$full"
 plan_case pull_request skip skip pin "$full"
 plan_case push run skip pin "$full"
 plan_case schedule run run '' "$full"
+# The script's full inventory must equal the union of all three extra lanes,
+# including multiplicity. Each lane must be nonempty and Linux-only.
+bash "$root/tools/ci_posix_extra.sh" linux-x86_64 --list | LC_ALL=C sort > "$work/all-extra"
+for lane in extra-a extra-b extra-c; do
+    bash "$root/tools/ci_posix_extra.sh" linux-x86_64 --list "$lane" > "$work/$lane"
+    test -s "$work/$lane"
+done
+cat "$work/extra-a" "$work/extra-b" "$work/extra-c" | LC_ALL=C sort > "$work/partition-extra"
+cmp "$work/all-extra" "$work/partition-extra"
+if bash "$root/tools/ci_posix_extra.sh" macos-aarch64 --list extra-a >/dev/null 2>&1 ||
+   bash "$root/tools/ci_posix_extra.sh" linux-x86_64 --list unknown >/dev/null 2>&1; then
+    echo 'Unexpected extra shard selection' >&2
+    exit 1
+fi
 jobs() {
     jq -n --argjson lanes "$1" --arg head "$HEAD_SHA" '
         {jobs: [$lanes[] | {name:("Linux x86-64 / " + .),head_sha:$head,
@@ -68,6 +82,7 @@ reject success run cancelled "$shards"
 reject success run success "$full"
 reject success run success '["strict","extra"]'
 reject success run success '["strict","installed","extra"]'
+reject success run success '["strict","installed-jit","installed-core-a","installed-core-b","extra"]'
 for mutation in 'del(.jobs[1])' '.jobs[1].conclusion="failure"' \
     '.jobs[1].conclusion="skipped"' '.jobs[1].run_attempt=1' \
     '.jobs[1].head_sha="wrong"' '.jobs += [.jobs[0]]'; do
