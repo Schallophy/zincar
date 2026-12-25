@@ -143,7 +143,7 @@ seconds; RSS is median maximum resident set size in KiB.
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
 nbody             2000000      0.270      0.270       1892       1900     1.00
-spectralnorm         1000      0.070      0.070      16512       2520     1.00
+spectralnorm         1000      0.070      0.070       2304       2480     1.00
 fannkuchredux          10      0.220      0.250       1828       1900     0.88
 mandelbrot           2000      0.330      0.470       1892       1900     0.70
 ```
@@ -196,14 +196,15 @@ The C reference took about 30 CPU s for the same image.
 - **Ordinary f64 arrays and views.** The working arrays are fixed `[N]f64`
   arrays and the kernels take ordinary `readonly f64[]` / `f64[]` slices, so
   elements load as f64 directly. n-body keeps its fixed 5-body pairs unrolled
-  in `main`; spectral-norm caches the implicit matrix and its transpose in
-  fixed `[1048576]f64` arrays for N <= 1024 and falls back to the on-the-fly
-  slices for larger N, preserving the reference formula and per-output
-  summation order. fannkuch-redux uses 256-element fixed arrays and `& 255`
-  masks, which the compiler proves safe in checked mode. Mandelbrot packs eight
-  pixels per byte and skips only points conservatively inside the main
-  cardioid or period-2 bulb (the epsilon keeps boundary pixels on the exact
-  iteration path).
+  in `main`; spectral-norm caches only the first 272 rows of A (about 2.1 MiB)
+  in a fixed array for N <= 1024 and evaluates the remaining rows on the fly.
+  Cached rows use four-row dot/update blocks and uncached rows preserve the
+  reference formula and per-output summation order; larger N uses the
+  bounded-memory slice kernels. fannkuch-redux uses 256-element fixed arrays
+  and `& 255` masks, which the compiler proves safe in checked mode. Mandelbrot
+  packs eight pixels per byte and skips only points conservatively inside the
+  main cardioid or period-2 bulb (the epsilon keeps boundary pixels on the
+  exact iteration path).
 - **Fixed-nine formatting.** `std.io` f-strings print the shortest decimal.
   `clbg_util.zcr::clbg_fixed9` scales by exactly 1e9, rounds with `+0.5` and
   prints the integer and nine zero-padded fraction digits. n-body and
