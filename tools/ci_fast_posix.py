@@ -372,7 +372,7 @@ def main():
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--lane", choices=("all", "strict", "strict-core", "strict-compiler", "strict-build", "installed", "installed-jit",
                                       "installed-core-a", "installed-core-b", "installed-core-b1", "installed-core-b2", "extra",
-                                      "extra-a", "extra-b", "extra-c"),
+                                      "extra-a", "extra-b", "extra-c", "extra-d", "extra-e"),
                    default="all", help="independent native Linux CI acceptance lane")
     args = p.parse_args()
     target = FROZEN["BOOT"]["host_target"]()
