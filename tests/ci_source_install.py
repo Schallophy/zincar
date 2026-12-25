@@ -17,17 +17,26 @@ def run(*args, env=None):
     subprocess.run([*PY, *args], cwd=ROOT, env=env, check=True)
 
 
-def posix_core(host, root):
+def posix_core(host, root, *, linux_lane=None):
     cache = root / ".build"
     compiler = cache / "zincar1"
     assembler = cache / "zincar-as"
     if host == "macos-x86_64":
         compiler = cache / "zincar1.macos"
         assembler = cache / "zincar-as.macos"
-    assembler_stdin = runpy.run_path(str(root / "tests/assembler_stdin.py"))
-    assembler_stdin["exercise"](assembler, cwd=root)
-    assembler_stdin["exercise_memory"](compiler, host, cwd=root)
+    if linux_lane is None or linux_lane == "core-a":
+        assembler_stdin = runpy.run_path(str(root / "tests/assembler_stdin.py"))
+        assembler_stdin["exercise"](assembler, cwd=root)
+        assembler_stdin["exercise_memory"](compiler, host, cwd=root)
     core = runpy.run_path(str(root / "tests/core_acceptance.py"))
+    if linux_lane is not None:
+        if host != "linux-x86_64":
+            raise ValueError("split core acceptance requires native Linux x86-64")
+        core["run_installed_core_shards"](
+            root, [root / "bin/zincar"], env=None, compiler=compiler,
+            growing_ir_workers=1, native_fixture_driver=True, workers=3,
+            linux_lane=linux_lane)
+        return
     core["run_core"](root, [root / "bin/zincar"], compiler=compiler,
                      growing_ir_workers=2 if host == "macos-x86_64" else 1,
                      native_fixture_driver=host == "linux-x86_64", workers=3)
@@ -76,7 +85,8 @@ def posix_installed(host, *, prepared=False):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("cold", "installed", "verify", "accept"))
+    parser.add_argument("phase", choices=("cold", "installed", "verify", "accept",
+                                          "accept-jit", "accept-core-a", "accept-core-b"))
     parser.add_argument("target", choices=("linux-x86_64", "macos-aarch64",
                                            "macos-x86_64", "windows-x86_64"))
     args = parser.parse_args()
@@ -97,10 +107,18 @@ def main():
         if actual != expected:
             raise SystemExit(f"CI {args.phase} checkout mismatch: {actual} != {expected}")
     cache = ROOT / ".build"
-    if args.phase != "accept" and cache.exists():
+    if not args.phase.startswith("accept") and cache.exists():
         raise SystemExit(f"CI {args.phase} requires a clean source checkout without {cache.name}/")
 
     if args.phase == "verify":
+        return
+    if args.phase in ("accept-jit", "accept-core-a", "accept-core-b"):
+        if host != "linux-x86_64" or not cache.is_dir() or os.path.lexists(ROOT / "bootstrap.lock"):
+            raise SystemExit("split acceptance requires a prepared native Linux installation")
+        if args.phase == "accept-jit":
+            run("tests/jit_linux.py", "--installed-root", str(ROOT), "--reuse-verified-driver")
+        else:
+            posix_core(host, ROOT, linux_lane=args.phase.removeprefix("accept-"))
         return
 
     if args.phase == "accept":

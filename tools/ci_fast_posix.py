@@ -352,7 +352,8 @@ def main():
                    help="independent exact-HEAD Linux checkout for all extra regressions")
     p.add_argument("--base-sha", default="")
     p.add_argument("--jobs", type=int, default=4)
-    p.add_argument("--lane", choices=("all", "strict", "installed", "extra"),
+    p.add_argument("--lane", choices=("all", "strict", "installed", "installed-jit",
+                                      "installed-core-a", "installed-core-b", "extra"),
                    default="all", help="independent native Linux CI acceptance lane")
     args = p.parse_args()
     target = FROZEN["BOOT"]["host_target"]()
@@ -409,7 +410,7 @@ def main():
         if args.lane == "strict":
             strict(args.strict_root, target, payload, args.jobs)
         else:
-            root = args.installed_root if args.lane == "installed" else args.extra_root
+            root = args.extra_root if args.lane == "extra" else args.installed_root
             prepare_installed(root, target, payload)
             before = snapshot(root, target)
             driver = extra_driver_bytes(root)
@@ -419,10 +420,11 @@ def main():
             _, status, detail = validate(root, root / ".build", target)
             if status != "ok":
                 raise ValueError(f"sharded installed driver is invalid: {status}: {detail}")
-            if args.lane == "installed":
-                command = [*PY, str(root / "tests/ci_source_install.py"), "accept", target]
-            else:
+            if args.lane == "extra":
                 command = ["bash", "tools/ci_posix_extra.sh", target, str(max(1, args.jobs))]
+            else:
+                phase = "accept" if args.lane == "installed" else "accept-" + args.lane.removeprefix("installed-")
+                command = [*PY, str(root / "tests/ci_source_install.py"), phase, target]
             subprocess.run(command, cwd=root, check=True)
             check_unchanged(before, root, target, "sharded tests changed the prepared tools")
             if extra_driver_bytes(root) != driver:
