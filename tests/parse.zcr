@@ -398,17 +398,6 @@ fn ps_dump_file(av, env, actual) i64 {
     return code;
 }
 
-fn ps_valid_hash(p, n) i64 {
-    if (n != 65 || get8(p + 64) != 10) { return 0; }
-    var i = 0;
-    while (i < 64) {
-        let c = get8(p + i);
-        if ((c < 48 || c > 57) && (c < 97 || c > 102)) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
 fn ps_live_shape(path) i64 {
     let fd = sys_open(path, 0);
     if (fd < 0) { return 0; }
@@ -454,7 +443,7 @@ fn ps_live_shape(path) i64 {
     return depth == 0 && nodes > 0 && prev == 41 && last == 10;
 }
 
-fn ps_live_ast(st, ast, sha, file, name, actual, env, repeat) {
+fn ps_live_ast(st, ast, file, name, actual, env, repeat) {
     let av = alloc((4 + LIVE_MAIN_MODULE_MAX) * 8);
     let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
     put64(av, ast);
@@ -494,24 +483,18 @@ fn ps_live_ast(st, ast, sha, file, name, actual, env, repeat) {
         }
     }
     if (repeat != 0) {
-        let hav = alloc(24);
-        put64(hav, sha);
-        put64(hav + 8, actual);
-        put64(hav + 16, 0);
-        let first = alloc(67);
-        let second = alloc(67);
-        let r1 = tst_capture(hav, env, first, 66);
-        if (ps_dump_file(av, env, actual) != 0) {
+        // Keep both independent dumps and compare every byte directly.
+        let peer = alloc(2048);
+        tst_cat(peer, actual, ".repeat");
+        if (ps_dump_file(av, env, peer) != 0) {
             tst_bad(st, "second live AST dump failed");
             return 0;
         }
-        let r2 = tst_capture(hav, env, second, 66);
-        if (tst_code(r1) != 0 || tst_code(r2) != 0 ||
-            ps_valid_hash(first, tst_len(r1)) == 0 ||
-            tst_eq(first, 65, second, tst_len(r2)) == 0) {
+        if (tst_files_equal(actual, peer, env) == 0) {
             tst_bad(st, "live compiler AST dump was not deterministic");
             return 0;
         }
+        tst_rm(peer);
     }
     tst_rm(actual);
     tst_ok(st, name);
@@ -576,19 +559,16 @@ fn main(hp, sp) i64 {
     tst_path(flat, scratch, "zincar-flat");
     let ast = alloc(1024);
     tst_path(ast, scratch, "zincar-ast");
-    let sha = alloc(1024);
-    tst_path(sha, scratch, "sha256");
 
     let out = alloc(OUT_CAP);
     let errb = alloc(ERR_CAP);
 
-    tst_out("[1/6] Build: zincar-flat / zincar-ast / sha256\n");
+    tst_out("[1/6] Build: zincar-flat / zincar-ast\n");
     if (ps_shell(st, tools, scratch, "compiler/flat.zcr", flat, env, tflag) == 0 ||
-        ps_shell(st, tools, scratch, "compiler/astdump.zcr", ast, env, tflag) == 0 ||
-        ps_shell(st, tools, scratch, "tools/sha256.zcr", sha, env, tflag) == 0) {
+        ps_shell(st, tools, scratch, "compiler/astdump.zcr", ast, env, tflag) == 0) {
         return tst_summary(st, "parse");
     }
-    tst_ok(st, "zincar-flat / zincar-ast / sha256 compiled OK");
+    tst_ok(st, "zincar-flat / zincar-ast compiled OK");
 
     let xzcr = alloc(1024);
     tst_path(xzcr, scratch, "x.zcr");
@@ -669,7 +649,7 @@ fn main(hp, sp) i64 {
             let q = tst_path(actual, scratch, name);
             ps_set(actual + q, ".actual.ast");
             let repeat = zcr_strcmp(name, "main.zcr") == 0 || zcr_strcmp(name, "as.zcr") == 0;
-            ps_live_ast(st, ast, sha, file, name, actual, env, repeat);
+            ps_live_ast(st, ast, file, name, actual, env, repeat);
         }
         i = i + 1;
     }
@@ -1021,7 +1001,7 @@ fn main(hp, sp) i64 {
     if (ps_pre(st, flat, selfsrc, selfz, env, errb, ERR_CAP - 1) != 0) {
         let actual = alloc(1024);
         tst_path(actual, scratch, "astdump-self.actual.ast");
-        ps_live_ast(st, ast, sha, selfsrc, "compiler/astdump.zcr after expansion", actual, env, 1);
+        ps_live_ast(st, ast, selfsrc, "compiler/astdump.zcr after expansion", actual, env, 1);
     }
 
     tst_out("[6/6] Determinism (same input twice)\n");
