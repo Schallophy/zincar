@@ -8,9 +8,10 @@
 #   sh experiments/clbg/run.sh
 #
 # Knobs (environment):
-#   CLBG_OFFICIAL=1   also run the official sizes once: nbody N=50000000 and
-#                     mandelbrot N=16000 against the C reference. This adds
-#                     roughly five minutes on a typical x86-64 machine.
+#   CLBG_OFFICIAL=1   also run the official sizes once: nbody N=50000000,
+#                     mandelbrot N=16000, fasta N=25000000 and binarytrees N=21
+#                     against the C reference. This adds several minutes on a
+#                     typical x86-64 machine.
 #   CLBG_RAW=1        additionally build nbody with --opt --raw and verify the
 #                     same N=1000 output, as a raw-mode parity check.
 #   CC=clang          C compiler for the references (default: cc).
@@ -70,6 +71,9 @@ build_zincar nbody ""
 build_zincar spectralnorm ""
 build_zincar fannkuchredux ""
 build_zincar mandelbrot ""
+build_zincar fasta ""
+build_zincar binarytrees ""
+build_zincar pidigits ""
 if [ "$RAW" = "1" ]; then
     build_zincar nbody "--raw" && mv "$tmp/nbody.z" "$tmp/nbody.raw" \
         && build_zincar nbody ""
@@ -79,8 +83,11 @@ build_c nbody ""
 build_c spectralnorm ""
 build_c fannkuchredux ""
 build_c mandelbrot ""
+build_c fasta ""
+build_c binarytrees ""
+build_c pidigits ""
 
-say "   built 4 Zincar programs and 4 C references"
+say "   built 7 Zincar programs and 7 C references"
 
 # --- correctness ----------------------------------------------------------
 
@@ -132,6 +139,40 @@ for n in 7 200 1000; do
     say "   mandelbrot     N=$n PBM identical ($bytes bytes)"
 done
 
+# fasta: byte-for-byte exact output against C at small sizes (including line
+# wrapping boundaries) and one larger streaming sequence.
+for n in 1 59 60 61 1000 100000; do
+    CLBG_N=$n "$tmp/fasta.z" > "$tmp/fasta.$n.out" || fail "fasta N=$n exit"
+    "$tmp/fasta.c" "$n" > "$tmp/fasta.c.$n.out"
+    cmp -s "$tmp/fasta.$n.out" "$tmp/fasta.c.$n.out" \
+        || fail "fasta N=$n differs from the C reference"
+done
+say "   fasta          N=1..100000 exact text + C match"
+
+# binarytrees: exact tree checksums against the C reference.
+for n in 1 4 10; do
+    CLBG_N=$n "$tmp/binarytrees.z" > "$tmp/binarytrees.$n.out" \
+        || fail "binarytrees N=$n exit"
+    "$tmp/binarytrees.c" "$n" > "$tmp/binarytrees.c.$n.out"
+    cmp -s "$tmp/binarytrees.$n.out" "$tmp/binarytrees.c.$n.out" \
+        || fail "binarytrees N=$n differs from the C reference"
+done
+say "   binarytrees    N=1,4,10   exact checksums + C match"
+
+# pidigits: official N=10000 text against the C reference, plus partial lines.
+CLBG_N=10000 "$tmp/pidigits.z" > "$tmp/pidigits.out" || fail "pidigits N=10000 exit"
+"$tmp/pidigits.c" 10000 > "$tmp/pidigits.c.out"
+cmp -s "$tmp/pidigits.out" "$tmp/pidigits.c.out" \
+    || fail "pidigits N=10000 differs from the C reference"
+for n in 1 10 11 100; do
+    CLBG_N=$n "$tmp/pidigits.z" > "$tmp/pidigits.$n.out" \
+        || fail "pidigits N=$n exit"
+    "$tmp/pidigits.c" "$n" > "$tmp/pidigits.c.$n.out"
+    cmp -s "$tmp/pidigits.$n.out" "$tmp/pidigits.c.$n.out" \
+        || fail "pidigits N=$n differs from the C reference"
+done
+say "   pidigits       N=10000      exact text + C match"
+
 # Bad overrides must be rejected with a nonzero exit and a stderr message.
 for bad in 0 abc 12x ""; do
     if CLBG_N="$bad" "$tmp/mandelbrot.z" > /dev/null 2> "$tmp/bad.err"; then
@@ -143,6 +184,18 @@ if CLBG_N=999999999 "$tmp/spectralnorm.z" > /dev/null 2> "$tmp/bad.err"; then
     fail "spectralnorm accepted CLBG_N above its maximum"
 fi
 [ -s "$tmp/bad.err" ] || fail "spectralnorm over-max rejection had no message"
+if CLBG_N=25000001 "$tmp/fasta.z" > /dev/null 2> "$tmp/bad.err"; then
+    fail "fasta accepted CLBG_N above its maximum"
+fi
+[ -s "$tmp/bad.err" ] || fail "fasta over-max rejection had no message"
+if CLBG_N=22 "$tmp/binarytrees.z" > /dev/null 2> "$tmp/bad.err"; then
+    fail "binarytrees accepted CLBG_N above its maximum"
+fi
+[ -s "$tmp/bad.err" ] || fail "binarytrees over-max rejection had no message"
+if CLBG_N=10001 "$tmp/pidigits.z" > /dev/null 2> "$tmp/bad.err"; then
+    fail "pidigits accepted CLBG_N above its maximum"
+fi
+[ -s "$tmp/bad.err" ] || fail "pidigits over-max rejection had no message"
 say "   CLBG_N         malformed/zero/over-max rejected with stderr"
 
 if [ "$RAW" = "1" ]; then
@@ -171,9 +224,21 @@ if [ "$OFFICIAL" = "1" ]; then
         || fail "mandelbrot official N differs from the C reference"
     say "   mandelbrot N=16000 sha256: $(sha256sum "$tmp/mandelbrot.16000.out" | cut -d' ' -f1)"
     say "   mandelbrot N=16000 bytes:  $(wc -c < "$tmp/mandelbrot.16000.out" | tr -d ' ')"
+
+    fz=$( "$tmp/fasta.z" | sha256sum | cut -d' ' -f1 )
+    fc=$( "$tmp/fasta.c" 25000000 | sha256sum | cut -d' ' -f1 )
+    [ "$fz" = "$fc" ] || fail "fasta official N differs from the C reference"
+    say "   fasta N=25000000 sha256:   $fz"
+
+    CLBG_N=21 "$tmp/binarytrees.z" > "$tmp/binarytrees.21.out" \
+        || fail "binarytrees official N exit"
+    "$tmp/binarytrees.c" 21 > "$tmp/binarytrees.c.21.out"
+    cmp -s "$tmp/binarytrees.21.out" "$tmp/binarytrees.c.21.out" \
+        || fail "binarytrees official N differs from the C reference"
+    say "   binarytrees N=21 exact checksums + C match"
 else
     say ""
-    say "   (official-size nbody/mandelbrot runs skipped; set CLBG_OFFICIAL=1)"
+    say "   (official-size runs skipped; set CLBG_OFFICIAL=1 for nbody/mandelbrot/fasta/binarytrees)"
 fi
 
 # --- timing ---------------------------------------------------------------
@@ -185,7 +250,10 @@ NBODY_N=${CLBG_NBODY_N:-2000000}
 SPECTRAL_N=${CLBG_SPECTRAL_N:-1000}
 FANNKUCH_N=${CLBG_FANNKUCH_N:-10}
 MANDELBROT_N=${CLBG_MANDELBROT_N:-2000}
-say "   sizes: nbody=$NBODY_N spectralnorm=$SPECTRAL_N fannkuchredux=$FANNKUCH_N mandelbrot=$MANDELBROT_N"
+FASTA_N=${CLBG_FASTA_N:-500000}
+BINARYTREES_N=${CLBG_BINARYTREES_N:-15}
+PIDIGITS_N=${CLBG_PIDIGITS_N:-5000}
+say "   sizes: nbody=$NBODY_N spectralnorm=$SPECTRAL_N fannkuchredux=$FANNKUCH_N mandelbrot=$MANDELBROT_N fasta=$FASTA_N binarytrees=$BINARYTREES_N pidigits=$PIDIGITS_N"
 
 time_one() { # log, command...
     log=$1
@@ -223,6 +291,12 @@ median() {
 : > "$tmp/fannkuchredux.c.t"
 : > "$tmp/mandelbrot.z.t"
 : > "$tmp/mandelbrot.c.t"
+: > "$tmp/fasta.z.t"
+: > "$tmp/fasta.c.t"
+: > "$tmp/binarytrees.z.t"
+: > "$tmp/binarytrees.c.t"
+: > "$tmp/pidigits.z.t"
+: > "$tmp/pidigits.c.t"
 
 i=0
 while [ "$i" -lt 5 ]; do
@@ -234,6 +308,12 @@ while [ "$i" -lt 5 ]; do
     time_one "$tmp/fannkuchredux.c.t" "$tmp/fannkuchredux.c" "$FANNKUCH_N"
     time_z "$tmp/mandelbrot.z.t" "CLBG_N=$MANDELBROT_N" "$tmp/mandelbrot.z"
     time_one "$tmp/mandelbrot.c.t" "$tmp/mandelbrot.c" "$MANDELBROT_N"
+    time_z "$tmp/fasta.z.t" "CLBG_N=$FASTA_N" "$tmp/fasta.z"
+    time_one "$tmp/fasta.c.t" "$tmp/fasta.c" "$FASTA_N"
+    time_z "$tmp/binarytrees.z.t" "CLBG_N=$BINARYTREES_N" "$tmp/binarytrees.z"
+    time_one "$tmp/binarytrees.c.t" "$tmp/binarytrees.c" "$BINARYTREES_N"
+    time_z "$tmp/pidigits.z.t" "CLBG_N=$PIDIGITS_N" "$tmp/pidigits.z"
+    time_one "$tmp/pidigits.c.t" "$tmp/pidigits.c" "$PIDIGITS_N"
     i=$((i + 1))
 done
 
@@ -263,6 +343,9 @@ timing_row nbody "$NBODY_N" "$tmp/nbody.z.t" "$tmp/nbody.c.t"
 timing_row spectralnorm "$SPECTRAL_N" "$tmp/spectralnorm.z.t" "$tmp/spectralnorm.c.t"
 timing_row fannkuchredux "$FANNKUCH_N" "$tmp/fannkuchredux.z.t" "$tmp/fannkuchredux.c.t"
 timing_row mandelbrot "$MANDELBROT_N" "$tmp/mandelbrot.z.t" "$tmp/mandelbrot.c.t"
+timing_row fasta "$FASTA_N" "$tmp/fasta.z.t" "$tmp/fasta.c.t"
+timing_row binarytrees "$BINARYTREES_N" "$tmp/binarytrees.z.t" "$tmp/binarytrees.c.t"
+timing_row pidigits "$PIDIGITS_N" "$tmp/pidigits.z.t" "$tmp/pidigits.c.t"
 
 say ""
 say "z_cpu/c_cpu = median (user+sys) CPU seconds, z_rss/c_rss = median max RSS KB,"
