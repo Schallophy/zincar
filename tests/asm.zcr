@@ -532,14 +532,9 @@ fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
         tst_bad(st, "invalid compiler module list");
         return 0;
     }
-    let buf = alloc(CAS_CAP);
-    let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
-    if (tst_code(r) != 0) {
+    // Stream complete tool output into the private assembly file.
+    if (tst_output(av, env, cas) != 0) {
         tst_bad(st, "live tool build failed");
-        return 0;
-    }
-    if (tst_write_n(cas, buf, tst_len(r), env) != 0) {
-        tst_bad(st, "cannot write the assembly");
         return 0;
     }
     let aav = alloc(4 * 8);
@@ -547,12 +542,11 @@ fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
     put64(aav + 8, cas);
     put64(aav + 16, tflag);
     put64(aav + 24, 0);
-    let r2 = tst_capture_all(aav, env, buf, CAS_CAP - 1);
-    if (tst_code(r2) != 0) {
+    if (tst_output(aav, env, out) != 0) {
         tst_bad(st, "live tool assembly failed");
         return 0;
     }
-    if (tst_write_n(out, buf, tst_len(r2), env) != 0 || tst_chmod_x(out) != 0) {
+    if (tst_chmod_x(out) != 0) {
         tst_bad(st, "cannot write live tool");
         return 0;
     }
