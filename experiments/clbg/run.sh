@@ -11,7 +11,8 @@
 #   CLBG_OFFICIAL=1   also run the official sizes once: nbody N=50000000,
 #                     mandelbrot N=16000, fasta N=25000000 and binarytrees N=21
 #                     against the C reference. This adds several minutes on a
-#                     typical x86-64 machine.
+#                     typical x86-64 machine. The three stdin-driven tasks use
+#                     the FASTA N=1000 correctness fixture on every run.
 #   CLBG_RAW=1        additionally build nbody with --opt --raw and verify the
 #                     same N=1000 output, as a raw-mode parity check.
 #   CC=clang          C compiler for the references (default: cc).
@@ -74,6 +75,9 @@ build_zincar mandelbrot ""
 build_zincar fasta ""
 build_zincar binarytrees ""
 build_zincar pidigits ""
+build_zincar reversecomplement ""
+build_zincar knucleotide ""
+build_zincar regexredux ""
 if [ "$RAW" = "1" ]; then
     build_zincar nbody "--raw" && mv "$tmp/nbody.z" "$tmp/nbody.raw" \
         && build_zincar nbody ""
@@ -86,8 +90,11 @@ build_c mandelbrot ""
 build_c fasta ""
 build_c binarytrees ""
 build_c pidigits ""
+build_c reversecomplement ""
+build_c knucleotide ""
+build_c regexredux ""
 
-say "   built 7 Zincar programs and 7 C references"
+say "   built 10 Zincar programs and 10 C references"
 
 # --- correctness ----------------------------------------------------------
 
@@ -173,6 +180,109 @@ for n in 1 10 11 100; do
 done
 say "   pidigits       N=10000      exact text + C match"
 
+# Input-driven tasks: the published outputs correspond to the FASTA
+# generator's N=1000 fixture (10245 input bytes, 10000 sequence bases).
+"$tmp/fasta.c" 1000 > "$tmp/input.fa" || fail "fasta.c N=1000 fixture"
+cat > "$tmp/knucleotide.expected" <<'EOF'
+T 31.520
+A 29.600
+C 19.480
+G 19.400
+
+AT 9.922
+TT 9.602
+TA 9.402
+AA 8.402
+GA 6.321
+TC 6.301
+TG 6.201
+GT 6.041
+CT 5.961
+AG 5.841
+CA 5.461
+AC 5.441
+CC 4.041
+CG 4.021
+GC 3.701
+GG 3.341
+
+54	GGT
+24	GGTA
+4	GGTATT
+0	GGTATTTTAATT
+0	GGTATTTTAATTTATAGT
+EOF
+"$tmp/knucleotide.z" < "$tmp/input.fa" > "$tmp/knucleotide.out" \
+    || fail "knucleotide official fixture exit"
+"$tmp/knucleotide.c" < "$tmp/input.fa" > "$tmp/knucleotide.c.out"
+cmp -s "$tmp/knucleotide.out" "$tmp/knucleotide.expected" \
+    || fail "knucleotide does not match the published output"
+cmp -s "$tmp/knucleotide.out" "$tmp/knucleotide.c.out" \
+    || fail "knucleotide differs from the C reference"
+say "   knucleotide    N=1000       exact published text + C match"
+
+cat > "$tmp/regexredux.expected" <<'EOF'
+agggtaaa|tttaccct 1
+[cgt]gggtaaa|tttaccc[acg] 0
+a[act]ggtaaa|tttacc[agt]t 0
+ag[act]gtaaa|tttac[agt]ct 0
+agg[act]taaa|ttta[agt]cct 1
+aggg[acg]aaa|ttt[cgt]ccct 0
+agggt[cgt]aa|tt[acg]accct 0
+agggta[cgt]a|t[acg]taccct 0
+agggtaa[cgt]|[acg]ttaccct 2
+
+10245
+10000
+5262
+EOF
+"$tmp/regexredux.z" < "$tmp/input.fa" > "$tmp/regexredux.out" \
+    || fail "regexredux official fixture exit"
+"$tmp/regexredux.c" < "$tmp/input.fa" > "$tmp/regexredux.c.out"
+cmp -s "$tmp/regexredux.out" "$tmp/regexredux.expected" \
+    || fail "regexredux does not match the published output"
+cmp -s "$tmp/regexredux.out" "$tmp/regexredux.c.out" \
+    || fail "regexredux differs from the C reference"
+say "   regexredux     N=1000       exact published text + C match"
+
+"$tmp/reversecomplement.z" < "$tmp/input.fa" > "$tmp/reversecomplement.out" \
+    || fail "reversecomplement official fixture exit"
+"$tmp/reversecomplement.c" < "$tmp/input.fa" > "$tmp/reversecomplement.c.out"
+cmp -s "$tmp/reversecomplement.out" "$tmp/reversecomplement.c.out" \
+    || fail "reversecomplement differs from the C reference"
+rev_hash=$(sha256sum "$tmp/reversecomplement.out" | cut -d' ' -f1)
+[ "$rev_hash" = "549dcdcc7df2685145e6cbdfd682469bd9c12ff1beec93c270f8ba447acd4855" ] \
+    || fail "reversecomplement N=1000 does not match the published output"
+say "   reversecomp    N=1000       published hash + C match"
+
+# Larger input-driven fixtures cover record growth and all count/replace passes.
+"$tmp/fasta.c" 100000 > "$tmp/input.100000.fa" \
+    || fail "fasta.c N=100000 fixture"
+for n in 1 59 60 61; do
+    "$tmp/fasta.c" "$n" > "$tmp/input.$n.fa" || fail "fasta.c N=$n fixture"
+    "$tmp/reversecomplement.c" < "$tmp/input.$n.fa" > "$tmp/reverse.c.$n"
+    "$tmp/reversecomplement.z" < "$tmp/input.$n.fa" > "$tmp/reverse.z.$n" \
+        || fail "reversecomplement N=$n exit"
+    cmp -s "$tmp/reverse.z.$n" "$tmp/reverse.c.$n" \
+        || fail "reversecomplement N=$n differs from the C reference"
+done
+"$tmp/reversecomplement.c" < "$tmp/input.100000.fa" > "$tmp/reverse.c.100000"
+"$tmp/reversecomplement.z" < "$tmp/input.100000.fa" > "$tmp/reverse.z.100000" \
+    || fail "reversecomplement N=100000 exit"
+cmp -s "$tmp/reverse.z.100000" "$tmp/reverse.c.100000" \
+    || fail "reversecomplement N=100000 differs from the C reference"
+"$tmp/knucleotide.c" < "$tmp/input.100000.fa" > "$tmp/knucleotide.c.100000"
+"$tmp/knucleotide.z" < "$tmp/input.100000.fa" > "$tmp/knucleotide.z.100000" \
+    || fail "knucleotide N=100000 exit"
+cmp -s "$tmp/knucleotide.z.100000" "$tmp/knucleotide.c.100000" \
+    || fail "knucleotide N=100000 differs from the C reference"
+"$tmp/regexredux.c" < "$tmp/input.100000.fa" > "$tmp/regexredux.c.100000"
+"$tmp/regexredux.z" < "$tmp/input.100000.fa" > "$tmp/regexredux.z.100000" \
+    || fail "regexredux N=100000 exit"
+cmp -s "$tmp/regexredux.z.100000" "$tmp/regexredux.c.100000" \
+    || fail "regexredux N=100000 differs from the C reference"
+say "   input tasks    N=1..100000 growth/replacement + C match"
+
 # Bad overrides must be rejected with a nonzero exit and a stderr message.
 for bad in 0 abc 12x ""; do
     if CLBG_N="$bad" "$tmp/mandelbrot.z" > /dev/null 2> "$tmp/bad.err"; then
@@ -253,7 +363,10 @@ MANDELBROT_N=${CLBG_MANDELBROT_N:-2000}
 FASTA_N=${CLBG_FASTA_N:-500000}
 BINARYTREES_N=${CLBG_BINARYTREES_N:-15}
 PIDIGITS_N=${CLBG_PIDIGITS_N:-5000}
-say "   sizes: nbody=$NBODY_N spectralnorm=$SPECTRAL_N fannkuchredux=$FANNKUCH_N mandelbrot=$MANDELBROT_N fasta=$FASTA_N binarytrees=$BINARYTREES_N pidigits=$PIDIGITS_N"
+INPUT_N=${CLBG_INPUT_N:-500000}
+say "   sizes: nbody=$NBODY_N spectralnorm=$SPECTRAL_N fannkuchredux=$FANNKUCH_N mandelbrot=$MANDELBROT_N fasta=$FASTA_N binarytrees=$BINARYTREES_N pidigits=$PIDIGITS_N input=$INPUT_N"
+"$tmp/fasta.c" "$INPUT_N" > "$tmp/input.timing.fa" \
+    || fail "fasta.c N=$INPUT_N timing fixture"
 
 time_one() { # log, command...
     log=$1
@@ -270,6 +383,14 @@ time_z() { # log, env assignment, program
     assign=$2
     prog=$3
     /usr/bin/time -f '%U %S %M' -o "$tmp/.one" sh -c "$assign exec \"\$0\"" "$prog" > /dev/null
+    cat "$tmp/.one" >> "$log"
+}
+
+time_input() { # log, stdin file, program
+    log=$1
+    input=$2
+    prog=$3
+    /usr/bin/time -f '%U %S %M' -o "$tmp/.one" sh -c 'exec "$2" < "$1"' sh "$input" "$prog" > /dev/null
     cat "$tmp/.one" >> "$log"
 }
 
@@ -297,6 +418,12 @@ median() {
 : > "$tmp/binarytrees.c.t"
 : > "$tmp/pidigits.z.t"
 : > "$tmp/pidigits.c.t"
+: > "$tmp/reversecomplement.z.t"
+: > "$tmp/reversecomplement.c.t"
+: > "$tmp/knucleotide.z.t"
+: > "$tmp/knucleotide.c.t"
+: > "$tmp/regexredux.z.t"
+: > "$tmp/regexredux.c.t"
 
 i=0
 while [ "$i" -lt 5 ]; do
@@ -314,6 +441,12 @@ while [ "$i" -lt 5 ]; do
     time_one "$tmp/binarytrees.c.t" "$tmp/binarytrees.c" "$BINARYTREES_N"
     time_z "$tmp/pidigits.z.t" "CLBG_N=$PIDIGITS_N" "$tmp/pidigits.z"
     time_one "$tmp/pidigits.c.t" "$tmp/pidigits.c" "$PIDIGITS_N"
+    time_input "$tmp/reversecomplement.z.t" "$tmp/input.timing.fa" "$tmp/reversecomplement.z"
+    time_input "$tmp/reversecomplement.c.t" "$tmp/input.timing.fa" "$tmp/reversecomplement.c"
+    time_input "$tmp/knucleotide.z.t" "$tmp/input.timing.fa" "$tmp/knucleotide.z"
+    time_input "$tmp/knucleotide.c.t" "$tmp/input.timing.fa" "$tmp/knucleotide.c"
+    time_input "$tmp/regexredux.z.t" "$tmp/input.timing.fa" "$tmp/regexredux.z"
+    time_input "$tmp/regexredux.c.t" "$tmp/input.timing.fa" "$tmp/regexredux.c"
     i=$((i + 1))
 done
 
@@ -346,6 +479,9 @@ timing_row mandelbrot "$MANDELBROT_N" "$tmp/mandelbrot.z.t" "$tmp/mandelbrot.c.t
 timing_row fasta "$FASTA_N" "$tmp/fasta.z.t" "$tmp/fasta.c.t"
 timing_row binarytrees "$BINARYTREES_N" "$tmp/binarytrees.z.t" "$tmp/binarytrees.c.t"
 timing_row pidigits "$PIDIGITS_N" "$tmp/pidigits.z.t" "$tmp/pidigits.c.t"
+timing_row reversecomp "$INPUT_N" "$tmp/reversecomplement.z.t" "$tmp/reversecomplement.c.t"
+timing_row knucleotide "$INPUT_N" "$tmp/knucleotide.z.t" "$tmp/knucleotide.c.t"
+timing_row regexredux "$INPUT_N" "$tmp/regexredux.z.t" "$tmp/regexredux.c.t"
 
 say ""
 say "z_cpu/c_cpu = median (user+sys) CPU seconds, z_rss/c_rss = median max RSS KB,"
