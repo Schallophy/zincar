@@ -17,7 +17,8 @@ if /i "%~2"=="-h" goto command_help
 if "%~2"=="" goto usage
 set "src=%~2"
 set "out=%~dpn2.exe"
-set "flags=--opt"
+set "optflag=--opt"
+set "flags="
 set "safety="
 set "listed_flags="
 set "listed_paths="
@@ -67,12 +68,12 @@ set "abimode=--emit=coff-asm"
 shift /1
 goto options
 :opt
-set "flags=--opt"
+set "optflag=--opt"
 set "llvm_o=-O2"
 shift /1
 goto options
 :no_opt
-set "flags=--no-opt"
+set "optflag=--no-opt"
 set "llvm_o=-O0"
 shift /1
 goto options
@@ -181,6 +182,7 @@ if not exist "%tools%zincar-as.exe" goto missing
 exit /b %errorlevel%
 :build
 if not defined safety set "flags=%flags% --safe"
+set "flags=%optflag%%flags%"
 rem cmd's MOVE and DEL need native separators for output and sidecar paths.
 set "out=%out:/=\%"
 if not defined checking if not defined cabi if not defined report if exist "%out%\" goto usage
