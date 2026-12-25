@@ -352,6 +352,8 @@ def main():
                    help="independent exact-HEAD Linux checkout for all extra regressions")
     p.add_argument("--base-sha", default="")
     p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--lane", choices=("all", "strict", "installed", "extra"),
+                   default="all", help="independent native Linux CI acceptance lane")
     args = p.parse_args()
     target = FROZEN["BOOT"]["host_target"]()
     if target not in (*SUFFIX, WINDOWS):
@@ -386,6 +388,10 @@ def main():
                for root in (args.source_root, args.strict_root, args.installed_root)):
             raise ValueError("extra regressions need an independent clean checkout")
         check_checkout(args.extra_root, expected)
+    if args.lane != "all" and (
+            target != "linux-x86_64" or args.installed_root is None
+            or args.extra_root is None or os.path.lexists(args.source_root / "bootstrap.lock")):
+        raise ValueError("sharded acceptance requires independent native Linux checkouts")
     start = perf_counter()
     payload = baseline_inputs(args, target)
     if target == WINDOWS:
@@ -397,6 +403,39 @@ def main():
         return
     print(f"FAST DAILY: rebuilt and verified current tools once ({perf_counter()-start:.3f}s)",
           flush=True)
+    if args.lane != "all":
+        # Each runner reconstructs its own current payload from the trusted
+        # main predecessor. No tool artifact is shared between PR runners.
+        if args.lane == "strict":
+            strict(args.strict_root, target, payload, args.jobs)
+        else:
+            root = args.installed_root if args.lane == "installed" else args.extra_root
+            prepare_installed(root, target, payload)
+            before = snapshot(root, target)
+            driver = extra_driver_bytes(root)
+            if not driver:
+                raise ValueError("sharded native acceptance requires an installed driver")
+            validate = runpy.run_path(str(ROOT / "bin/zincar"))["validate_native_driver"]
+            _, status, detail = validate(root, root / ".build", target)
+            if status != "ok":
+                raise ValueError(f"sharded installed driver is invalid: {status}: {detail}")
+            if args.lane == "installed":
+                command = [*PY, str(root / "tests/ci_source_install.py"), "accept", target]
+            else:
+                command = ["bash", "tools/ci_posix_extra.sh", target, str(max(1, args.jobs))]
+            subprocess.run(command, cwd=root, check=True)
+            check_unchanged(before, root, target, "sharded tests changed the prepared tools")
+            if extra_driver_bytes(root) != driver:
+                raise ValueError("sharded tests changed the installed driver")
+            _, status, detail = validate(root, root / ".build", target)
+            if status != "ok":
+                raise ValueError(f"sharded installed driver no longer validates: {status}: {detail}")
+            if revision(root) != expected or subprocess.check_output(
+                    ["git", "status", "--porcelain", "--untracked-files=all"], cwd=root):
+                raise ValueError("sharded acceptance changed the exact checkout")
+        print(f"FAST DAILY: independent Linux {args.lane} lane passed; "
+              f"current tools unchanged ({perf_counter()-start:.3f}s)", flush=True)
+        return
     if args.installed_root is None:
         strict(args.strict_root, target, payload, args.jobs)
     else:

@@ -67,6 +67,10 @@ case "${CASE:-}/$file" in
     missing/jobs) jq 'del(.jobs[3])' "$METADATA/$file" ;;
     duplicate/jobs) jq '.jobs[4] = .jobs[3]' "$METADATA/$file" ;;
     wrong_attempt/jobs) jq '.jobs[4].run_attempt = 2' "$METADATA/$file" ;;
+    aggregate_full/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full")]' "$METADATA/$file" ;;
+    aggregate_failed/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full" | .conclusion = "failure")]' "$METADATA/$file" ;;
+    aggregate_skipped/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full" | .conclusion = "skipped")]' "$METADATA/$file" ;;
+    aggregate_shards/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / strict"),(.jobs[1] | .id = 31 | .name = "Linux x86-64 / installed"),(.jobs[1] | .id = 32 | .name = "Linux x86-64 / extra")]' "$METADATA/$file" ;;
     wrong_tree/scope) sed -E 's/tree=[0-9a-f]{40}/tree=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;
     wrong_base/scope) sed -E 's/base=[0-9a-f]{40}/base=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;
     wrong_head/scope) sed -E 's/head=[0-9a-f]{40}/head=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;
@@ -83,7 +87,10 @@ passes=0
 result=$(CASE=exact sh "$script" "$before" "$revision")
 case "$result" in *"Reused exact PR #12 tree $tree"*) :;; *) exit 1;; esac
 passes=$((passes+1))
-for scenario in unavailable no_pr ambiguous_pr wrong_pr wrong_repo wrong_workflow wrong_event skipped failure missing duplicate wrong_attempt wrong_tree wrong_base wrong_head wrong_number stale_attempt duplicate_proof absent_proof; do
+result=$(CASE=aggregate_full sh "$script" "$before" "$revision")
+case "$result" in *"Reused exact PR #12 tree $tree"*) :;; *) exit 1;; esac
+passes=$((passes+1))
+for scenario in unavailable no_pr ambiguous_pr wrong_pr wrong_repo wrong_workflow wrong_event skipped failure missing duplicate wrong_attempt aggregate_failed aggregate_skipped aggregate_shards wrong_tree wrong_base wrong_head wrong_number stale_attempt duplicate_proof absent_proof; do
     if CASE="$scenario" sh "$script" "$before" "$revision" > "$work/out" 2>&1; then
         echo "Unexpected reuse for $scenario" >&2
         exit 1

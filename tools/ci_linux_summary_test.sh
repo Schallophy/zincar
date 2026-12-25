@@ -1,0 +1,81 @@
+#!/bin/sh
+# Exercise the actual inline plan and summary steps using isolated metadata.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/bin"
+extract() {
+    awk -v name="$1" '
+        $0 == "      - name: " name { found=1; next }
+        found && $0 == "        run: |" { body=1; next }
+        body && /^          / { print substr($0,11); next }
+        body { exit }
+    ' "$root/.github/workflows/ci.yml" > "$2"
+    test -s "$2"
+}
+extract 'Select independent daily Linux lanes' "$work/plan"
+extract 'Require every scheduled Linux lane' "$work/summary"
+export GITHUB_OUTPUT="$work/output" GITHUB_STEP_SUMMARY="$work/step-summary"
+export GITHUB_REPOSITORY=example/zincar GITHUB_RUN_ID=12 GITHUB_RUN_ATTEMPT=2
+export HEAD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export JOBS_JSON="$work/jobs.json"
+cat > "$work/bin/gh" <<'EOF'
+#!/bin/sh
+set -eu
+test "$1" = api
+test "$2" = 'repos/example/zincar/actions/runs/12/attempts/2/jobs?per_page=100'
+cat "$JOBS_JSON"
+EOF
+chmod +x "$work/bin/gh"
+export PATH="$work/bin:$PATH"
+full='["full"]'
+shards='["strict","installed","extra"]'
+plan_case() {
+    : > "$GITHUB_OUTPUT"
+    GITHUB_EVENT_NAME="$1" LINUX="$2" COLD="$3" PREDECESSOR="$4" bash "$work/plan"
+    test "$(cat "$GITHUB_OUTPUT")" = "lanes=$5"
+}
+plan_case pull_request run skip pin "$shards"
+plan_case pull_request run skip '' "$full"
+plan_case pull_request run run pin "$full"
+plan_case pull_request skip skip pin "$full"
+plan_case push run skip pin "$full"
+plan_case schedule run run '' "$full"
+jobs() {
+    jq -n --argjson lanes "$1" --arg head "$HEAD_SHA" '
+        {jobs: [$lanes[] | {name:("Linux x86-64 / " + .),head_sha:$head,
+          run_id:12,run_attempt:2,status:"completed",conclusion:"success"}]}
+    ' > "$JOBS_JSON"
+}
+summary() {
+    SCOPE_RESULT="$1" LINUX_SELECTION="$2" LINUX_RESULT="$3" LINUX_PLAN="$4" bash "$work/summary"
+}
+reject() {
+    if summary "$@" >/dev/null 2>&1; then
+        echo 'Unexpected successful Linux summary' >&2
+        exit 1
+    fi
+}
+jobs "$full"
+summary success run success "$full"
+summary failure run success "$full"
+jobs "$shards"
+summary success run success "$shards"
+reject success run failure "$shards"
+reject success run cancelled "$shards"
+reject success run success "$full"
+reject success run success '["strict","extra"]'
+for mutation in 'del(.jobs[1])' '.jobs[1].conclusion="failure"' \
+    '.jobs[1].conclusion="skipped"' '.jobs[1].run_attempt=1' \
+    '.jobs[1].head_sha="wrong"' '.jobs += [.jobs[0]]'; do
+    jobs "$shards"
+    jq "$mutation" "$JOBS_JSON" > "$work/mutated"
+    mv "$work/mutated" "$JOBS_JSON"
+    reject success run success "$shards"
+done
+summary success skip skipped "$full"
+reject success skip success "$full"
+reject failure skip skipped "$full"
+echo 'LINUX SUMMARY PASS: daily, full, explicit skip and failed/missing lane cases'
