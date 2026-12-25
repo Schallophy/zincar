@@ -312,14 +312,16 @@ def strict(root, target, payload, jobs, partition=None):
     # that redundant --trust replay.
     if partition == "build":
         inventories = {}
-        for role in (None, "core", "build"):
+        for role in (None, "core", "compiler", "build"):
             result = subprocess.check_output([*strict_command(root, jobs, role), "--list"],
                                              cwd=root, text=True)
             inventories[role] = Counter(result.splitlines())
-        if (not inventories["core"] or not inventories["build"]
-                or inventories["core"] & inventories["build"]
-                or inventories[None] != inventories["core"] + inventories["build"]
-                or inventories["build"] != Counter(("build", "native_driver"))):
+        core, compiler, build = (inventories[role] for role in ("core", "compiler", "build"))
+        if (not core or not compiler or not build
+                or core & compiler or core & build or compiler & build
+                or inventories[None] != core + compiler + build
+                or build != Counter(("build", "native_driver"))
+                or set(compiler) != {"asm", "codegen", "driver", "parse", "regalloc"}):
             raise ValueError("strict CI lanes do not partition the complete suite inventory")
         print("STRICT PARTITION PASS: complete suite inventory", flush=True)
     subprocess.run(strict_command(root, jobs, partition), cwd=root, check=True)
@@ -368,8 +370,8 @@ def main():
                    help="independent exact-HEAD Linux checkout for all extra regressions")
     p.add_argument("--base-sha", default="")
     p.add_argument("--jobs", type=int, default=4)
-    p.add_argument("--lane", choices=("all", "strict", "strict-core", "strict-build", "installed", "installed-jit",
-                                      "installed-core-a", "installed-core-b", "extra",
+    p.add_argument("--lane", choices=("all", "strict", "strict-core", "strict-compiler", "strict-build", "installed", "installed-jit",
+                                      "installed-core-a", "installed-core-b", "installed-core-b1", "installed-core-b2", "extra",
                                       "extra-a", "extra-b", "extra-c"),
                    default="all", help="independent native Linux CI acceptance lane")
     args = p.parse_args()
@@ -424,7 +426,7 @@ def main():
     if args.lane != "all":
         # Each runner reconstructs its own current payload from the trusted
         # main predecessor. No tool artifact is shared between PR runners.
-        if args.lane in ("strict", "strict-core", "strict-build"):
+        if args.lane in ("strict", "strict-core", "strict-compiler", "strict-build"):
             partition = None if args.lane == "strict" else args.lane.removeprefix("strict-")
             strict(args.strict_root, target, payload, args.jobs, partition)
         else:

@@ -86,7 +86,8 @@ def posix_installed(host, *, prepared=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("cold", "installed", "verify", "accept",
-                                          "accept-jit", "accept-core-a", "accept-core-b"))
+                                          "accept-jit", "accept-core-a", "accept-core-b",
+                                          "accept-core-b1", "accept-core-b2"))
     parser.add_argument("target", choices=("linux-x86_64", "macos-aarch64",
                                            "macos-x86_64", "windows-x86_64"))
     args = parser.parse_args()
@@ -112,7 +113,7 @@ def main():
 
     if args.phase == "verify":
         return
-    if args.phase in ("accept-jit", "accept-core-a", "accept-core-b"):
+    if args.phase in ("accept-jit", "accept-core-a", "accept-core-b", "accept-core-b1", "accept-core-b2"):
         if host != "linux-x86_64" or not cache.is_dir() or os.path.lexists(ROOT / "bootstrap.lock"):
             raise SystemExit("split acceptance requires a prepared native Linux installation")
         if args.phase == "accept-jit":

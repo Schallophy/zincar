@@ -490,6 +490,9 @@ fn main(hp, sp) i64 {
         } else if (eq_str(a, "--ci-strict-build")) {
             if (ci_partition != 0) { return 2; }
             ci_partition = 2;
+        } else if (eq_str(a, "--ci-strict-compiler")) {
+            if (ci_partition != 0) { return 2; }
+            ci_partition = 3;
         } else if (eq_str(a, "--keep-scratch")) {
             keep_scratch = 1;
         }
@@ -588,8 +591,15 @@ fn main(hp, sp) i64 {
         // Every normally selected row belongs to exactly one CI partition.
         // All variants of a suite stay together; new suites default to core.
         if (take != 0 && ci_partition != 0) {
-            let heavy = eq_str(nbuf + i * 64, "build") || eq_str(nbuf + i * 64, "native_driver");
-            if ((ci_partition == 2) != heavy) { take = 0; }
+            let name = nbuf + i * 64;
+            var partition = 1;
+            if (eq_str(name, "build") || eq_str(name, "native_driver")) {
+                partition = 2;
+            } else if (eq_str(name, "asm") || eq_str(name, "codegen") ||
+                       eq_str(name, "driver") || eq_str(name, "parse") || eq_str(name, "regalloc")) {
+                partition = 3;
+            }
+            if (ci_partition != partition) { take = 0; }
         }
         if (take != 0 && eq_str(nbuf + i * 64, "build")) { legacy_build_selected = 1; }
         put64(selected + i * 8, take);
@@ -672,7 +682,7 @@ fn main(hp, sp) i64 {
     // Named suites run alone; fast mode is the old ~2 s smoke path: only the fast
     // suites, no static checks, no seed assembler and no bootstrap self-host.
     // Full mode is strict by default; --fast --strict still runs the static phase.
-    if (has_names == 0 && (fast == 0 || strict != 0) && ci_partition != 2) {
+    if (has_names == 0 && (fast == 0 || strict != 0) && ci_partition <= 1) {
     // Serial pre-phase: static checks, seed assembler, bootstrap self-host.
     let find_av = alloc(16 * 8);
     put64(find_av + 0, "/usr/bin/find");

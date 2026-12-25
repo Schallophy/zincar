@@ -215,7 +215,7 @@ jobs:
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request && "$LINUX" == run &&
                 "$COLD" == skip && -n "$PREDECESSOR" ]]; then
-            echo 'lanes=["strict-core","strict-build","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]' >> "$GITHUB_OUTPUT"
+            echo 'lanes=["strict-core","strict-compiler","strict-build","installed-jit","installed-core-a","installed-core-b1","installed-core-b2","extra-a","extra-b","extra-c"]' >> "$GITHUB_OUTPUT"
           else
             echo 'lanes=["full"]' >> "$GITHUB_OUTPUT"
           fi
@@ -511,42 +511,6 @@ jobs:
             echo "trusted_base_reason=$base_note"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Validate CI routing and artifact tool unit tests
-        if: ${{ env.CI_TARGET == 'linux-x86_64' && (env.CI_LANE == 'full' || env.CI_LANE == 'extra-b') }}
-        working-directory: strict-source
-        shell: bash
-        run: |
-          set -euo pipefail
-          logs=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zincar-ci-units-XXXXXX")
-          trap 'rm -rf -- "$logs"' EXIT
-          # Routing cases each own a temporary Git fixture. Three workers
-          # leave capacity for the independent artifact and phase group.
-          # Wait for both groups before fetching or native acceptance.
-          python -I -B tests/ci_platforms.py --jobs 3 > "$logs/routing.log" 2>&1 &
-          routing=$!
-          (
-            set -e
-            sh tools/ci_reuse_main_test.sh
-            sh tools/ci_linux_summary_test.sh
-            python -I -B tests/ci_intel_anchor_pin.py
-            python -I -B tests/ci_anchor_bundle.py
-            python -I -B tests/anchor_audit.py
-            python -I -B tests/anchor_artifact.py
-            python -I -B tests/ci_intel_reuse_test.py
-            python -I -B tests/ci_intel_live_install_test.py
-            python -I -B tests/ci_linux_phases_test.py
-            python -I -B tests/ci_windows_phases_test.py
-          ) > "$logs/tools.log" 2>&1 &
-          tools=$!
-          status=0
-          wait "$routing" || status=1
-          wait "$tools" || status=1
-          echo '--- CI routing ---'
-          cat "$logs/routing.log"
-          echo '--- Artifact and phase tooling ---'
-          cat "$logs/tools.log"
-          exit "$status"
-
       - name: Verify Intel installation receipt rules
         if: ${{ env.CI_TARGET == 'macos-x86_64' }}
         working-directory: strict-source
@@ -632,7 +596,7 @@ jobs:
           # The verifier comes from the trusted base. A base from before
           # sharding was introduced cannot run only one acceptance lane.
           if [[ "$mode" == fast && "${CI_LANE:-full}" != full ]] &&
-             ! grep -Fq -- 'strict-build' trusted-base/tools/ci_fast_posix.py; then
+             ! grep -Fq -- 'strict-compiler' trusted-base/tools/ci_fast_posix.py; then
             mode=cold
             reason="trusted base does not implement independent acceptance lanes: full cold fallback"
           fi
@@ -942,11 +906,70 @@ jobs:
           git archive "$BASE_SHA" | tar -x -C "$base_dir"
           python3 -I -B bench/time_clock.py "$base_dir" | tee -a "$GITHUB_STEP_SUMMARY"
 
+  ci_units:
+    # Tooling tests need no compiler or predecessor download. Run them on
+    # every scheduled Linux route, including full cold acceptance.
+    name: CI tool unit tests (auxiliary)
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.linux != 'skip') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ (needs.scope.result != 'success' || needs.scope.outputs.linux_plan == '["full"]') && '3.9' || '3.12' }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact triggering revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Validate CI routing and artifact tool unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zincar-ci-units-XXXXXX")
+          trap 'rm -rf -- "$logs"' EXIT
+          # Routing cases each own a temporary Git fixture. Three workers
+          # leave capacity for the independent artifact and phase group.
+          # Both independent unit groups must finish before the aggregate passes.
+          python -I -B tests/ci_platforms.py --jobs 3 > "$logs/routing.log" 2>&1 &
+          routing=$!
+          (
+            set -e
+            sh tools/ci_reuse_main_test.sh
+            sh tools/ci_linux_summary_test.sh
+            python -I -B tests/ci_intel_anchor_pin.py
+            python -I -B tests/ci_anchor_bundle.py
+            python -I -B tests/anchor_audit.py
+            python -I -B tests/anchor_artifact.py
+            python -I -B tests/ci_intel_reuse_test.py
+            python -I -B tests/ci_intel_live_install_test.py
+            python -I -B tests/ci_linux_phases_test.py
+            python -I -B tests/ci_windows_phases_test.py
+          ) > "$logs/tools.log" 2>&1 &
+          tools=$!
+          status=0
+          wait "$routing" || status=1
+          wait "$tools" || status=1
+          echo '--- CI routing ---'
+          cat "$logs/routing.log"
+          echo '--- Artifact and phase tooling ---'
+          cat "$logs/tools.log"
+          exit "$status"
+
   linux_result:
     # Keep the existing required status name, independently of the number
     # of Linux runners. All selected jobs must actually complete successfully.
     name: Linux x86-64
-    needs: [scope, linux]
+    needs: [scope, linux, ci_units]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     permissions:
@@ -961,19 +984,22 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           LINUX_SELECTION: ${{ needs.scope.outputs.linux }}
           LINUX_RESULT: ${{ needs.linux.result }}
+          UNIT_RESULT: ${{ needs.ci_units.result }}
           LINUX_PLAN: ${{ needs.scope.outputs.linux_plan || '["full"]' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           if [[ "$SCOPE_RESULT" == success && "$LINUX_SELECTION" == skip ]]; then
             test "$LINUX_RESULT" = skipped
+            test "$UNIT_RESULT" = skipped
             echo 'Linux was not scheduled by the verified scope; no native tests ran.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           test "$LINUX_RESULT" = success
+          test "$UNIT_RESULT" = success
           if [[ "$SCOPE_RESULT" != success ]]; then LINUX_PLAN='["full"]'; fi
           case "$LINUX_PLAN" in
-            '["full"]'|'["strict-core","strict-build","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]') ;;
+            '["full"]'|'["strict-core","strict-compiler","strict-build","installed-jit","installed-core-a","installed-core-b1","installed-core-b2","extra-a","extra-b","extra-c"]') ;;
             *) echo 'Unexpected Linux lane inventory' >&2; exit 1 ;;
           esac
           # In addition to the matrix result, require the exact job set and
@@ -984,7 +1010,11 @@ jobs:
               [.jobs[] | select(.name | startswith("Linux x86-64 / "))] as $jobs |
               ([$jobs[].name] | sort) == ([$plan[] | "Linux x86-64 / " + .] | sort) and
               all($jobs[]; .head_sha == $head and .run_id == $run and
-                  .run_attempt == $attempt and .status == "completed" and .conclusion == "success")
+                  .run_attempt == $attempt and .status == "completed" and .conclusion == "success") and
+              ([.jobs[] | select(.name == "CI tool unit tests (auxiliary)")] as $tool_jobs |
+               ($tool_jobs | length) == 1 and
+               all($tool_jobs[]; .head_sha == $head and .run_id == $run and
+                  .run_attempt == $attempt and .status == "completed" and .conclusion == "success"))
             ' >/dev/null
           printf 'All scheduled Linux lanes passed: %s\n' "$LINUX_PLAN" >> "$GITHUB_STEP_SUMMARY"
 

@@ -189,7 +189,8 @@ CORE_LINUX_SECTIONS = (
 # inventory; each group still receives its own full prepared source copy.
 CORE_LINUX_LANES = {
     "core-a": ("streaming-and-contracts", "modules", "public-and-values", "growing-filter-ir"),
-    "core-b": ("cli-and-ownership", "resources", "numeric", "growing-reader-ir"),
+    "core-b1": ("cli-and-ownership", "growing-reader-ir"),
+    "core-b2": ("resources", "numeric"),
 }
 
 
@@ -197,6 +198,8 @@ def linux_core_sections(lane):
     inventory = tuple(section for group in CORE_LINUX_LANES.values() for section in group)
     if sorted(inventory) != sorted(CORE_LINUX_SECTIONS) or len(set(inventory)) != len(inventory):
         raise ValueError("Linux core runner lanes must partition the complete section inventory")
+    if lane == "core-b":
+        return CORE_LINUX_LANES["core-b1"] + CORE_LINUX_LANES["core-b2"]
     return CORE_LINUX_LANES[lane]
 
 

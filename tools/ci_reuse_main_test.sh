@@ -37,7 +37,7 @@ jq -n --arg head "$head" --argjson run "$run" --argjson attempt "$attempt" '
   repository:{id:1500105818},head_repository:{id:1500105818}}]}
 ' > "$METADATA/runs"
 jq -n --arg head "$head" --argjson run "$run" --argjson attempt "$attempt" '
-  {jobs:(["CI scope (auxiliary)","Linux x86-64","Windows x64","macOS arm64","macOS x86-64"]
+  {jobs:(["CI scope (auxiliary)","Linux x86-64","Windows x64","macOS arm64","macOS x86-64","Linux x86-64 / full","CI tool unit tests (auxiliary)"]
   | to_entries | map({id:(.key+11),name:.value,head_sha:$head,run_id:$run,
     run_attempt:$attempt,status:"completed",conclusion:"success"}))}
 ' > "$METADATA/jobs"
@@ -67,10 +67,14 @@ case "${CASE:-}/$file" in
     missing/jobs) jq 'del(.jobs[3])' "$METADATA/$file" ;;
     duplicate/jobs) jq '.jobs[4] = .jobs[3]' "$METADATA/$file" ;;
     wrong_attempt/jobs) jq '.jobs[4].run_attempt = 2' "$METADATA/$file" ;;
-    aggregate_full/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full")]' "$METADATA/$file" ;;
-    aggregate_failed/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full" | .conclusion = "failure")]' "$METADATA/$file" ;;
-    aggregate_skipped/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full" | .conclusion = "skipped")]' "$METADATA/$file" ;;
-    aggregate_shards/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / strict-core"),(.jobs[1] | .id = 37 | .name = "Linux x86-64 / strict-build"),(.jobs[1] | .id = 31 | .name = "Linux x86-64 / installed-jit"),(.jobs[1] | .id = 32 | .name = "Linux x86-64 / installed-core-a"),(.jobs[1] | .id = 33 | .name = "Linux x86-64 / installed-core-b"),(.jobs[1] | .id = 34 | .name = "Linux x86-64 / extra-a"),(.jobs[1] | .id = 35 | .name = "Linux x86-64 / extra-b"),(.jobs[1] | .id = 36 | .name = "Linux x86-64 / extra-c")]' "$METADATA/$file" ;;
+    aggregate_missing/jobs) jq 'del(.jobs[5])' "$METADATA/$file" ;;
+    aggregate_failed/jobs) jq '.jobs[5].conclusion = "failure"' "$METADATA/$file" ;;
+    aggregate_skipped/jobs) jq '.jobs[5].conclusion = "skipped"' "$METADATA/$file" ;;
+    units_missing/jobs) jq 'del(.jobs[6])' "$METADATA/$file" ;;
+    units_failed/jobs) jq '.jobs[6].conclusion="failure"' "$METADATA/$file" ;;
+    units_skipped/jobs) jq '.jobs[6].conclusion="skipped"' "$METADATA/$file" ;;
+    units_duplicate/jobs) jq '.jobs += [.jobs[6]]' "$METADATA/$file" ;;
+    aggregate_shards/jobs) jq 'del(.jobs[5]) | .jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / strict-core"),(.jobs[1] | .id = 38 | .name = "Linux x86-64 / strict-compiler"),(.jobs[1] | .id = 37 | .name = "Linux x86-64 / strict-build"),(.jobs[1] | .id = 31 | .name = "Linux x86-64 / installed-jit"),(.jobs[1] | .id = 32 | .name = "Linux x86-64 / installed-core-a"),(.jobs[1] | .id = 33 | .name = "Linux x86-64 / installed-core-b1"),(.jobs[1] | .id = 39 | .name = "Linux x86-64 / installed-core-b2"),(.jobs[1] | .id = 34 | .name = "Linux x86-64 / extra-a"),(.jobs[1] | .id = 35 | .name = "Linux x86-64 / extra-b"),(.jobs[1] | .id = 36 | .name = "Linux x86-64 / extra-c")]' "$METADATA/$file" ;;
     wrong_tree/scope) sed -E 's/tree=[0-9a-f]{40}/tree=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;
     wrong_base/scope) sed -E 's/base=[0-9a-f]{40}/base=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;
     wrong_head/scope) sed -E 's/head=[0-9a-f]{40}/head=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;
@@ -87,10 +91,7 @@ passes=0
 result=$(CASE=exact sh "$script" "$before" "$revision")
 case "$result" in *"Reused exact PR #12 tree $tree"*) :;; *) exit 1;; esac
 passes=$((passes+1))
-result=$(CASE=aggregate_full sh "$script" "$before" "$revision")
-case "$result" in *"Reused exact PR #12 tree $tree"*) :;; *) exit 1;; esac
-passes=$((passes+1))
-for scenario in unavailable no_pr ambiguous_pr wrong_pr wrong_repo wrong_workflow wrong_event skipped failure missing duplicate wrong_attempt aggregate_failed aggregate_skipped aggregate_shards wrong_tree wrong_base wrong_head wrong_number stale_attempt duplicate_proof absent_proof; do
+for scenario in unavailable no_pr ambiguous_pr wrong_pr wrong_repo wrong_workflow wrong_event skipped failure missing duplicate wrong_attempt aggregate_missing aggregate_failed aggregate_skipped units_missing units_failed units_skipped units_duplicate aggregate_shards wrong_tree wrong_base wrong_head wrong_number stale_attempt duplicate_proof absent_proof; do
     if CASE="$scenario" sh "$script" "$before" "$revision" > "$work/out" 2>&1; then
         echo "Unexpected reuse for $scenario" >&2
         exit 1
