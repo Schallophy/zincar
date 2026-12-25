@@ -70,7 +70,7 @@ case "${CASE:-}/$file" in
     aggregate_full/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full")]' "$METADATA/$file" ;;
     aggregate_failed/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full" | .conclusion = "failure")]' "$METADATA/$file" ;;
     aggregate_skipped/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / full" | .conclusion = "skipped")]' "$METADATA/$file" ;;
-    aggregate_shards/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / strict"),(.jobs[1] | .id = 31 | .name = "Linux x86-64 / installed-jit"),(.jobs[1] | .id = 32 | .name = "Linux x86-64 / installed-core-a"),(.jobs[1] | .id = 33 | .name = "Linux x86-64 / installed-core-b"),(.jobs[1] | .id = 34 | .name = "Linux x86-64 / extra")]' "$METADATA/$file" ;;
+    aggregate_shards/jobs) jq '.jobs += [(.jobs[1] | .id = 30 | .name = "Linux x86-64 / strict"),(.jobs[1] | .id = 31 | .name = "Linux x86-64 / installed-jit"),(.jobs[1] | .id = 32 | .name = "Linux x86-64 / installed-core-a"),(.jobs[1] | .id = 33 | .name = "Linux x86-64 / installed-core-b"),(.jobs[1] | .id = 34 | .name = "Linux x86-64 / extra-a"),(.jobs[1] | .id = 35 | .name = "Linux x86-64 / extra-b"),(.jobs[1] | .id = 36 | .name = "Linux x86-64 / extra-c")]' "$METADATA/$file" ;;
     wrong_tree/scope) sed -E 's/tree=[0-9a-f]{40}/tree=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;
     wrong_base/scope) sed -E 's/base=[0-9a-f]{40}/base=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;
     wrong_head/scope) sed -E 's/head=[0-9a-f]{40}/head=ffffffffffffffffffffffffffffffffffffffff/' "$METADATA/$file" ;;

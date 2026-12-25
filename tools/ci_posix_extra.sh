@@ -21,6 +21,31 @@ common=(float-f64 float-f32-format float-f32-traps float-f64-diagnostics float-f
 tasks=("${common[@]}" "${specific[@]}")
 script="$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")"
 
+select_tasks() {
+    local lane=$1
+    [[ "$lane" != all ]] || return 0
+    [[ "$target" == linux-x86_64 ]] || return 2
+    # Balance measured group costs across independently verified runners.
+    # Check the entire partition on each invocation, including group additions.
+    local a=(cabi-hosted llvm linux-contracts float-f32-format cabi-declaration-errors
+             cabi-llvm-opt linux-generic-enum-templates cabi-native-opt linux-generic-enums linux-intel-macho)
+    local b=(linux-elf-compat linux-storage linux-cross float-f64 float-ir cabi-llvm-plain
+             float-f32 cabi-native-plain float-f64-diagnostics cabi-ffi-errors)
+    local c=(linux-generic-functions linux-native-safety linux-values linux-ast-chunks
+             float-f32-traps linux-codegen float-f32-diagnostics linux-zjq cabi-float cabi-common)
+    if [[ "$(printf '%s\n' "${tasks[@]}" | LC_ALL=C sort)" != \
+          "$(printf '%s\n' "${a[@]}" "${b[@]}" "${c[@]}" | LC_ALL=C sort)" ]]; then
+        echo 'Incomplete or duplicated Linux extra lane inventory' >&2
+        return 2
+    fi
+    case "$lane" in
+        extra-a) tasks=("${a[@]}") ;;
+        extra-b) tasks=("${b[@]}") ;;
+        extra-c) tasks=("${c[@]}") ;;
+        *) echo "Unknown extra lane: $lane" >&2; return 2 ;;
+    esac
+}
+
 run_task() {
     case "$1" in
         float-*)
@@ -160,7 +185,8 @@ run_task() {
 }
 
 if [[ "${1:-}" == --list ]]; then
-    [[ $# == 1 ]]
+    [[ $# -le 2 ]]
+    select_tasks "${2:-all}"
     printf '%s\n' "${tasks[@]}"
     exit
 fi
@@ -183,7 +209,9 @@ if [[ "${1:-}" == --worker ]]; then
 fi
 
 workers=${1:-4}
-[[ $# -le 1 && "$workers" =~ ^[1-9][0-9]*$ ]] || exit 2
+lane=${2:-all}
+[[ $# -le 2 && "$workers" =~ ^[1-9][0-9]*$ ]] || exit 2
+select_tasks "$lane"
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zincar-extra-XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -192,7 +220,9 @@ trap 'exit 1' HUP INT TERM
 # order and include each remaining task exactly once. Other hosts retain
 # their platform-specific ordering and every worker reports its real status.
 dispatch=("${specific[@]}" "${common[@]}")
-if [[ "$target" == linux-x86_64 ]]; then
+if [[ "$lane" != all ]]; then
+    dispatch=("${tasks[@]}")
+elif [[ "$target" == linux-x86_64 ]]; then
     priority=(cabi-hosted linux-generic-functions llvm float-f64 linux-native-safety linux-elf-compat
               linux-storage linux-cross linux-values linux-intel-macho linux-generic-enum-templates)
     dispatch=("${priority[@]}")
