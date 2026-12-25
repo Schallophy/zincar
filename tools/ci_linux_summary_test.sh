@@ -31,7 +31,7 @@ EOF
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH"
 full='["full"]'
-shards='["strict-core","strict-compiler","strict-build","installed-jit","installed-core-a","installed-core-b1","installed-core-b2","extra-a","extra-b","extra-c"]'
+shards='["strict-core","strict-compiler","strict-build","installed-jit","installed-core-a","installed-core-b1","installed-core-b2","extra-a","extra-b","extra-c","extra-d","extra-e"]'
 plan_case() {
     : > "$GITHUB_OUTPUT"
     GITHUB_EVENT_NAME="$1" LINUX="$2" COLD="$3" PREDECESSOR="$4" bash "$work/plan"
@@ -43,14 +43,14 @@ plan_case pull_request run run pin "$full"
 plan_case pull_request skip skip pin "$full"
 plan_case push run skip pin "$full"
 plan_case schedule run run '' "$full"
-# The script's full inventory must equal the union of all three extra lanes,
+# The script's full inventory must equal the union of all five extra lanes,
 # including multiplicity. Each lane must be nonempty and Linux-only.
 bash "$root/tools/ci_posix_extra.sh" linux-x86_64 --list | LC_ALL=C sort > "$work/all-extra"
-for lane in extra-a extra-b extra-c; do
+for lane in extra-a extra-b extra-c extra-d extra-e; do
     bash "$root/tools/ci_posix_extra.sh" linux-x86_64 --list "$lane" > "$work/$lane"
     test -s "$work/$lane"
 done
-cat "$work/extra-a" "$work/extra-b" "$work/extra-c" | LC_ALL=C sort > "$work/partition-extra"
+cat "$work/extra-a" "$work/extra-b" "$work/extra-c" "$work/extra-d" "$work/extra-e" | LC_ALL=C sort > "$work/partition-extra"
 cmp "$work/all-extra" "$work/partition-extra"
 if bash "$root/tools/ci_posix_extra.sh" macos-aarch64 --list extra-a >/dev/null 2>&1 ||
    bash "$root/tools/ci_posix_extra.sh" linux-x86_64 --list unknown >/dev/null 2>&1; then
@@ -90,6 +90,7 @@ reject success run success '["strict","installed","extra"]'
 reject success run success '["strict","installed-jit","installed-core-a","installed-core-b","extra"]'
 reject success run success '["strict","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
 reject success run success '["strict-core","strict-build","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
+reject success run success '["strict-core","strict-compiler","strict-build","installed-jit","installed-core-a","installed-core-b1","installed-core-b2","extra-a","extra-b","extra-c"]'
 reject success run success "$shards" skipped
 reject success run success "$shards" failure
 for mutation in 'del(.jobs[1])' '.jobs[1].conclusion="failure"' \

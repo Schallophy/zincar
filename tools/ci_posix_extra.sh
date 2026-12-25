@@ -27,14 +27,15 @@ select_tasks() {
     [[ "$target" == linux-x86_64 ]] || return 2
     # Balance measured group costs across independently verified runners.
     # Check the entire partition on each invocation, including group additions.
-    local a=(cabi-hosted llvm linux-contracts float-f32-format cabi-declaration-errors
-             cabi-llvm-opt linux-generic-enum-templates cabi-native-opt linux-generic-enums linux-intel-macho)
-    local b=(linux-elf-compat linux-storage linux-cross float-f64 float-ir cabi-llvm-plain
-             float-f32 cabi-native-plain float-f64-diagnostics cabi-ffi-errors)
-    local c=(linux-generic-functions linux-native-safety linux-values linux-ast-chunks
-             float-f32-traps linux-codegen float-f32-diagnostics linux-zjq cabi-float cabi-common)
+    local a=(linux-generic-functions linux-values float-f64 linux-codegen
+             float-f32-diagnostics linux-generic-enums cabi-common)
+    local b=(linux-native-safety llvm cabi-native-plain cabi-declaration-errors
+             float-f32 float-f64-diagnostics)
+    local c=(linux-elf-compat cabi-llvm-plain linux-ast-chunks cabi-llvm-opt linux-zjq)
+    local d=(cabi-hosted linux-contracts float-f32-format cabi-float cabi-ffi-errors linux-intel-macho)
+    local e=(linux-storage linux-cross float-ir float-f32-traps linux-generic-enum-templates cabi-native-opt)
     if [[ "$(printf '%s\n' "${tasks[@]}" | LC_ALL=C sort)" != \
-          "$(printf '%s\n' "${a[@]}" "${b[@]}" "${c[@]}" | LC_ALL=C sort)" ]]; then
+          "$(printf '%s\n' "${a[@]}" "${b[@]}" "${c[@]}" "${d[@]}" "${e[@]}" | LC_ALL=C sort)" ]]; then
         echo 'Incomplete or duplicated Linux extra lane inventory' >&2
         return 2
     fi
@@ -42,6 +43,8 @@ select_tasks() {
         extra-a) tasks=("${a[@]}") ;;
         extra-b) tasks=("${b[@]}") ;;
         extra-c) tasks=("${c[@]}") ;;
+        extra-d) tasks=("${d[@]}") ;;
+        extra-e) tasks=("${e[@]}") ;;
         *) echo "Unknown extra lane: $lane" >&2; return 2 ;;
     esac
 }
