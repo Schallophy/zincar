@@ -31,7 +31,7 @@ EOF
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH"
 full='["full"]'
-shards='["strict-core","strict-build","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
+shards='["strict-core","strict-compiler","strict-build","installed-jit","installed-core-a","installed-core-b1","installed-core-b2","extra-a","extra-b","extra-c"]'
 plan_case() {
     : > "$GITHUB_OUTPUT"
     GITHUB_EVENT_NAME="$1" LINUX="$2" COLD="$3" PREDECESSOR="$4" bash "$work/plan"
@@ -59,12 +59,17 @@ if bash "$root/tools/ci_posix_extra.sh" macos-aarch64 --list extra-a >/dev/null 
 fi
 jobs() {
     jq -n --argjson lanes "$1" --arg head "$HEAD_SHA" '
-        {jobs: [$lanes[] | {name:("Linux x86-64 / " + .),head_sha:$head,
-          run_id:12,run_attempt:2,status:"completed",conclusion:"success"}]}
+        {jobs: ([$lanes[] | {name:("Linux x86-64 / " + .),head_sha:$head,
+          run_id:12,run_attempt:2,status:"completed",conclusion:"success"}] +
+          [{name:"CI tool unit tests (auxiliary)",head_sha:$head,run_id:12,run_attempt:2,
+            status:"completed",conclusion:"success"}])}
     ' > "$JOBS_JSON"
 }
 summary() {
-    SCOPE_RESULT="$1" LINUX_SELECTION="$2" LINUX_RESULT="$3" LINUX_PLAN="$4" bash "$work/summary"
+    unit=success
+    if [ "$2" = skip ]; then unit=skipped; fi
+    SCOPE_RESULT="$1" LINUX_SELECTION="$2" LINUX_RESULT="$3" LINUX_PLAN="$4" \
+        UNIT_RESULT="${5:-$unit}" bash "$work/summary"
 }
 reject() {
     if summary "$@" >/dev/null 2>&1; then
@@ -84,6 +89,9 @@ reject success run success '["strict","extra"]'
 reject success run success '["strict","installed","extra"]'
 reject success run success '["strict","installed-jit","installed-core-a","installed-core-b","extra"]'
 reject success run success '["strict","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
+reject success run success '["strict-core","strict-build","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
+reject success run success "$shards" skipped
+reject success run success "$shards" failure
 for mutation in 'del(.jobs[1])' '.jobs[1].conclusion="failure"' \
     '.jobs[1].conclusion="skipped"' '.jobs[1].run_attempt=1' \
     '.jobs[1].head_sha="wrong"' '.jobs += [.jobs[0]]'; do
@@ -92,6 +100,16 @@ for mutation in 'del(.jobs[1])' '.jobs[1].conclusion="failure"' \
     mv "$work/mutated" "$JOBS_JSON"
     reject success run success "$shards"
 done
+for mutation in 'del(.jobs[-1])' '.jobs[-1].conclusion="skipped"' \
+    '.jobs[-1].conclusion="failure"' '.jobs[-1].run_attempt=1' \
+    '.jobs[-1].head_sha="wrong"' '.jobs += [.jobs[-1]]'; do
+    jobs "$shards"
+    jq "$mutation" "$JOBS_JSON" > "$work/mutated"
+    mv "$work/mutated" "$JOBS_JSON"
+    reject success run success "$shards"
+done
+jobs "$full"
+reject success run success "$full" skipped
 summary success skip skipped "$full"
 reject success skip success "$full"
 reject failure skip skipped "$full"

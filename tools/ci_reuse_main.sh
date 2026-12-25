@@ -64,8 +64,7 @@ while IFS="$(printf '\t')" read -r run attempt; do
     gh api "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=100" > "$work/jobs" || continue
     jq -e --arg head "$head" --argjson run "$run" --argjson attempt "$attempt" '
       .jobs as $jobs |
-      (([$jobs[].name] | sort) == (["CI scope (auxiliary)","Linux x86-64","Windows x64","macOS arm64","macOS x86-64"] | sort) or
-       ([$jobs[].name] | sort) == (["CI scope (auxiliary)","Linux x86-64","Linux x86-64 / full","Windows x64","macOS arm64","macOS x86-64"] | sort)) and
+      ([$jobs[].name] | sort) == (["CI scope (auxiliary)","CI tool unit tests (auxiliary)","Linux x86-64","Linux x86-64 / full","Windows x64","macOS arm64","macOS x86-64"] | sort) and
       all($jobs[]; .head_sha == $head and .run_id == $run and .run_attempt == $attempt and
         .status == "completed" and .conclusion == "success" and (.id|type) == "number" and .id > 0)
     ' "$work/jobs" >/dev/null || continue
