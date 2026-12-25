@@ -426,47 +426,106 @@ fn main(hp, sp) i64 {
         tst_bad(st, "clang not found in PATH for the build-time link");
         return tst_summary(st, "native_driver");
     }
-    let cc = alloc(16 * 8);
-    put64(cc + 0, z1);
-    put64(cc + 8, entry);
-    put64(cc + 16, target_arg);
-    put64(cc + 24, hosted_emit);
-    put64(cc + 32, "--c-abi");
-    put64(cc + 40, "--module-source=compiler/stack_model.zcr");
-    put64(cc + 48, "--module-source=compiler/stack.zcr");
-    put64(cc + 56, "--module-source=compiler/as_arm64.zcr");
-    put64(cc + 64, "--module-source=compiler/as_span.zcr");
-    put64(cc + 72, "--module-source=compiler/as_symbol_sizes.zcr");
-    put64(cc + 80, "--module-source=compiler/as_branch.zcr");
-    put64(cc + 88, "--module-source=tools/native_driver_core.zcr");
-    put64(cc + 96, 0);
-    let cc_code = tst_output(cc, env, driver_s);
-    if (cc_code == 0) { tst_ok(st, "compiler emits the C-ABI driver object assembly"); }
-    else { tst_bad(st, "compiler failed to build tools/native_driver_cabi.zcr"); }
-    let clargs = alloc(12 * 8);
-    var cj = 0;
-    put64(clargs + cj * 8, clang); cj = cj + 1;
-    put64(clargs + cj * 8, "-O2"); cj = cj + 1;
-    if (mac == 0) {
-        put64(clargs + cj * 8, "-static"); cj = cj + 1;
-        put64(clargs + cj * 8, "-Wl,-z,noexecstack"); cj = cj + 1;
-    }
+    let out = alloc(ND_OUT_CAP);
+    let errbuf = alloc(65536);
+    let elenp = alloc(8);
+    let pkgroot1 = alloc(1024);
+    let pkgroot2 = alloc(1024);
+    tst_path(pkgroot1, scratch, "pkg1");
+    tst_path(pkgroot2, scratch, "pkg2");
+    let pkgdir1 = alloc(1024);
+    let pkgdir2 = alloc(1024);
+    zcr_str_concat3(pkgdir1, 1024, pkgroot1, "/zincar-native-ndtest-", target);
+    zcr_str_concat3(pkgdir2, 1024, pkgroot2, "/zincar-native-ndtest-", target);
+    let pkg_env = alloc(12 * 8);
+    let env_c1 = alloc(1024);
+    let env_as = alloc(1024);
+    let env_clang = alloc(1024);
+    zcr_str_concat(env_c1, 1024, "ZINCAR_C1=", z1);
+    zcr_str_concat(env_as, 1024, "ZINCAR_AS=", zas);
+    zcr_str_concat(env_clang, 1024, "CLANG=", clang);
+    var pi = 0;
+    put64(pkg_env + pi * 8, "/usr/bin/env"); pi = pi + 1;
+    put64(pkg_env + pi * 8, "ZINCAR_NATIVE_VERSION=ndtest"); pi = pi + 1;
+    put64(pkg_env + pi * 8, env_c1); pi = pi + 1;
+    put64(pkg_env + pi * 8, env_as); pi = pi + 1;
+    put64(pkg_env + pi * 8, env_clang); pi = pi + 1;
+    put64(pkg_env + pi * 8, "/bin/sh"); pi = pi + 1;
+    put64(pkg_env + pi * 8, "tools/package-native.sh"); pi = pi + 1;
+    put64(pkg_env + pi * 8, "build"); pi = pi + 1;
+    put64(pkg_env + pi * 8, pkgroot1); pi = pi + 1;
+    put64(pkg_env + pi * 8, 0);
+    var pb = 0;
+    var pb2_code = 127;
     if (mac == 2) {
-        put64(clargs + cj * 8, "-arch"); cj = cj + 1;
-        put64(clargs + cj * 8, "x86_64"); cj = cj + 1;
+        let cc = alloc(16 * 8);
+        put64(cc + 0, z1);
+        put64(cc + 8, entry);
+        put64(cc + 16, target_arg);
+        put64(cc + 24, hosted_emit);
+        put64(cc + 32, "--c-abi");
+        put64(cc + 40, "--module-source=compiler/stack_model.zcr");
+        put64(cc + 48, "--module-source=compiler/stack.zcr");
+        put64(cc + 56, "--module-source=compiler/as_arm64.zcr");
+        put64(cc + 64, "--module-source=compiler/as_span.zcr");
+        put64(cc + 72, "--module-source=compiler/as_symbol_sizes.zcr");
+        put64(cc + 80, "--module-source=compiler/as_branch.zcr");
+        put64(cc + 88, "--module-source=tools/native_driver_core.zcr");
+        put64(cc + 96, 0);
+        let cc_code = tst_output(cc, env, driver_s);
+        if (cc_code == 0) { tst_ok(st, "compiler emits the C-ABI driver object assembly"); }
+        else { tst_bad(st, "compiler failed to build tools/native_driver_cabi.zcr"); }
+        let clargs = alloc(12 * 8);
+        var cj = 0;
+        put64(clargs + cj * 8, clang); cj = cj + 1;
+        put64(clargs + cj * 8, "-O2"); cj = cj + 1;
+        if (mac == 0) {
+            put64(clargs + cj * 8, "-static"); cj = cj + 1;
+            put64(clargs + cj * 8, "-Wl,-z,noexecstack"); cj = cj + 1;
+        }
+        if (mac == 2) {
+            put64(clargs + cj * 8, "-arch"); cj = cj + 1;
+            put64(clargs + cj * 8, "x86_64"); cj = cj + 1;
+        }
+        put64(clargs + cj * 8, "tools/native_driver_host.c"); cj = cj + 1;
+        put64(clargs + cj * 8, driver_s); cj = cj + 1;
+        put64(clargs + cj * 8, "-o"); cj = cj + 1;
+        put64(clargs + cj * 8, driver_bin); cj = cj + 1;
+        put64(clargs + cj * 8, 0);
+        var built = 0;
+        if (cc_code == 0) {
+            let link_code = tst_run(clargs, build_env);
+            if (link_code == 0 && tst_chmod_x(driver_bin) == 0) { built = 1; }
+        }
+        if (built != 0) { tst_ok(st, "clang links the host and driver object into one executable"); }
+        else { tst_bad(st, "failed to link the native driver"); return tst_summary(st, "native_driver"); }
+    } else {
+        // Run the real package producer twice, not a third equivalent driver
+        // build. Exercise the binary delivered by the first fresh package.
+        // Independent builds use the same immutable supplied tool pair but distinct
+        // package roots. Wait for the second result before comparing any bytes.
+        let pb2_pid = zcr_fork();
+        if (pb2_pid == 0) {
+            put64(pkg_env + 8 * 8, pkgroot2);
+            let pb2_child = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
+                                         errbuf, 65535, elenp);
+            sys_exit(tst_code(pb2_child));
+        }
+        pb = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
+                               errbuf, 65535, elenp);
+        if (pb2_pid > 0) { pb2_code = tst_wait(pb2_pid); }
+        if (tst_code(pb) != 0) {
+            tst_bad(st, "first package source build failed");
+            return tst_summary(st, "native_driver");
+        }
+        tst_ok(st, "fresh package compiles and links the current C-ABI driver");
+        if (pb2_code != 0) {
+            tst_bad(st, "independent second package source build failed");
+            return tst_summary(st, "native_driver");
+        }
+        tst_ok(st, "independent second package compiles and links the driver");
+        tst_path(driver_bin, pkgdir1, "bin/zincar");
     }
-    put64(clargs + cj * 8, "tools/native_driver_host.c"); cj = cj + 1;
-    put64(clargs + cj * 8, driver_s); cj = cj + 1;
-    put64(clargs + cj * 8, "-o"); cj = cj + 1;
-    put64(clargs + cj * 8, driver_bin); cj = cj + 1;
-    put64(clargs + cj * 8, 0);
-    var built = 0;
-    if (cc_code == 0) {
-        let link_code = tst_run(clargs, build_env);
-        if (link_code == 0 && tst_chmod_x(driver_bin) == 0) { built = 1; }
-    }
-    if (built != 0) { tst_ok(st, "clang links the host and driver object into one executable"); }
-    else { tst_bad(st, "failed to link the native driver"); return tst_summary(st, "native_driver"); }
     if (nd_executable(driver_bin, mac) != 0) { tst_ok(st, "driver matches the expected host executable format"); }
     else { tst_bad(st, "driver executable format mismatch"); }
 
@@ -510,7 +569,7 @@ fn main(hp, sp) i64 {
     tst_path(cleanbin, scratch, "bin");
     if (sys_mkdir(cleanbin, 511) != 0 && sys_access(cleanbin, 0) != 0) { return 1; }
     tst_path(clean_x, cleanbin, "zincar");
-    if (nd_copy_file(driver_bin, clean_x) != 0) { tst_ok(st, "only zincar copied to clean bin"); }
+    if (nd_copy_file(driver_bin, clean_x) != 0 && tst_files_equal(driver_bin, clean_x, build_env) != 0) { tst_ok(st, "only zincar copied to clean bin"); }
     else { tst_bad(st, "cannot copy the executable"); return tst_summary(st, "native_driver"); }
     sys_unlink(driver_s);
 
@@ -538,7 +597,6 @@ fn main(hp, sp) i64 {
     tst_write_str(f_std, "use std.io\nuse greeting\nfn main() i64 {\n    if (io::println(\"native driver std.io\") != 0) { return 1; }\n    return greeting::answer() + 2;\n}\n", env);
     tst_write_str(f_bad, "fn main() i64 { return missing; }\n", env);
 
-    let out = alloc(ND_OUT_CAP);
     tst_out("[3/13] trivial program: build by name on PATH, empty cwd, clean env\n");
     let r1 = nd_run_shell("exec zincar build trivial.zcr -o trivial", work, clean_env, out, ND_OUT_CAP - 1);
     if (tst_code(r1) == 0 && tst_len(r1) == 0) { tst_ok(st, "trivial build exits 0 with empty stdout/stderr"); }
@@ -764,8 +822,6 @@ fn main(hp, sp) i64 {
     let empty_env = alloc(16);
     put64(empty_env + 0, 0);
     put64(empty_env + 8, 0);
-    let errbuf = alloc(65536);
-    let elenp = alloc(8);
     put64(elenp, 0);
     let args_av = alloc(16 * 8);
     put64(args_av + 0, clean_x);
@@ -1199,43 +1255,6 @@ fn main(hp, sp) i64 {
         tst_ok(st, "default run without --cache writes no cache files");
     } else { tst_bad(st, "default run wrote to cache or printed diagnostics"); }
     tst_out("[14/14] package layout, checksums, clean-environment verify and reproducibility\n");
-    let pkgroot1 = alloc(1024);
-    let pkgroot2 = alloc(1024);
-    tst_path(pkgroot1, scratch, "pkg1");
-    tst_path(pkgroot2, scratch, "pkg2");
-    let pkgdir1 = alloc(1024);
-    let pkgdir2 = alloc(1024);
-    zcr_str_concat3(pkgdir1, 1024, pkgroot1, "/zincar-native-ndtest-", target);
-    zcr_str_concat3(pkgdir2, 1024, pkgroot2, "/zincar-native-ndtest-", target);
-    let pkg_env = alloc(12 * 8);
-    let env_c1 = alloc(1024);
-    let env_as = alloc(1024);
-    let env_clang = alloc(1024);
-    zcr_str_concat(env_c1, 1024, "ZINCAR_C1=", z1);
-    zcr_str_concat(env_as, 1024, "ZINCAR_AS=", zas);
-    zcr_str_concat(env_clang, 1024, "CLANG=", clang);
-    var pi = 0;
-    put64(pkg_env + pi * 8, "/usr/bin/env"); pi = pi + 1;
-    put64(pkg_env + pi * 8, "ZINCAR_NATIVE_VERSION=ndtest"); pi = pi + 1;
-    put64(pkg_env + pi * 8, env_c1); pi = pi + 1;
-    put64(pkg_env + pi * 8, env_as); pi = pi + 1;
-    put64(pkg_env + pi * 8, env_clang); pi = pi + 1;
-    put64(pkg_env + pi * 8, "/bin/sh"); pi = pi + 1;
-    put64(pkg_env + pi * 8, "tools/package-native.sh"); pi = pi + 1;
-    put64(pkg_env + pi * 8, "build"); pi = pi + 1;
-    put64(pkg_env + pi * 8, pkgroot1); pi = pi + 1;
-    put64(pkg_env + pi * 8, 0);
-    // Independent builds use the same immutable supplied tool pair but distinct
-    // package roots. Wait for the second result before comparing any bytes.
-    let pb2_pid = zcr_fork();
-    if (pb2_pid == 0) {
-        put64(pkg_env + 8 * 8, pkgroot2);
-        let pb2_child = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
-                                     errbuf, 65535, elenp);
-        sys_exit(tst_code(pb2_child));
-    }
-    let pb = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
-                           errbuf, 65535, elenp);
     let pkg_names = alloc(4 * 8);
     put64(pkg_names + 0, "bin");
     put64(pkg_names + 8, "LICENSE");
@@ -1281,8 +1300,6 @@ fn main(hp, sp) i64 {
         tst_find(out, tst_len(pv), "Clean-environment verification passed") >= 0) {
         tst_ok(st, "package verify passes checksums and clean-environment check/build/run");
     } else { tst_bad(st, "package clean-environment verification failed"); }
-    var pb2_code = 127;
-    if (pb2_pid > 0) { pb2_code = tst_wait(pb2_pid); }
     let exe1 = alloc(1024);
     let exe2 = alloc(1024);
     tst_path(exe1, pkg_bin, "zincar");

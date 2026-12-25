@@ -848,24 +848,26 @@ fn main(hp, sp) i64 {
         tst_bad(st, "zincar test --list is missing an entry");
     }
 
-    let ir_before = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+    // The full IR suite is independently scheduled by the strict runner.
+    // Use a small real suite here to prove named selection and scratch cleanup.
+    let named_before = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
     put64(av + 0, build);
     put64(av + 8, "test");
-    put64(av + 16, "ir");
+    put64(av + 16, "bytes");
     put64(av + 24, 0);
-    let ir_result = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    let ir_rc = tst_code(ir_result);
-    let ir_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
-    if (ir_rc == 0) {
-        tst_ok(st, "zincar test ir (run existing suite)");
+    let named_result = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let named_rc = tst_code(named_result);
+    let named_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+    if (named_rc == 0 && tst_find(obuf, tst_len(named_result), "bytes PASS (") >= 0) {
+        tst_ok(st, "zincar test bytes (run selected existing suite)");
     } else {
-        bz_baddiag(st, "zincar test ir failed", ebuf, get64(stats));
+        bz_baddiag(st, "zincar test bytes failed", ebuf, get64(stats));
         tst_out(obuf);
     }
-    if (ir_before >= 0 && ir_after == ir_before) {
-        tst_ok(st, "zincar test ir leaves no new /tmp/zcr-run-* directory");
+    if (named_before >= 0 && named_after == named_before) {
+        tst_ok(st, "zincar test bytes leaves no new /tmp/zcr-run-* directory");
     } else {
-        tst_bad(st, "zincar test ir left a /tmp/zcr-run-* directory");
+        tst_bad(st, "zincar test bytes left a /tmp/zcr-run-* directory");
     }
 
     // Scratch-directory cleanup, explicit retention and stale-directory sweep.
