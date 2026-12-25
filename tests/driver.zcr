@@ -104,22 +104,19 @@ fn dv_hash(sha, path, out, env) i64 {
     return n;
 }
 
-fn dv_build_sha(st, z1, zas, tflag, cas, bin, env, buf, cap) i64 {
+fn dv_build_sha(st, z1, zas, tflag, cas, bin, env) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, z1);
     put64(av + 8, "tools/sha256.zcr");
     put64(av + 16, tflag);
     put64(av + 24, 0);
-    var r = tst_capture(av, env, buf, cap);
-    if (tst_code(r) != 0) { return 0; }
-    if (tst_write_n(cas, buf, tst_len(r), env) != 0) { return 0; }
+    // Keep artifact bytes separate from bounded diagnostic capture.
+    if (tst_output(av, env, cas) != 0) { return 0; }
     put64(av + 0, zas);
     put64(av + 8, cas);
     put64(av + 16, tflag);
     put64(av + 24, 0);
-    r = tst_capture(av, env, buf, cap);
-    if (tst_code(r) != 0) { return 0; }
-    if (tst_write_n(bin, buf, tst_len(r), env) != 0) { return 0; }
+    if (tst_output(av, env, bin) != 0) { return 0; }
     if (tst_chmod_x(bin) != 0) { return 0; }
     return 1;
 }
@@ -494,7 +491,7 @@ fn main(hp, sp) i64 {
     tst_out("[1/6] Build: seed1 / seed-as -> zincar1 / zincar-as\n");
     var built = 0;
     if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
-        built = dv_build_sha(st, z1, zas, tflag, shacas, shabin, env, buf, IR_CAP - 1);
+        built = dv_build_sha(st, z1, zas, tflag, shacas, shabin, env);
     }
     if (built == 0) {
         tst_bad(st, "failed to build compiler/main.zcr or seed tool");
