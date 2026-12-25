@@ -53,10 +53,12 @@ build_zincar() { # name, mode-flag (or empty)
     out="$tmp/$name.z"
     if [ -n "$mode" ]; then
         # shellcheck disable=SC2086
-        "$ZINCAR" build --opt $mode "experiments/clbg/$name.zcr" -o "$out" \
+        "$ZINCAR" build --opt $mode "experiments/clbg/$name.zcr" \
+            --module-source experiments/clbg/clbg_util.zcr -o "$out" \
             || fail "zincar build $name.zcr ($mode)"
     else
-        "$ZINCAR" build --opt "experiments/clbg/$name.zcr" -o "$out" \
+        "$ZINCAR" build --opt "experiments/clbg/$name.zcr" \
+            --module-source experiments/clbg/clbg_util.zcr -o "$out" \
             || fail "zincar build $name.zcr"
     fi
 }
