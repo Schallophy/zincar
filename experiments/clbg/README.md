@@ -81,7 +81,10 @@ and `run.sh` checks both explicitly.
   Each is `main(hp, sp) i64` and reads `CLBG_N` from `sp`.
 - `reversecomplement.zcr`, `knucleotide.zcr`, `regexredux.zcr` — the
   stdin-driven FASTA ports.
-- `clbg_util.zcr` — shared `CLBG_N` parser and fixed-nine-decimal formatter.
+- `clbg_util.zcr` — named local module (`module clbg_util;`) with the shared
+  `CLBG_N` parser and fixed-nine-decimal formatter. Builds register it with
+  `--module-source experiments/clbg/clbg_util.zcr`; the CLBG Zincar sources use
+  modules and contain no textual `include` directives.
 - `c/nbody.c`, `c/spectralnorm.c`, `c/fannkuchredux.c`, `c/mandelbrot.c`,
   `c/fasta.c`, `c/binarytrees.c`, `c/pidigits.c` — C oracles/baselines
   mirroring the official algorithms.
@@ -94,38 +97,39 @@ and `run.sh` checks both explicitly.
 From the repository root:
 
 ```sh
-./bin/zincar build --opt experiments/clbg/nbody.zcr -o /tmp/nbody
+clbg_util=experiments/clbg/clbg_util.zcr
+
+./bin/zincar build --opt experiments/clbg/nbody.zcr --module-source "$clbg_util" -o /tmp/nbody
 CLBG_N=1000 /tmp/nbody            # published correctness output
 /tmp/nbody                        # official timed size (slow)
 
-./bin/zincar build --opt experiments/clbg/spectralnorm.zcr -o /tmp/spectralnorm
+./bin/zincar build --opt experiments/clbg/spectralnorm.zcr --module-source "$clbg_util" -o /tmp/spectralnorm
 /tmp/spectralnorm                 # 1.274224153
 
-./bin/zincar build --opt experiments/clbg/fannkuchredux.zcr -o /tmp/fannkuch
+./bin/zincar build --opt experiments/clbg/fannkuchredux.zcr --module-source "$clbg_util" -o /tmp/fannkuch
 /tmp/fannkuch                     # both official lines
 
-./bin/zincar build --opt experiments/clbg/mandelbrot.zcr -o /tmp/mandelbrot
+./bin/zincar build --opt experiments/clbg/mandelbrot.zcr --module-source "$clbg_util" -o /tmp/mandelbrot
 CLBG_N=200 /tmp/mandelbrot > /tmp/mandelbrot.pbm
 
-./bin/zincar build --opt experiments/clbg/fasta.zcr -o /tmp/fasta
+./bin/zincar build --opt experiments/clbg/fasta.zcr --module-source "$clbg_util" -o /tmp/fasta
 CLBG_N=1000 /tmp/fasta
 
-./bin/zincar build --opt experiments/clbg/binarytrees.zcr -o /tmp/binarytrees
+./bin/zincar build --opt experiments/clbg/binarytrees.zcr --module-source "$clbg_util" -o /tmp/binarytrees
 CLBG_N=10 /tmp/binarytrees
 
-./bin/zincar build --opt experiments/clbg/pidigits.zcr -o /tmp/pidigits
+./bin/zincar build --opt experiments/clbg/pidigits.zcr --module-source "$clbg_util" -o /tmp/pidigits
 CLBG_N=100 /tmp/pidigits
 
-./bin/zincar build --opt experiments/clbg/fasta.zcr -o /tmp/fasta
 CLBG_N=1000 /tmp/fasta > /tmp/input.fa
 
-./bin/zincar build --opt experiments/clbg/reversecomplement.zcr -o /tmp/revcomp
+./bin/zincar build --opt experiments/clbg/reversecomplement.zcr --module-source "$clbg_util" -o /tmp/revcomp
 /tmp/revcomp < /tmp/input.fa > /tmp/revcomp.fa
 
-./bin/zincar build --opt experiments/clbg/knucleotide.zcr -o /tmp/knucleotide
+./bin/zincar build --opt experiments/clbg/knucleotide.zcr --module-source "$clbg_util" -o /tmp/knucleotide
 /tmp/knucleotide < /tmp/input.fa
 
-./bin/zincar build --opt experiments/clbg/regexredux.zcr -o /tmp/regexredux
+./bin/zincar build --opt experiments/clbg/regexredux.zcr --module-source "$clbg_util" -o /tmp/regexredux
 /tmp/regexredux < /tmp/input.fa
 ```
 

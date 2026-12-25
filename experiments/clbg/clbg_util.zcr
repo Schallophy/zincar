@@ -1,4 +1,8 @@
-// clbg_util.zcr — shared helpers for the pure-compute CLBG ports.
+module clbg_util;
+
+use std.io;
+
+// clbg_util — shared helpers for the pure-compute CLBG ports.
 //
 // CLBG_N is an optional decimal override for the benchmark size. The official
 // default and a per-program supported maximum are passed by the caller; a
@@ -8,22 +12,52 @@
 // clbg_fixed9 implements C's printf("%0.9f") for the small magnitudes these
 // benchmarks print. f-strings are shortest-form, so scaling by 1e9 and printing
 // the integer part plus nine zero-padded fraction digits is the direct route.
-//
-// This file deliberately uses the sliceio spellings (io_write_*) rather than
-// the std.io namespace: an included helper is not a module, and a `use` in the
-// importing program does not make `io::` visible here.
-
-include "../../lib/sliceio.zcr";
-include "../../lib/env.zcr";
 
 const CLBG_STDOUT = 1;
 const CLBG_STDERR = 2;
 const CLBG_BILLION = 1000000000;
 const CLBG_HALF_BITS: u64 = 4602678819172646912;  // 0.5
 
+// Read an environment entry from the initial process stack. The returned str
+// borrows that stack block and stays valid for the life of the process.
+fn clbg_env_get(sp: i64, key: str) str {
+    if (sp <= 0 || key == 0) { return 0; }
+    var argc = 0;
+    unsafe { argc = get64(sp); }
+    if (argc < 0) { return 0; }
+    var klen = 0;
+    unsafe {
+        while (get8(key + klen) != 0) { klen = klen + 1; }
+    }
+    let envp = sp + 16 + argc * 8;
+    var i = 0;
+    while (1) {
+        var entry: str = 0;
+        unsafe { entry = get64(envp + i * 8); }
+        if (entry == 0) { return 0; }
+        var matched = 1;
+        var j = 0;
+        unsafe {
+            while (j < klen) {
+                if (get8(entry + j) != get8(key + j)) {
+                    matched = 0;
+                    break;
+                }
+                j = j + 1;
+            }
+            if (matched != 0 && get8(entry + klen) == 61) {
+                let value: str = ptr(entry) + klen + 1;
+                return value;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 // Checked decimal integer output. The buffer is caller-owned stack storage and
-// one io_write_all drains it, so this never names a raw pointer.
-fn clbg_write_i64(fd: i64, value: i64) i64 {
+// one io::write_all drains it, so this never names a raw pointer.
+pub fn clbg_write_i64(fd: i64, value: i64) i64 {
     var buf: [24]u8 = [];
     var i = 24;
     var m = value;
@@ -44,47 +78,48 @@ fn clbg_write_i64(fd: i64, value: i64) i64 {
         i = i - 1;
         buf[i] = 45;
     }
-    let r = io_write_all(fd, buf[i..24]);
+    let r = io::write_all(fd, buf[i..24]);
     if (r < 0) { return r; }
     if (r != 24 - i) { return 0 - 5; }
     return 0;
 }
 
 fn clbg_n_fail(name: str, max: i64) i64 {
-    if (io_write_str(CLBG_STDERR, name) != 0) { return 0 - 5; }
-    if (io_write_str(CLBG_STDERR,
+    if (io::write_text(self::CLBG_STDERR, name) != 0) { return 0 - 5; }
+    if (io::write_text(self::CLBG_STDERR,
         ": invalid CLBG_N (expected a decimal integer in 1..") != 0) {
         return 0 - 5;
     }
-    if (clbg_write_i64(CLBG_STDERR, max) != 0) { return 0 - 5; }
-    if (io_write_str(CLBG_STDERR, ")\n") != 0) { return 0 - 5; }
+    if (self::clbg_write_i64(self::CLBG_STDERR, max) != 0) { return 0 - 5; }
+    if (io::write_text(self::CLBG_STDERR, ")\n") != 0) { return 0 - 5; }
     return 0 - 1;
 }
 
-fn clbg_n(sp: i64, default_n: i64, max_n: i64, name: str) i64 {
-    let raw = env_get(sp, "CLBG_N");
+pub fn clbg_n(sp: i64, default_n: i64, max_n: i64, name: str) i64 {
+    let raw = self::clbg_env_get(sp, "CLBG_N");
     if (raw == 0) { return default_n; }
 
-    // env_get borrows a NUL-terminated entry from the initial process stack.
-    // There is no checked view of arbitrary environment text in v0, so this
-    // parser is the small raw boundary: read one byte at a time, stop at NUL,
-    // and accept digits only.
+    // The returned entry is NUL-terminated initial-stack text. There is no
+    // checked view of arbitrary environment text in v0, so this parser is the
+    // small raw boundary: read one byte at a time, stop at NUL, digits only.
     var digits = 0;
-    unsafe { digits = zcr_strlen(raw); }
-    if (digits == 0) { return clbg_n_fail(name, max_n); }
+    unsafe {
+        while (get8(raw + digits) != 0) { digits = digits + 1; }
+    }
+    if (digits == 0) { return self::clbg_n_fail(name, max_n); }
 
     var value = 0;
     var i = 0;
     while (i < digits) {
         var c = 0;
         unsafe { c = get8(raw + i); }
-        if (c < 48 || c > 57) { return clbg_n_fail(name, max_n); }
+        if (c < 48 || c > 57) { return self::clbg_n_fail(name, max_n); }
         let d = c - 48;
-        if (value > (max_n - d) / 10) { return clbg_n_fail(name, max_n); }
+        if (value > (max_n - d) / 10) { return self::clbg_n_fail(name, max_n); }
         value = value * 10 + d;
         i = i + 1;
     }
-    if (value <= 0) { return clbg_n_fail(name, max_n); }
+    if (value <= 0) { return self::clbg_n_fail(name, max_n); }
     return value;
 }
 
@@ -98,32 +133,32 @@ fn clbg_fraction9(value: i64) i64 {
         buf[i] = (48 + m % 10).trunc_u8();
         m = m / 10;
     }
-    let r = io_write_all(CLBG_STDOUT, buf[0..9]);
+    let r = io::write_all(self::CLBG_STDOUT, buf[0..9]);
     if (r < 0) { return r; }
     if (r != 9) { return 0 - 5; }
     return 0;
 }
 
 // Print x with exactly nine digits after the decimal point and no newline.
-fn clbg_fixed9(x: f64) i64 {
+pub fn clbg_fixed9(x: f64) i64 {
     let bits = f64_to_bits(x);
-    var scaled = x * f64_from_i64(CLBG_BILLION);
+    var scaled = x * f64_from_i64(self::CLBG_BILLION);
     var negative = 0;
     if ((bits >> 63) != 0) {
         negative = 1;
         scaled = f64_from_i64(0) - scaled;
     }
-    let rounded = scaled + f64_from_bits(CLBG_HALF_BITS);
+    let rounded = scaled + f64_from_bits(self::CLBG_HALF_BITS);
     let units = i64_from_f64(rounded);
-    let whole = units / CLBG_BILLION;
-    let fraction = units % CLBG_BILLION;
+    let whole = units / self::CLBG_BILLION;
+    let fraction = units % self::CLBG_BILLION;
 
     if (negative != 0) {
-        let s = io_write_str(CLBG_STDOUT, "-");
+        let s = io::write_text(self::CLBG_STDOUT, "-");
         if (s != 0) { return s; }
     }
-    if (clbg_write_i64(CLBG_STDOUT, whole) != 0) { return 0 - 5; }
-    let dot = io_write_str(CLBG_STDOUT, ".");
+    if (self::clbg_write_i64(self::CLBG_STDOUT, whole) != 0) { return 0 - 5; }
+    let dot = io::write_text(self::CLBG_STDOUT, ".");
     if (dot != 0) { return dot; }
-    return clbg_fraction9(fraction);
+    return self::clbg_fraction9(fraction);
 }
