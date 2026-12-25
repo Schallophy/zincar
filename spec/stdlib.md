@@ -251,8 +251,8 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/math.zcr` | 644 | deterministic bit-pattern abs/round/min/max/sqrt/fma |
 | `lib/transcend.zcr` | 638 | deterministic sin/cos/exp/log/pow bit APIs |
 | `lib/map.zcr` | 272 | string -> i64 open-addressing map |
-| `lib/hashmap.zcr` | 304 | i64 -> i64 open-addressing hash table (`std.hashmap`) |
-| `lib/regex.zcr` | 908 | compiled bytecode regex engine (`std.regex`) |
+| `lib/hashmap.zcr` | 345 | i64 -> i64 open-addressing hash table (`std.hashmap`) |
+| `lib/regex.zcr` | 1395 | compiled bytecode regex engine (`std.regex`) |
 | `lib/path.zcr` | 130 | legacy join / dir / base / ext / absolute checks |
 | `lib/path_bytes.zcr` | 111 | checked lexical POSIX/Windows byte paths |
 | `lib/env.zcr` | 96 | environment: count / get / has; borrowed and read-only |
@@ -1727,10 +1727,10 @@ mixing, no softfloat hot-arithmetic fallback):
 ## Hash table (`std.hashmap`)
 
 `use std.hashmap` selects an open-addressing `i64 -> i64` table with linear
-probing, splitmix64 mixing, tombstones, and caller-owned storage. The layout is
-a 32-byte header followed by one state byte per slot, a key array and a value
-array; capacity must be a power of two at least 16. The safe API takes a whole
-`u8[]` buffer:
+probing, a multiplicative 64-bit mix, tombstones, and caller-owned storage. The
+layout is a 32-byte header followed by one state byte per slot, a key array and
+a value array; capacity must be a power of two at least 16. The safe API takes a
+whole `u8[]` buffer:
 
 - `capacity_for(items)` returns the next power-of-two capacity for `items`
   entries (about 1.5x headroom, minimum 16), or `-1` on overflow.
@@ -1741,10 +1741,15 @@ array; capacity must be a power of two at least 16. The safe API takes a whole
   `del(buf, key)`, `len(buf)`, `capacity(buf)`, and `clear(buf)` complete the
   API. Invalid handles return `-1`/the fallback; safe operations validate the
   buffer extent and header before raw access.
-- `put_raw`, `add_raw`, `get_raw`, `has_raw`, `del_raw`, `init_raw`,
-  `clear_raw`, `len_raw`, and `capacity_raw` expose the same operations through
-  an `i64` base address for callers that own a raw mapping (for example a large
-  benchmark table). Those `unsafe` functions require a valid initialized table.
+- `add_dense(buf, key, delta)` is the append-only hot path for a freshly
+  initialized table with no tombstones and at least one empty slot. It avoids
+  tombstone bookkeeping and still maintains `len`; `add_dense_raw(base, key,
+  delta)` is its raw-address form.
+- `put_raw`, `add_raw`, `add_dense_raw`, `get_raw`, `has_raw`, `del_raw`,
+  `init_raw`, `clear_raw`, `len_raw`, and `capacity_raw` expose the same
+  operations through an `i64` base address for callers that own a raw mapping
+  (for example a large benchmark table). Those `unsafe` functions require a
+  valid initialized table.
 
 ## Regular expressions (`std.regex`)
 
@@ -1756,11 +1761,15 @@ single-byte atoms; `?` also applies to groups, and `*`/`+` on groups are
 accepted when the group cannot match empty.
 
 - `PROG_BYTES` is the minimum size of a caller-owned `u8[]` program buffer
-  (64-byte header plus up to 256 instructions of 40 bytes).
+  (96-byte header plus up to 256 instructions of 40 bytes).
 - `compile(pattern, prog)` accepts a scoped byte view/string literal and returns
   `0` or a negative error (`-1` short program buffer, `-2` too many
   instructions, `-3` malformed pattern or unsupported quantified-empty group).
-  The compiled program stores a 256-bit first-byte filter for fast scanning.
+  The compiled program stores a 256-bit first-byte filter plus a 256-bit Bloom
+  filter over the first 8 bytes (falling back to 4, 3, 2 bytes, or the
+  first-two-byte relation for patterns with loops/classes that prevent a fixed
+  prefix) for fast scanning. The filters never change match results; they only
+  skip starts that cannot match.
 - `find(src, prog, start, stack)` returns `Match.Found(start, end)`,
   `Match.None()`, or `Match.Error(code)`; `src` is a mutable byte view and
   `stack` is caller-owned `i64[]` backtrack storage. `count(src, prog, stack)`

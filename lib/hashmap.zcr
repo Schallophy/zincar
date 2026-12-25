@@ -15,17 +15,15 @@ module hashmap;
 //   +32 + cap          keys, cap * i64
 //   +32 + cap + cap*8  values, cap * i64
 //
-// Probing is linear with a splitmix64 finalizer; delete leaves a tombstone and
-// insert reuses the first one. Capacity is fixed at init.
+// Probing is linear with a multiplicative 64-bit mix; delete leaves a tombstone
+// and insert reuses the first one. Capacity is fixed at init.
 
 const HM_HDR = 32;
 const HM_MAGIC = 5210397016194605361;
 
 fn hm_hash(key: i64) u64 {
-    var z: u64 = key.trunc_u64() + 0x9E3779B97F4A7C15u64;
-    z = (z ^ ushr64(z, 30)) * 0xBF58476D1CE4E5B9u64;
-    z = (z ^ ushr64(z, 27)) * 0x94D049BB133111EBu64;
-    return z ^ ushr64(z, 31);
+    let z: u64 = key.trunc_u64() * 11400714819323198485u64;
+    return z ^ ushr64(z, 32);
 }
 
 pub fn capacity_for(items: i64) i64 {
@@ -177,6 +175,49 @@ pub unsafe fn add_raw(base: i64, key: i64, delta: i64) i64 {
         put64(base + 16, get64(base + 16) - 1);
         return delta;
     }
+    return -1;
+}
+
+// Add into a tombstone-free table that still has an empty slot. The caller
+// guarantees both conditions; this hot path avoids tombstone bookkeeping.
+pub unsafe fn add_dense_raw(base: i64, key: i64, delta: i64) i64 {
+    let cap = get64(base);
+    let states = base + self::HM_HDR;
+    let keys = states + cap;
+    let vals = keys + cap * 8;
+    let mask = (cap - 1).trunc_u64();
+    var slot = (self::hm_hash(key) & mask).trunc_i64();
+    while (1) {
+        let st = get8(states + slot);
+        if (st == 0) {
+            put8(states + slot, 1);
+            put64(keys + slot * 8, key);
+            put64(vals + slot * 8, delta);
+            put64(base + 8, get64(base + 8) + 1);
+            return delta;
+        }
+        if (st == 1 && get64(keys + slot * 8) == key) {
+            let next = get64(vals + slot * 8) + delta;
+            put64(vals + slot * 8, next);
+            return next;
+        }
+        slot = (slot + 1) & (cap - 1);
+    }
+    return 0;
+}
+
+pub fn add_dense(buf: u8[], key: i64, delta: i64) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return -1; }
+    var ok = 0;
+    unsafe {
+        let base = ptr(buf);
+        let cap = get64(base);
+        let n = get64(base + 8);
+        let t = get64(base + 16);
+        ok = (t == 0 && n < cap);
+    }
+    if (ok == 0) { return -1; }
+    unsafe { return self::add_dense_raw(ptr(buf), key, delta); }
     return -1;
 }
 
