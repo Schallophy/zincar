@@ -1,0 +1,304 @@
+module hashmap;
+
+// hashmap — an open-addressing i64 -> i64 hash table.
+//
+// The caller owns the storage. Safe functions take a mutable u8[] whose length
+// covers the whole table; raw functions take the same layout through an i64
+// base address for buffers obtained from the raw memory boundary.
+//
+// Layout (capacity is a power of two >= 16):
+//   +0   capacity (i64)
+//   +8   occupied entries (i64)
+//   +16  tombstones (i64)
+//   +24  magic (i64)
+//   +32  state bytes, one per slot (0 empty, 1 used, 2 tombstone)
+//   +32 + cap          keys, cap * i64
+//   +32 + cap + cap*8  values, cap * i64
+//
+// Probing is linear with a splitmix64 finalizer; delete leaves a tombstone and
+// insert reuses the first one. Capacity is fixed at init.
+
+const HM_HDR = 32;
+const HM_MAGIC = 5210397016194605361;
+
+fn hm_hash(key: i64) u64 {
+    var z: u64 = key.trunc_u64() + 0x9E3779B97F4A7C15u64;
+    z = (z ^ ushr64(z, 30)) * 0xBF58476D1CE4E5B9u64;
+    z = (z ^ ushr64(z, 27)) * 0x94D049BB133111EBu64;
+    return z ^ ushr64(z, 31);
+}
+
+pub fn capacity_for(items: i64) i64 {
+    if items < 1 { return 16; }
+    if items > 4611686018427387903 { return -1; }
+    var need = items + items / 2 + 1;
+    if need < 16 { need = 16; }
+    var cap = 16;
+    while cap < need {
+        if cap > 2305843009213693951 { return -1; }
+        cap = cap * 2;
+    }
+    return cap;
+}
+
+pub fn bytes_for_cap(cap: i64) i64 {
+    if cap < 16 || (cap & (cap - 1)) != 0 { return -1; }
+    if cap > 542551296285575000 { return -1; }
+    return self::HM_HDR + cap * 17;
+}
+
+fn hm_slice_ok(buf: u8[]) i64 {
+    if len(buf) < self::HM_HDR { return 0; }
+    var cap = 0;
+    var n = 0;
+    var t = 0;
+    unsafe {
+        let base = ptr(buf);
+        cap = get64(base);
+        n = get64(base + 8);
+        t = get64(base + 16);
+        if (get64(base + 24) != self::HM_MAGIC) { return 0; }
+    }
+    let need = self::bytes_for_cap(cap);
+    if need < 0 || len(buf) < need { return 0; }
+    if (n < 0 || t < 0 || n > cap || t > cap || n > cap - t) { return 0; }
+    return 1;
+}
+
+pub unsafe fn init_raw(base: i64, bytes: i64, cap: i64) i64 {
+    let need = self::bytes_for_cap(cap);
+    if need < 0 || bytes < need { return -1; }
+    put64(base, cap);
+    put64(base + 8, 0);
+    put64(base + 16, 0);
+    put64(base + 24, self::HM_MAGIC);
+    let states = base + self::HM_HDR;
+    let words = cap / 8;
+    var i = 0;
+    while (i < words) {
+        put64(states + i * 8, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn init(buf: u8[], cap: i64) i64 {
+    let need = self::bytes_for_cap(cap);
+    if need < 0 || len(buf) < need { return -1; }
+    unsafe { return self::init_raw(ptr(buf), len(buf), cap); }
+    return -1;
+}
+
+pub unsafe fn put_raw(base: i64, key: i64, val: i64) i64 {
+    let cap = get64(base);
+    let states = base + self::HM_HDR;
+    let keys = states + cap;
+    let vals = keys + cap * 8;
+    let mask = (cap - 1).trunc_u64();
+    var slot = (self::hm_hash(key) & mask).trunc_i64();
+    var first_tomb = 0 - 1;
+    var i = 0;
+    while (i < cap) {
+        let st = get8(states + slot);
+        if (st == 0) {
+            var place = slot;
+            if (first_tomb >= 0) {
+                place = first_tomb;
+                put64(base + 16, get64(base + 16) - 1);
+            }
+            put8(states + place, 1);
+            put64(keys + place * 8, key);
+            put64(vals + place * 8, val);
+            put64(base + 8, get64(base + 8) + 1);
+            return 1;
+        }
+        if (st == 1 && get64(keys + slot * 8) == key) {
+            put64(vals + slot * 8, val);
+            return 0;
+        }
+        if (st == 2 && first_tomb < 0) { first_tomb = slot; }
+        slot = (slot + 1) & (cap - 1);
+        i = i + 1;
+    }
+    if (first_tomb >= 0) {
+        put8(states + first_tomb, 1);
+        put64(keys + first_tomb * 8, key);
+        put64(vals + first_tomb * 8, val);
+        put64(base + 8, get64(base + 8) + 1);
+        put64(base + 16, get64(base + 16) - 1);
+        return 1;
+    }
+    return -1;
+}
+
+pub fn put(buf: u8[], key: i64, val: i64) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return -1; }
+    unsafe { return self::put_raw(ptr(buf), key, val); }
+    return -1;
+}
+
+pub unsafe fn add_raw(base: i64, key: i64, delta: i64) i64 {
+    let cap = get64(base);
+    let states = base + self::HM_HDR;
+    let keys = states + cap;
+    let vals = keys + cap * 8;
+    let mask = (cap - 1).trunc_u64();
+    var slot = (self::hm_hash(key) & mask).trunc_i64();
+    var first_tomb = 0 - 1;
+    var i = 0;
+    while (i < cap) {
+        let st = get8(states + slot);
+        if (st == 0) {
+            var place = slot;
+            if (first_tomb >= 0) {
+                place = first_tomb;
+                put64(base + 16, get64(base + 16) - 1);
+            }
+            put8(states + place, 1);
+            put64(keys + place * 8, key);
+            put64(vals + place * 8, delta);
+            put64(base + 8, get64(base + 8) + 1);
+            return delta;
+        }
+        if (st == 1 && get64(keys + slot * 8) == key) {
+            let next = get64(vals + slot * 8) + delta;
+            put64(vals + slot * 8, next);
+            return next;
+        }
+        if (st == 2 && first_tomb < 0) { first_tomb = slot; }
+        slot = (slot + 1) & (cap - 1);
+        i = i + 1;
+    }
+    if (first_tomb >= 0) {
+        put8(states + first_tomb, 1);
+        put64(keys + first_tomb * 8, key);
+        put64(vals + first_tomb * 8, delta);
+        put64(base + 8, get64(base + 8) + 1);
+        put64(base + 16, get64(base + 16) - 1);
+        return delta;
+    }
+    return -1;
+}
+
+pub fn add(buf: u8[], key: i64, delta: i64) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return -1; }
+    unsafe { return self::add_raw(ptr(buf), key, delta); }
+    return -1;
+}
+
+pub unsafe fn get_raw(base: i64, key: i64, dflt: i64) i64 {
+    let cap = get64(base);
+    let states = base + self::HM_HDR;
+    let keys = states + cap;
+    let vals = keys + cap * 8;
+    let mask = (cap - 1).trunc_u64();
+    var slot = (self::hm_hash(key) & mask).trunc_i64();
+    var i = 0;
+    while (i < cap) {
+        let st = get8(states + slot);
+        if (st == 0) { return dflt; }
+        if (st == 1 && get64(keys + slot * 8) == key) {
+            return get64(vals + slot * 8);
+        }
+        slot = (slot + 1) & (cap - 1);
+        i = i + 1;
+    }
+    return dflt;
+}
+
+pub fn get(buf: u8[], key: i64, dflt: i64) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return dflt; }
+    unsafe { return self::get_raw(ptr(buf), key, dflt); }
+    return dflt;
+}
+
+pub unsafe fn has_raw(base: i64, key: i64) i64 {
+    let cap = get64(base);
+    let states = base + self::HM_HDR;
+    let keys = states + cap;
+    let mask = (cap - 1).trunc_u64();
+    var slot = (self::hm_hash(key) & mask).trunc_i64();
+    var i = 0;
+    while (i < cap) {
+        let st = get8(states + slot);
+        if (st == 0) { return 0; }
+        if (st == 1 && get64(keys + slot * 8) == key) { return 1; }
+        slot = (slot + 1) & (cap - 1);
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn has(buf: u8[], key: i64) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return 0; }
+    unsafe { return self::has_raw(ptr(buf), key); }
+    return 0;
+}
+
+pub unsafe fn del_raw(base: i64, key: i64) i64 {
+    let cap = get64(base);
+    let states = base + self::HM_HDR;
+    let keys = states + cap;
+    let mask = (cap - 1).trunc_u64();
+    var slot = (self::hm_hash(key) & mask).trunc_i64();
+    var i = 0;
+    while (i < cap) {
+        let st = get8(states + slot);
+        if (st == 0) { return 0; }
+        if (st == 1 && get64(keys + slot * 8) == key) {
+            put8(states + slot, 2);
+            put64(base + 8, get64(base + 8) - 1);
+            put64(base + 16, get64(base + 16) + 1);
+            return 1;
+        }
+        slot = (slot + 1) & (cap - 1);
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn del(buf: u8[], key: i64) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return -1; }
+    unsafe { return self::del_raw(ptr(buf), key); }
+    return 0;
+}
+
+pub unsafe fn len_raw(base: i64) i64 {
+    return get64(base + 8);
+}
+
+pub fn len(buf: u8[]) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return -1; }
+    unsafe { return self::len_raw(ptr(buf)); }
+    return -1;
+}
+
+pub unsafe fn capacity_raw(base: i64) i64 {
+    return get64(base);
+}
+
+pub fn capacity(buf: u8[]) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return -1; }
+    unsafe { return self::capacity_raw(ptr(buf)); }
+    return -1;
+}
+
+pub unsafe fn clear_raw(base: i64) i64 {
+    let cap = get64(base);
+    put64(base + 8, 0);
+    put64(base + 16, 0);
+    let states = base + self::HM_HDR;
+    let words = cap / 8;
+    var i = 0;
+    while (i < words) {
+        put64(states + i * 8, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn clear(buf: u8[]) i64 {
+    if (self::hm_slice_ok(buf) == 0) { return -1; }
+    unsafe { return self::clear_raw(ptr(buf)); }
+    return -1;
+}

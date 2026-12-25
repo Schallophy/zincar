@@ -1,0 +1,908 @@
+module regex;
+
+// regex — a small compiled byte-pattern regular-expression engine.
+//
+// Supported ERE-like syntax: literal bytes, escaped literals (e.g. \|),
+// '.', character classes ([abc], [a-z], [^x]), concatenation, alternation (|),
+// grouping for alternation precedence, and greedy *, +, ? quantifiers on
+// single-byte atoms. Group-level ? is supported; group-level * and + work too
+// when the group cannot match empty. Caller-provided prog/stack buffers keep
+// matching allocation-free. Find/replace use leftmost match semantics; global
+// replace skips non-overlapping matches and advances one byte on an empty match.
+
+pub const PROG_BYTES = 10304;
+
+const RX_HDR = 64;
+const RX_MAX_INST = 256;
+const RX_OP_CHAR = 1;
+const RX_OP_ANY = 2;
+const RX_OP_CLASS = 3;
+const RX_OP_SPLIT = 4;
+const RX_OP_JMP = 5;
+const RX_OP_MATCH = 6;
+const RX_OP_STAR_CHAR = 7;
+const RX_OP_STAR_ANY = 8;
+const RX_OP_STAR_CLASS = 9;
+
+const RX_OFF_COUNT = 0;
+const RX_OFF_FLAGS = 8;
+const RX_OFF_MASK0 = 16;
+const RX_OFF_MASK1 = 24;
+const RX_OFF_MASK2 = 32;
+const RX_OFF_MASK3 = 40;
+const RX_OFF_CURSOR = 48;
+const RX_OFF_ERROR = 56;
+
+pub enum Match { Found(i64, i64), None(), Error(i64) }
+
+fn rx_get(prog: u8[], off: i64) i64 {
+    var v = 0;
+    unsafe { v = get64(ptr(prog) + off); }
+    return v;
+}
+
+fn rx_set(prog: u8[], off: i64, value: i64) {
+    unsafe { put64(ptr(prog) + off, value); }
+}
+
+fn rx_error(prog: u8[], code: i64) {
+    self::rx_set(prog, self::RX_OFF_ERROR, code);
+}
+
+fn rx_emit(prog: u8[], op: i64, a: i64, b: i64, c: i64, d: i64) i64 {
+    if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) { return -1; }
+    let count = self::rx_get(prog, self::RX_OFF_COUNT);
+    var max = (len(prog) - self::RX_HDR) / 40;
+    if (max > self::RX_MAX_INST) { max = self::RX_MAX_INST; }
+    if (count < 0 || count >= max) {
+        self::rx_error(prog, -2);
+        return -1;
+    }
+    var p = 0;
+    unsafe {
+        p = ptr(prog) + self::RX_HDR + count * 40;
+        put64(p, op);
+        put64(p + 8, a);
+        put64(p + 16, b);
+        put64(p + 24, c);
+        put64(p + 32, d);
+    }
+    self::rx_set(prog, self::RX_OFF_COUNT, count + 1);
+    return count;
+}
+
+fn rx_patch(prog: u8[], pc: i64, field: i64, value: i64) {
+    unsafe {
+        put64(ptr(prog) + self::RX_HDR + pc * 40 + field * 8, value);
+    }
+}
+
+fn rx_find_close(pattern: scoped readonly u8[], open: i64, end: i64) i64 {
+    var depth = 0;
+    var i = open + 1;
+    var in_class = 0;
+    var esc = 0;
+    while (i < end) {
+        let c = pattern[i];
+        if (esc != 0) {
+            esc = 0;
+            i = i + 1;
+            continue;
+        }
+        if (c == 92) {
+            esc = 1;
+            i = i + 1;
+            continue;
+        }
+        if (in_class != 0) {
+            if (c == 93) { in_class = 0; }
+            i = i + 1;
+            continue;
+        }
+        if (c == 91) {
+            in_class = 1;
+            i = i + 1;
+            continue;
+        }
+        if (c == 40) {
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if (c == 41) {
+            if (depth == 0) { return i; }
+            depth = depth - 1;
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn rx_find_bar(pattern: scoped readonly u8[], start: i64, end: i64) i64 {
+    var depth = 0;
+    var i = start;
+    var in_class = 0;
+    var esc = 0;
+    while (i < end) {
+        let c = pattern[i];
+        if (esc != 0) {
+            esc = 0;
+            i = i + 1;
+            continue;
+        }
+        if (c == 92) {
+            esc = 1;
+            i = i + 1;
+            continue;
+        }
+        if (in_class != 0) {
+            if (c == 93) { in_class = 0; }
+            i = i + 1;
+            continue;
+        }
+        if (c == 91) {
+            in_class = 1;
+            i = i + 1;
+            continue;
+        }
+        if (c == 40) {
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if (c == 41) {
+            if (depth > 0) { depth = depth - 1; }
+            i = i + 1;
+            continue;
+        }
+        if (c == 124 && depth == 0) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Parse [..] into four 256-bit masks stored temporarily in header mask slots.
+fn rx_parse_class(pattern: scoped readonly u8[], start: i64, end: i64, prog: u8[]) i64 {
+    var i = start + 1;
+    if (i >= end) {
+        self::rx_error(prog, -3);
+        return -1;
+    }
+    var neg = 0;
+    if (pattern[i] == 94) {
+        neg = 1;
+        i = i + 1;
+    }
+    var m0: u64 = 0;
+    var m1: u64 = 0;
+    var m2: u64 = 0;
+    var m3: u64 = 0;
+    var items = 0;
+    while (i < end && pattern[i] != 93) {
+        var lo = 0;
+        if (pattern[i] == 92) {
+            if (i + 1 >= end) {
+                self::rx_error(prog, -3);
+                return -1;
+            }
+            lo = pattern[i + 1];
+            i = i + 2;
+        } else {
+            lo = pattern[i];
+            i = i + 1;
+        }
+        var hi = lo;
+        if (i < end && pattern[i] == 45 && i + 1 < end && pattern[i + 1] != 93) {
+            i = i + 1;
+            if (pattern[i] == 92) {
+                if (i + 1 >= end) {
+                    self::rx_error(prog, -3);
+                    return -1;
+                }
+                hi = pattern[i + 1];
+                i = i + 2;
+            } else {
+                hi = pattern[i];
+                i = i + 1;
+            }
+            if (hi < lo) {
+                self::rx_error(prog, -3);
+                return -1;
+            }
+        }
+        var c = lo;
+        while (c <= hi) {
+            let bit: u64 = 1u64 << (c & 63);
+            let w = c >> 6;
+            if (w == 0) { m0 = m0 | bit; }
+            else if (w == 1) { m1 = m1 | bit; }
+            else if (w == 2) { m2 = m2 | bit; }
+            else { m3 = m3 | bit; }
+            c = c + 1;
+        }
+        items = items + 1;
+    }
+    if (i >= end || pattern[i] != 93) {
+        self::rx_error(prog, -3);
+        return -1;
+    }
+    if (items == 0) {
+        self::rx_error(prog, -3);
+        return -1;
+    }
+    if (neg != 0) {
+        m0 = ~m0;
+        m1 = ~m1;
+        m2 = ~m2;
+        m3 = ~m3;
+    }
+    self::rx_set(prog, self::RX_OFF_MASK0, m0.trunc_i64());
+    self::rx_set(prog, self::RX_OFF_MASK1, m1.trunc_i64());
+    self::rx_set(prog, self::RX_OFF_MASK2, m2.trunc_i64());
+    self::rx_set(prog, self::RX_OFF_MASK3, m3.trunc_i64());
+    return i + 1;
+}
+
+// Whether epsilon transitions can reach stop_pc from start_pc.
+fn rx_fragment_nullable(prog: u8[], start_pc: i64, stop_pc: i64) i64 {
+    var seen: [256]u8 = [];
+    var todo: [512]i64 = [];
+    var sp = 0;
+    todo[0] = start_pc;
+    sp = 1;
+    let count = self::rx_get(prog, self::RX_OFF_COUNT);
+    while (sp > 0) {
+        sp = sp - 1;
+        let pc = todo[sp & 511];
+        if (pc == stop_pc) { return 1; }
+        if (pc < 0 || pc >= count || pc >= 256) { continue; }
+        if (seen[pc & 255] != 0) { continue; }
+        seen[pc & 255] = 1;
+        var ip = 0;
+        var op = 0;
+        var a = 0;
+        var b = 0;
+        unsafe {
+            ip = ptr(prog) + self::RX_HDR + pc * 40;
+            op = get64(ip);
+            a = get64(ip + 8);
+            b = get64(ip + 16);
+        }
+        if (op == self::RX_OP_SPLIT) {
+            if (sp + 2 > 512) { return 0; }
+            todo[sp & 511] = a;
+            sp = sp + 1;
+            todo[sp & 511] = b;
+            sp = sp + 1;
+        } else if (op == self::RX_OP_JMP) {
+            if (sp >= 512) { return 0; }
+            todo[sp & 511] = a;
+            sp = sp + 1;
+        } else if (op == self::RX_OP_STAR_CHAR || op == self::RX_OP_STAR_ANY ||
+                   op == self::RX_OP_STAR_CLASS) {
+            if (sp >= 512) { return 0; }
+            todo[sp & 511] = pc + 1;
+            sp = sp + 1;
+        }
+    }
+    return 0;
+}
+
+fn rx_compile_alt(pattern: scoped readonly u8[], prog: u8[], start: i64, end: i64) {
+    if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) { return; }
+    let bar = self::rx_find_bar(pattern, start, end);
+    if (bar >= 0) {
+        let split_pc = self::rx_emit(prog, self::RX_OP_SPLIT, 0, 0, 0, 0);
+        if (split_pc < 0) { return; }
+        self::rx_patch(prog, split_pc, 1, split_pc + 1);
+        self::rx_set(prog, self::RX_OFF_CURSOR, start);
+        self::rx_compile_concat(pattern, prog, bar);
+        if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) { return; }
+        let jmp_pc = self::rx_emit(prog, self::RX_OP_JMP, 0, 0, 0, 0);
+        if (jmp_pc < 0) { return; }
+        self::rx_patch(prog, split_pc, 2, self::rx_get(prog, self::RX_OFF_COUNT));
+        self::rx_compile_alt(pattern, prog, bar + 1, end);
+        if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) { return; }
+        self::rx_patch(prog, jmp_pc, 1, self::rx_get(prog, self::RX_OFF_COUNT));
+        self::rx_set(prog, self::RX_OFF_CURSOR, end);
+        return;
+    }
+    self::rx_set(prog, self::RX_OFF_CURSOR, start);
+    self::rx_compile_concat(pattern, prog, end);
+}
+
+fn rx_compile_concat(pattern: scoped readonly u8[], prog: u8[], end: i64) {
+    while (self::rx_get(prog, self::RX_OFF_ERROR) == 0) {
+        let cur = self::rx_get(prog, self::RX_OFF_CURSOR);
+        if (cur >= end) { break; }
+        let c = pattern[cur];
+        if (c == 124 || c == 41) { break; }
+        if (c == 40) {
+            let close = self::rx_find_close(pattern, cur, end);
+            if (close < 0) {
+                self::rx_error(prog, -3);
+                break;
+            }
+            var quant = 0;
+            var after = close + 1;
+            if (close + 1 < end) {
+                let q = pattern[close + 1];
+                if (q == 42 || q == 43 || q == 63) {
+                    quant = q;
+                    after = close + 2;
+                    if (after < end && (pattern[after] == 42 || pattern[after] == 43 || pattern[after] == 63)) {
+                        self::rx_error(prog, -3);
+                        break;
+                    }
+                }
+            }
+            if (quant == 0) {
+                self::rx_compile_alt(pattern, prog, cur + 1, close);
+                if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) { break; }
+                self::rx_set(prog, self::RX_OFF_CURSOR, after);
+            } else if (quant == 63) {
+                let split_pc = self::rx_emit(prog, self::RX_OP_SPLIT, 0, 0, 0, 0);
+                if (split_pc < 0) { break; }
+                self::rx_patch(prog, split_pc, 1, split_pc + 1);
+                self::rx_compile_alt(pattern, prog, cur + 1, close);
+                if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) { break; }
+                self::rx_patch(prog, split_pc, 2, self::rx_get(prog, self::RX_OFF_COUNT));
+                self::rx_set(prog, self::RX_OFF_CURSOR, after);
+            } else if (quant == 42) {
+                let split_pc = self::rx_emit(prog, self::RX_OP_SPLIT, 0, 0, 0, 0);
+                if (split_pc < 0) { break; }
+                let atom_start = split_pc + 1;
+                self::rx_patch(prog, split_pc, 1, atom_start);
+                self::rx_compile_alt(pattern, prog, cur + 1, close);
+                if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) { break; }
+                let jmp_pc = self::rx_emit(prog, self::RX_OP_JMP, 0, 0, 0, 0);
+                if (jmp_pc < 0) { break; }
+                self::rx_patch(prog, jmp_pc, 1, split_pc);
+                self::rx_patch(prog, split_pc, 2, self::rx_get(prog, self::RX_OFF_COUNT));
+                if (self::rx_fragment_nullable(prog, atom_start, jmp_pc) != 0) {
+                    self::rx_error(prog, -3);
+                    break;
+                }
+                self::rx_set(prog, self::RX_OFF_CURSOR, after);
+            } else {
+                let atom_start = self::rx_get(prog, self::RX_OFF_COUNT);
+                self::rx_compile_alt(pattern, prog, cur + 1, close);
+                if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) { break; }
+                let split_pc = self::rx_emit(prog, self::RX_OP_SPLIT, 0, 0, 0, 0);
+                if (split_pc < 0) { break; }
+                self::rx_patch(prog, split_pc, 1, atom_start);
+                self::rx_patch(prog, split_pc, 2, split_pc + 1);
+                if (self::rx_fragment_nullable(prog, atom_start, split_pc) != 0) {
+                    self::rx_error(prog, -3);
+                    break;
+                }
+                self::rx_set(prog, self::RX_OFF_CURSOR, after);
+            }
+            continue;
+        }
+
+        var kind = 0;
+        var arg = 0;
+        var next = 0;
+        var m0: u64 = 0;
+        var m1: u64 = 0;
+        var m2: u64 = 0;
+        var m3: u64 = 0;
+        if (c == 91) {
+            next = self::rx_parse_class(pattern, cur, end, prog);
+            if (next < 0) { break; }
+            kind = 3;
+            m0 = self::rx_get(prog, self::RX_OFF_MASK0).trunc_u64();
+            m1 = self::rx_get(prog, self::RX_OFF_MASK1).trunc_u64();
+            m2 = self::rx_get(prog, self::RX_OFF_MASK2).trunc_u64();
+            m3 = self::rx_get(prog, self::RX_OFF_MASK3).trunc_u64();
+        } else if (c == 92) {
+            if (cur + 1 >= end) {
+                self::rx_error(prog, -3);
+                break;
+            }
+            kind = 1;
+            arg = pattern[cur + 1];
+            next = cur + 2;
+        } else if (c == 46) {
+            kind = 2;
+            next = cur + 1;
+        } else {
+            kind = 1;
+            arg = c;
+            next = cur + 1;
+        }
+
+        var quant = 0;
+        var after = next;
+        if (next < end) {
+            let q = pattern[next];
+            if (q == 42 || q == 43 || q == 63) {
+                quant = q;
+                after = next + 1;
+                if (after < end && (pattern[after] == 42 || pattern[after] == 43 || pattern[after] == 63)) {
+                    self::rx_error(prog, -3);
+                    break;
+                }
+            }
+        }
+
+        if (kind == 1) {
+            if (quant == 42) {
+                if (self::rx_emit(prog, self::RX_OP_STAR_CHAR, arg, 0, 0, 0) < 0) { break; }
+            } else if (quant == 43) {
+                if (self::rx_emit(prog, self::RX_OP_CHAR, arg, 0, 0, 0) < 0) { break; }
+                if (self::rx_emit(prog, self::RX_OP_STAR_CHAR, arg, 0, 0, 0) < 0) { break; }
+            } else if (quant == 63) {
+                let split_pc = self::rx_emit(prog, self::RX_OP_SPLIT, 0, 0, 0, 0);
+                if (split_pc < 0) { break; }
+                self::rx_patch(prog, split_pc, 1, split_pc + 1);
+                if (self::rx_emit(prog, self::RX_OP_CHAR, arg, 0, 0, 0) < 0) { break; }
+                self::rx_patch(prog, split_pc, 2, self::rx_get(prog, self::RX_OFF_COUNT));
+            } else {
+                if (self::rx_emit(prog, self::RX_OP_CHAR, arg, 0, 0, 0) < 0) { break; }
+            }
+        } else if (kind == 2) {
+            if (quant == 42) {
+                if (self::rx_emit(prog, self::RX_OP_STAR_ANY, 0, 0, 0, 0) < 0) { break; }
+            } else if (quant == 43) {
+                if (self::rx_emit(prog, self::RX_OP_ANY, 0, 0, 0, 0) < 0) { break; }
+                if (self::rx_emit(prog, self::RX_OP_STAR_ANY, 0, 0, 0, 0) < 0) { break; }
+            } else if (quant == 63) {
+                let split_pc = self::rx_emit(prog, self::RX_OP_SPLIT, 0, 0, 0, 0);
+                if (split_pc < 0) { break; }
+                self::rx_patch(prog, split_pc, 1, split_pc + 1);
+                if (self::rx_emit(prog, self::RX_OP_ANY, 0, 0, 0, 0) < 0) { break; }
+                self::rx_patch(prog, split_pc, 2, self::rx_get(prog, self::RX_OFF_COUNT));
+            } else {
+                if (self::rx_emit(prog, self::RX_OP_ANY, 0, 0, 0, 0) < 0) { break; }
+            }
+        } else {
+            let a = m0.trunc_i64();
+            let b = m1.trunc_i64();
+            let cc = m2.trunc_i64();
+            let d = m3.trunc_i64();
+            if (quant == 42) {
+                if (self::rx_emit(prog, self::RX_OP_STAR_CLASS, a, b, cc, d) < 0) { break; }
+            } else if (quant == 43) {
+                if (self::rx_emit(prog, self::RX_OP_CLASS, a, b, cc, d) < 0) { break; }
+                if (self::rx_emit(prog, self::RX_OP_STAR_CLASS, a, b, cc, d) < 0) { break; }
+            } else if (quant == 63) {
+                let split_pc = self::rx_emit(prog, self::RX_OP_SPLIT, 0, 0, 0, 0);
+                if (split_pc < 0) { break; }
+                self::rx_patch(prog, split_pc, 1, split_pc + 1);
+                if (self::rx_emit(prog, self::RX_OP_CLASS, a, b, cc, d) < 0) { break; }
+                self::rx_patch(prog, split_pc, 2, self::rx_get(prog, self::RX_OFF_COUNT));
+            } else {
+                if (self::rx_emit(prog, self::RX_OP_CLASS, a, b, cc, d) < 0) { break; }
+            }
+        }
+        self::rx_set(prog, self::RX_OFF_CURSOR, after);
+    }
+}
+
+fn rx_analyze(prog: u8[]) i64 {
+    let count = self::rx_get(prog, self::RX_OFF_COUNT);
+    if (count < 0 || count > self::RX_MAX_INST) { return -3; }
+    var seen: [256]u8 = [];
+    var todo: [1024]i64 = [];
+    var sp = 0;
+    todo[0] = 0;
+    sp = 1;
+    var m0: u64 = 0;
+    var m1: u64 = 0;
+    var m2: u64 = 0;
+    var m3: u64 = 0;
+    var nullable = 0;
+    while (sp > 0) {
+        sp = sp - 1;
+        let pc = todo[sp & 1023];
+        if (pc < 0 || pc >= count) { continue; }
+        if (seen[pc & 255] != 0) { continue; }
+        seen[pc & 255] = 1;
+        var ip = 0;
+        var op = 0;
+        var a = 0;
+        var b = 0;
+        var c = 0;
+        var d = 0;
+        unsafe {
+            ip = ptr(prog) + self::RX_HDR + pc * 40;
+            op = get64(ip);
+            a = get64(ip + 8);
+            b = get64(ip + 16);
+            c = get64(ip + 24);
+            d = get64(ip + 32);
+        }
+        if (op == self::RX_OP_CHAR) {
+            let bit: u64 = 1u64 << (a & 63);
+            let w = a >> 6;
+            if (w == 0) { m0 = m0 | bit; }
+            else if (w == 1) { m1 = m1 | bit; }
+            else if (w == 2) { m2 = m2 | bit; }
+            else { m3 = m3 | bit; }
+        } else if (op == self::RX_OP_ANY || op == self::RX_OP_STAR_ANY) {
+            m0 = ~0u64;
+            m1 = ~0u64;
+            m2 = ~0u64;
+            m3 = ~0u64;
+            if (op == self::RX_OP_STAR_ANY) {
+                if (sp >= 1024) { return -3; }
+                todo[sp & 1023] = pc + 1;
+                sp = sp + 1;
+            }
+        } else if (op == self::RX_OP_CLASS || op == self::RX_OP_STAR_CLASS) {
+            m0 = m0 | a.trunc_u64();
+            m1 = m1 | b.trunc_u64();
+            m2 = m2 | c.trunc_u64();
+            m3 = m3 | d.trunc_u64();
+            if (op == self::RX_OP_STAR_CLASS) {
+                if (sp >= 1024) { return -3; }
+                todo[sp & 1023] = pc + 1;
+                sp = sp + 1;
+            }
+        } else if (op == self::RX_OP_STAR_CHAR) {
+            let bit: u64 = 1u64 << (a & 63);
+            let w = a >> 6;
+            if (w == 0) { m0 = m0 | bit; }
+            else if (w == 1) { m1 = m1 | bit; }
+            else if (w == 2) { m2 = m2 | bit; }
+            else { m3 = m3 | bit; }
+            if (sp >= 1024) { return -3; }
+            todo[sp & 1023] = pc + 1;
+            sp = sp + 1;
+        } else if (op == self::RX_OP_SPLIT) {
+            if (sp + 2 > 1024) { return -3; }
+            todo[sp & 1023] = a;
+            sp = sp + 1;
+            todo[sp & 1023] = b;
+            sp = sp + 1;
+        } else if (op == self::RX_OP_JMP) {
+            if (sp >= 1024) { return -3; }
+            todo[sp & 1023] = a;
+            sp = sp + 1;
+        } else if (op == self::RX_OP_MATCH) {
+            nullable = 1;
+        } else {
+            return -3;
+        }
+    }
+    self::rx_set(prog, self::RX_OFF_MASK0, m0.trunc_i64());
+    self::rx_set(prog, self::RX_OFF_MASK1, m1.trunc_i64());
+    self::rx_set(prog, self::RX_OFF_MASK2, m2.trunc_i64());
+    self::rx_set(prog, self::RX_OFF_MASK3, m3.trunc_i64());
+    self::rx_set(prog, self::RX_OFF_FLAGS, nullable);
+    return 0;
+}
+
+pub fn compile(pattern: scoped readonly u8[], prog: u8[]) i64 {
+    if (len(prog) < self::PROG_BYTES) { return -1; }
+    self::rx_set(prog, self::RX_OFF_COUNT, 0);
+    self::rx_set(prog, self::RX_OFF_FLAGS, 0);
+    self::rx_set(prog, self::RX_OFF_MASK0, 0);
+    self::rx_set(prog, self::RX_OFF_MASK1, 0);
+    self::rx_set(prog, self::RX_OFF_MASK2, 0);
+    self::rx_set(prog, self::RX_OFF_MASK3, 0);
+    self::rx_set(prog, self::RX_OFF_CURSOR, 0);
+    self::rx_set(prog, self::RX_OFF_ERROR, 0);
+    let n = len(pattern);
+    self::rx_compile_alt(pattern, prog, 0, n);
+    if (self::rx_get(prog, self::RX_OFF_ERROR) != 0) {
+        return self::rx_get(prog, self::RX_OFF_ERROR);
+    }
+    if (self::rx_get(prog, self::RX_OFF_CURSOR) != n) {
+        self::rx_error(prog, -3);
+        return -3;
+    }
+    if (self::rx_emit(prog, self::RX_OP_MATCH, 0, 0, 0, 0) < 0) {
+        return self::rx_get(prog, self::RX_OFF_ERROR);
+    }
+    let status = self::rx_analyze(prog);
+    if (status < 0) {
+        self::rx_error(prog, status);
+        return status;
+    }
+    self::rx_set(prog, self::RX_OFF_CURSOR, 0);
+    self::rx_set(prog, self::RX_OFF_ERROR, 0);
+    return 0;
+}
+
+unsafe fn rx_exec_raw(prog: u8[], base: i64, len: i64, start: i64, stack: i64[]) i64 {
+    if (start < 0 || start > len) { return 0 - 1; }
+    if (len(stack) < 4) { return -3; }
+    let count = get64(ptr(prog));
+    if (count < 1 || count > self::RX_MAX_INST) { return -3; }
+    let stack_base = ptr(stack);
+    let cap = len(stack) / 4;
+    var pc = 0;
+    var pos = start;
+    var sp = 0;
+    var finished = 0;
+    var result = 0 - 1;
+    while (finished == 0) {
+        var fail = 0;
+        while (fail == 0) {
+            if (pc < 0 || pc >= count) {
+                fail = 1;
+                continue;
+            }
+            let ip = ptr(prog) + self::RX_HDR + pc * 40;
+            let op = get64(ip);
+            if (op == self::RX_OP_CHAR) {
+                if (pos < len && get8(base + pos) == get64(ip + 8)) {
+                    pos = pos + 1;
+                    pc = pc + 1;
+                } else {
+                    fail = 1;
+                }
+            } else if (op == self::RX_OP_ANY) {
+                if (pos < len) {
+                    pos = pos + 1;
+                    pc = pc + 1;
+                } else {
+                    fail = 1;
+                }
+            } else if (op == self::RX_OP_CLASS) {
+                if (pos < len) {
+                    let c = get8(base + pos);
+                    let w = c >> 6;
+                    let bit: u64 = 1u64 << (c & 63);
+                    var mask: u64 = 0;
+                    if (w == 0) { mask = get64(ip + 8).trunc_u64(); }
+                    else if (w == 1) { mask = get64(ip + 16).trunc_u64(); }
+                    else if (w == 2) { mask = get64(ip + 24).trunc_u64(); }
+                    else { mask = get64(ip + 32).trunc_u64(); }
+                    if ((mask & bit) != 0u64) {
+                        pos = pos + 1;
+                        pc = pc + 1;
+                    } else {
+                        fail = 1;
+                    }
+                } else {
+                    fail = 1;
+                }
+            } else if (op == self::RX_OP_SPLIT) {
+                if (sp >= cap) { return -2; }
+                let fi = sp * 4;
+                put64(stack_base + fi * 8, 0);
+                put64(stack_base + fi * 8 + 8, get64(ip + 16));
+                put64(stack_base + fi * 8 + 16, pos);
+                put64(stack_base + fi * 8 + 24, 0);
+                sp = sp + 1;
+                pc = get64(ip + 8);
+            } else if (op == self::RX_OP_JMP) {
+                pc = get64(ip + 8);
+            } else if (op == self::RX_OP_MATCH) {
+                finished = 1;
+                result = pos;
+                fail = 1;
+            } else if (op == self::RX_OP_STAR_CHAR) {
+                let a = get64(ip + 8);
+                let st = pos;
+                while (pos < len && get8(base + pos) == a) { pos = pos + 1; }
+                if (pos > st) {
+                    if (sp >= cap) { return -2; }
+                    let fi = sp * 4;
+                    put64(stack_base + fi * 8, 1);
+                    put64(stack_base + fi * 8 + 8, pc + 1);
+                    put64(stack_base + fi * 8 + 16, pos - 1);
+                    put64(stack_base + fi * 8 + 24, st);
+                    sp = sp + 1;
+                }
+                pc = pc + 1;
+            } else if (op == self::RX_OP_STAR_ANY) {
+                let st = pos;
+                pos = len;
+                if (pos > st) {
+                    if (sp >= cap) { return -2; }
+                    let fi = sp * 4;
+                    put64(stack_base + fi * 8, 1);
+                    put64(stack_base + fi * 8 + 8, pc + 1);
+                    put64(stack_base + fi * 8 + 16, pos - 1);
+                    put64(stack_base + fi * 8 + 24, st);
+                    sp = sp + 1;
+                }
+                pc = pc + 1;
+            } else if (op == self::RX_OP_STAR_CLASS) {
+                let st = pos;
+                let m0 = get64(ip + 8).trunc_u64();
+                let m1 = get64(ip + 16).trunc_u64();
+                let m2 = get64(ip + 24).trunc_u64();
+                let m3 = get64(ip + 32).trunc_u64();
+                while (pos < len) {
+                    let c = get8(base + pos);
+                    let w = c >> 6;
+                    let bit: u64 = 1u64 << (c & 63);
+                    var mask: u64 = 0;
+                    if (w == 0) { mask = m0; }
+                    else if (w == 1) { mask = m1; }
+                    else if (w == 2) { mask = m2; }
+                    else { mask = m3; }
+                    if ((mask & bit) == 0u64) { break; }
+                    pos = pos + 1;
+                }
+                if (pos > st) {
+                    if (sp >= cap) { return -2; }
+                    let fi = sp * 4;
+                    put64(stack_base + fi * 8, 1);
+                    put64(stack_base + fi * 8 + 8, pc + 1);
+                    put64(stack_base + fi * 8 + 16, pos - 1);
+                    put64(stack_base + fi * 8 + 24, st);
+                    sp = sp + 1;
+                }
+                pc = pc + 1;
+            } else {
+                return -3;
+            }
+        }
+        if (finished != 0) { break; }
+        var retried = 0;
+        while (sp > 0 && retried == 0) {
+            sp = sp - 1;
+            let fi = sp * 4;
+            let kind = get64(stack_base + fi * 8);
+            let fpc = get64(stack_base + fi * 8 + 8);
+            let fpos = get64(stack_base + fi * 8 + 16);
+            let fmin = get64(stack_base + fi * 8 + 24);
+            if (kind == 0) {
+                pc = fpc;
+                pos = fpos;
+                retried = 1;
+            } else if (kind == 1) {
+                if (fpos >= fmin) {
+                    if (sp >= cap) { return -2; }
+                    let nfi = sp * 4;
+                    put64(stack_base + nfi * 8, 1);
+                    put64(stack_base + nfi * 8 + 8, fpc);
+                    put64(stack_base + nfi * 8 + 16, fpos - 1);
+                    put64(stack_base + nfi * 8 + 24, fmin);
+                    sp = sp + 1;
+                    pc = fpc;
+                    pos = fpos;
+                    retried = 1;
+                }
+            }
+        }
+        if (retried == 0) {
+            finished = 1;
+            result = 0 - 1;
+        }
+    }
+    return result;
+}
+
+pub unsafe fn find_raw(prog: u8[], base: i64, len: i64, start: i64,
+                       stack: i64[], out: i64[]) i64 {
+    if (len(prog) < self::PROG_BYTES || len(stack) < 4 || len(out) < 2) { return -3; }
+    let count = get64(ptr(prog));
+    if (count < 1 || count > self::RX_MAX_INST) { return -3; }
+    let nullable = (get64(ptr(prog) + self::RX_OFF_FLAGS) & 1) != 0;
+    var p = start;
+    if (p < 0) { p = 0; }
+    while (p <= len) {
+        if (p == len) {
+            if (nullable == 0) { return 0; }
+        } else if (nullable == 0) {
+            let c = get8(base + p);
+            let w = c >> 6;
+            let bit: u64 = 1u64 << (c & 63);
+            var mask: u64 = 0;
+            if (w == 0) { mask = get64(ptr(prog) + self::RX_OFF_MASK0).trunc_u64(); }
+            else if (w == 1) { mask = get64(ptr(prog) + self::RX_OFF_MASK1).trunc_u64(); }
+            else if (w == 2) { mask = get64(ptr(prog) + self::RX_OFF_MASK2).trunc_u64(); }
+            else { mask = get64(ptr(prog) + self::RX_OFF_MASK3).trunc_u64(); }
+            if ((mask & bit) == 0u64) {
+                p = p + 1;
+                continue;
+            }
+        }
+        let end = self::rx_exec_raw(prog, base, len, p, stack);
+        if (end >= 0) {
+            out[0] = p;
+            out[1] = end;
+            return 1;
+        }
+        if (end < 0 - 1) { return end; }
+        p = p + 1;
+    }
+    return 0;
+}
+
+pub fn find(src: u8[], prog: u8[], start: i64, stack: i64[]) self::Match {
+    var out: [2]i64 = [];
+    var r = 0;
+    unsafe {
+        r = self::find_raw(prog, ptr(src), len(src), start, stack, out);
+    }
+    if (r == 1) { return self::Match.Found(out[0], out[1]); }
+    if (r == 0) { return self::Match.None(); }
+    return self::Match.Error(r);
+}
+
+unsafe fn rx_copy(dst: i64, src: i64, count: i64) {
+    var i = 0;
+    while (i + 8 <= count) {
+        put64(dst + i, get64(src + i));
+        i = i + 8;
+    }
+    while (i < count) {
+        put8(dst + i, get8(src + i));
+        i = i + 1;
+    }
+}
+
+pub unsafe fn count_raw(prog: u8[], base: i64, len: i64, stack: i64[]) i64 {
+    var pos = 0;
+    var n = 0;
+    var out: [2]i64 = [];
+    while (pos <= len) {
+        let r = self::find_raw(prog, base, len, pos, stack, out);
+        if (r < 0) { return r; }
+        if (r == 0) { break; }
+        n = n + 1;
+        if (out[1] > out[0]) {
+            pos = out[1];
+        } else {
+            if (pos >= len) { break; }
+            pos = pos + 1;
+        }
+    }
+    return n;
+}
+
+pub fn count(src: u8[], prog: u8[], stack: i64[]) i64 {
+    var r = 0;
+    unsafe { r = self::count_raw(prog, ptr(src), len(src), stack); }
+    return r;
+}
+
+pub unsafe fn replace_all_raw(prog: u8[], repl_base: i64, repl_len: i64,
+                              src_base: i64, src_len: i64,
+                              dst_base: i64, dst_cap: i64, stack: i64[]) i64 {
+    if (repl_len < 0 || src_len < 0 || dst_cap < 0) { return -3; }
+    var out: [2]i64 = [];
+    var search = 0;
+    var o = 0;
+    while (search <= src_len) {
+        let r = self::find_raw(prog, src_base, src_len, search, stack, out);
+        if (r < 0) { return r; }
+        if (r == 0) {
+            let gap = src_len - search;
+            if (o + gap > dst_cap) { return -34; }
+            self::rx_copy(dst_base + o, src_base + search, gap);
+            o = o + gap;
+            break;
+        }
+        let ms = out[0];
+        let me = out[1];
+        let gap = ms - search;
+        if (o + gap > dst_cap) { return -34; }
+        self::rx_copy(dst_base + o, src_base + search, gap);
+        o = o + gap;
+        if (repl_len > dst_cap - o) { return -34; }
+        self::rx_copy(dst_base + o, repl_base, repl_len);
+        o = o + repl_len;
+        if (me > ms) {
+            search = me;
+        } else {
+            if (ms >= src_len) { break; }
+            if (o >= dst_cap) { return -34; }
+            put8(dst_base + o, get8(src_base + ms));
+            o = o + 1;
+            search = ms + 1;
+        }
+    }
+    return o;
+}
+
+pub fn replace_all(src: u8[], prog: u8[], replacement: u8[],
+                   dst: u8[], stack: i64[]) i64 {
+    var r = 0;
+    unsafe {
+        r = self::replace_all_raw(prog, ptr(replacement), len(replacement),
+                                  ptr(src), len(src), ptr(dst), len(dst), stack);
+    }
+    return r;
+}

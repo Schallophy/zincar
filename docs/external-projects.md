@@ -121,7 +121,8 @@ with the build stopped if you need one coherent source revision.
 `use std.option`, `use std.result`, `use std.io`, `use std.args`,
 `use std.lock`, `use std.time`, `use std.json`, `use std.process`,
 `use std.base64`, `use std.percent`, `use std.net`, `use std.math`,
-`use std.transcend`, `use std.f64_parse` and `use std.f32_parse` select the
+`use std.transcend`, `use std.f64_parse`, `use std.f32_parse`,
+`use std.hashmap` and `use std.regex` select the
 toolchain's standard library, not a search in the project or in the environment.
 The portable float modules resolve their relative `float_parse.zcr` and
 `float_bigint.zcr` include fragments from the same standard root or embedded
