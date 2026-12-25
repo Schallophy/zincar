@@ -240,19 +240,33 @@ fn za_scale_assemble(tool, src, target, env, buf) i64 {
     return n;
 }
 
-fn za_scale_build(st, zas, cas, executable, target, env, buf, peer) i64 {
-    let n = za_scale_assemble(zas, cas, target, env, buf);
-    if (n == 0) {
+fn za_scale_output(tool, src, target, env, output) i64 {
+    let av = alloc(32);
+    put64(av, tool);
+    put64(av + 8, src);
+    put64(av + 16, target);
+    put64(av + 24, 0);
+    return tst_output(av, env, output);
+}
+
+fn za_scale_build(st, zas, cas, executable, target, env, buf, peer_path) i64 {
+    if (za_scale_output(zas, cas, target, env, executable) != 0) {
+        tst_bad(st, "scale: assembly did not yield a complete x86-64 ELF");
+        return 0;
+    }
+    let n = tst_read(executable, buf, SCALE_CAP - 1);
+    if (n <= 0 || n >= SCALE_CAP - 1 || tst_linux_elf_entry(buf, n) == 0) {
         tst_bad(st, "scale: assembly did not yield a complete x86-64 ELF");
         return 0;
     }
     // Spawn the assembler again on the same input; no driver/cache is used.
-    let m = za_scale_assemble(zas, cas, target, env, peer);
-    if (m == 0 || tst_eq(buf, n, peer, m) == 0) {
+    // Compare complete on-disk artifacts, not bounded copies of stdout.
+    if (za_scale_output(zas, cas, target, env, peer_path) != 0 ||
+        tst_files_equal(executable, peer_path, env) == 0) {
         tst_bad(st, "scale: independent assembler outputs differ or failed");
         return 0;
     }
-    if (tst_write_n(executable, buf, n, env) != 0 || tst_chmod_x(executable) != 0) {
+    if (tst_chmod_x(executable) != 0) {
         tst_bad(st, "scale: cannot write the generated native tool");
         return 0;
     }
@@ -297,11 +311,11 @@ fn za_scale_compiler(st, zas, executable, target, env, scratch, buf) i64 {
     return 0;
 }
 
-fn za_scale_assembler(st, executable, cas, target, env, scratch, buf, n, peer) i64 {
+fn za_scale_assembler(st, executable, cas, target, env, scratch, peer_path, peer) i64 {
     // The newly assembled tool consumes the exact same assembly source and
     // reproduces its entire ELF, not an expected hash from another revision.
-    let m = za_scale_assemble(executable, cas, target, env, peer);
-    if (m == 0 || tst_eq(buf, n, peer, m) == 0) {
+    if (za_scale_output(executable, cas, target, env, peer_path) != 0 ||
+        tst_files_equal(executable, peer_path, env) == 0) {
         tst_bad(st, "scale: new assembler did not reproduce its own ELF");
         return 0;
     }
@@ -520,6 +534,8 @@ fn main(hp, sp) i64 {
     tst_out("[4/6] Scale: complete executable ELF and live compiler / assembler behavior\n");
     let scale = alloc(1024);
     tst_path(scale, scratch, "scale-tool.elf");
+    let scale_peer = alloc(1024);
+    tst_path(scale_peer, scratch, "scale-tool-peer.elf");
     let maincas = alloc(1024);
     tst_path(maincas, scratch, "main.cas");
     put64(av + 0, z1);
@@ -538,7 +554,7 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot compile compiler/main.zcr");
         return tst_summary(st, "zincaras");
     }
-    if (za_scale_build(st, zas, maincas, scale, lflag, env, buf, rbuf) > 0) {
+    if (za_scale_build(st, zas, maincas, scale, lflag, env, buf, scale_peer) > 0) {
         za_scale_compiler(st, zas, scale, lflag, env, scratch, buf);
     }
 
@@ -559,9 +575,9 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot compile compiler/as.zcr");
         return tst_summary(st, "zincaras");
     }
-    let scale_bytes = za_scale_build(st, zas, ascas, scale, lflag, env, buf, rbuf);
+    let scale_bytes = za_scale_build(st, zas, ascas, scale, lflag, env, buf, scale_peer);
     if (scale_bytes > 0) {
-        za_scale_assembler(st, scale, ascas, lflag, env, scratch, buf, scale_bytes, rbuf);
+        za_scale_assembler(st, scale, ascas, lflag, env, scratch, scale_peer, rbuf);
     }
 
     tst_out("[5/6] Rejected inputs produce exact inline diagnostics\n");
