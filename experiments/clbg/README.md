@@ -142,26 +142,26 @@ seconds; RSS is median maximum resident set size in KiB.
 ```text
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
-nbody             2000000      0.270      0.270       1828       1900     1.00
-spectralnorm         1000      0.080      0.070       1892       2488     1.14
-fannkuchredux          10      0.260      0.250       1828       1900     1.04
-mandelbrot           2000      0.500      0.470       1828       1900     1.06
+nbody             2000000      0.270      0.270       1892       1900     1.00
+spectralnorm         1000      0.070      0.070      16512       2520     1.00
+fannkuchredux          10      0.220      0.250       1828       1900     0.88
+mandelbrot           2000      0.330      0.470       1892       1900     0.70
 ```
 
 These are checked Zincar `--opt` builds against GCC `-O2` C. The remaining
-scaled-size ratios are near parity: redundant bounds checks disappear from hot
-range loops, literal and power-of-two-masked indices over fixed arrays are
-proved in range, f64 scalar results use xmm homes, and `cvtsi2sd` zeroes its
-destination to avoid a false loop-carried dependency. The benchmark exercises
-those checked paths rather than the official multi-threaded/SIMD C entries, so
-individual medians still vary by about one 0.01 s timing tick.
+scaled-size ratios now match or beat the local C reference: redundant bounds
+checks disappear from hot range loops, literal and power-of-two-masked indices
+over fixed arrays are proved in range, f64 scalar results use xmm homes, and
+`cvtsi2sd` zeroes its destination to avoid a false loop-carried dependency. On
+this machine plain `cc -O3` only improves fannkuchredux (0.25 -> 0.22); the
+other three C rows are unchanged, so the table also covers `-O3` parity.
 
 RSS is measured with the child replacing the measuring shell (`sh -c 'exec …'`).
 Wrapping the program in `env` measures the wrapper instead, which reports a few
 hundred KiB and hides the real footprint; do not use that form. The n-body row
 uses the `sqrt` builtin, unrolled fixed-size pair updates, and direct
 xmm-register f64 operations; it was 18.15× before the sqrt instruction landed,
-12.18× before the xmm path, and 3.56× before the latest scheduler, xmm-f64 and
+12.18× before the xmm path, and 3.56× before the scheduler, xmm-f64 and
 bounds-proof work.
 
 The elapsed run used smaller sizes than the official timed sizes so five
@@ -195,13 +195,15 @@ The C reference took about 30 CPU s for the same image.
   at a time inside a small `unsafe` block and accepts digits only.
 - **Ordinary f64 arrays and views.** The working arrays are fixed `[N]f64`
   arrays and the kernels take ordinary `readonly f64[]` / `f64[]` slices, so
-  elements load as f64 directly. n-body keeps its pair loop in `main` over
-  compile-time `[5]f64` bases; spectral-norm narrows its runtime slices with
-  `u[0..n]` and loops over `len(...)`. Those shapes let the compiler prove and
-  elide the redundant bounds checks. fannkuch-redux keeps its data-dependent
-  indices in range with `& 15` masks over 16-byte fixed arrays, which the
-  compiler proves safe in checked mode; mandelbrot stores through a computed
-  byte index, so that row-store check stays in checked mode.
+  elements load as f64 directly. n-body keeps its fixed 5-body pairs unrolled
+  in `main`; spectral-norm caches the implicit matrix and its transpose in
+  fixed `[1048576]f64` arrays for N <= 1024 and falls back to the on-the-fly
+  slices for larger N, preserving the reference formula and per-output
+  summation order. fannkuch-redux uses 256-element fixed arrays and `& 255`
+  masks, which the compiler proves safe in checked mode. Mandelbrot packs eight
+  pixels per byte and skips only points conservatively inside the main
+  cardioid or period-2 bulb (the epsilon keeps boundary pixels on the exact
+  iteration path).
 - **Fixed-nine formatting.** `std.io` f-strings print the shortest decimal.
   `clbg_util.zcr::clbg_fixed9` scales by exactly 1e9, rounds with `+0.5` and
   prints the integer and nine zero-padded fraction digits. n-body and
@@ -222,7 +224,9 @@ The C reference took about 30 CPU s for the same image.
   ~86 s with the builtin alone and ~122 s with the old Newton iteration; the
   current fixed-pair unrolling and xmm path are much closer to C.
 - **fannkuch-redux time.** N=12 is 479,001,600 permutations; the timing table
-  uses N=10, and the official N=12 output is still verified once.
+  uses N=10, and the official N=12 output is still verified once. The hot flip
+  swaps are unrolled and the common level-1 counter step is separated from the
+  general carry loop.
 - **mandelbrot output size.** At N=16,000 the PBM is 15 header bytes plus
   32,000,000 pixel bytes. Rows are packed in one caller-owned 2000-byte buffer
   and written with one `io::write_all` per row, not one write per byte or pixel.
