@@ -5900,6 +5900,30 @@ fn proof_bound_literal(g, e) {
     if (get64(c + 16) <= 0) { return 0; }
     return get64(c + 16);
 }
+// A plain nonnegative integer literal or positive named constant that fits
+// below a fixed array length is statically in range.
+fn proof_small_index(g, e, n) {
+    if (n_kind(e) == 13 && lit_flavor(e) == 0) {
+        let v = n_extra(e);
+        if (v >= 0 && v < n) { return 1; }
+        return 0;
+    }
+    let v = proof_bound_literal(g, e);
+    if (v > 0 && v < n) { return 1; }
+    return 0;
+}
+// A bitwise AND with a positive 2^k-1 mask bounds the index to [0, mask]
+// for both signed and unsigned values, so a fixed array longer than the mask
+// cannot be indexed out of bounds.
+fn proof_mask_bound(g, e) {
+    if (n_kind(e) != 16 || !name_is(n_name(e), n_namelen(e), "&", 1)) { return 0; }
+    if (n_kids(e) < 2) { return 0; }
+    var m = proof_bound_literal(g, n_kid(e, 1));
+    if (m <= 0) { m = proof_bound_literal(g, n_kid(e, 0)); }
+    if (m <= 0 || m > 1073741823) { return 0; }
+    if ((m & (m + 1)) != 0) { return 0; }
+    return m + 1;
+}
 // Record a proof for the range loop s after its loop slot was pushed. ib is
 // the freshly declared induction binding.
 fn proof_record_range(g, s, ib) {
@@ -5967,7 +5991,14 @@ fn gen_index_addr_var(g, b, idxnode, w, line) {
         if (n != 0) {
             // The index expression is evaluated only once: the same temporary is used for both the check and the address computation.
             ix = as_temp(g, idx);
-            if (proven == 0) { gen_bounds_check(g, ix, n, line); }
+            if (proven == 0) {
+                var ok = proof_small_index(g, idxnode, n);
+                if (ok == 0) {
+                    let mb = proof_mask_bound(g, idxnode);
+                    if (mb > 0 && mb <= n) { ok = 1; }
+                }
+                if (ok == 0) { gen_bounds_check(g, ix, n, line); }
+            }
         }
     }
     var off = ix;
