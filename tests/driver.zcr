@@ -388,6 +388,59 @@ fn dv_make_cap_file(path, size, prefix, name, env, buf) i64 {
     return tst_write_n(path, buf, o, env);
 }
 
+// Exercise lookup across many interned function names and preserve every
+// direct edge in the native stack report, including forward references.
+fn dv_stack_graph(st, z1, tflag, scratch, env, count, label) {
+    let src = alloc(16384);
+    let path = alloc(1024);
+    tst_path(path, scratch, "stack-graph.zcr");
+    var n = 0;
+    var i = 0;
+    while (i < count) {
+        n = tst_append(src, n, "fn stack_node_");
+        n = tst_append_dec(src, n, i);
+        n = tst_append(src, n, "() i64 { return stack_node_");
+        n = tst_append_dec(src, n, i + 1);
+        n = tst_append(src, n, "(); }\n");
+        i = i + 1;
+    }
+    n = tst_append(src, n, "fn stack_node_");
+    n = tst_append_dec(src, n, count);
+    n = tst_append(src, n, "() i64 { return 42; }\nfn main() i64 { return stack_node_0(); }\n");
+    if (tst_write_n(path, src, n, env) != 0) {
+        tst_bad(st, "cannot write stack graph fixture");
+        return 0;
+    }
+    let av = alloc(48);
+    put64(av, z1);
+    put64(av + 8, path);
+    put64(av + 16, tflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, "--stack-report");
+    put64(av + 40, 0);
+    let report = alloc(65536);
+    let r = tst_capture(av, env, report, 65535);
+    var ok = tst_code(r) == 0 && tst_find(report, tst_len(r), "call main stack_node_0 ") >= 0;
+    let needle = alloc(128);
+    i = 0;
+    while (i < count && ok) {
+        var p = tst_append(needle, 0, "call stack_node_");
+        p = tst_append_dec(needle, p, i);
+        p = tst_append(needle, p, " stack_node_");
+        p = tst_append_dec(needle, p, i + 1);
+        p = tst_append(needle, p, " ");
+        put8(needle + p, 0);
+        if (tst_find(report, tst_len(r), needle) < 0) { ok = 0; }
+        i = i + 1;
+    }
+    if (ok) {
+        tst_ok(st, label);
+    } else {
+        tst_bad(st, "Native stack graph lost a direct call edge");
+    }
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -1022,6 +1075,8 @@ fn main(hp, sp) i64 {
         tst_bad(st, "expanded source diagnostic lost its original path or coordinates");
     }
 
+    dv_stack_graph(st, z1, tflag, scratch, env, 4, "Small native stack graph preserves all 5 direct call edges");
+    dv_stack_graph(st, z1, tflag, scratch, env, 128, "Native stack graph preserves all 129 direct call edges");
     tst_out("[6/6] bootstrap self-host: 3 generations, sha256 must match (");
     tst_out(target);
     tst_out(")\n");

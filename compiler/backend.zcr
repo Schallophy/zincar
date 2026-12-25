@@ -3998,17 +3998,27 @@ fn be_emit(h,stack,report,explicit,guard){
   let auto=stack==stack_model::STACK_AUTO;
   var reserve=stack;
   if(report||explicit||auto){
-    let model=alloc(64);
+    let model=alloc(80);
     let count=ir_fn_count(h)+1;
-    let rows=fn_meta_alloc(count*stack_model::SM_ROW);
+    // Small graphs are faster to scan directly; this is only a lookup
+    // strategy, not a limit on functions or edges.
+    var slots=0;
+    if(count>=64){slots=fn_slot_count(count);}
+    // Rows and the lookup table have the same lifetime. Allocate and
+    // release them together instead of creating a second mapping.
+    let row_bytes=count*stack_model::SM_ROW;
+    let meta_bytes=row_bytes+slots*8;
+    let rows=fn_meta_alloc(meta_bytes);
+    var index=0;
+    if(slots!=0){index=rows+row_bytes;}
     let edges=alloc(stack_model::SM_EDGES*stack_model::SM_EDGE);
     let helpers=alloc(stack_model::SM_WIN_HELPERS*stack_model::SM_WIN_HELPER_ROW);
-    stack_model::sm_init(model,h,rows,count,edges,helpers);
+    stack_model::sm_init(model,h,rows,count,edges,helpers,index,slots);
     // The temporary reserve only sizes the suppressed startup
     // mapping/directive. It does not change per-frame/ABI depth.
     be_run(h,mainf,tsel(auto,APP_STACK_BYTES,stack),model,auto&&guard,0);
     reserve=stack_model::sm_result(model,h,stack,report,explicit);
-    fn_meta_free(rows,count*stack_model::SM_ROW);
+    fn_meta_free(rows,meta_bytes);
     if(report){return 0;}
   }
   return be_run(h,mainf,reserve,0,guard,0);

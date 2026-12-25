@@ -15,21 +15,29 @@ pub const SM_WIN32 = 4;
 pub const STACK_AUTO = 0 - 1;   // unresolved policy, never passed to an emitter
 
 // State: rows, row count, current row, edges, edge count, reachable reasons,
-// Win helper rows, Win helper count. A helper row is its name, assured
+// Win helper rows, Win helper count, name-to-row index, index mask.
+// A helper row is its name, assured
 // reservation and maximum known native depth up to Win32.
 // Row: function, frame, local peak, assured local peak, edge head,
 // assured first edge, entry-prefix live, memoized bound, DFS color, reasons,
 // seen in the assured prefix.
-pub fn sm_init(s, h, rows, count, edges, helpers) {
-    zcr_memset(s, 0, 64);
+pub fn sm_init(s, h, rows, count, edges, helpers, index, slots) {
+    zcr_memset(s, 0, 80);
     zcr_memset(rows, 0, count * self::SM_ROW);
+    if (index != 0) { zcr_memset(index, 0, slots * 8); }
     put64(s, rows);
     put64(s + 24, edges);
     put64(s + 48, helpers);
+    put64(s + 64, index);
+    put64(s + 72, slots - 1);
     var n = 1;
     var f = fns(h);
     while (f != 0) {
         put64(rows + n * self::SM_ROW, f);
+        if (index != 0) {
+            let slot = self::sm_slot(s, fn_name(f));
+            if (get64(slot) == 0) { put64(slot, n); }
+        }
         n = n + 1;
         f = get64(f);
     }
@@ -48,13 +56,36 @@ fn sm_row(s, id) { return get64(s) + id * self::SM_ROW; }
 fn sm_current(s) { return self::sm_row(s, get64(s + 16)); }
 pub fn sm_max(a, b) { if (a > b) { return a; } return b; }
 
-fn sm_id(s, name) {
-    var i = 1;
-    while (i < get64(s + 8)) {
-        if (fn_name(get64(self::sm_row(s, i))) == name) { return i; }
-        i = i + 1;
+// Function names are interned IR records. Keep the original pointer
+// identity comparison and first row for a repeated name. The table is
+// sized from the actual function count, with at least half its slots empty.
+fn sm_slot(s, name) {
+    let base = get64(s + 64);
+    let mask = get64(s + 72);
+    var i = ((name >> 3) ^ (name >> 15) ^ (name >> 27)) & mask;
+    while (1) {
+        let slot = base + i * 8;
+        let id = get64(slot);
+        if (id == 0 || fn_name(get64(self::sm_row(s, id))) == name) {
+            return slot;
+        }
+        i = (i + 1) & mask;
     }
-    return 0 - 1;
+    return 0;
+}
+
+fn sm_id(s, name) {
+    if (get64(s + 64) == 0) {
+        var i = 1;
+        while (i < get64(s + 8)) {
+            if (fn_name(get64(self::sm_row(s, i))) == name) { return i; }
+            i = i + 1;
+        }
+        return 0 - 1;
+    }
+    let id = get64(self::sm_slot(s, name));
+    if (id == 0) { return 0 - 1; }
+    return id;
 }
 
 pub fn sm_frame(g, f, depth) {
