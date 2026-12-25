@@ -7,7 +7,8 @@ use std.io;
 //
 // Nodes are two i64 child indices in one explicitly allocated block. The block
 // is allocated and released through the raw memory boundary in unsafe helpers;
-// the child-index arithmetic stays in ordinary Zincar.
+// deleted nodes are pushed onto an explicit free list and reused one node at a
+// time, so the allocation/deletion workload matches the C reference stage.
 
 include "clbg_util.zcr";
 
@@ -16,10 +17,16 @@ const BINARYTREES_MAX_N = 21;
 
 var bt_base: i64 = 0;
 var bt_next: i64 = 0;
+var bt_free: i64 = 0;
 
 unsafe fn bt_new(left: i64, right: i64) i64 {
-    let id = bt_next;
-    bt_next = id + 1;
+    var id = bt_free;
+    if (id != 0) {
+        bt_free = get64(bt_base + id * 16);
+    } else {
+        id = bt_next;
+        bt_next = id + 1;
+    }
     put64(bt_base + id * 16, left);
     put64(bt_base + id * 16 + 8, right);
     return id;
@@ -38,6 +45,16 @@ unsafe fn bt_check(id: i64) i64 {
     let left = get64(bt_base + id * 16);
     if (left == 0) { return 1; }
     return 1 + bt_check(left) + bt_check(get64(bt_base + id * 16 + 8));
+}
+
+unsafe fn bt_release(id: i64) {
+    let left = get64(bt_base + id * 16);
+    if (left != 0) {
+        bt_release(left);
+        bt_release(get64(bt_base + id * 16 + 8));
+    }
+    put64(bt_base + id * 16, bt_free);
+    bt_free = id;
 }
 
 fn bt_put_line(count: i64, depth: i64, check: i64) i64 {
@@ -68,20 +85,20 @@ fn main(hp, sp) i64 {
     bt_base = base;
 
     bt_next = 1;
+    bt_free = 0;
     var stretch = 0;
     unsafe { stretch = bt_build(stretch_depth); }
     var check = 0;
     unsafe { check = bt_check(stretch); }
+    unsafe { bt_release(stretch); }
     if (io::write_text(io::STDOUT, "stretch tree of depth ") != 0) { return 3; }
     if (clbg_write_i64(io::STDOUT, stretch_depth) != 0) { return 3; }
     if (io::write_text(io::STDOUT, "\t check: ") != 0) { return 3; }
     if (clbg_write_i64(io::STDOUT, check) != 0) { return 3; }
     if (io::write_text(io::STDOUT, "\n") != 0) { return 3; }
 
-    bt_next = 1;
     var long_lived = 0;
     unsafe { long_lived = bt_build(max_depth); }
-    let mark = bt_next;
 
     var depth = min_depth;
     while (depth <= max_depth) {
@@ -89,10 +106,10 @@ fn main(hp, sp) i64 {
         var total = 0;
         var i = 1;
         while (i <= iterations) {
-            bt_next = mark;
             var tree = 0;
             unsafe { tree = bt_build(depth); }
             unsafe { total = total + bt_check(tree); }
+            unsafe { bt_release(tree); }
             i = i + 1;
         }
         if (bt_put_line(iterations, depth, total) != 0) { return 3; }
@@ -106,6 +123,7 @@ fn main(hp, sp) i64 {
     if (io::write_text(io::STDOUT, "\t check: ") != 0) { return 3; }
     if (clbg_write_i64(io::STDOUT, long_check) != 0) { return 3; }
     if (io::write_text(io::STDOUT, "\n") != 0) { return 3; }
+    unsafe { bt_release(long_lived); }
 
     unsafe { if (sys_mem_free(bt_base, bytes) != 0) { return 3; } }
     return 0;
