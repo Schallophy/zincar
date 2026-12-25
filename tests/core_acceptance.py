@@ -313,6 +313,9 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
               ("darwin", "x86_64"): "macos-x86_64"}.get(system)
     if target is None or sys.maxsize <= 2**32:
         raise RuntimeError(f"native core acceptance requires a supported host: {system}")
+    # Put independent process checks on the shorter Linux
+    # module section. Full sequential and other-platform layouts keep every check.
+    process_section = "modules" if target == "linux-x86_64" else "streaming-and-contracts"
     # Existing Windows installation cases checked unoptimized output, while
     # the macOS smoke checked optimized output. Keep both existing contracts.
     language_flags = () if windows else ("--opt",)
@@ -817,11 +820,6 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             check_file["exercise"](compiler, root, target, env=env)
             check_file["check_try_native"](work, fixture_build, env=env)
             passed("owned-file-lifecycle")
-            if windows:
-                print("CORE SKIP std-process: native Windows subprocesses are unsupported", flush=True)
-            else:
-                exercise("process.py")(compiler, root, target, work, build=build, env=env)
-                passed("std-process (native and interpreted, default and opt)")
             exercise("owned_file_write.py")(compiler, root, target, work, OWNED_FILE_WRITE,
                                             build=fixture_build, env=env)
             passed("owned-file-write")
@@ -838,6 +836,13 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             passed("atomic-file-replace")
             exercise("append_ir.py")(sys.executable, ROOT, work, env=env)
             passed("ir-std-append")
+
+        if section is None or section == process_section:
+            if windows:
+                print("CORE SKIP std-process: native Windows subprocesses are unsupported", flush=True)
+            else:
+                exercise("process.py")(compiler, root, target, work, build=build, env=env)
+                passed("std-process (native and interpreted, default and opt)")
 
         if section is None or section == "growing-filter-ir":
             exercise("line_filter.py")(compiler, root, target, LINE_FILTER, env=env)
