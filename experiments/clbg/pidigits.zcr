@@ -1,0 +1,182 @@
+use std.io;
+// pidigits.zcr — compute decimal digits of pi.
+//
+// Official task:
+//   https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/pidigits.html
+// Default N: 10,000.
+//
+// Machin's formula is evaluated in fixed point base 1e9 using checked i64
+// slices; no GMP or other external library is needed.
+
+include "clbg_util.zcr";
+
+const PIDIGITS_DEFAULT_N = 10000;
+const PIDIGITS_MAX_N = 10000;
+const PIDIGITS_BASE = 1000000000;
+const PIDIGITS_MAX_LIMBS = 1300;
+
+fn pb_zero(a: i64[]) {
+    for i in 0..len(a) {
+        a[i] = 0;
+    }
+    return 0;
+}
+
+fn pb_div_small(a: i64[], top: i64, d: i64) {
+    var rem = 0;
+    var i = top;
+    while (i >= 0) {
+        let cur = rem * PIDIGITS_BASE + a[i];
+        a[i] = cur / d;
+        rem = cur % d;
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn pb_mul_small(a: i64[], m: i64) {
+    var carry = 0;
+    for i in 0..len(a) {
+        let cur = a[i] * m + carry;
+        a[i] = cur % PIDIGITS_BASE;
+        carry = cur / PIDIGITS_BASE;
+    }
+    return 0;
+}
+
+fn pb_add(a: i64[], b: i64[]) {
+    var carry = 0;
+    for i in 0..len(a) {
+        let cur = a[i] + b[i] + carry;
+        if (cur >= PIDIGITS_BASE) {
+            a[i] = cur - PIDIGITS_BASE;
+            carry = 1;
+        } else {
+            a[i] = cur;
+            carry = 0;
+        }
+    }
+    return 0;
+}
+
+fn pb_sub(a: i64[], b: i64[]) {
+    var borrow = 0;
+    for i in 0..len(a) {
+        let cur = a[i] - b[i] - borrow;
+        if (cur < 0) {
+            a[i] = cur + PIDIGITS_BASE;
+            borrow = 1;
+        } else {
+            a[i] = cur;
+            borrow = 0;
+        }
+    }
+    return 0;
+}
+
+fn pb_atan_inv(x: i64, out: i64[], p: i64[], term: i64[]) {
+    pb_zero(out);
+    pb_zero(p);
+    let limbs = len(p);
+    p[limbs - 1] = 1;
+    var top = limbs - 1;
+    pb_div_small(p, top, x);
+    while (top >= 0 && p[top] == 0) {
+        top = top - 1;
+    }
+    let x2 = x * x;
+    var k = 0;
+    while (top >= 0) {
+        pb_zero(term);
+        var i = 0;
+        while (i <= top) {
+            term[i] = p[i];
+            i = i + 1;
+        }
+        pb_div_small(term, top, 2 * k + 1);
+        if ((k & 1) == 0) {
+            pb_add(out, term);
+        } else {
+            pb_sub(out, term);
+        }
+        pb_div_small(p, top, x2);
+        while (top >= 0 && p[top] == 0) {
+            top = top - 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let n = clbg_n(sp, PIDIGITS_DEFAULT_N, PIDIGITS_MAX_N, "pidigits");
+    if (n < 0) { return 2; }
+
+    let digits = ((n + 45 + 8) / 9) * 9;
+    let limbs = digits / 9 + 1;
+    if (limbs > PIDIGITS_MAX_LIMBS) { return 2; }
+
+    var a5: [PIDIGITS_MAX_LIMBS]i64 = [];
+    var b5: [PIDIGITS_MAX_LIMBS]i64 = [];
+    var t5: [PIDIGITS_MAX_LIMBS]i64 = [];
+    var a239: [PIDIGITS_MAX_LIMBS]i64 = [];
+    var b239: [PIDIGITS_MAX_LIMBS]i64 = [];
+    var t239: [PIDIGITS_MAX_LIMBS]i64 = [];
+    pb_atan_inv(5, a5[0..limbs], b5[0..limbs], t5[0..limbs]);
+    pb_atan_inv(239, a239[0..limbs], b239[0..limbs], t239[0..limbs]);
+    pb_mul_small(a5[0..limbs], 16);
+    pb_mul_small(a239[0..limbs], 4);
+    pb_sub(a5[0..limbs], a239[0..limbs]);
+
+    var out: [65536]u8 = [];
+    var out_len = 0;
+    var emitted = 0;
+    var limb = limbs - 2;
+    var pos = 8;
+    var pow10 = 100000000;
+    while (emitted < n) {
+        let digit = (a5[limb] / pow10) % 10;
+        out[out_len & 65535] = (48 + digit).trunc_u8();
+        out_len = out_len + 1;
+        emitted = emitted + 1;
+        if (emitted % 10 == 0) {
+            out[out_len & 65535] = 9u8;
+            out_len = out_len + 1;
+            out[out_len & 65535] = 58u8;
+            out_len = out_len + 1;
+            var tmp: [8]u8 = [];
+            var tn = 0;
+            var v = emitted;
+            while (v > 0) {
+                tmp[tn & 7] = (48 + v % 10).trunc_u8();
+                tn = tn + 1;
+                v = v / 10;
+            }
+            while (tn > 0) {
+                tn = tn - 1;
+                out[out_len & 65535] = tmp[tn & 7];
+                out_len = out_len + 1;
+            }
+            out[out_len & 65535] = 10u8;
+            out_len = out_len + 1;
+            if (out_len >= 65000) {
+                let w = io::write_all(io::STDOUT, out[0..out_len]);
+                if (w != out_len) { return 3; }
+                out_len = 0;
+            }
+        }
+        pos = pos - 1;
+        if (pos < 0) {
+            pos = 8;
+            limb = limb - 1;
+            pow10 = 100000000;
+        } else {
+            pow10 = pow10 / 10;
+        }
+    }
+    if (out_len > 0) {
+        let w = io::write_all(io::STDOUT, out[0..out_len]);
+        if (w != out_len) { return 3; }
+    }
+    return 0;
+}

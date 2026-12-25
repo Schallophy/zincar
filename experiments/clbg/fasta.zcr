@@ -1,0 +1,164 @@
+use std.io;
+// fasta.zcr — deterministic FASTA sequence generator.
+//
+// Official task:
+//   https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/fasta.html
+// Default N: 25,000,000.
+//
+// The repeat and weighted random sequences follow the C reference exactly:
+// same 60-column wrapping, cumulative probability table, and linear
+// congruential generator state (42, * 3877 + 29573 modulo 139968).
+
+include "clbg_util.zcr";
+
+const FASTA_DEFAULT_N = 25000000;
+const FASTA_MAX_N = 25000000;
+const FASTA_IM = 139968;
+const FASTA_IA = 3877;
+const FASTA_IC = 29573;
+const FASTA_BUF = 65536;
+
+fn fasta_flush(out: readonly u8[], n: i64) i64 {
+    if (n <= 0) { return 0; }
+    let r = io::write_all(io::STDOUT, out[0..n]);
+    if (r < 0) { return r; }
+    if (r != n) { return 0 - 5; }
+    return 0;
+}
+
+fn fasta_header(text: str) i64 {
+    if (io::write_text(io::STDOUT, text) != 0) { return 0 - 5; }
+    return 0;
+}
+
+fn fasta_repeat(alu: scoped readonly u8[], total: i64) i64 {
+    if (fasta_header(">ONE Homo sapiens alu\n") != 0) { return 0 - 5; }
+    var out: [FASTA_BUF]u8 = [];
+    var out_len = 0;
+    let alu_len = len(alu);
+    var left = total;
+    var k = 0;
+    var col = 0;
+    while (left > 0) {
+        if (out_len >= 65000) {
+            if (fasta_flush(out[0..FASTA_BUF], out_len) != 0) { return 0 - 5; }
+            out_len = 0;
+        }
+        out[out_len & 65535] = alu[k];
+        out_len = out_len + 1;
+        k = k + 1;
+        if (k == alu_len) { k = 0; }
+        col = col + 1;
+        if (col == 60) {
+            out[out_len & 65535] = 10u8;
+            out_len = out_len + 1;
+            col = 0;
+        }
+        left = left - 1;
+    }
+    if (col != 0) {
+        if (out_len >= 65535) {
+            if (fasta_flush(out[0..FASTA_BUF], out_len) != 0) { return 0 - 5; }
+            out_len = 0;
+        }
+        out[out_len & 65535] = 10u8;
+        out_len = out_len + 1;
+    }
+    if (fasta_flush(out[0..FASTA_BUF], out_len) != 0) { return 0 - 5; }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let n = clbg_n(sp, FASTA_DEFAULT_N, FASTA_MAX_N, "fasta");
+    if (n < 0) { return 2; }
+
+    let one = f64_from_i64(1);
+    let im = f64_from_i64(FASTA_IM);
+    if (fasta_repeat(str_view("GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGACCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAATACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCCAGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA"), n * 2) != 0) { return 3; }
+
+    var out: [FASTA_BUF]u8 = [];
+    var out_len = 0;
+    var probs: [32]f64 = [];
+    var chars: [32]u8 = [];
+    var last = 42;
+    var seg = 0;
+    while (seg < 2) {
+        var count = 15;
+        var total = n * 3;
+        if (seg == 0) {
+            if (fasta_flush(out[0..FASTA_BUF], out_len) != 0) { return 3; }
+            out_len = 0;
+            if (fasta_header(">TWO IUB ambiguity codes\n") != 0) { return 3; }
+            probs[0] = f64_from_bits(0x3fd147ae147ae148u64);
+            probs[1] = f64_from_bits(0x3fbeb851eb851eb8u64);
+            probs[2] = f64_from_bits(0x3fbeb851eb851eb8u64);
+            probs[3] = f64_from_bits(0x3fd147ae147ae148u64);
+            var i = 4;
+            while (i < 15) {
+                probs[i] = f64_from_bits(0x3f947ae147ae147bu64);
+                i = i + 1;
+            }
+            chars[0] = 97u8; chars[1] = 99u8; chars[2] = 103u8; chars[3] = 116u8;
+            chars[4] = 66u8; chars[5] = 68u8; chars[6] = 72u8; chars[7] = 75u8;
+            chars[8] = 77u8; chars[9] = 78u8; chars[10] = 82u8; chars[11] = 83u8;
+            chars[12] = 86u8; chars[13] = 87u8; chars[14] = 89u8;
+        } else {
+            if (fasta_flush(out[0..FASTA_BUF], out_len) != 0) { return 3; }
+            out_len = 0;
+            if (fasta_header(">THREE Homo sapiens frequency\n") != 0) { return 3; }
+            count = 4;
+            total = n * 5;
+            probs[0] = f64_from_bits(0x3fd3639d20baeb5bu64);
+            probs[1] = f64_from_bits(0x3fc957ae3dcd561bu64);
+            probs[2] = f64_from_bits(0x3fc9493aeab6c2bfu64);
+            probs[3] = f64_from_bits(0x3fd34bee4b030838u64);
+            chars[0] = 97u8; chars[1] = 99u8; chars[2] = 103u8; chars[3] = 116u8;
+        }
+
+        var cp = f64_from_i64(0);
+        var ci = 0;
+        while (ci < count) {
+            cp = cp + probs[ci & 31];
+            probs[ci & 31] = cp;
+            ci = ci + 1;
+        }
+
+        var remaining = total;
+        while (remaining > 0) {
+            let m = remaining if remaining < 60 else 60;
+            var i = 0;
+            while (i < m) {
+                if (out_len >= 65000) {
+                    if (fasta_flush(out[0..FASTA_BUF], out_len) != 0) { return 3; }
+                    out_len = 0;
+                }
+                last = (last * FASTA_IA + FASTA_IC) % FASTA_IM;
+                let r = one * f64_from_i64(last) / im;
+                var ch = chars[0];
+                if (r >= probs[0]) {
+                    var lo = 0;
+                    var hi = count - 1;
+                    while (hi > lo + 1) {
+                        let mid = (hi + lo) / 2;
+                        if (r < probs[mid & 31]) { hi = mid; } else { lo = mid; }
+                    }
+                    ch = chars[hi & 31];
+                }
+                out[out_len & 65535] = ch;
+                out_len = out_len + 1;
+                i = i + 1;
+            }
+            if (out_len >= 65535) {
+                if (fasta_flush(out[0..FASTA_BUF], out_len) != 0) { return 3; }
+                out_len = 0;
+            }
+            out[out_len & 65535] = 10u8;
+            out_len = out_len + 1;
+            remaining = remaining - m;
+        }
+        seg = seg + 1;
+    }
+
+    if (fasta_flush(out[0..FASTA_BUF], out_len) != 0) { return 3; }
+    return 0;
+}

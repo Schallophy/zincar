@@ -1,6 +1,6 @@
 # Pure-compute CLBG ports in Zincar
 
-This directory contains single-threaded Zincar ports of four pure-compute
+This directory contains single-threaded Zincar ports of seven
 [The Computer Language Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/)
 tasks, matching C references, a small correctness/timing driver, and the local
 results from running them here.
@@ -17,6 +17,9 @@ the checked-versus-raw mode.
 | `spectralnorm.zcr` | [spectral-norm](https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/spectralnorm.html) | `5500` | `1.274224153` |
 | `fannkuchredux.zcr` | [fannkuch-redux](https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/fannkuchredux.html) | `12` | `3968050`<br>`Pfannkuchen(12) = 65` |
 | `mandelbrot.zcr` | [mandelbrot](https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/mandelbrot.html) | `16000` | binary PBM, `P4\n16000 16000\n` plus 32,000,000 pixel bytes |
+| `fasta.zcr` | [fasta](https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/fasta.html) | `25000000` | FASTA text, 60 columns per line |
+| `binarytrees.zcr` | [binary-trees](https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/binarytrees.html) | `21` | tree depth/check lines |
+| `pidigits.zcr` | [pidigits](https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/pidigits.html) | `10000` | `3141592653\t:10` ... |
 
 `CLBG_N` is an optional decimal override read through
 [`lib/env.zcr`](../../lib/env.zcr). With no variable set, each program uses its
@@ -29,9 +32,10 @@ nbody: invalid CLBG_N (expected a decimal integer in 1..1000000000)
 ```
 
 The supported maxima are deliberately the official sizes for the fixed-buffer
-programs: spectral-norm `5500`, fannkuch-redux `12` (12! already takes minutes)
-and mandelbrot `16000` (the fixed row buffer is 2000 bytes). n-body accepts any
-positive size up to 1,000,000,000.
+programs: spectral-norm `5500`, fannkuch-redux `12` (12! already takes minutes),
+mandelbrot `16000` (the fixed row buffer is 2000 bytes), fasta `25000000`,
+binarytrees `21`, and pidigits `10000`. n-body accepts any positive size up to
+1,000,000,000.
 
 ### n-body output note
 
@@ -63,11 +67,13 @@ and `run.sh` checks both explicitly.
 
 ## Files
 
-- `nbody.zcr`, `spectralnorm.zcr`, `fannkuchredux.zcr`, `mandelbrot.zcr` —
-  the ports. Each is `main(hp, sp) i64` and reads `CLBG_N` from `sp`.
+- `nbody.zcr`, `spectralnorm.zcr`, `fannkuchredux.zcr`, `mandelbrot.zcr`,
+  `fasta.zcr`, `binarytrees.zcr`, `pidigits.zcr` — the ports. Each is
+  `main(hp, sp) i64` and reads `CLBG_N` from `sp`.
 - `clbg_util.zcr` — shared `CLBG_N` parser and fixed-nine-decimal formatter.
-- `c/nbody.c`, `c/spectralnorm.c`, `c/fannkuchredux.c`, `c/mandelbrot.c` —
-  C oracles/baselines mirroring the official algorithms.
+- `c/nbody.c`, `c/spectralnorm.c`, `c/fannkuchredux.c`, `c/mandelbrot.c`,
+  `c/fasta.c`, `c/binarytrees.c`, `c/pidigits.c` — C oracles/baselines
+  mirroring the official algorithms.
 - `run.sh` — builds, verifies and times everything using only POSIX shell.
 
 ## Build and run
@@ -87,6 +93,15 @@ CLBG_N=1000 /tmp/nbody            # published correctness output
 
 ./bin/zincar build --opt experiments/clbg/mandelbrot.zcr -o /tmp/mandelbrot
 CLBG_N=200 /tmp/mandelbrot > /tmp/mandelbrot.pbm
+
+./bin/zincar build --opt experiments/clbg/fasta.zcr -o /tmp/fasta
+CLBG_N=1000 /tmp/fasta
+
+./bin/zincar build --opt experiments/clbg/binarytrees.zcr -o /tmp/binarytrees
+CLBG_N=10 /tmp/binarytrees
+
+./bin/zincar build --opt experiments/clbg/pidigits.zcr -o /tmp/pidigits
+CLBG_N=100 /tmp/pidigits
 ```
 
 The C references are oracles only:
@@ -109,13 +124,15 @@ because it validates fannkuch-redux at the official N=12 once.
 
 Useful environment knobs:
 
-- `CLBG_OFFICIAL=1` also runs n-body at N=50,000,000 and mandelbrot at
-  N=16,000 once, byte-comparing both against C.
+- `CLBG_OFFICIAL=1` also runs n-body at N=50,000,000, mandelbrot at N=16,000,
+  fasta at N=25,000,000, and binarytrees at N=21 once, comparing each against
+  C (fasta by streaming sha256).
 - `CLBG_RAW=1` also builds n-body with `--raw` and verifies the same N=1000
   output.
 - `CC=clang` selects the C compiler.
 - `CLBG_NBODY_N`, `CLBG_SPECTRAL_N`, `CLBG_FANNKUCH_N`,
-  `CLBG_MANDELBROT_N` override the elapsed-time table sizes.
+  `CLBG_MANDELBROT_N`, `CLBG_FASTA_N`, `CLBG_BINARYTREES_N`,
+  `CLBG_PIDIGITS_N` override the elapsed-time table sizes.
 
 ### What `run.sh` verifies
 
@@ -128,6 +145,12 @@ Useful environment knobs:
 - mandelbrot: N=7, 200 and 1000 PBMs are byte-identical to C (this covers both
   whole-byte and padded final rows). With `CLBG_OFFICIAL=1`, N=16000 is also
   compared to C.
+- fasta: N=1, 59, 60, 61, 1000 and 100000 are byte-identical to C (line-wrap
+  boundaries included). With `CLBG_OFFICIAL=1`, N=25000000 is compared by
+  streaming sha256.
+- binarytrees: N=1, 4 and 10 are byte-identical to C. With `CLBG_OFFICIAL=1`,
+  N=21 is also compared to C.
+- pidigits: official N=10000 and N=1, 10, 11, 100 match C exactly.
 - malformed, zero, empty and over-maximum `CLBG_N` values exit nonzero with a
   stderr message.
 
@@ -142,19 +165,25 @@ seconds; RSS is median maximum resident set size in KiB.
 ```text
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
-nbody             2000000      0.270      0.270       1892       1900     1.00
-spectralnorm         1000      0.070      0.070       2304       2480     1.00
-fannkuchredux          10      0.220      0.250       1828       1900     0.88
-mandelbrot           2000      0.330      0.470       1892       1900     0.70
+nbody             2000000      0.270      0.270       1828       1900     1.00
+spectralnorm         1000      0.070      0.070       2304       2508     1.00
+fannkuchredux          10      0.220      0.250       1892       1900     0.88
+mandelbrot           2000      0.330      0.470       1828       1900     0.70
+fasta              500000      0.170      0.100       1828       1772     1.70
+binarytrees            15      0.080      0.320       2048       5996     0.25
+pidigits             5000      0.090      0.060       1828       2028     1.50
 ```
 
-These are checked Zincar `--opt` builds against GCC `-O2` C. The remaining
-scaled-size ratios now match or beat the local C reference: redundant bounds
-checks disappear from hot range loops, literal and power-of-two-masked indices
-over fixed arrays are proved in range, f64 scalar results use xmm homes, and
+These are checked Zincar `--opt` builds against GCC `-O2` C. The original four
+scaled-size ratios match or beat the local C reference: redundant bounds checks
+disappear from hot range loops, literal and power-of-two-masked indices over
+fixed arrays are proved in range, f64 scalar results use xmm homes, and
 `cvtsi2sd` zeroes its destination to avoid a false loop-carried dependency. On
 this machine plain `cc -O3` only improves fannkuchredux (0.25 -> 0.22); the
-other three C rows are unchanged, so the table also covers `-O3` parity.
+other three C rows are unchanged, so those rows also cover `-O3` parity. The
+newly added fasta and pidigits ports are correctness-first at 1.7× and 1.5× C;
+binarytrees is faster than C because it reuses a contiguous node pool instead
+of calling malloc/free per node.
 
 RSS is measured with the child replacing the measuring shell (`sh -c 'exec …'`).
 Wrapping the program in `env` measures the wrapper instead, which reports a few
@@ -174,9 +203,12 @@ about the official sizes. Official-size single runs were:
 | spectralnorm | 5,500 | `1.274224153` | byte-identical |
 | fannkuchredux | 12 | `3968050`, `Pfannkuchen(12) = 65` | byte-identical |
 | mandelbrot | 16,000 | PBM below | byte-identical |
+| fasta | 25,000,000 | FASTA text hash | byte-identical |
+| binarytrees | 21 | stretch/tree/long-lived checks | byte-identical |
+| pidigits | 10,000 | 10-digit lines with counts | byte-identical |
 
-All four official-size checks were re-run with `CLBG_OFFICIAL=1` against the C
-references after the parity changes.
+Official-size checks can be repeated with `CLBG_OFFICIAL=1` (plus pidigits
+N=10000 on every default run).
 
 The official mandelbrot run is 32,000,015 bytes:
 
@@ -184,15 +216,18 @@ The official mandelbrot run is 32,000,015 bytes:
 sha256  609262469ee6a0262ccd03932e557f745c9e7b997ad17835a02a0232a64807be
 ```
 
-The C reference took about 30 CPU s for the same image.
+The C reference took about 30 CPU s for the same image. Official fasta
+N=25,000,000 matched C with streaming hash
+`3fcf4f78104c8a65ef210fe1d469f4e473456c791225f2f1f9114f4986aa09fa`.
 
 ## Implementation notes and caveats
 
 - **Checked mode by default.** The `--opt` build is the ordinary checked mode.
-  Bounds checks, ownership and slice provenance stay on. The only raw operation
-  is reading the borrowed environment string in `clbg_util.zcr::clbg_n`: v0 has
-  no checked view of arbitrary environment text, so the parser reads one byte
-  at a time inside a small `unsafe` block and accepts digits only.
+  Bounds checks, ownership and slice provenance stay on. Explicit raw boundaries
+  are limited to reading the borrowed environment string in
+  `clbg_util.zcr::clbg_n` and the binarytrees node-pool loads/stores through
+  `sys_mem_alloc`/`sys_mem_free`; all arithmetic and tree recursion stays in
+  ordinary Zincar.
 - **Ordinary f64 arrays and views.** The working arrays are fixed `[N]f64`
   arrays and the kernels take ordinary `readonly f64[]` / `f64[]` slices, so
   elements load as f64 directly. n-body keeps its fixed 5-body pairs unrolled
@@ -231,8 +266,13 @@ The C reference took about 30 CPU s for the same image.
 - **mandelbrot output size.** At N=16,000 the PBM is 15 header bytes plus
   32,000,000 pixel bytes. Rows are packed in one caller-owned 2000-byte buffer
   and written with one `io::write_all` per row, not one write per byte or pixel.
+- **fasta / pidigits.** fasta uses a 64 KiB output buffer and the reference LCG
+  and cumulative probability tables; pidigits evaluates Machin's formula in
+  fixed-point base 1e9 limbs with guarded digits, so the C and Zincar
+  references agree without GMP. Both are currently correctness-first ports.
 - **No GC, explicit buffers.** The ports use fixed caller-owned stack arrays and
-  explicit output buffers. No heap allocation, no runtime garbage collector.
+  explicit output buffers; binarytrees is the only one with an explicitly
+  allocated/reset node pool. No runtime garbage collector.
 - **C references are for comparison.** They are compiled `-O2` without
   `-march=native` or special flags, and are not optimized to win a race.
 - **Local reproduction only.** The machine is shared and the medians are from

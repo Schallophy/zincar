@@ -1,0 +1,112 @@
+use std.io;
+// binarytrees.zcr — allocate, check, and reuse perfect binary trees.
+//
+// Official task:
+//   https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/binarytrees.html
+// Default N: 21.
+//
+// Nodes are two i64 child indices in one explicitly allocated block. The block
+// is allocated and released through the raw memory boundary in unsafe helpers;
+// the child-index arithmetic stays in ordinary Zincar.
+
+include "clbg_util.zcr";
+
+const BINARYTREES_DEFAULT_N = 21;
+const BINARYTREES_MAX_N = 21;
+
+var bt_base: i64 = 0;
+var bt_next: i64 = 0;
+
+unsafe fn bt_new(left: i64, right: i64) i64 {
+    let id = bt_next;
+    bt_next = id + 1;
+    put64(bt_base + id * 16, left);
+    put64(bt_base + id * 16 + 8, right);
+    return id;
+}
+
+unsafe fn bt_build(depth: i64) i64 {
+    if (depth > 0) {
+        let left = bt_build(depth - 1);
+        let right = bt_build(depth - 1);
+        return bt_new(left, right);
+    }
+    return bt_new(0, 0);
+}
+
+unsafe fn bt_check(id: i64) i64 {
+    let left = get64(bt_base + id * 16);
+    if (left == 0) { return 1; }
+    return 1 + bt_check(left) + bt_check(get64(bt_base + id * 16 + 8));
+}
+
+fn bt_put_line(count: i64, depth: i64, check: i64) i64 {
+    if (clbg_write_i64(io::STDOUT, count) != 0) { return 0 - 5; }
+    if (io::write_text(io::STDOUT, "\t trees of depth ") != 0) { return 0 - 5; }
+    if (clbg_write_i64(io::STDOUT, depth) != 0) { return 0 - 5; }
+    if (io::write_text(io::STDOUT, "\t check: ") != 0) { return 0 - 5; }
+    if (clbg_write_i64(io::STDOUT, check) != 0) { return 0 - 5; }
+    if (io::write_text(io::STDOUT, "\n") != 0) { return 0 - 5; }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let n = clbg_n(sp, BINARYTREES_DEFAULT_N, BINARYTREES_MAX_N, "binarytrees");
+    if (n < 0) { return 2; }
+
+    let min_depth = 4;
+    var max_depth = n;
+    if ((min_depth + 2) > n) { max_depth = min_depth + 2; }
+    let stretch_depth = max_depth + 1;
+
+    // A tree of depth d contains 2^(d+1)-1 nodes; node zero is the null sentinel.
+    let nodes = 1 << (stretch_depth + 1);
+    let bytes = nodes * 16;
+    var base = 0;
+    unsafe { base = sys_mem_alloc(bytes); }
+    if (base <= 0) { return 3; }
+    bt_base = base;
+
+    bt_next = 1;
+    var stretch = 0;
+    unsafe { stretch = bt_build(stretch_depth); }
+    var check = 0;
+    unsafe { check = bt_check(stretch); }
+    if (io::write_text(io::STDOUT, "stretch tree of depth ") != 0) { return 3; }
+    if (clbg_write_i64(io::STDOUT, stretch_depth) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, "\t check: ") != 0) { return 3; }
+    if (clbg_write_i64(io::STDOUT, check) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, "\n") != 0) { return 3; }
+
+    bt_next = 1;
+    var long_lived = 0;
+    unsafe { long_lived = bt_build(max_depth); }
+    let mark = bt_next;
+
+    var depth = min_depth;
+    while (depth <= max_depth) {
+        let iterations = 1 << (max_depth - depth + min_depth);
+        var total = 0;
+        var i = 1;
+        while (i <= iterations) {
+            bt_next = mark;
+            var tree = 0;
+            unsafe { tree = bt_build(depth); }
+            unsafe { total = total + bt_check(tree); }
+            i = i + 1;
+        }
+        if (bt_put_line(iterations, depth, total) != 0) { return 3; }
+        depth = depth + 2;
+    }
+
+    var long_check = 0;
+    unsafe { long_check = bt_check(long_lived); }
+    if (io::write_text(io::STDOUT, "long lived tree of depth ") != 0) { return 3; }
+    if (clbg_write_i64(io::STDOUT, max_depth) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, "\t check: ") != 0) { return 3; }
+    if (clbg_write_i64(io::STDOUT, long_check) != 0) { return 3; }
+    if (io::write_text(io::STDOUT, "\n") != 0) { return 3; }
+
+    unsafe { if (sys_mem_free(bt_base, bytes) != 0) { return 3; } }
+    return 0;
+}
