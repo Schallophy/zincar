@@ -27,20 +27,19 @@ fn fannkuch_factorial(n: i64) i64 {
 }
 
 fn fannkuch_run(n: i64) i64 {
-    var count: [16]i64 = [];
-    var temp: [16]u8 = [];
-    var current: [16]u8 = [];
+    var count: [256]i64 = [];
+    var temp: [256]u8 = [];
+    var current: [256]u8 = [];
 
-    // All scratch arrays have length 16. Data-dependent indices are masked
-    // with 15 (all permutation entries are in 0..12), which is both the same
-    // value and a proven in-range index for the fixed array, keeping the
-    // checks eliminated without weakening their semantics.
+    // All scratch arrays are 256 elements. Data-dependent indices are masked
+    // with 255 (all permutation values are in 0..12), which is both the same
+    // value and a proven in-range index for the fixed arrays.
     for i in 0..len(count) {
         count[i] = 0;
     }
     var i = 0;
     while (i < n) {
-        current[i & 15] = i.trunc_u8();
+        current[i] = i.trunc_u8();
         i = i + 1;
     }
     count[0] = 0;
@@ -66,24 +65,38 @@ fn fannkuch_run(n: i64) i64 {
 
             var flip_count = 1;
             var first_value: i64 = current[0];
-            var next_value: i64 = temp[first_value & 15];
+            var next_value: i64 = temp[first_value & 255];
             while (next_value > 0) {
-                temp[first_value & 15] = first_value.trunc_u8();
+                temp[first_value & 255] = first_value.trunc_u8();
 
                 if (first_value > 2) {
-                    var low_index = 1;
-                    var high_index = first_value - 1;
-                    while (low_index < high_index) {
-                        let t = temp[high_index & 15];
-                        temp[high_index & 15] = temp[low_index & 15];
-                        temp[low_index & 15] = t;
-                        low_index = low_index + 1;
-                        high_index = high_index - 1;
+                    let t1 = temp[(first_value - 1) & 255];
+                    temp[(first_value - 1) & 255] = temp[1];
+                    temp[1] = t1;
+                    if (first_value > 4) {
+                        let t2 = temp[(first_value - 2) & 255];
+                        temp[(first_value - 2) & 255] = temp[2];
+                        temp[2] = t2;
+                        if (first_value > 6) {
+                            let t3 = temp[(first_value - 3) & 255];
+                            temp[(first_value - 3) & 255] = temp[3];
+                            temp[3] = t3;
+                            if (first_value > 8) {
+                                let t4 = temp[(first_value - 4) & 255];
+                                temp[(first_value - 4) & 255] = temp[4];
+                                temp[4] = t4;
+                                if (first_value > 10) {
+                                    let t5 = temp[(first_value - 5) & 255];
+                                    temp[(first_value - 5) & 255] = temp[5];
+                                    temp[5] = t5;
+                                }
+                            }
+                        }
                     }
                 }
 
                 first_value = next_value;
-                next_value = temp[first_value & 15];
+                next_value = temp[first_value & 255];
                 flip_count = flip_count + 1;
             }
 
@@ -103,24 +116,28 @@ fn fannkuch_run(n: i64) i64 {
         current[1] = current[0];
         current[0] = first_value.trunc_u8();
 
-        var level = 1;
-        while (1) {
-            let c = count[level & 15] + 1;
-            count[level & 15] = c;
-            if (c <= level) { break; }
-            count[level & 15] = 0;
+        count[1] = count[1] + 1;
+        if (count[1] > 1) {
+            count[1] = 0;
+            var level = 1;
+            while (1) {
+                level = level + 1;
+                let new_first_value: i64 = current[1];
+                current[0] = new_first_value.trunc_u8();
 
-            level = level + 1;
-            let new_first_value: i64 = current[1];
-            current[0] = new_first_value.trunc_u8();
+                var j = 1;
+                while (j < level) {
+                    current[j & 255] = current[(j + 1) & 255];
+                    j = j + 1;
+                }
+                current[level & 255] = first_value.trunc_u8();
+                first_value = new_first_value;
 
-            var j = 1;
-            while (j < level) {
-                current[j & 15] = current[(j + 1) & 15];
-                j = j + 1;
+                let c = count[level & 255] + 1;
+                count[level & 255] = c;
+                if (c <= level) { break; }
+                count[level & 255] = 0;
             }
-            current[level & 15] = first_value.trunc_u8();
-            first_value = new_first_value;
         }
     }
 

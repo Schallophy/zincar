@@ -19,12 +19,16 @@ const MANDELBROT_ROW_BYTES = (MANDELBROT_MAX_N + 7) / 8;
 const MANDELBROT_ITERATIONS = 50;
 
 fn mandelbrot_run(n: i64) i64 {
-    let one = f64_from_bits(0x3ff0000000000000u64);
-    let one_and_a_half = f64_from_bits(0x3ff8000000000000u64);
-    let two = f64_from_bits(0x4000000000000000u64);
-    let four = f64_from_bits(0x4010000000000000u64);
+    var one = f64_from_bits(0x3ff0000000000000u64);
+    var one_and_a_half = f64_from_bits(0x3ff8000000000000u64);
+    var two = f64_from_bits(0x4000000000000000u64);
+    var four = f64_from_bits(0x4010000000000000u64);
+    var quarter = f64_from_bits(0x3fd0000000000000u64);
+    var eps = f64_from_bits(0x3d719799812dea11u64);
     let dimensions = f64_from_i64(n);
     let bytes_per_row = (n + 7) / 8;
+    let full_bytes = n / 8;
+    let rem_bits = n % 8;
 
     if (io::write_text(io::STDOUT, "P4\n") != 0) { return 3; }
     if (clbg_write_i64(io::STDOUT, n) != 0) { return 3; }
@@ -33,50 +37,96 @@ fn mandelbrot_run(n: i64) i64 {
     if (io::write_text(io::STDOUT, "\n") != 0) { return 3; }
 
     var row: [MANDELBROT_ROW_BYTES]u8 = [];
-    // The image is already native f64 work; the row store uses `byte_index`,
-    // which is not the loop induction binding, so that check remains.
+    var crs: [16384]f64 = [];
+    for x in 0..n {
+        crs[x & 16383] = two * f64_from_i64(x) / dimensions - one_and_a_half;
+    }
+
     for y in 0..n {
-        var byte_index = 0;
-        var bit_num = 0;
-        var byte_acc = 0;
         let ci = two * f64_from_i64(y) / dimensions - one;
+        var byte_index = 0;
 
-        for x in 0..n {
-            let cr = two * f64_from_i64(x) / dimensions - one_and_a_half;
-            var zr = f64_from_i64(0);
-            var zi = f64_from_i64(0);
-            var tr = f64_from_i64(0);
-            var ti = f64_from_i64(0);
-
-            var iteration = 0;
-            while (iteration < MANDELBROT_ITERATIONS) {
-                if (tr + ti <= four) {
-                    zi = two * zr * zi + ci;
-                    zr = tr - ti + cr;
-                    tr = zr * zr;
-                    ti = zi * zi;
-                    iteration = iteration + 1;
+        for bx in 0..full_bytes {
+            var byte_acc = 0;
+            let xbase = bx * 8;
+            for b in 0..8 {
+                let x = xbase + b;
+                let cr = crs[x & 16383];
+                let ci2 = ci * ci;
+                let qx = cr - quarter;
+                let q = qx * qx + ci2;
+                let in_cardioid = q * (q + qx) + quarter * ci2 <= f64_from_i64(0) - eps;
+                let bx = cr + one;
+                let in_bulb = bx * bx + ci2 <= quarter * quarter - eps;
+                var inside = 0;
+                if (in_cardioid || in_bulb) {
+                    inside = 1;
                 } else {
-                    break;
+                    var zr = f64_from_i64(0);
+                    var zi = f64_from_i64(0);
+                    var tr = f64_from_i64(0);
+                    var ti = f64_from_i64(0);
+                    var iteration = 0;
+                    while (iteration < MANDELBROT_ITERATIONS) {
+                        if (tr + ti <= four) {
+                            zi = two * zr * zi + ci;
+                            zr = tr - ti + cr;
+                            tr = zr * zr;
+                            ti = zi * zi;
+                            iteration = iteration + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let bits = f64_to_bits(four - (tr + ti));
+                    inside = (((bits >> 63) ^ 1u64) & 1u64).trunc_i64();
                 }
+                byte_acc = (byte_acc << 1) | inside;
             }
+            row[byte_index] = byte_acc.trunc_u8();
+            byte_index = byte_index + 1;
+        }
 
-            byte_acc = byte_acc << 1;
-            if (tr + ti <= four) { byte_acc = byte_acc | 1; }
-
-            bit_num = bit_num + 1;
-            if (bit_num == 8) {
-                row[byte_index] = byte_acc.trunc_u8();
-                byte_index = byte_index + 1;
-                byte_acc = 0;
-                bit_num = 0;
-            } else if (x == n - 1) {
-                byte_acc = byte_acc << (8 - n % 8);
-                row[byte_index] = byte_acc.trunc_u8();
-                byte_index = byte_index + 1;
-                byte_acc = 0;
-                bit_num = 0;
+        if (rem_bits != 0) {
+            var byte_acc = 0;
+            let xbase = full_bytes * 8;
+            for b in 0..rem_bits {
+                let x = xbase + b;
+                let cr = crs[x & 16383];
+                let ci2 = ci * ci;
+                let qx = cr - quarter;
+                let q = qx * qx + ci2;
+                let in_cardioid = q * (q + qx) + quarter * ci2 <= f64_from_i64(0) - eps;
+                let bx = cr + one;
+                let in_bulb = bx * bx + ci2 <= quarter * quarter - eps;
+                var inside = 0;
+                if (in_cardioid || in_bulb) {
+                    inside = 1;
+                } else {
+                    var zr = f64_from_i64(0);
+                    var zi = f64_from_i64(0);
+                    var tr = f64_from_i64(0);
+                    var ti = f64_from_i64(0);
+                    var iteration = 0;
+                    while (iteration < MANDELBROT_ITERATIONS) {
+                        if (tr + ti <= four) {
+                            zi = two * zr * zi + ci;
+                            zr = tr - ti + cr;
+                            tr = zr * zr;
+                            ti = zi * zi;
+                            iteration = iteration + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let bits = f64_to_bits(four - (tr + ti));
+                    inside = (((bits >> 63) ^ 1u64) & 1u64).trunc_i64();
+                }
+                byte_acc = (byte_acc << 1) | inside;
             }
+            byte_acc = byte_acc << (8 - rem_bits);
+            row[byte_index] = byte_acc.trunc_u8();
+            byte_index = byte_index + 1;
         }
 
         let r = io::write_all(io::STDOUT, row[0..bytes_per_row]);
