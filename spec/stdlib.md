@@ -251,6 +251,8 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/math.zcr` | 644 | deterministic bit-pattern abs/round/min/max/sqrt/fma |
 | `lib/transcend.zcr` | 638 | deterministic sin/cos/exp/log/pow bit APIs |
 | `lib/map.zcr` | 272 | string -> i64 open-addressing map |
+| `lib/hashmap.zcr` | 304 | i64 -> i64 open-addressing hash table (`std.hashmap`) |
+| `lib/regex.zcr` | 908 | compiled bytecode regex engine (`std.regex`) |
 | `lib/path.zcr` | 130 | legacy join / dir / base / ext / absolute checks |
 | `lib/path_bytes.zcr` | 111 | checked lexical POSIX/Windows byte paths |
 | `lib/env.zcr` | 96 | environment: count / get / has; borrowed and read-only |
@@ -262,7 +264,8 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 The portable float modules `math`, `transcend`, `f64_parse`, and `f32_parse`
 are selectable as `std.math`, `std.transcend`, `std.f64_parse`, and
 `std.f32_parse`; their relative include fragments (`float_parse`, `float_bigint`,
-`shortest_decimal`) are not public `std.*` modules.
+`shortest_decimal`) are not public `std.*` modules. `hashmap.zcr` and
+`regex.zcr` are selectable as `std.hashmap` and `std.regex`.
 
 The 17 in `rt`: `zcr_strlen` `zcr_write_n` `zcr_print` `zcr_eprint` `zcr_eprintln`
 `zcr_putn_fd` `zcr_putn` `zcr_eputn` `zcr_putc` `zcr_strncmp` `zcr_memcpy`
@@ -1720,3 +1723,53 @@ Full details and non-goals (no long double, no fenv/rounding modes, no implicit
 mixing, no softfloat hot-arithmetic fallback):
 [f64.md](f64.md#deterministic-math-kernels-libmathzcr-libtranscendzcr) and
 [f32.md](f32.md).
+
+## Hash table (`std.hashmap`)
+
+`use std.hashmap` selects an open-addressing `i64 -> i64` table with linear
+probing, splitmix64 mixing, tombstones, and caller-owned storage. The layout is
+a 32-byte header followed by one state byte per slot, a key array and a value
+array; capacity must be a power of two at least 16. The safe API takes a whole
+`u8[]` buffer:
+
+- `capacity_for(items)` returns the next power-of-two capacity for `items`
+  entries (about 1.5x headroom, minimum 16), or `-1` on overflow.
+- `bytes_for_cap(cap)` returns `32 + cap * 17`, or `-1` for invalid `cap`.
+- `init(buf, cap)` initializes the header and clears slot states; `put(buf, key,
+  value)` returns `1` inserted, `0` updated, `-1` full/invalid; `add(buf, key,
+  delta)` returns the new value; `get(buf, key, dflt)`, `has(buf, key)`,
+  `del(buf, key)`, `len(buf)`, `capacity(buf)`, and `clear(buf)` complete the
+  API. Invalid handles return `-1`/the fallback; safe operations validate the
+  buffer extent and header before raw access.
+- `put_raw`, `add_raw`, `get_raw`, `has_raw`, `del_raw`, `init_raw`,
+  `clear_raw`, `len_raw`, and `capacity_raw` expose the same operations through
+  an `i64` base address for callers that own a raw mapping (for example a large
+  benchmark table). Those `unsafe` functions require a valid initialized table.
+
+## Regular expressions (`std.regex`)
+
+`use std.regex` selects a small compiled byte-pattern engine. It supports
+literal bytes, escaped literals such as `\|`, `.`, character classes (`[abc]`,
+`[a-z]`, negated `[^x]`), concatenation, alternation (`|`), grouping for
+precedence, and greedy `*`, `+`, and `?` quantifiers. Quantifiers apply to
+single-byte atoms; `?` also applies to groups, and `*`/`+` on groups are
+accepted when the group cannot match empty.
+
+- `PROG_BYTES` is the minimum size of a caller-owned `u8[]` program buffer
+  (64-byte header plus up to 256 instructions of 40 bytes).
+- `compile(pattern, prog)` accepts a scoped byte view/string literal and returns
+  `0` or a negative error (`-1` short program buffer, `-2` too many
+  instructions, `-3` malformed pattern or unsupported quantified-empty group).
+  The compiled program stores a 256-bit first-byte filter for fast scanning.
+- `find(src, prog, start, stack)` returns `Match.Found(start, end)`,
+  `Match.None()`, or `Match.Error(code)`; `src` is a mutable byte view and
+  `stack` is caller-owned `i64[]` backtrack storage. `count(src, prog, stack)`
+  counts non-overlapping leftmost matches. `replace_all(src, prog, replacement,
+  dst, stack)` writes the globally replaced bytes into `dst` and returns the
+  output length, or a negative error (`-34` short destination, `-2` stack
+  overflow, `-3` invalid program).
+- `find_raw`, `count_raw`, and `replace_all_raw` take raw byte addresses and a
+  length for large caller-owned buffers; raw callers supply the same compiled
+  program and stack. Empty matches are supported: search attempts the empty
+  match at each position, and global replacement copies one source byte and
+  advances to avoid looping.

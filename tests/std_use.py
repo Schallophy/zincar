@@ -90,6 +90,43 @@ fn main() i64 {
 """
 
 
+DATA_REGEX = """
+use std.hashmap
+use std.regex
+fn main() i64 {
+    var table: [512]u8 = [];
+    if (hashmap::init(table, 16) != 0) { return 1; }
+    if (hashmap::add(table, 7, 3) != 3) { return 2; }
+    if (hashmap::put(table, 9, 4) != 1) { return 3; }
+    if (hashmap::get(table, 7, 0) != 3) { return 4; }
+    if (hashmap::has(table, 9) != 1) { return 5; }
+    if (hashmap::del(table, 7) != 1) { return 6; }
+    if (hashmap::has(table, 7) != 0) { return 7; }
+    if (hashmap::len(table) != 1) { return 8; }
+    if (hashmap::capacity_for(1000) != 2048) { return 9; }
+    if (hashmap::bytes_for_cap(16) != 304) { return 10; }
+    var prog: [regex::PROG_BYTES]u8 = [];
+    var stack: [64]i64 = [];
+    if (regex::compile("ab|cd[0-9]+", prog) != 0) { return 11; }
+    var src: [16]u8 = [120,97,98,121,99,100,52,50,122,0,0,0,0,0,0,0];
+    match (regex::find(src, prog, 0, stack)) {
+        case Found(a, b) { if (a != 1 || b != 3) { return 12; } }
+        case None() { return 13; }
+        case Error(e) { return 14; }
+    }
+    if (regex::count(src[0..9], prog, stack) != 2) { return 15; }
+    var out: [32]u8 = [];
+    var repl: [1]u8 = [95];
+    if (regex::replace_all(src[0..9], prog, repl, out, stack) != 5) { return 16; }
+    if (out[1] != 95u8 || out[3] != 95u8 || out[4] != 122u8) { return 17; }
+    var prog2: [regex::PROG_BYTES]u8 = [];
+    if (regex::compile("(ab|cd)?[^x]*", prog2) != 0) { return 18; }
+    if (regex::compile("[z-a]", prog2) == 0) { return 19; }
+    return 42;
+}
+"""
+
+
 def exercise(compiler, root, target, work, *, build, env=None, relative=lambda p: p):
     work = Path(work) / "std-use"
     work.mkdir()
@@ -137,6 +174,14 @@ def exercise(compiler, root, target, work, *, build, env=None, relative=lambda p
         p = preview(float_source, *flags)
         assert p.returncode == 0 and p.stdout and not p.stderr, p
         exe = build(label, relative(float_source), *flags)
+        p = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
+        assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+
+    data_regex_source = source("std-data-regex", DATA_REGEX)
+    for label, flags in (("std-data-regex", ()), ("std-data-regex-opt", ("--opt",))):
+        p = preview(data_regex_source, *flags)
+        assert p.returncode == 0 and p.stdout and not p.stderr, p
+        exe = build(label, relative(data_regex_source), *flags)
         p = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
         assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
 

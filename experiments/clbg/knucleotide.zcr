@@ -8,6 +8,9 @@ use std.io;
 // five requested longer k-mers in one pass. No input buffer is kept.
 
 use clbg_util;
+use std.hashmap;
+
+const KN_MAX_SEQ = 67108864;
 
 fn kn_base_char(code: i64) i64 {
     let c = code & 3;
@@ -76,10 +79,11 @@ fn kn_put_target(count: i64, text: str) i64 {
 }
 
 fn main(hp, sp) i64 {
-    var c1: [4]i64 = [];
-    var c2: [16]i64 = [];
-    var targets: [8]i64 = [];
-    // ch & 7 maps a/A->1, c/C->3, g/G->7, t/T->4; everything else is invalid.
+    // Read FASTA from stdin and store the >THREE sequence as 2-bit base codes.
+    var seq_base = 0;
+    unsafe { seq_base = sys_mem_alloc(KN_MAX_SEQ); }
+    if (seq_base <= 0) { return 3; }
+
     var tmap: [8]i64 = [];
     tmap[0] = 0 - 1; tmap[1] = 0; tmap[2] = 0 - 1; tmap[3] = 1;
     tmap[4] = 3; tmap[5] = 0 - 1; tmap[6] = 0 - 1; tmap[7] = 2;
@@ -89,8 +93,7 @@ fn main(hp, sp) i64 {
     var in_header = 0;
     var hdr_pos = 0;
     var hdr_ok = 0;
-    var base_count = 0;
-    var key36 = 0;
+    var slen = 0;
     var inbuf: [16384]u8 = [];
     var status = 0;
 
@@ -134,79 +137,150 @@ fn main(hp, sp) i64 {
             if (state == 1) {
                 let code = tmap[ch & 7];
                 if (code >= 0) {
-                    c1[code & 3] = c1[code & 3] + 1;
-                    key36 = ((key36 << 2) | code) & 68719476735;
-                    base_count = base_count + 1;
-                    if (base_count >= 2) {
-                        c2[key36 & 15] = c2[key36 & 15] + 1;
-                    }
-                    if (base_count >= 3 && (key36 & 63) == 43) { targets[0] = targets[0] + 1; }
-                    if (base_count >= 4 && (key36 & 255) == 172) { targets[1] = targets[1] + 1; }
-                    if (base_count >= 6 && (key36 & 4095) == 2767) { targets[2] = targets[2] + 1; }
-                    if (base_count >= 12 && (key36 & 16777215) == 11337487) { targets[3] = targets[3] + 1; }
-                    if (base_count >= 18 && (key36 & 68719476735) == 46438350027) { targets[4] = targets[4] + 1; }
+                    if (slen >= KN_MAX_SEQ) { status = 3; break; }
+                    unsafe { put8(seq_base + slen, code); }
+                    slen = slen + 1;
                 }
             }
         }
     }
 
+    if (status == 0 && slen < 2) { status = 3; }
+
+    // One reusable raw table buffer; each k chooses a smaller capacity in it.
+    var table = 0;
+    var table_bytes = 0;
+    if (status == 0) {
+        let max_cap = hashmap::capacity_for(slen);
+        if (max_cap < 0) { status = 3; }
+        else {
+            table_bytes = hashmap::bytes_for_cap(max_cap);
+            if (table_bytes < 0) { status = 3; }
+            else {
+                unsafe { table = sys_mem_alloc(table_bytes); }
+                if (table <= 0) { status = 3; }
+            }
+        }
+    }
+
+    // Build an all-kmer count table for one k and return its capacity.
     var keys: [16]i64 = [];
     var vals: [16]i64 = [];
-    for i in 0..4 {
-        keys[i] = i;
-        vals[i] = c1[i & 3];
-    }
-    var i = 1;
-    while (i < 4) {
-        let k = keys[i];
-        let v = vals[i];
-        var j = i - 1;
-        while (j >= 0 && (vals[j & 15] < v || (vals[j & 15] == v && keys[j & 15] > k))) {
-            keys[(j + 1) & 15] = keys[j & 15];
-            vals[(j + 1) & 15] = vals[j & 15];
-            j = j - 1;
+    if (status == 0) {
+        var k = 1;
+        while (k <= 2 && status == 0) {
+            var expected = slen - k + 1;
+            if (expected > 16) { expected = 16; }
+            if (k == 1 && expected > 4) { expected = 4; }
+            let cap = hashmap::capacity_for(expected);
+            if (cap < 0) { status = 3; break; }
+            var init = 0;
+            unsafe { init = hashmap::init_raw(table, table_bytes, cap); }
+            if (init != 0) { status = 3; break; }
+            let mask = (1 << (2 * k)) - 1;
+            var key = 0;
+            var i = 0;
+            while (i < slen) {
+                var code = 0;
+                unsafe { code = get8(seq_base + i); }
+                key = ((key << 2) | code) & mask;
+                if (i + 1 >= k) {
+                    var added = 0;
+                    unsafe { added = hashmap::add_raw(table, key, 1); }
+                    if (added < 0) { status = 3; break; }
+                }
+                i = i + 1;
+            }
+            if (status != 0) { break; }
+            let nkeys = 1 << (2 * k);
+            var j = 0;
+            while (j < nkeys) {
+                keys[j & 15] = j;
+                var got = 0;
+                unsafe { got = hashmap::get_raw(table, j, 0); }
+                vals[j & 15] = got;
+                j = j + 1;
+            }
+            var p = 1;
+            while (p < nkeys) {
+                let kk = keys[p & 15];
+                let vv = vals[p & 15];
+                var q = p - 1;
+                while (q >= 0 && (vals[q & 15] < vv || (vals[q & 15] == vv && keys[q & 15] > kk))) {
+                    keys[(q + 1) & 15] = keys[q & 15];
+                    vals[(q + 1) & 15] = vals[q & 15];
+                    q = q - 1;
+                }
+                keys[(q + 1) & 15] = kk;
+                vals[(q + 1) & 15] = vv;
+                p = p + 1;
+            }
+            let total = slen - k + 1;
+            p = 0;
+            while (p < nkeys && status == 0) {
+                status = kn_emit_freq(k, keys[p & 15], vals[p & 15], total);
+                p = p + 1;
+            }
+            if (status == 0 && io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
+            k = k + 1;
         }
-        keys[(j + 1) & 15] = k;
-        vals[(j + 1) & 15] = v;
-        i = i + 1;
     }
-    i = 0;
-    while (i < 4 && status == 0) {
-        status = kn_emit_freq(1, keys[i & 15], vals[i & 15], base_count);
-        i = i + 1;
-    }
-    if (status == 0 && io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
 
-    i = 0;
-    while (i < 16) {
-        keys[i & 15] = i;
-        vals[i & 15] = c2[i & 15];
-        i = i + 1;
-    }
-    i = 1;
-    while (i < 16) {
-        let k = keys[i & 15];
-        let v = vals[i & 15];
-        var j = i - 1;
-        while (j >= 0 && (vals[j & 15] < v || (vals[j & 15] == v && keys[j & 15] > k))) {
-            keys[(j + 1) & 15] = keys[j & 15];
-            vals[(j + 1) & 15] = vals[j & 15];
-            j = j - 1;
+    if (status == 0) {
+        var target_keys: [8]i64 = [];
+        var target_lens: [8]i64 = [];
+        target_keys[0] = 43;         target_lens[0] = 3;
+        target_keys[1] = 172;        target_lens[1] = 4;
+        target_keys[2] = 2767;       target_lens[2] = 6;
+        target_keys[3] = 11337487;   target_lens[3] = 12;
+        target_keys[4] = 46438350027; target_lens[4] = 18;
+        var t = 0;
+        while (t < 5 && status == 0) {
+            let k = target_lens[t & 7];
+            var expected = slen - k + 1;
+            if (expected < 1) { expected = 1; }
+            if (k <= 6) {
+                let possible = 1 << (2 * k);
+                if (expected > possible) { expected = possible; }
+            }
+            let cap = hashmap::capacity_for(expected);
+            if (cap < 0) { status = 3; break; }
+            var init = 0;
+            unsafe { init = hashmap::init_raw(table, table_bytes, cap); }
+            if (init != 0) { status = 3; break; }
+            let mask = (1 << (2 * k)) - 1;
+            var key = 0;
+            var i = 0;
+            while (i < slen) {
+                var code = 0;
+                unsafe { code = get8(seq_base + i); }
+                key = ((key << 2) | code) & mask;
+                if (i + 1 >= k) {
+                    var added = 0;
+                    unsafe { added = hashmap::add_raw(table, key, 1); }
+                    if (added < 0) { status = 3; break; }
+                }
+                i = i + 1;
+            }
+            if (status != 0) { break; }
+            var count = 0;
+            unsafe { count = hashmap::get_raw(table, target_keys[t & 7], 0); }
+            if (t == 0) { status = kn_put_target(count, "GGT"); }
+            else if (t == 1) { status = kn_put_target(count, "GGTA"); }
+            else if (t == 2) { status = kn_put_target(count, "GGTATT"); }
+            else if (t == 3) { status = kn_put_target(count, "GGTATTTTAATT"); }
+            else { status = kn_put_target(count, "GGTATTTTAATTTATAGT"); }
+            t = t + 1;
         }
-        keys[(j + 1) & 15] = k;
-        vals[(j + 1) & 15] = v;
-        i = i + 1;
     }
-    i = 0;
-    while (i < 16 && status == 0) {
-        status = kn_emit_freq(2, keys[i & 15], vals[i & 15], base_count - 1);
-        i = i + 1;
+
+    if (table > 0) {
+        var freed = 0;
+        unsafe { freed = sys_mem_free(table, table_bytes); }
+        if (status == 0 && freed != 0) { status = 3; }
     }
-    if (status == 0 && io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
-    if (status == 0) { status = kn_put_target(targets[0], "GGT"); }
-    if (status == 0) { status = kn_put_target(targets[1], "GGTA"); }
-    if (status == 0) { status = kn_put_target(targets[2], "GGTATT"); }
-    if (status == 0) { status = kn_put_target(targets[3], "GGTATTTTAATT"); }
-    if (status == 0) { status = kn_put_target(targets[4], "GGTATTTTAATTTATAGT"); }
+    var freed_seq = 0;
+    unsafe { freed_seq = sys_mem_free(seq_base, KN_MAX_SEQ); }
+    if (status == 0 && freed_seq != 0) { status = 3; }
     return status;
 }
