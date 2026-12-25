@@ -31,7 +31,7 @@ EOF
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH"
 full='["full"]'
-shards='["strict","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
+shards='["strict-core","strict-build","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
 plan_case() {
     : > "$GITHUB_OUTPUT"
     GITHUB_EVENT_NAME="$1" LINUX="$2" COLD="$3" PREDECESSOR="$4" bash "$work/plan"
@@ -83,6 +83,7 @@ reject success run success "$full"
 reject success run success '["strict","extra"]'
 reject success run success '["strict","installed","extra"]'
 reject success run success '["strict","installed-jit","installed-core-a","installed-core-b","extra"]'
+reject success run success '["strict","installed-jit","installed-core-a","installed-core-b","extra-a","extra-b","extra-c"]'
 for mutation in 'del(.jobs[1])' '.jobs[1].conclusion="failure"' \
     '.jobs[1].conclusion="skipped"' '.jobs[1].run_attempt=1' \
     '.jobs[1].head_sha="wrong"' '.jobs += [.jobs[0]]'; do
