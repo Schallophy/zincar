@@ -372,6 +372,15 @@ fn ra_plan(g, f) {
 
 fn ra_plan_with_pool(g, f, leaf, callee, nonleaf) {
     put64(g + RA_POOL, leaf | (callee << 8) | (nonleaf << 16));
+    put64(g + 40, 0);
+    return ra_plan_target(g, f);
+}
+
+// The x86-64 emitter understands xmm homes (RA_XMM_BASE+2..15); the arm64
+// emitter has its own register file and reuses ra_plan() instead.
+fn ra_plan_x86(g, f, leaf, callee, nonleaf) {
+    put64(g + RA_POOL, leaf | (callee << 8) | (nonleaf << 16));
+    put64(g + 40, 1);
     return ra_plan_target(g, f);
 }
 
@@ -885,7 +894,7 @@ fn ra_plan_target(g,f){
     }
     var choice=0-1;
     let ccur=get64(icr+cur*8);
-    let cxmm=get8(cls+get64(isl+cur*8))==2;
+    let cxmm=get8(cls+get64(isl+cur*8))==2&&get64(g+40)!=0;
     let pslot=get64(ph+get64(isl+cur*8)*8);
     if(pslot>=0&&cxmm!=0){
       let pi=get64(ph+RA_SLOTS_MAX*8+pslot*8);
