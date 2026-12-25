@@ -53,6 +53,7 @@ jobs:
       pred_note_macos_x86_64: ${{ steps.route.outputs.pred_note_macos_x86_64 }}
       pred_windows_x86_64: ${{ steps.route.outputs.pred_windows_x86_64 }}
       pred_note_windows_x86_64: ${{ steps.route.outputs.pred_note_windows_x86_64 }}
+      linux_plan: ${{ steps.linux-plan.outputs.lanes }}
     steps:
       - name: Check out the trusted CI classifier
         uses: actions/checkout@v4
@@ -204,6 +205,21 @@ jobs:
           printf 'ZINCAR_PR_PROOF number=%s head=%s base=%s tree=%s run=%s attempt=%s\n' \
             "$PR_NUMBER" "$PR_HEAD" "$base" "$tree" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
+      - name: Select independent daily Linux lanes
+        id: linux-plan
+        shell: bash
+        env:
+          LINUX: ${{ steps.route.outputs.linux }}
+          COLD: ${{ steps.route.outputs.cold }}
+          PREDECESSOR: ${{ steps.route.outputs.pred_linux_x86_64 }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$LINUX" == run &&
+                "$COLD" == skip && -n "$PREDECESSOR" ]]; then
+            echo 'lanes=["strict","installed","extra"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'lanes=["full"]' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Report scheduled and skipped native checks
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -266,9 +282,13 @@ jobs:
   # Only an explicit, successful "skip" permits avoiding a native job.
   # On schedule/manual, direct pushes, or routing failure, all four run.
   linux:
-    name: Linux x86-64
+    name: Linux x86-64 / ${{ matrix.lane }}
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.linux != 'skip') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(needs.scope.outputs.linux_plan || '["full"]') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -276,6 +296,7 @@ jobs:
     timeout-minutes: 90
     env:
       CI_TARGET: linux-x86_64
+      CI_LANE: ${{ matrix.lane }}
       CI_PYTHON: '3.9'
       # Independent worktrees own their build products and interpreter.
       BOOTSTRAP_DIR: ''
@@ -489,7 +510,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Validate CI routing and artifact tool unit tests
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' && (env.CI_LANE == 'full' || env.CI_LANE == 'strict') }}
         working-directory: strict-source
         shell: bash
         run: |
@@ -504,6 +525,7 @@ jobs:
           (
             set -e
             sh tools/ci_reuse_main_test.sh
+            sh tools/ci_linux_summary_test.sh
             python -I -B tests/ci_intel_anchor_pin.py
             python -I -B tests/ci_anchor_bundle.py
             python -I -B tests/anchor_audit.py
@@ -605,6 +627,13 @@ jobs:
               reason="${FETCH_REASON:-trusted predecessor unavailable}: cold fallback"
             fi
           fi
+          # The verifier comes from the trusted base. A base from before
+          # sharding was introduced cannot run only one acceptance lane.
+          if [[ "$mode" == fast && "${CI_LANE:-full}" != full ]] &&
+             ! grep -Fq -- '--lane' trusted-base/tools/ci_fast_posix.py; then
+            mode=cold
+            reason="trusted base does not implement independent acceptance lanes: full cold fallback"
+          fi
           reason="$(one_line "$reason")"
           {
             echo "mode=$mode"
@@ -628,7 +657,7 @@ jobs:
           fi
 
       - name: Provision strict Linux JIT filesystem write denial
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' && (steps.decision.outputs.mode == 'cold' || env.CI_LANE == 'full' || env.CI_LANE == 'installed') }}
         working-directory: installed-source
         shell: bash
         run: |
@@ -667,11 +696,16 @@ jobs:
              grep -Fq -- '--extra-root' tools/ci_fast_posix.py; then
             extra=(--extra-root ../cold-source)
           fi
+          lane=()
+          if [[ "$CI_TARGET" == linux-x86_64 && "${CI_LANE:-full}" != full ]]; then
+            test "${#extra[@]}" != 0
+            lane=(--lane "$CI_LANE")
+          fi
           python -I -B tools/ci_fast_posix.py \
             --archive "$PRED_ARCHIVE" --archive-sha256 "$PRED_ARCHIVE_SHA" \
             --manifest-sha256 "$PRED_MANIFEST" \
             --source-root ../strict-source --strict-root ../strict-source \
-            --installed-root ../installed-source --base-sha "$PR_BASE" --jobs 4 "${extra[@]}"
+            --installed-root ../installed-source --base-sha "$PR_BASE" --jobs 4 "${extra[@]}" "${lane[@]}"
           if [[ ${#extra[@]} != 0 ]]; then
             echo 'extra_completed=true' >> "$GITHUB_OUTPUT"
           fi
@@ -884,7 +918,7 @@ jobs:
           bash tools/ci_posix_extra.sh "$CI_TARGET" 4
 
       - name: Compare native clock cost when std:time changes
-        if: ${{ env.CI_TARGET == 'linux-x86_64' && (github.event_name == 'pull_request') }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' && (github.event_name == 'pull_request') && (env.CI_LANE == 'full' || env.CI_LANE == 'strict') }}
         working-directory: strict-source
         env:
           BASE_SHA: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
@@ -898,6 +932,52 @@ jobs:
           base_dir="$(mktemp -d "$RUNNER_TEMP/zincar-time-base.XXXXXX")"
           git archive "$BASE_SHA" | tar -x -C "$base_dir"
           python3 -I -B bench/time_clock.py "$base_dir" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  linux_result:
+    # Keep the existing required status name, independently of the number
+    # of Linux runners. All selected jobs must actually complete successfully.
+    name: Linux x86-64
+    needs: [scope, linux]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Require every scheduled Linux lane
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          LINUX_SELECTION: ${{ needs.scope.outputs.linux }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          LINUX_PLAN: ${{ needs.scope.outputs.linux_plan || '["full"]' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCOPE_RESULT" == success && "$LINUX_SELECTION" == skip ]]; then
+            test "$LINUX_RESULT" = skipped
+            echo 'Linux was not scheduled by the verified scope; no native tests ran.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test "$LINUX_RESULT" = success
+          if [[ "$SCOPE_RESULT" != success ]]; then LINUX_PLAN='["full"]'; fi
+          case "$LINUX_PLAN" in
+            '["full"]'|'["strict","installed","extra"]') ;;
+            *) echo 'Unexpected Linux lane inventory' >&2; exit 1 ;;
+          esac
+          # In addition to the matrix result, require the exact job set and
+          # actual successful conclusions from this workflow run and attempt.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+            jq -e --argjson plan "$LINUX_PLAN" --arg head "$HEAD_SHA" \
+              --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+              [.jobs[] | select(.name | startswith("Linux x86-64 / "))] as $jobs |
+              ([$jobs[].name] | sort) == ([$plan[] | "Linux x86-64 / " + .] | sort) and
+              all($jobs[]; .head_sha == $head and .run_id == $run and
+                  .run_attempt == $attempt and .status == "completed" and .conclusion == "success")
+            ' >/dev/null
+          printf 'All scheduled Linux lanes passed: %s\n' "$LINUX_PLAN" >> "$GITHUB_STEP_SUMMARY"
 
   macos_arm64:
     name: macOS arm64
