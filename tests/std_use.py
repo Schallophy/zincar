@@ -105,6 +105,10 @@ fn main() i64 {
     if (hashmap::len(table) != 1) { return 8; }
     if (hashmap::capacity_for(1000) != 2048) { return 9; }
     if (hashmap::bytes_for_cap(16) != 304) { return 10; }
+    var dense: [512]u8 = [];
+    if (hashmap::init(dense, 16) != 0 || hashmap::add_dense(dense, 5, 2) != 2 ||
+        hashmap::add_dense(dense, 5, 3) != 5 || hashmap::get(dense, 5, 0) != 5 ||
+        hashmap::len(dense) != 1) { return 20; }
     var prog: [regex::PROG_BYTES]u8 = [];
     var stack: [64]i64 = [];
     if (regex::compile("ab|cd[0-9]+", prog) != 0) { return 11; }
@@ -122,6 +126,20 @@ fn main() i64 {
     var prog2: [regex::PROG_BYTES]u8 = [];
     if (regex::compile("(ab|cd)?[^x]*", prog2) != 0) { return 18; }
     if (regex::compile("[z-a]", prog2) == 0) { return 19; }
+    var prog3: [regex::PROG_BYTES]u8 = [];
+    if (regex::compile("abcdefgh|hgfedcba", prog3) != 0) { return 21; }
+    var fixed: [16]u8 = [120,97,98,99,100,101,102,103,104,0,0,0,0,0,0,0];
+    match (regex::find(fixed[0..9], prog3, 0, stack)) {
+        case Found(a, b) { if (a != 1 || b != 9) { return 22; } }
+        case None() { return 23; }
+        case Error(e) { return 24; }
+    }
+    if (regex::count(fixed[0..9], prog3, stack) != 1) { return 25; }
+    if (regex::count(fixed[0..7], prog3, stack) != 0) { return 26; }
+    var out3: [32]u8 = [];
+    var repl3: [2]u8 = [88, 88];
+    if (regex::replace_all(fixed[0..9], prog3, repl3, out3, stack) != 3) { return 27; }
+    if (out3[0] != 120u8 || out3[1] != 88u8 || out3[2] != 88u8) { return 28; }
     return 42;
 }
 """
