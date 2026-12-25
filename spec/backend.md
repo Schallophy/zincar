@@ -45,14 +45,17 @@ Command line:
 zincar1 app.zcr --backend=llvm > app.ll      # emit LLVM IR only
 zincar1 app.zcr --emit=llvm   > app.ll      # same
 zincar1 app.zcr --emit=asm                   # back to native (default)
-bin/zincar build app.zcr --backend=llvm -o app
-bin/zincar build app.zcr --opt --backend=llvm -o app   # Zincar pass + clang -O2
-bin/zincar build app.zcr --backend=llvm --llvm-O=s -o app  # specify clang -Os separately
+bin/zincar build app.zcr --backend=llvm -o app              # Zincar passes + clang -O2 (default)
+bin/zincar build app.zcr --no-opt --backend=llvm -o app     # literal IR + clang -O0
+bin/zincar build app.zcr --opt --backend=llvm -o app        # --opt remains accepted
+bin/zincar build app.zcr --backend=llvm --llvm-O=s -o app   # specify clang -Os separately
 ```
 
 The LLVM path of `bin/zincar`: `zincar1 --backend=llvm → .ll → clang`.
-Without `--opt`, clang uses `-O0` (for A/B); with `--opt` it uses `-O2`;
-`--llvm-O=0|1|2|3|s|z` overrides explicitly, decoupled from Zincar's own `--opt`.
+By default Zincar's optimization passes run and clang uses `-O2`; `--no-opt`
+skips the Zincar passes and selects clang `-O0` (for A/B), while `--opt`
+remains accepted. `--llvm-O=0|1|2|3|s|z` overrides clang's level explicitly,
+decoupled from Zincar's own optimization switch.
 
 ---
 

@@ -46,8 +46,8 @@ def emit_fixtures(args, work):
     for extra in ([TARGET, "--stack-guard"], ["--target=linux-x86_64"]):
         check = invoke([args.compiler, "argv.zcr", args.emit_flag, *extra], work, 2)
         assert not check.stdout and b"requires Intel macOS native assembly" in check.stderr
-    for output, source, opt in (("compute", "compute", []), ("argv", "argv", []),
-                                ("argv-opt", "argv", ["--opt"]), ("startup", "startup", []),
+    for output, source, opt in (("compute", "compute", ["--no-opt"]), ("argv", "argv", ["--no-opt"]),
+                                ("argv-opt", "argv", ["--opt"]), ("startup", "startup", ["--no-opt"]),
                                 ("generated-split", "generated-split", ["--opt", "--no-inline"])):
         result = invoke(
             [args.compiler, source + ".zcr", TARGET, args.emit_flag, *opt], work)
@@ -154,7 +154,7 @@ def seed_parity(args, work):
     assert not expected.stderr
     assert_static_image(expected.stdout)
     live_outputs = []
-    for name, flags in (("seed-abi-live", []),
+    for name, flags in (("seed-abi-live", ["--no-opt"]),
                         ("seed-abi-live-opt", ["--opt", "--no-inline"])):
         result = invoke([args.compiler, source, TARGET, args.emit_flag, *flags], work)
         assert result.stdout and not result.stderr

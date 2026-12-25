@@ -89,7 +89,7 @@ def exercise(root, generation, env):
         require(run_public("logic.zcr"), 42, b"")
         for native in ((), ("--native",)):
             allow_temp = bool(native)
-            for opt in ((), ("--opt",)):
+            for opt in (("--no-opt",), ("--opt",)):
                 require(run_public(*native, *opt, "--raw", "legacy-raw.zcr",
                                    allow_temp=allow_temp), 42, b"")
                 for mode in ((), ("--safe",)):

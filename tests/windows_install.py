@@ -475,7 +475,7 @@ class Publication(unittest.TestCase):
         for fixture in ("borrow-mut.zcr", "borrow-try.zcr"):
             bw["run_ir"](root, cc, root / "tests/fixtures" / fixture, root,
                          target="windows-x86_64", env=env)
-        for flags in ((), ("--opt",)):
+        for flags in (("--no-opt",), ("--opt",)):
             bw["run_ir"](root, cc, root / "tests/fixtures/borrow-fields.zcr", root,
                          target="windows-x86_64", env=env, flags=flags)
         bw["check_field_shape"](root, cc, root, target="windows-x86_64", env=env)

@@ -69,9 +69,10 @@ above.
   creates no temporary executable or build cache during this execution. On Linux
   x86-64 and Apple Silicon, `--cache` is an explicit opt-in repeat-run cache; the
   program can still write its own output files.
-- **Check or optimise:** use `--safe` for the checked subset and `--opt`
-  to enable optional optimisations. On POSIX, `zincar check FILE` checks
-  a file without writing an executable.
+- **Check or optimise:** use `--safe` for the checked subset. Optimization
+  runs by default; pass `--no-opt` to disable the optimization passes for
+  debugging or unoptimized baselines (`--opt` remains accepted). On POSIX,
+  `zincar check FILE` checks a file without writing an executable.
 - **Linux x86-64, Apple Silicon macOS and Windows x64 single-binary driver:** the
   source installer builds and publishes the native executable on Linux/macOS
   when Clang is available (skipping it gracefully otherwise), and

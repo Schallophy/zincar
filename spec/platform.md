@@ -332,7 +332,8 @@ paths and final-component junctions. On filesystems without junction support
 that last case is reported as skipped locally; hosted Windows CI requires it.
 A skipped Wine check in the POSIX suite is not a Windows execution result.
 
-The batch driver accepts `build file.zcr [-o file.exe] [--opt] [--safe]` only.
+The batch driver accepts `build file.zcr [-o file.exe] [--no-opt] [--safe]` only
+(optimization is on by default; `--opt` remains accepted).
 Use forward slashes in include paths. The batch driver normalizes input filenames. Run from the root containing
 `rt/`, because the loader resolves `$RT` there. For lower-level use **in the standalone kit** in cmd.exe:
 

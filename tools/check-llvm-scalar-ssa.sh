@@ -9,7 +9,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-scalar-ssa.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 for variant in default optimized; do
     set --
-    if [ "$variant" = optimized ]; then set -- --opt; fi
+    if [ "$variant" = optimized ]; then set -- --opt; else set -- --no-opt; fi
     "$compiler" tests/fixtures/scalar-ssa.zcr "--target=$target" --emit=llvm --safe "$@" > "$work/$variant.ll"
     if [ "$variant" = default ]; then
         for fn in arithmetic calls constants; do
@@ -63,7 +63,7 @@ done
 root=$(cd "$(dirname "$0")/.." && pwd)
 for variant in default optimized; do
     set --
-    if [ "$variant" = optimized ]; then set -- --opt; fi
+    if [ "$variant" = optimized ]; then set -- --opt; else set -- --no-opt; fi
     "$compiler" "$root/tests/fixtures/scalar-conversions.zcr" "--target=$target" \
         --emit=llvm --safe "$@" "--stdlib-root=$root/lib" > "$work/conversions-$variant.ll"
     set --

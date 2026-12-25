@@ -91,8 +91,8 @@ fn main() { return wide(); }
             run([str(exe.resolve())], 42)
 
         for target in TARGETS:
-            raw = cc(branch, target, "--stack-report").stdout
-            if raw != cc(branch, target, "--stack-report").stdout:
+            raw = cc(branch, target, "--stack-report", "--no-opt").stdout
+            if raw != cc(branch, target, "--stack-report", "--no-opt").stdout:
                 raise ValueError(f"{target}: nondeterministic native report")
             info, frames, calls, reasons = read_report(raw)
             assert info["target"] == target and int(info["reserve_bytes"]) == 32*MIB
@@ -112,13 +112,13 @@ fn main() { return wide(); }
                 assert not reasons and int(info["total_upper_bytes"]) == peak
 
             mixed_info, _, _, _ = read_report(cc(
-                mixed, target, "--stack=1MiB", "--stack-report").stdout)
+                mixed, target, "--stack=1MiB", "--stack-report", "--no-opt").stdout)
             assert int(mixed_info["direct_graph_upper_bytes"]) > 2*MIB
             assert int(mixed_info["proven_minimum_bytes"]) < MIB
             # A conditional large frame isn't proof every invocation needs it.
             # Never execute this fixture under the insufficient reserve.
             boundary_info, boundary_frames, _, boundary_reasons = read_report(
-                cc(boundary, target, "--stack-report").stdout)
+                cc(boundary, target, "--stack-report", "--no-opt").stdout)
             fixed, local = boundary_frames["main"]
             if target == "windows-x86_64":
                 assert boundary_info["total_upper_bytes"] == "unknown"
@@ -129,12 +129,12 @@ fn main() { return wide(); }
             else:
                 assert boundary_info["total_upper_bytes"] != "unknown" and local == fixed
 
-            rec_info, _, _, rec_reasons = read_report(cc(recursive, target, "--stack-report").stdout)
+            rec_info, _, _, rec_reasons = read_report(cc(recursive, target, "--stack-report", "--no-opt").stdout)
             assert "recursion" in rec_reasons and rec_info["direct_graph_upper_bytes"] == "unknown"
             assert rec_info["total_upper_bytes"] == "unknown" and int(rec_info["proven_minimum_bytes"]) > 0
-            refused = cc(wide, target, "--stack=1MiB", code=1)
+            refused = cc(wide, target, "--stack=1MiB", "--no-opt", code=1)
             assert not refused.stdout and b"unconditional entry path requires at least" in refused.stderr
-            allowed = cc(wide, target, "--stack=3MiB", "--stack-report").stdout
+            allowed = cc(wide, target, "--stack=3MiB", "--stack-report", "--no-opt").stdout
             assert int(read_report(allowed)[0]["proven_minimum_bytes"]) > 2*MIB
 
             for opts in (("--opt", "--no-inline"),

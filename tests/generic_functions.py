@@ -98,7 +98,7 @@ def semantic_argv(args):
         if emit_abi and flag == "--backend=llvm":
             i += 1
             continue
-        if (flag not in ("--safe", "--raw", "--opt", "--stack=compiler",
+        if (flag not in ("--safe", "--raw", "--opt", "--no-opt", "--stack=compiler",
                          "--backend=native", "--target=linux-x86_64") and
                 not flag.startswith("--module-source=")):
             return args
@@ -138,7 +138,7 @@ def positive(work, name, source, modules=()):
         exe = work / (name + "-" + str(len(options)))
         run(CLI, "build", path, *options, *cli_flags, "-o", exe)
         assert not run(exe, code=42).stderr
-    ir = run(COMPILER, path, "--safe", "--emit=ir", *ir_flags).stdout
+    ir = run(COMPILER, path, "--safe", "--emit=ir", "--no-opt", *ir_flags).stdout
     irfile = work / (name + ".ir")
     irfile.write_text(ir, encoding="utf-8")
     assert run(work/"roundtrip", irfile).stdout == ir, name
@@ -173,7 +173,7 @@ def reject(work, name, source, *messages):
 
 
 def platforms(work, source):
-    asm = run(CLI, "emit-elf-asm", source, "--safe").stdout
+    asm = run(CLI, "emit-elf-asm", source, "--safe", "--no-opt").stdout
     assert asm.count("gen.first_or.i16:") == 1 and ".globl gen." not in asm
     if shutil.which("as") and shutil.which("ld") and shutil.which("nm"):
         program = work / "first.s"
@@ -183,7 +183,7 @@ def platforms(work, source):
         run("ld", "-static", "-e", "_start", "-o", work/"system", work/"first.o")
         run(work/"system", code=42)
         print("ok Linux system assembler/linker => 42")
-    llvm = run(COMPILER, source, "--safe", "--emit=llvm").stdout
+    llvm = run(COMPILER, source, "--safe", "--emit=llvm", "--no-opt").stdout
     assert 'define internal i64 @"gen.first_or.i16"' in llvm
     assert 'define i64 @"zcr_main"' in llvm
     if shutil.which("clang"):
@@ -220,7 +220,7 @@ def check(work):
     assert syms == Counter("gen.first_or.i16 gen.first_or.u16 gen.first_or.u8 "
                            "gen.relay.i16 gen.relay.u16".split()), syms
     assert ir.count("call gen.first_or.i16(") == 4 and ir.count("call gen.first_or.") == 6
-    assert ir == run(COMPILER, work/"first.zcr", "--safe", "--emit=ir").stdout
+    assert ir == run(COMPILER, work/"first.zcr", "--safe", "--emit=ir", "--no-opt").stdout
     platforms(work, work/"first.zcr")
 
     positive(work, "local_domains", """
@@ -354,7 +354,7 @@ fn main() i64 {
     assert "fn gen.mod.left.first_or.u8(" in both and "fn gen.mod.right.first_or.u8(" in both
 
     unit = write(work, "unused_equal", 'fn main() i64 { if ("same" == "same") { return 42; } return 1; }\n')
-    pristine = run(COMPILER, unit, "--emit=ir").stdout
+    pristine = run(COMPILER, unit, "--emit=ir", "--no-opt").stdout
     old = unit.read_text(encoding="utf-8")
     # Temporary strings, labels and symbols created for validity checks must
     # neither leak to output nor perturb ordinary codegen symbol numbering.
@@ -362,12 +362,12 @@ fn main() i64 {
 var saved: i64 = 0;
 fn extra<T>(x:T) T { if ("temp" == "entry" || saved) { return x; } return x; }
 """, encoding="utf-8")
-    checked = run(COMPILER, unit, "--emit=ir").stdout
+    checked = run(COMPILER, unit, "--emit=ir", "--no-opt").stdout
     assert "gen." not in checked and "temp" not in checked
     unit.write_text(old + FIRST_OR + """
 fn extra<T>(x:T) T { if ("temp" == "entry") { return x; } return x; }
 """, encoding="utf-8")
-    assert pristine == run(COMPILER, unit, "--emit=ir").stdout
+    assert pristine == run(COMPILER, unit, "--emit=ir", "--no-opt").stdout
     print("ok unused checked templates are absent and ordinary IR is byte-identical")
 
     def bad(name, code, *messages):

@@ -9,7 +9,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-llvm-address.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 for variant in default optimized; do
     set --
-    if [ "$variant" = optimized ]; then set -- --opt; fi
+    if [ "$variant" = optimized ]; then set -- --opt; else set -- --no-opt; fi
     "$compiler" tests/fixtures/llvm-address.zcr "--target=$target" --emit=llvm --safe "$@" > "$work/$variant.ll"
     if [ "$variant" = default ]; then
         awk '

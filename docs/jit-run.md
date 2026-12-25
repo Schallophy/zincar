@@ -44,11 +44,13 @@ faults terminate that invocation with the mapped exit code.
 - The toolchain creates or updates no compiler cache, temporary file, or executable. It does not
   touch `.build/` or the working directory at runtime.
 - The script itself is not sandboxed: it may read and write files the user points it at.
-- On macOS and Linux, single-file run enables the native optimizer by default. Early
-  function-level dead-code elimination removes unreachable standard-library code before
-  optimization and assembly, so short scripts pay little compile-time overhead while
-  compute-heavy scripts avoid unoptimized code generation. `--opt` is still accepted
-  explicitly; `--safe` and `--stack=NMiB|compiler` are accepted as compiler flags.
+- On macOS, Linux and Windows, single-file run enables the native optimizer by
+  default. Early function-level dead-code elimination removes unreachable
+  standard-library code before optimization and assembly, so short scripts pay
+  little compile-time overhead while compute-heavy scripts avoid unoptimized code
+  generation. `--no-opt` disables the optimization passes for debugging or
+  unoptimized baselines; `--opt` remains accepted explicitly. `--safe` and
+  `--stack=NMiB|compiler` are accepted as compiler flags.
 - By default every invocation is stateless: there is no tiering JIT, warm worker, runtime
   cache, or disk artifact, and `run` does not touch `.build/` or the working directory.
   The explicit opt-in `--cache` mode below is the only exception and writes only under
@@ -70,7 +72,7 @@ same script. Without `--cache`, the cache is never read or created.
   is safe to delete at any time (`rm -rf` the directory); entries are not evicted
   automatically, and changing source/arguments produces new content keys.
 - **Content-addressed entries:** the key hashes the running driver executable
-  (toolchain identity), the canonical safety/stack/target/standard-root options,
+  (toolchain identity), the canonical safety/optimization/stack/target/standard-root options,
   the normalized source path and the main source bytes. Program arguments after
   `--` are not part
   of the key, so different argument lists reuse the same compiled image. Each entry

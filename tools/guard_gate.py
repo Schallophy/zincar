@@ -72,10 +72,10 @@ def verify(host, compiler, assembler, runner=()):
             return invoke([*runner, str(exe)], code)
 
         for target in TARGETS:
-            protected = cc(shallow, target, GUARD, "--stack=1MiB").stdout
-            default = cc(shallow, target, "--stack=1MiB").stdout
+            protected = cc(shallow, target, "--no-opt", GUARD, "--stack=1MiB").stdout
+            default = cc(shallow, target, "--no-opt", "--stack=1MiB").stdout
             assert b"__zcr_stack_limit" not in default
-            assert protected == cc(shallow, target, GUARD, "--stack=1MiB").stdout
+            assert protected == cc(shallow, target, "--no-opt", GUARD, "--stack=1MiB").stdout
             # Inspect before building the images: both the fixed-frame check
             # and the outgoing-argument check must precede stack writes.
             if target == ARM:
@@ -111,14 +111,14 @@ def verify(host, compiler, assembler, runner=()):
                 more = image(cc(deep, target, GUARD, "--stack=4MiB", "--opt").stdout,
                              target, target + "-enough")
                 execute(more)
-                extra_args = image(cc(entry, target, GUARD).stdout, target, target + "-entry")
+                extra_args = image(cc(entry, target, "--no-opt", GUARD).stdout, target, target + "-entry")
                 execute(extra_args)
                 if target != WIN:
-                    io = image(cc(portable_io, target, GUARD).stdout, target, target + "-io")
+                    io = image(cc(portable_io, target, "--no-opt", GUARD).stdout, target, target + "-io")
                     assert execute(io).stdout == b"ok"
                     # Execute generated stat/getdents helpers, not just a
                     # raw write syscall on this host.
-                    listing = image(cc(Path("examples/dir.zcr"), target, GUARD, "--safe").stdout,
+                    listing = image(cc(Path("examples/dir.zcr"), target, "--no-opt", GUARD, "--safe").stdout,
                                     target, target + "-dir")
                     execute(listing, 7)
                     sample = work / "stat-input"
@@ -132,7 +132,7 @@ fn main() {{
     return 42;
 }}
 """, encoding="ascii")
-                    helper = image(cc(stat, target, GUARD).stdout, target, target + "-stat")
+                    helper = image(cc(stat, target, "--no-opt", GUARD).stdout, target, target + "-stat")
                     execute(helper)
                     pipe = work / "pipe.zcr"
                     pipe.write_text("""
@@ -150,12 +150,12 @@ fn main() {
     return get8(buf) - 29;
 }
 """, encoding="ascii")
-                    helper = image(cc(pipe, target, GUARD).stdout, target, target + "-pipe")
+                    helper = image(cc(pipe, target, "--no-opt", GUARD).stdout, target, target + "-pipe")
                     execute(helper)
             print(f"Stack guard {target}: deterministic emission and pre-write checks"
                   + ("; native 42 and controlled 125" if target == host else ""), flush=True)
 
-        refused = cc(wide, host, GUARD, "--stack=1MiB", code=1)
+        refused = cc(wide, host, "--no-opt", GUARD, "--stack=1MiB", code=1)
         assert not refused.stdout and b"unconditional entry path requires at least" in refused.stderr
         for flag in ("--backend=llvm", "--emit=ir", "--stack-report"):
             bad = cc(shallow, host, flag, GUARD, code=2)

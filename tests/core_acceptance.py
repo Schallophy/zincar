@@ -402,7 +402,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             argv = [*cli, "build", source, "--safe", *flags, *module_flags, "-o", output]
             # Same argument subset as the source wrapper's native dispatch.
             # Keep LLVM, extra flags and CLI-specific callback users on the wrapper.
-            if use_native_fixture and all(flag == "--opt" for flag in flags):
+            if use_native_fixture and all(flag in ("--opt", "--no-opt") for flag in flags):
                 if mkexe is not None:
                     argv = [mkexe, *mkexe_pair[0], target, source, output,
                             "--stdlib-root=" + str(root / "lib"), "--safe", *flags,
@@ -441,7 +441,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 # Verify real wrapper dispatch and direct execution for both modes
                 # and explicit modules before running the same fixture corpus.
                 for name, source, flags in (
-                        ("plain", FIXTURES / "record-local.zcr", ()),
+                        ("plain", FIXTURES / "record-local.zcr", ("--no-opt",)),
                         ("opt", FIXTURES / "record-local.zcr", ("--opt",)),
                         ("module", Path("vendor/xxhash/tests/portable.zcr"), ("--opt",))):
                     wrapped = build("wrapper-" + name, source, *flags)
@@ -461,7 +461,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             passed("borrow-fields-other-mode")
 
             native_tcp = runpy.run_path(str(ROOT / "tests" / "local_tcp.py"))["native_run"]
-            for mode, flags in (("default", ()), ("opt", ("--opt",))):
+            for mode, flags in (("default", ("--no-opt",)), ("opt", ("--opt",))):
                 native = fixture_build("local-tcp-" + mode, FIXTURES / "local-tcp.zcr", *flags)
                 native_tcp(native, target, env=env)
             passed("local-tcp-unsupported" if windows else "local-tcp-native")
@@ -545,14 +545,14 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                                      for name, out, _ in cases)
                 group_err = b"".join(b"BEGIN " + name + b"\n" + err + b"END " + name + b"\n"
                                      for name, _, err in cases)
-                for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                     group_exe = fixture_build("fstring-group" + suffix, FSTRING_GROUP, *flags)
                     verify(group_exe, status=42, output=group_out, errors=group_err)
                 passed("fstring")
                 passed("fstring-f64")
                 passed("fstring-f32")
             else:
-                for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                     fstr_exe = fixture_build("fstring" + suffix, FSTRING, *flags)
                     verify(fstr_exe, status=42, output=fstring_out, errors=fstring_err)
                 passed("fstring")
@@ -563,7 +563,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             passed("std-io-file")
             file_owner_in = work / "owned-file-input"
             file_owner_in.write_bytes(b"*")
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 file_owner = fixture_build("owned-file" + suffix, FIXTURES / "owned-file.zcr", *flags)
                 verify(file_owner, file_owner_in.name, "owned-file-missing", output=b"D")
             passed("owned-file")
@@ -578,7 +578,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             # Windows driver, with the same normalized output handling as above.
             # The Windows entry must preserve quoting and normalize UTF-16 argv.
             payload = '\u8bcd 😀 "quote" ' + chr(92)
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 verify(fixture_build("std-args" + suffix, ARGS, *flags), "with space", "",
                        status=0, output=b"with space\n")
                 verify(fixture_build("std-args-many" + suffix, ARGS_MANY, *flags),
@@ -586,13 +586,13 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 passed("std-args" + suffix)
 
         if section is None or section == "resources":
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 verify(fixture_build("checked-decimal" + suffix, DECIMAL, *flags), "-42")
                 passed("checked-decimal" + suffix)
 
             line_reader = exercise("line_reader.py")
             filter_checks = runpy.run_path(str(ROOT / "tests/line_filter.py"))
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 reader = fixture_build("line-reader" + suffix, FIXTURES / "line-reader.zcr", *flags)
                 line_filter = fixture_build("line-filter" + suffix, LINE_FILTER, *flags)
                 frames = fixture_build("jsonl-frames" + suffix, LINE_READER_EXAMPLES / "jsonl-transform.zcr", *flags)
@@ -601,18 +601,18 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 passed("line-reader" + suffix)
 
             grow_probe = runpy.run_path(str(ROOT / "experiments/growing-line-reader/verify_bench.py"))
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 grow_probe["verify_candidate"](fixture_build("growing-lines" + suffix, GROWING_LINE_EXAMPLE, *flags))
                 passed("growing-line-reader" + suffix)
             jsonl_active = exercise("jsonl_active.py")
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 jsonl_active(fixture_build("jsonl-active" + suffix, JSONL_ACTIVE, *flags))
                 passed("jsonl-active" + suffix)
 
             # Linux formerly ran both native modes plus LLVM; the LLVM leg remains
             # a separate richer/platform-specific gate. Run both native modes here.
             jsonl = exercise("jsonl_stats.py")
-            for name, flags in (("jsonl", ()), ("jsonl-opt", ("--opt",))):
+            for name, flags in (("jsonl", ("--no-opt",)), ("jsonl-opt", ("--opt",))):
                 jsonl(fixture_build(name, JSONL, *flags))
                 passed(name)
 
@@ -652,16 +652,16 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 exercise("pecheck_script.py")(root, cli, env=env)
                 passed("pecheck-script")
         if section is None or section in ("numeric-and-modules", "numeric"):
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 verify(fixture_build("f64-format" + suffix, F64_FORMAT, *flags), status=42)
                 passed("f64-format" + suffix)
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 verify(fixture_build("f32-format" + suffix, F32_FORMAT, *flags), status=42)
                 passed("f32-format" + suffix)
             # Pure numeric fixtures retain their complete independent case bodies.
             # One compiled batch per mode verifies all four return 42 with no output.
             numeric_labels = ("f64-parse", "f32-parse", "math", "transcend")
-            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                 verify(fixture_build("numeric-group" + suffix, NUMERIC_GROUP, *flags), status=42)
                 for label in numeric_labels:
                     passed(label + suffix)
@@ -675,7 +675,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                                            ("compound-widths", COMPOUND_WIDTHS, 42),
                                            ("u64-order", U64_ORDER, 42),
                                            ("u64-ops", U64_OPS, 42)):
-                for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                     name = label + suffix
                     verify(fixture_build(name, fixture, *flags), status=status)
                     ir = work / (name + ".ir")
@@ -693,12 +693,12 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                     assert (result.returncode, result.stdout, result.stderr) == (status, b"", b""), result
                     passed(name + " (native and interpreted)")
                 if label in ("scalar-conversions", "compound-widths") and not windows:
-                    for suffix, flags in (("-llvm", ("--backend=llvm",)),
+                    for suffix, flags in (("-llvm", ("--backend=llvm", "--no-opt")),
                                           ("-llvm-opt", ("--backend=llvm", "--opt"))):
                         verify(fixture_build(label + suffix, fixture, *flags), status=status)
                         passed(label + suffix + " (LLVM)")
             if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
-                for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
                     name = "f32-typed" + suffix
                     verify(fixture_build(name, F32_TYPED, *flags), status=42)
                     passed(name)
@@ -779,7 +779,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
             exercise("branch_relax.py")(assembler, root, work, env=env)
             passed("x86-short-branches")
             xxhash = Path("vendor/xxhash/tests/portable.zcr")
-            for name, flags in (("vendor-xxhash", ()), ("vendor-xxhash-opt", ("--opt",))):
+            for name, flags in (("vendor-xxhash", ("--no-opt",)), ("vendor-xxhash-opt", ("--opt",))):
                 app = fixture_build(name, xxhash, *flags)
                 p = subprocess.run([app], cwd=work, env=env, capture_output=True, timeout=30)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
@@ -791,7 +791,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1,
                 assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
             passed("vendor-xxhash")
             fastlz = Path("vendor/fastlz/tests/portable.zcr")
-            for name, flags in (("vendor-fastlz", ()), ("vendor-fastlz-opt", ("--opt",))):
+            for name, flags in (("vendor-fastlz", ("--no-opt",)), ("vendor-fastlz-opt", ("--opt",))):
                 app = fixture_build(name, fastlz, *flags)
                 p = subprocess.run([app], cwd=work, env=env, capture_output=True, timeout=30)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p

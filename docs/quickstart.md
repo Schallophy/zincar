@@ -121,7 +121,9 @@ Checking is not a runtime sandbox or a guarantee of general memory safety.
 
 Both launchers accept either option for builds, emission and runs,
 including native and JIT runs. POSIX `check` accepts either too. Do not mix
-them on one command. `--opt` is independent of checking mode. To pass
+them on one command. Optimization is independent of checking mode and runs by
+default; pass `--no-opt` to disable the optimization passes for debugging or
+unoptimized baselines, while `--opt` remains accepted. To pass
 `--safe` or `--raw` to a script rather than the compiler, put it after
 the run command's `--` separator. Re-run source installation to update
 installed JIT tools when upgrading.

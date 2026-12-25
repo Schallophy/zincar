@@ -80,9 +80,9 @@ static int nd_fail(const char *fmt, ...) {
 
 static int nd_usage(int success) {
     FILE *out = success ? stdout : stderr;
-    fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--opt] [--safe|--raw]\n");
-    fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--opt]\n");
-    fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
+    fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--no-opt] [--safe|--raw]\n");
+    fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--no-opt]\n");
+    fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
     fprintf(out, "       zincar fmt [--check|--write|--diff] [--backup] [--eol=auto|lf|crlf] [PATH...]\n");
     fprintf(out, "       --module-source PATH        register an explicit local module source\n");
     fprintf(out, "       --stack=NMiB|compiler|auto   native stack reserve\n");
@@ -672,6 +672,7 @@ static int nd_build_command(int argc, char **argv) {
     nd_build_opts o;
     memset(&o, 0, sizeof(o));
     o.cmd = strcmp(argv[1], "check") == 0 ? 1 : 0;
+    o.opt = 1;
     o.out = NULL;
     o.mods = (char **)calloc(512U + 1U, sizeof(char *));
     if (o.mods == NULL) { return nd_fail("out of memory"); }
@@ -690,6 +691,8 @@ static int nd_build_command(int argc, char **argv) {
             o.out = argv[++ai];
         } else if (strcmp(a, "--opt") == 0) {
             o.opt = 1;
+        } else if (strcmp(a, "--no-opt") == 0) {
+            o.opt = 0;
         } else if (strcmp(a, "--safe") == 0) {
             if (o.safety == 2) {
                 nd_free_build_opts(&o);
@@ -822,7 +825,7 @@ static int nd_build_command(int argc, char **argv) {
     cc[cn++] = cwd_flag;
     cc[cn++] = (char *)(o.stdlib != NULL ? o.stdlib : "--embedded-std");
     if (o.safety != 2) { cc[cn++] = (char *)"--safe"; }
-    if (o.opt != 0) { cc[cn++] = (char *)"--opt"; }
+    cc[cn++] = (char *)(o.opt != 0 ? "--opt" : "--no-opt");
     if (o.stack != NULL) { cc[cn++] = (char *)o.stack; }
     if (o.guard != 0) { cc[cn++] = (char *)"--stack-guard"; }
     for (int i = 0; i < o.nmods; ++i) { cc[cn++] = o.mods[i]; }
@@ -1222,6 +1225,7 @@ static int nd_run_command(int argc, char **argv, wchar_t **wargv) {
     const wchar_t *wsrc = NULL;
     int src_index = -1;
     int safety = 0;
+    int opt = 1;
     int saw_stack = 0;
     const char *stack_flag = NULL;
     const char *stdlib_flag = NULL;
@@ -1244,7 +1248,9 @@ static int nd_run_command(int argc, char **argv, wchar_t **wargv) {
             return nd_usage(1);
         }
         if (strcmp(a, "--opt") == 0) {
-            /* Single-file run is optimized by default; --opt is idempotent. */
+            opt = 1;
+        } else if (strcmp(a, "--no-opt") == 0) {
+            opt = 0;
         } else if (strcmp(a, "--safe") == 0) {
             if (safety == 2) { return nd_bad("--safe and --raw are mutually exclusive"); }
             safety = 1;
@@ -1331,7 +1337,7 @@ static int nd_run_command(int argc, char **argv, wchar_t **wargv) {
     cc_argv[cn++] = cwd_flag;
     cc_argv[cn++] = (char *)ND_EMIT_STR;
     cc_argv[cn++] = (char *)(stdlib_flag ? stdlib_flag : "--embedded-std");
-    cc_argv[cn++] = (char *)"--opt";
+    cc_argv[cn++] = (char *)(opt ? "--opt" : "--no-opt");
     if (safety != 2) { cc_argv[cn++] = (char *)"--safe"; }
     if (stack_flag != NULL) { cc_argv[cn++] = (char *)stack_flag; }
     cc_argv[cn] = NULL;

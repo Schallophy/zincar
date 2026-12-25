@@ -21,7 +21,7 @@ def intel_rosetta():
     fixture = ROOT / "tests/fixtures/startup-args.zcr"
     with tempfile.TemporaryDirectory(prefix="zincar Intel startup args ") as d:
         work = pathlib.Path(d)
-        for name, flags, opt in (("plain", [], "0"), ("opt", ["--opt"], "2")):
+        for name, flags, opt in (("plain", ["--no-opt"], "0"), ("opt", ["--opt"], "2")):
             app = work / ("legacy-" + name)
             run([CLI, "build", fixture, "--target=macos-x86_64", "-o", app, "--safe", *flags], ROOT)
             assert run(["arch", "-x86_64", app, "with space", ""], work).stdout == b"with space\n"
@@ -49,9 +49,9 @@ def main(with_llvm, llvm_only):
         work = pathlib.Path(d)
         app = work / "args app"
         fixture = ROOT / "tests/fixtures/startup-args.zcr"
-        modes = [] if llvm_only else [[], ["--opt"]]
+        modes = [] if llvm_only else [["--no-opt"], ["--opt"]]
         if with_llvm or llvm_only:
-            modes += [["--backend=llvm"], ["--backend=llvm", "--opt"]]
+            modes += [["--backend=llvm", "--no-opt"], ["--backend=llvm", "--opt"]]
         large = work / "many.zcr"
         body = (
             'if (args::count() != 2501) { return 2; }\n'

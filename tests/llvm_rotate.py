@@ -91,11 +91,11 @@ def main():
                 "macos-aarch64": "zincar1.aarch64"}[target]
         compiler = (args.compiler or ROOT / ".build" / tool).resolve()
         for optimized in (False, True):
-            flags = ["--opt", "--no-inline", "--no-dce"] if optimized else []
+            flags = ["--opt", "--no-inline", "--no-dce"] if optimized else ["--no-opt"]
             exe = Path(tmp) / "rotate"
             if not args.emit_only:
                 run([str(ROOT / "bin/zincar"), "build", str(src), "--backend=llvm",
-                     "--target=" + target, "--raw", *(["--opt"] if optimized else []), "-o", str(exe)])
+                     "--target=" + target, "--raw", *(["--opt"] if optimized else ["--no-opt"]), "-o", str(exe)])
             ll = run([str(compiler), str(src), "--emit=llvm", "--target=" + target, *flags])
             fns = dict(re.findall(r'^define (?:internal )?i64 @"(\w+)"\([^\n]*\n(.*?)^}', ll, re.M | re.S))
             expected = {"rot1", "rot13", "rot31"} if optimized else set()
@@ -107,7 +107,7 @@ def main():
                 (args.emit_only / ("opt.ll" if optimized else "default.ll")).write_text(ll)
                 continue
             run([str(exe)])
-            print(f"LLVM ROTATE PASS: {'--opt' if optimized else 'default'}, {cases} runtime cases")
+            print(f"LLVM ROTATE PASS: {'--opt' if optimized else '--no-opt'}, {cases} runtime cases")
 
 
 if __name__ == "__main__":

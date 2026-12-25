@@ -15,11 +15,11 @@ def check():
         empty = p / "empty"
         empty.write_bytes(b"")
         src = ROOT / "tests/fixtures/defer-first.zcr"
-        for i, opts in enumerate(((), ("--opt",), ("--backend=llvm",), ("--backend=llvm", "--opt"))):
+        for i, opts in enumerate((("--no-opt",), ("--opt",), ("--backend=llvm", "--no-opt"), ("--backend=llvm", "--opt"))):
             exe = p / f"run-{i}"
             run(CLI, "build", src, "--safe", *opts, "-o", exe)
             run(exe, hit, empty, p / "missing", code=42)
-        ir = run(COMPILER, src, "--safe", "--emit=ir").stdout
+        ir = run(COMPILER, src, "--safe", "--emit=ir", "--no-opt").stdout
         seq = ir.split("fn sequence(", 1)[1].split("\n}", 1)[0]
         assert seq.count("call mark(") == 4, seq
         for target in ("macos-aarch64", "windows-x86_64"):
@@ -61,7 +61,7 @@ fn main() i64 {
 }
 """)
         exe = p / "other.exe"
-        for opts in ((), ("--backend=llvm", "--opt")):
+        for opts in (("--no-opt",), ("--backend=llvm", "--opt")):
             run(CLI, "build", other, "--safe", *opts, "-o", exe)
             run(exe, code=42)
 

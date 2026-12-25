@@ -24,7 +24,7 @@ normal security inheritance. Process/mapping and file helpers map only a
 subset of Windows errors to platform-neutral errno values. Unsupported
 primitives, including process orchestration, platform-specific directory
 iteration and clocks, fail at compile time. `--safe` checks ordinary code;
-`--opt` runs IR passes without ARM64 register allocation on this target until
+Optimization runs by default (`--no-opt` disables it; `--opt` remains accepted) without ARM64 register allocation on this target until
 callee-save unwind metadata is supported.
 
 This does not install an ARM64 Windows-hosted compiler, support a Windows

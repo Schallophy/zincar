@@ -76,7 +76,7 @@ def same_bytes(label, actual, expected):
 
 def package(directory):
     directory.mkdir(parents=True, exist_ok=False)
-    for name, flags in (("plain", ()), ("opt", ("--opt",))):
+    for name, flags in (("plain", ("--no-opt",)), ("opt", ("--opt",))):
         run(CLI, "build", FIXTURE, TARGET, "--safe", *flags, "-o", directory / name)
         text = run(CLI, "emit-elf-asm", FIXTURE, TARGET, "--safe", *flags)
         assert b"svc #0\n" in text and b"@PAGE" not in text and b":lo12:" in text

@@ -176,12 +176,12 @@ static int nd_fail(const char *fmt, ...) {
 
 static int nd_usage(int success) {
     FILE *out = success ? stdout : stderr;
-    fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--opt] [--safe|--raw]\n");
-    fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--opt]\n");
-    fprintf(out, "       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n");
+    fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--no-opt] [--safe|--raw]\n");
+    fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--no-opt]\n");
+    fprintf(out, "       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--no-opt] [--c-entry]\n");
     fprintf(out, "       zincar fmt [--check|--write] [PATH...]\n");
 #ifndef ND_MACOS_INTEL
-    fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
+    fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
 #endif
     fprintf(out, "       --module-source PATH        register an explicit local module source\n");
     fprintf(out, "       --stack=NMiB|compiler|auto   native stack reserve\n");
@@ -1220,14 +1220,14 @@ static int nd_image_valid(const unsigned char *img, size_t len) {
 #endif
 }
 
-static int nd_cache_key(const unsigned char toolchain[32], int safety,
+static int nd_cache_key(const unsigned char toolchain[32], int safety, int opt,
                         const char *stack_flag, const char *stdlib_flag,
                         const char *main_abs, const unsigned char main_digest[32],
                         unsigned char key[32]) {
     char flags[512];
-    int n = snprintf(flags, sizeof(flags), "target=%s\nmode=%s\nstack=%s\nopt=1\n",
+    int n = snprintf(flags, sizeof(flags), "target=%s\nmode=%s\nstack=%s\nopt=%d\n",
                      ND_HOST_TARGET, safety == 2 ? "raw" : "safe",
-                     stack_flag != NULL ? stack_flag : "");
+                     stack_flag != NULL ? stack_flag : "", opt);
     if (n <= 0 || (size_t)n >= sizeof(flags)) { return -1; }
     nd_sha256_ctx c;
     nd_sha256_init(&c);
@@ -1462,6 +1462,7 @@ static char *nd_read_receipt(const char *path, size_t *len_out) {
 static int nd_run_command(int argc, char **argv) {
     const char *src = NULL;
     int safety = 0;
+    int opt = 1;
     int saw_stack = 0;
     const char *stack_flag = NULL;
     const char *stdlib_flag = NULL;
@@ -1482,7 +1483,9 @@ static int nd_run_command(int argc, char **argv) {
             return nd_usage(1);
         }
         if (strcmp(a, "--opt") == 0) {
-            /* Single-file run is optimized by default; --opt is idempotent. */
+            opt = 1;
+        } else if (strcmp(a, "--no-opt") == 0) {
+            opt = 0;
         } else if (strcmp(a, "--cache") == 0) {
             use_cache = 1;
         } else if (strncmp(a, "--cache-dir=", 12) == 0) {
@@ -1598,7 +1601,7 @@ static int nd_run_command(int argc, char **argv) {
             nd_cache_note("unavailable: cannot hash source", NULL);
         } else if (nd_sha256_self(toolchain) != 0) {
             nd_cache_note("unavailable: cannot hash executable", NULL);
-        } else if (nd_cache_key(toolchain, safety, stack_flag, stdlib_flag,
+        } else if (nd_cache_key(toolchain, safety, opt, stack_flag, stdlib_flag,
                                 main_abs, main_digest, cache_key) != 0) {
             nd_cache_note("unavailable: cannot build key", NULL);
         } else {
@@ -1663,7 +1666,7 @@ static int nd_run_command(int argc, char **argv) {
     cc_argv[cn++] = cwd_flag;
     cc_argv[cn++] = (char *)ND_EMIT_STR;
     cc_argv[cn++] = (char *)(stdlib_flag ? stdlib_flag : "--embedded-std");
-    cc_argv[cn++] = (char *)"--opt";
+    cc_argv[cn++] = (char *)(opt ? "--opt" : "--no-opt");
     if (safety != 2) { cc_argv[cn++] = (char *)"--safe"; }
     if (stack_flag != NULL) { cc_argv[cn++] = (char *)stack_flag; }
     if (cache_ready && receipt_path != NULL) {

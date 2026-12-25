@@ -38,7 +38,7 @@ def run(work, args, *, reject=False, message=None):
 
 def linked(work, backend, opt):
     src = work / ("interop.s" if backend == "native" else "interop.ll")
-    flags = ["--opt"] if opt else []
+    flags = ["--opt"] if opt else ["--no-opt"]
     emitted = run(work, [DRIVER, "emit-c-abi", SRC / "interop.zcr", "--safe", "--backend=" + backend, *flags])
     src.write_bytes(emitted)
     if backend == "native":
@@ -138,7 +138,7 @@ def scalar_linked(work, backend, opt):
         ".globl c_dirty32\nc_dirty32:\nmovabs $0xdeadbeef80000000, %rax\nret\n"
         '.section .note.GNU-stack,"",@progbits\n')
     path = work / ("scalar.s" if backend == "native" else "scalar.ll")
-    flags = ["--opt"] if opt else []
+    flags = ["--opt"] if opt else ["--no-opt"]
     path.write_bytes(run(work, [DRIVER, "emit-c-abi", src, "--safe", "--backend=" + backend, *flags]))
     if backend == "native":
         run(work, ["as", "--64", path, "-o", "scalar.o"])
@@ -160,7 +160,7 @@ def scalar_linked(work, backend, opt):
 
 
 def pointer_emit(work, backend, opt):
-    flags = ["--opt"] if opt else []
+    flags = ["--opt"] if opt else ["--no-opt"]
     emitted = run(work, [DRIVER, "emit-c-abi", SRC / "pointers.zcr", "--safe",
                          "--backend=" + backend, *flags])
     if backend == "llvm":
@@ -186,7 +186,7 @@ def pointer_linked(work, backend, opt):
 
 
 def cstruct_linked(work, backend, opt):
-    flags = ["--opt"] if opt else []
+    flags = ["--opt"] if opt else ["--no-opt"]
     emitted = run(work, [DRIVER, "emit-c-abi", SRC / "cstructs.zcr", "--safe",
                          "--backend=" + backend, *flags])
     if backend == "llvm":
@@ -359,7 +359,7 @@ def pointer_errors(work):
 
 
 def float_bridge(work, opt, emit_only=False):
-    flags = ["--opt"] if opt else []
+    flags = ["--opt"] if opt else ["--no-opt"]
     src = SRC / "float_bridge.zcr"
     args = [DRIVER, "emit-c-abi", src, "--safe", *flags]
     for backend in ("native", "llvm"):
@@ -431,8 +431,7 @@ def emit_named(work, emit_cmd, source, backend, opt, target_flag="", cwd=None, e
     args += module_flags(source.parent)
     if target_flag:
         args.append(target_flag)
-    if opt:
-        args.append("--opt")
+    args.append("--opt" if opt else "--no-opt")
     if env is None and cwd is None:
         args = semantic_argv(args)
     p = subprocess.run(args, cwd=cwd or work, env=env, capture_output=True, timeout=180)
@@ -536,7 +535,7 @@ def hosted_aliases(work):
 
 
 def ffi_smoke_linked(work, backend, opt):
-    flags = ["--opt"] if opt else []
+    flags = ["--opt"] if opt else ["--no-opt"]
     emitted = run(work, [DRIVER, "emit-c-abi", SRC / "ffi_smoke.zcr", "--safe",
                          "--backend=" + backend, *flags])
     if backend == "llvm":
@@ -564,7 +563,7 @@ def ffi_smoke_linked(work, backend, opt):
 
 
 def ffi_out_emit(work, backend, opt):
-    flags = ["--opt"] if opt else []
+    flags = ["--opt"] if opt else ["--no-opt"]
     emitted = run(work, [DRIVER, "emit-c-abi", SRC / "ffi_out.zcr", "--safe",
                          "--backend=" + backend, *flags])
     if backend == "llvm":

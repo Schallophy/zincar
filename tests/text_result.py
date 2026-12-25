@@ -18,12 +18,12 @@ def exercise(compiler, root, target, work, *, build, env=None):
                                "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(), *flags],
                               cwd=root, env=env, capture_output=True, timeout=90)
 
-    for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+    for suffix, flags in (("", ("--no-opt",)), ("-opt", ("--opt",))):
         p = run([build("text-result" + suffix, FIXTURE, *flags)])
         assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
         ir = compile_ir(FIXTURE, *flags)
         assert ir.returncode == 0 and not ir.stderr, ir
-        if not flags:
+        if "--no-opt" in flags:
             wrapper = re.search(rb"^fn forward\(.*?(?=^fn |\Z)", ir.stdout, re.MULTILINE | re.DOTALL)
             assert wrapper and b"alloca" not in wrapper.group(), wrapper
             assert b"call relay(" in wrapper.group() and b"call note(" in wrapper.group(), wrapper.group()
