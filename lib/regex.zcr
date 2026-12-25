@@ -1206,6 +1206,79 @@ unsafe fn rx_find_order8(prog_base: i64, base: i64, len: i64, start: i64,
     return 0;
 }
 
+unsafe fn rx_find_filtered(prog_base: i64, base: i64, len: i64, start: i64,
+                           stack_base: i64, cap: i64, out_base: i64) i64 {
+    var flags = 0;
+    var m0: u64 = 0;
+    var m1: u64 = 0;
+    var m2: u64 = 0;
+    var m3: u64 = 0;
+    unsafe {
+        flags = get64(prog_base + self::RX_OFF_FLAGS);
+        m0 = get64(prog_base + self::RX_OFF_MASK0).trunc_u64();
+        m1 = get64(prog_base + self::RX_OFF_MASK1).trunc_u64();
+        m2 = get64(prog_base + self::RX_OFF_MASK2).trunc_u64();
+        m3 = get64(prog_base + self::RX_OFF_MASK3).trunc_u64();
+    }
+    let order = (flags >> 8) & 255;
+    var p = start;
+    if (p < 0) { p = 0; }
+    while (p + order <= len) {
+        let c = get8(base + p);
+        let w = c >> 6;
+        let bit: u64 = 1u64 << (c & 63);
+        var mask: u64 = 0;
+        if (w == 0) { mask = m0; }
+        else if (w == 1) { mask = m1; }
+        else if (w == 2) { mask = m2; }
+        else { mask = m3; }
+        if ((mask & bit) == 0u64) {
+            p = p + 1;
+            continue;
+        }
+        var wv: u64 = 0;
+        if (order == 2) {
+            let b0 = get8(base + p).trunc_u64();
+            let b1 = get8(base + p + 1).trunc_u64();
+            wv = b0 | (b1 << 8);
+        } else if (order == 3) {
+            let b0 = get8(base + p).trunc_u64();
+            let b1 = get8(base + p + 1).trunc_u64();
+            let b2 = get8(base + p + 2).trunc_u64();
+            wv = b0 | (b1 << 8) | (b2 << 16);
+        } else if (order == 4) {
+            let b0 = get8(base + p).trunc_u64();
+            let b1 = get8(base + p + 1).trunc_u64();
+            let b2 = get8(base + p + 2).trunc_u64();
+            let b3 = get8(base + p + 3).trunc_u64();
+            wv = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        } else {
+            var k = 0;
+            while (k < order) {
+                wv = wv | (get8(base + p + k).trunc_u64() << (k * 8));
+                k = k + 1;
+            }
+        }
+        let idx = self::rx_prefix_index(wv);
+        let word = idx >> 6;
+        let bbit: u64 = 1u64 << (idx & 63);
+        let bm = get64(prog_base + self::RX_OFF_BLOOM0 + word * 8).trunc_u64();
+        if ((bm & bbit) == 0u64) {
+            p = p + 1;
+            continue;
+        }
+        let next = self::rx_exec_raw(prog_base, base, len, p, stack_base, cap);
+        if (next >= 0) {
+            put64(out_base, p);
+            put64(out_base + 8, next);
+            return 1;
+        }
+        if (next < 0 - 1) { return next; }
+        p = p + 1;
+    }
+    return 0;
+}
+
 unsafe fn rx_find_generic(prog_base: i64, base: i64, len: i64, start: i64,
                           stack_base: i64, cap: i64, out_base: i64, flags: i64) i64 {
     var m0: u64 = 0;
@@ -1291,8 +1364,11 @@ pub unsafe fn find_raw(prog: u8[], base: i64, len: i64, start: i64,
     let stack_base = ptr(stack);
     let cap = len(stack) / 4;
     let out_base = ptr(out);
-    if (order == 8 && nullable == 0) {
+    if (nullable == 0 && order == 8) {
         return self::rx_find_order8(prog_base, base, len, start, stack_base, cap, out_base);
+    }
+    if (nullable == 0 && order > 0) {
+        return self::rx_find_filtered(prog_base, base, len, start, stack_base, cap, out_base);
     }
     return self::rx_find_generic(prog_base, base, len, start, stack_base, cap, out_base, flags);
 }
