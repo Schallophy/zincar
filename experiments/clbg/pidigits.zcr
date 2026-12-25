@@ -27,8 +27,9 @@ fn pb_div_small(a: i64[], top: i64, d: i64) {
     var i = top;
     while (i >= 0) {
         let cur = rem * PIDIGITS_BASE + a[i];
-        a[i] = cur / d;
-        rem = cur % d;
+        let q = cur / d;
+        a[i] = q;
+        rem = cur - q * d;
         i = i - 1;
     }
     return 0;
@@ -38,8 +39,9 @@ fn pb_mul_small(a: i64[], m: i64) {
     var carry = 0;
     for i in 0..len(a) {
         let cur = a[i] * m + carry;
-        a[i] = cur % PIDIGITS_BASE;
-        carry = cur / PIDIGITS_BASE;
+        let q = cur / PIDIGITS_BASE;
+        a[i] = cur - q * PIDIGITS_BASE;
+        carry = q;
     }
     return 0;
 }
@@ -74,6 +76,64 @@ fn pb_sub(a: i64[], b: i64[]) {
     return 0;
 }
 
+fn pb_add_top(a: i64[], b: i64[], top: i64) {
+    let aa = a[0..top + 1];
+    let bb = b[0..top + 1];
+    var carry = 0;
+    for i in 0..len(aa) {
+        let cur = aa[i] + bb[i] + carry;
+        if (cur >= PIDIGITS_BASE) {
+            aa[i] = cur - PIDIGITS_BASE;
+            carry = 1;
+        } else {
+            aa[i] = cur;
+            carry = 0;
+        }
+    }
+    var i = top + 1;
+    while (carry != 0 && i < len(a)) {
+        let cur = a[i] + carry;
+        if (cur >= PIDIGITS_BASE) {
+            a[i] = cur - PIDIGITS_BASE;
+            carry = 1;
+        } else {
+            a[i] = cur;
+            carry = 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn pb_sub_top(a: i64[], b: i64[], top: i64) {
+    let aa = a[0..top + 1];
+    let bb = b[0..top + 1];
+    var borrow = 0;
+    for i in 0..len(aa) {
+        let cur = aa[i] - bb[i] - borrow;
+        if (cur < 0) {
+            aa[i] = cur + PIDIGITS_BASE;
+            borrow = 1;
+        } else {
+            aa[i] = cur;
+            borrow = 0;
+        }
+    }
+    var i = top + 1;
+    while (borrow != 0 && i < len(a)) {
+        let cur = a[i] - borrow;
+        if (cur < 0) {
+            a[i] = cur + PIDIGITS_BASE;
+            borrow = 1;
+        } else {
+            a[i] = cur;
+            borrow = 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 fn pb_atan_inv(x: i64, out: i64[], p: i64[], term: i64[]) {
     pb_zero(out);
     pb_zero(p);
@@ -86,8 +146,16 @@ fn pb_atan_inv(x: i64, out: i64[], p: i64[], term: i64[]) {
     }
     let x2 = x * x;
     var k = 0;
+    var term_top = 0 - 1;
     while (top >= 0) {
-        pb_zero(term);
+        if (top < term_top) {
+            var z = top + 1;
+            while (z <= term_top) {
+                term[z] = 0;
+                z = z + 1;
+            }
+        }
+        term_top = top;
         var i = 0;
         while (i <= top) {
             term[i] = p[i];
@@ -95,9 +163,9 @@ fn pb_atan_inv(x: i64, out: i64[], p: i64[], term: i64[]) {
         }
         pb_div_small(term, top, 2 * k + 1);
         if ((k & 1) == 0) {
-            pb_add(out, term);
+            pb_add_top(out, term, top);
         } else {
-            pb_sub(out, term);
+            pb_sub_top(out, term, top);
         }
         pb_div_small(p, top, x2);
         while (top >= 0 && p[top] == 0) {
@@ -148,9 +216,10 @@ fn main(hp, sp) i64 {
             var tn = 0;
             var v = emitted;
             while (v > 0) {
-                tmp[tn & 7] = (48 + v % 10).trunc_u8();
+                let q = v / 10;
+                tmp[tn & 7] = (48 + v - q * 10).trunc_u8();
                 tn = tn + 1;
-                v = v / 10;
+                v = q;
             }
             while (tn > 0) {
                 tn = tn - 1;
