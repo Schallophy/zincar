@@ -7,6 +7,7 @@ The verifier code itself runs from the trusted-base checkout; the exact HEAD
 source tree is consumed only as source data.
 """
 import argparse
+from collections import Counter
 import hashlib
 import os
 from pathlib import Path
@@ -288,17 +289,20 @@ def run_supervised(commands, timeout=1800):
                 print(log.read_text(errors="replace"), end="", flush=True)
 
 
-def strict_command(root, jobs):
+def strict_command(root, jobs, partition=None):
     command = [*PY, str(root / "bin/zincar"), "test", "-j", str(jobs)]
     # The native protected-main producer tests the real cold CLI entry;
     # this lane already reconstructed and verified the exact current pair.
     # Do not repeat the empty-checkout root during this daily run.
     if not os.path.lexists(root / "bootstrap.lock"):
-        return ["/usr/bin/env", "ZINCAR_CI_PREPARED_BUILD_ONLY=1", *command]
+        env = ["/usr/bin/env", "ZINCAR_CI_PREPARED_BUILD_ONLY=1"]
+        if partition is not None:
+            env.append("ZINCAR_CI_STRICT_PARTITION=" + partition)
+        return [*env, *command]
     return command
 
 
-def strict(root, target, payload, jobs):
+def strict(root, target, payload, jobs, partition=None):
     materialize(root, target, payload)
     before = snapshot(root, target)
     # verify-current above already proved exact-HEAD convergence, token/function
@@ -306,7 +310,19 @@ def strict(root, target, payload, jobs):
     # bootstrap seed/anchor chain is the layered cold proof on main, nightly, manual
     # runs and bootstrap-critical PRs, so the fast functional suite omits only
     # that redundant --trust replay.
-    subprocess.run(strict_command(root, jobs), cwd=root, check=True)
+    if partition == "build":
+        inventories = {}
+        for role in (None, "core", "build"):
+            result = subprocess.check_output([*strict_command(root, jobs, role), "--list"],
+                                             cwd=root, text=True)
+            inventories[role] = Counter(result.splitlines())
+        if (not inventories["core"] or not inventories["build"]
+                or inventories["core"] & inventories["build"]
+                or inventories[None] != inventories["core"] + inventories["build"]
+                or inventories["build"] != Counter(("build", "native_driver"))):
+            raise ValueError("strict CI lanes do not partition the complete suite inventory")
+        print("STRICT PARTITION PASS: complete suite inventory", flush=True)
+    subprocess.run(strict_command(root, jobs, partition), cwd=root, check=True)
     check_unchanged(before, root, target,
                     "strict tests rebuilt or changed a prepared current tool")
 
@@ -352,7 +368,7 @@ def main():
                    help="independent exact-HEAD Linux checkout for all extra regressions")
     p.add_argument("--base-sha", default="")
     p.add_argument("--jobs", type=int, default=4)
-    p.add_argument("--lane", choices=("all", "strict", "installed", "installed-jit",
+    p.add_argument("--lane", choices=("all", "strict", "strict-core", "strict-build", "installed", "installed-jit",
                                       "installed-core-a", "installed-core-b", "extra",
                                       "extra-a", "extra-b", "extra-c"),
                    default="all", help="independent native Linux CI acceptance lane")
@@ -408,8 +424,9 @@ def main():
     if args.lane != "all":
         # Each runner reconstructs its own current payload from the trusted
         # main predecessor. No tool artifact is shared between PR runners.
-        if args.lane == "strict":
-            strict(args.strict_root, target, payload, args.jobs)
+        if args.lane in ("strict", "strict-core", "strict-build"):
+            partition = None if args.lane == "strict" else args.lane.removeprefix("strict-")
+            strict(args.strict_root, target, payload, args.jobs, partition)
         else:
             root = args.extra_root if args.lane.startswith("extra") else args.installed_root
             prepare_installed(root, target, payload)

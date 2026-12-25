@@ -468,6 +468,7 @@ fn main(hp, sp) i64 {
     var trust = 0;
     var keep_scratch = 0;
     var prepared_build_only = 0;
+    var ci_partition = 0;
     var i = 7;
     while (i < argc) {
         let a = zcr_argv(sp, i);
@@ -483,6 +484,12 @@ fn main(hp, sp) i64 {
             trust = 1;
         } else if (eq_str(a, "--prepared-build-only")) {
             prepared_build_only = 1;
+        } else if (eq_str(a, "--ci-strict-core")) {
+            if (ci_partition != 0) { return 2; }
+            ci_partition = 1;
+        } else if (eq_str(a, "--ci-strict-build")) {
+            if (ci_partition != 0) { return 2; }
+            ci_partition = 2;
         } else if (eq_str(a, "--keep-scratch")) {
             keep_scratch = 1;
         }
@@ -540,6 +547,10 @@ fn main(hp, sp) i64 {
         j = j + 1;
     }
 
+    if (ci_partition != 0 && (prepared_build_only == 0 || has_names != 0 || fast != 0 || update != 0 || trust != 0)) {
+        tst_out("invalid prepared CI strict partition\n");
+        return 2;
+    }
     var skipped_trust = 0;
     var legacy_build_selected = 0;
     i = 0;
@@ -573,6 +584,12 @@ fn main(hp, sp) i64 {
             } else if (eq_str(role, "basic-format") || eq_str(role, "f32")) {
                 if (batch_float) { take = 0; }
             }
+        }
+        // Every normally selected row belongs to exactly one CI partition.
+        // All variants of a suite stay together; new suites default to core.
+        if (take != 0 && ci_partition != 0) {
+            let heavy = eq_str(nbuf + i * 64, "build") || eq_str(nbuf + i * 64, "native_driver");
+            if ((ci_partition == 2) != heavy) { take = 0; }
         }
         if (take != 0 && eq_str(nbuf + i * 64, "build")) { legacy_build_selected = 1; }
         put64(selected + i * 8, take);
@@ -655,7 +672,7 @@ fn main(hp, sp) i64 {
     // Named suites run alone; fast mode is the old ~2 s smoke path: only the fast
     // suites, no static checks, no seed assembler and no bootstrap self-host.
     // Full mode is strict by default; --fast --strict still runs the static phase.
-    if (has_names == 0 && (fast == 0 || strict != 0)) {
+    if (has_names == 0 && (fast == 0 || strict != 0) && ci_partition != 2) {
     // Serial pre-phase: static checks, seed assembler, bootstrap self-host.
     let find_av = alloc(16 * 8);
     put64(find_av + 0, "/usr/bin/find");
