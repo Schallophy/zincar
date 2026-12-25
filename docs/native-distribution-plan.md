@@ -352,8 +352,9 @@ executable format, plus single-file `run`: trivial and
 environment, binary stdin/stdout, separate stderr, exit codes, crash signal
 propagation, `--safe`/`--raw`/`--opt`/`--stack`, failure atomicity, unsupported
 option/target diagnostics, and (on Linux) `/proc/self/maps` showing read-exec
-only memfd mappings with no writable-executable page. It also builds the
-packaging directory twice, checks its exact layout/manifest/checksum list and
+only memfd mappings with no writable-executable page. On packaged targets,
+it uses the first of two fresh, independent builds of the
+packaging directory, checks its exact layout/manifest/checksum list and
 runs `package-native.sh verify` in a clean environment to prove byte-identical
 reproducibility. `tests/jit_linux.py` additionally runs the copied binary
 under kernel filesystem write denial (Landlock or bubblewrap), checks
