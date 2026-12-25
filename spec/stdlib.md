@@ -252,7 +252,7 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/transcend.zcr` | 638 | deterministic sin/cos/exp/log/pow bit APIs |
 | `lib/map.zcr` | 272 | string -> i64 open-addressing map |
 | `lib/hashmap.zcr` | 345 | i64 -> i64 open-addressing hash table (`std.hashmap`) |
-| `lib/regex.zcr` | 1395 | compiled bytecode regex engine (`std.regex`) |
+| `lib/regex.zcr` | 1471 | compiled bytecode regex engine (`std.regex`) |
 | `lib/path.zcr` | 130 | legacy join / dir / base / ext / absolute checks |
 | `lib/path_bytes.zcr` | 111 | checked lexical POSIX/Windows byte paths |
 | `lib/env.zcr` | 96 | environment: count / get / has; borrowed and read-only |
@@ -1768,8 +1768,9 @@ accepted when the group cannot match empty.
   The compiled program stores a 256-bit first-byte filter plus a 256-bit Bloom
   filter over the first 8 bytes (falling back to 4, 3, 2 bytes, or the
   first-two-byte relation for patterns with loops/classes that prevent a fixed
-  prefix) for fast scanning. The filters never change match results; they only
-  skip starts that cannot match.
+  prefix) for fast scanning. Order-8 patterns use a dedicated fixed-width scan;
+  order-2/3/4 patterns check the first-byte mask before hashing the prefix. The
+  filters never change match results; they only skip starts that cannot match.
 - `find(src, prog, start, stack)` returns `Match.Found(start, end)`,
   `Match.None()`, or `Match.Error(code)`; `src` is a mutable byte view and
   `stack` is caller-owned `i64[]` backtrack storage. `count(src, prog, stack)`
