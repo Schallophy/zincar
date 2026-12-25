@@ -10,15 +10,10 @@ use std.io;
 // and applies A^T A twice per iteration, ten times. The final passes leave v
 // and u holding the vectors used by the closing ratio.
 //
-// Language notes:
-//   * The working arrays are ordinary `[8192]f64` buffers; the fallback kernels
-//     take native `readonly f64[]` / `f64[]` views, so elements load as f64.
-//   * For N <= 1024 the implicit matrix and its transpose are materialized once
-//     in fixed arrays and four output rows share each vector load. For larger N
-//     the on-the-fly kernels keep memory bounded while preserving the formula
-//     and per-output summation order of the C entry.
-//   * Fixed-array accesses use power-of-two masks so the compiler proves the
-//     indices in range in checked mode.
+// For small/medium N, a bounded row cache stores the first SPECTRAL_CACHE_ROWS
+// rows of A; the remaining rows are evaluated on the fly. Cached and uncached
+// contributions are accumulated in the same order as the C reference, so the
+// result is bit-identical while keeping stack memory close to the vectors.
 
 include "clbg_util.zcr";
 use std.math;
@@ -26,7 +21,8 @@ use std.math;
 const SPECTRAL_MAX_N = 5500;
 const SPECTRAL_CAP = 8192;
 const SPECTRAL_CACHE_N = 1024;
-const SPECTRAL_MAT = SPECTRAL_CACHE_N * SPECTRAL_CACHE_N;
+const SPECTRAL_CACHE_ROWS = 272;
+const SPECTRAL_MAT = SPECTRAL_CACHE_ROWS * SPECTRAL_CACHE_N;
 
 fn spectral_a_times_u(n: i64, u: readonly f64[], au: f64[]) {
     let us = u[0..n];
@@ -67,6 +63,108 @@ fn spectral_ata(n: i64, u: readonly f64[], out: f64[], scratch: f64[]) {
     spectral_at_times_u(n, scratch, out);
 }
 
+fn spectral_a_cached(n: i64, mat: readonly f64[], u: readonly f64[],
+                     au: f64[], cache_rows: i64) {
+    let us = u[0..n];
+    let aus = au[0..n];
+    let one = f64_from_i64(1);
+    var i = 0;
+    while (i + 3 < cache_rows) {
+        let row0 = mat[i * n..i * n + n];
+        let row1 = mat[(i + 1) * n..(i + 1) * n + n];
+        let row2 = mat[(i + 2) * n..(i + 2) * n + n];
+        let row3 = mat[(i + 3) * n..(i + 3) * n + n];
+        var s0 = f64_from_i64(0);
+        var s1 = f64_from_i64(0);
+        var s2 = f64_from_i64(0);
+        var s3 = f64_from_i64(0);
+        for j in 0..len(us) {
+            let uj = us[j];
+            s0 = s0 + row0[j] * uj;
+            s1 = s1 + row1[j] * uj;
+            s2 = s2 + row2[j] * uj;
+            s3 = s3 + row3[j] * uj;
+        }
+        aus[i] = s0;
+        aus[i + 1] = s1;
+        aus[i + 2] = s2;
+        aus[i + 3] = s3;
+        i = i + 4;
+    }
+    while (i < cache_rows) {
+        var sum = f64_from_i64(0);
+        let row = mat[i * n..i * n + n];
+        for j in 0..len(us) {
+            sum = sum + row[j] * us[j];
+        }
+        aus[i] = sum;
+        i = i + 1;
+    }
+    while (i < len(aus)) {
+        var sum = f64_from_i64(0);
+        var denominator = (i * (i + 1)) / 2 + i + 1;
+        var step = i + 1;
+        for j in 0..len(us) {
+            sum = sum + one / f64_from_i64(denominator) * us[j];
+            denominator = denominator + step;
+            step = step + 1;
+        }
+        aus[i] = sum;
+        i = i + 1;
+    }
+}
+
+fn spectral_at_cached(n: i64, mat: readonly f64[], u: readonly f64[],
+                      au: f64[], cache_rows: i64) {
+    let us = u[0..n];
+    let aus = au[0..n];
+    let one = f64_from_i64(1);
+    for i in 0..len(aus) {
+        aus[i] = f64_from_i64(0);
+    }
+    var j = 0;
+    while (j + 3 < cache_rows) {
+        let u0 = us[j];
+        let u1 = us[j + 1];
+        let u2 = us[j + 2];
+        let u3 = us[j + 3];
+        let row0 = mat[j * n..j * n + n];
+        let row1 = mat[(j + 1) * n..(j + 1) * n + n];
+        let row2 = mat[(j + 2) * n..(j + 2) * n + n];
+        let row3 = mat[(j + 3) * n..(j + 3) * n + n];
+        for i in 0..len(aus) {
+            var acc = aus[i];
+            acc = acc + row0[i] * u0;
+            acc = acc + row1[i] * u1;
+            acc = acc + row2[i] * u2;
+            acc = acc + row3[i] * u3;
+            aus[i] = acc;
+        }
+        j = j + 4;
+    }
+    while (j < cache_rows) {
+        let uj = us[j];
+        let row = mat[j * n..j * n + n];
+        for i in 0..len(aus) {
+            aus[i] = aus[i] + row[i] * uj;
+        }
+        j = j + 1;
+    }
+    let tail = us[cache_rows..len(us)];
+    for i in 0..len(aus) {
+        var sum = aus[i];
+        let s = i + cache_rows;
+        var denominator = (s * (s + 1)) / 2 + cache_rows + 1;
+        var step = cache_rows + i + 2;
+        for k in 0..len(tail) {
+            sum = sum + one / f64_from_i64(denominator) * tail[k];
+            denominator = denominator + step;
+            step = step + 1;
+        }
+        aus[i] = sum;
+    }
+}
+
 fn main(hp, sp) i64 {
     let n = clbg_n(sp, 5500, SPECTRAL_MAX_N, "spectralnorm");
     if (n < 0) { return 2; }
@@ -81,170 +179,29 @@ fn main(hp, sp) i64 {
     }
 
     if (n <= SPECTRAL_CACHE_N) {
-        // Cache the implicit matrix and its transpose once for small/medium N.
-        // Four independent output rows share each vector load while preserving
-        // the reference summation order per output element.
+        let cache_rows = n if n < SPECTRAL_CACHE_ROWS else SPECTRAL_CACHE_ROWS;
         var mat: [SPECTRAL_MAT]f64 = [];
-        var matT: [SPECTRAL_MAT]f64 = [];
-        for i in 0..n {
+        var i = 0;
+        while (i < cache_rows) {
+            let row = mat[i * n..i * n + n];
             var denominator = (i * (i + 1)) / 2 + i + 1;
             var step = i + 1;
-            for j in 0..n {
-                let val = one / f64_from_i64(denominator);
-                mat[(i * n + j) & 1048575] = val;
-                matT[(j * n + i) & 1048575] = val;
+            for j in 0..len(row) {
+                row[j] = one / f64_from_i64(denominator);
                 denominator = denominator + step;
                 step = step + 1;
             }
+            i = i + 1;
         }
+        let mview = mat[0..SPECTRAL_MAT];
         for iter in 0..10 {
-        var ai = 0;
-        while (ai + 3 < n) {
-            var as0 = f64_from_i64(0);
-            var as1 = f64_from_i64(0);
-            var as2 = f64_from_i64(0);
-            var as3 = f64_from_i64(0);
-            let ar0 = ai * n;
-            let ar1 = ar0 + n;
-            let ar2 = ar1 + n;
-            let ar3 = ar2 + n;
-            var aj = 0;
-            while (aj < n) {
-                let avj = u[aj & 8191];
-                as0 = as0 + mat[(ar0 + aj) & 1048575] * avj;
-                as1 = as1 + mat[(ar1 + aj) & 1048575] * avj;
-                as2 = as2 + mat[(ar2 + aj) & 1048575] * avj;
-                as3 = as3 + mat[(ar3 + aj) & 1048575] * avj;
-                aj = aj + 1;
-            }
-            scratch[ai & 8191] = as0;
-            scratch[(ai + 1) & 8191] = as1;
-            scratch[(ai + 2) & 8191] = as2;
-            scratch[(ai + 3) & 8191] = as3;
-            ai = ai + 4;
-        }
-        while (ai < n) {
-            var asum = f64_from_i64(0);
-            let ar = ai * n;
-            var aj = 0;
-            while (aj < n) {
-                asum = asum + mat[(ar + aj) & 1048575] * u[aj & 8191];
-                aj = aj + 1;
-            }
-            scratch[ai & 8191] = asum;
-            ai = ai + 1;
-        }
-        var bi = 0;
-        while (bi + 3 < n) {
-            var bs0 = f64_from_i64(0);
-            var bs1 = f64_from_i64(0);
-            var bs2 = f64_from_i64(0);
-            var bs3 = f64_from_i64(0);
-            let br0 = bi * n;
-            let br1 = br0 + n;
-            let br2 = br1 + n;
-            let br3 = br2 + n;
-            var bj = 0;
-            while (bj < n) {
-                let bvj = scratch[bj & 8191];
-                bs0 = bs0 + matT[(br0 + bj) & 1048575] * bvj;
-                bs1 = bs1 + matT[(br1 + bj) & 1048575] * bvj;
-                bs2 = bs2 + matT[(br2 + bj) & 1048575] * bvj;
-                bs3 = bs3 + matT[(br3 + bj) & 1048575] * bvj;
-                bj = bj + 1;
-            }
-            v[bi & 8191] = bs0;
-            v[(bi + 1) & 8191] = bs1;
-            v[(bi + 2) & 8191] = bs2;
-            v[(bi + 3) & 8191] = bs3;
-            bi = bi + 4;
-        }
-        while (bi < n) {
-            var bsum = f64_from_i64(0);
-            let br = bi * n;
-            var bj = 0;
-            while (bj < n) {
-                bsum = bsum + matT[(br + bj) & 1048575] * scratch[bj & 8191];
-                bj = bj + 1;
-            }
-            v[bi & 8191] = bsum;
-            bi = bi + 1;
-        }
-        var ci = 0;
-        while (ci + 3 < n) {
-            var cs0 = f64_from_i64(0);
-            var cs1 = f64_from_i64(0);
-            var cs2 = f64_from_i64(0);
-            var cs3 = f64_from_i64(0);
-            let cr0 = ci * n;
-            let cr1 = cr0 + n;
-            let cr2 = cr1 + n;
-            let cr3 = cr2 + n;
-            var cj = 0;
-            while (cj < n) {
-                let cvj = v[cj & 8191];
-                cs0 = cs0 + mat[(cr0 + cj) & 1048575] * cvj;
-                cs1 = cs1 + mat[(cr1 + cj) & 1048575] * cvj;
-                cs2 = cs2 + mat[(cr2 + cj) & 1048575] * cvj;
-                cs3 = cs3 + mat[(cr3 + cj) & 1048575] * cvj;
-                cj = cj + 1;
-            }
-            scratch[ci & 8191] = cs0;
-            scratch[(ci + 1) & 8191] = cs1;
-            scratch[(ci + 2) & 8191] = cs2;
-            scratch[(ci + 3) & 8191] = cs3;
-            ci = ci + 4;
-        }
-        while (ci < n) {
-            var csum = f64_from_i64(0);
-            let cr = ci * n;
-            var cj = 0;
-            while (cj < n) {
-                csum = csum + mat[(cr + cj) & 1048575] * v[cj & 8191];
-                cj = cj + 1;
-            }
-            scratch[ci & 8191] = csum;
-            ci = ci + 1;
-        }
-        var di = 0;
-        while (di + 3 < n) {
-            var ds0 = f64_from_i64(0);
-            var ds1 = f64_from_i64(0);
-            var ds2 = f64_from_i64(0);
-            var ds3 = f64_from_i64(0);
-            let dr0 = di * n;
-            let dr1 = dr0 + n;
-            let dr2 = dr1 + n;
-            let dr3 = dr2 + n;
-            var dj = 0;
-            while (dj < n) {
-                let dvj = scratch[dj & 8191];
-                ds0 = ds0 + matT[(dr0 + dj) & 1048575] * dvj;
-                ds1 = ds1 + matT[(dr1 + dj) & 1048575] * dvj;
-                ds2 = ds2 + matT[(dr2 + dj) & 1048575] * dvj;
-                ds3 = ds3 + matT[(dr3 + dj) & 1048575] * dvj;
-                dj = dj + 1;
-            }
-            u[di & 8191] = ds0;
-            u[(di + 1) & 8191] = ds1;
-            u[(di + 2) & 8191] = ds2;
-            u[(di + 3) & 8191] = ds3;
-            di = di + 4;
-        }
-        while (di < n) {
-            var dsum = f64_from_i64(0);
-            let dr = di * n;
-            var dj = 0;
-            while (dj < n) {
-                dsum = dsum + matT[(dr + dj) & 1048575] * scratch[dj & 8191];
-                dj = dj + 1;
-            }
-            u[di & 8191] = dsum;
-            di = di + 1;
-        }
+            spectral_a_cached(n, mview, u[0..n], scratch[0..n], cache_rows);
+            spectral_at_cached(n, mview, scratch[0..n], v[0..n], cache_rows);
+            spectral_a_cached(n, mview, v[0..n], scratch[0..n], cache_rows);
+            spectral_at_cached(n, mview, scratch[0..n], u[0..n], cache_rows);
         }
     } else {
-        for i in 0..10 {
+        for iter in 0..10 {
             spectral_ata(n, u[0..n], v[0..n], scratch[0..n]);
             spectral_ata(n, v[0..n], u[0..n], scratch[0..n]);
         }
