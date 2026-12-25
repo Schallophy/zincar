@@ -427,7 +427,7 @@ fn main(hp, sp) i64 {
     // keeps its unsigned bounds check, so this is an optimization, not a
     // semantic change.
     tst_out("[16/17] Proven range loops elide only the redundant bounds check\n");
-    let s17 = "const LOOP_N = 4;\nfn fixed_loops() i64 {\n    var a: [4]i64 = [];\n    var s = 0;\n    for i in 0..len(a) { a[i] = i; }\n    for i in 0..4 { s = s + a[i]; }\n    return s;\n}\nfn const_loop() i64 {\n    var a: [4]i64 = [];\n    var s = 0;\n    for i in 0..LOOP_N { a[i] = i; s = s + a[i]; }\n    return s;\n}\nfn slice_loop(a: readonly i64[]) i64 {\n    var s = 0;\n    for i in 0..len(a) { s = s + a[i]; }\n    return s;\n}\nfn runtime_bound(a: readonly i64[], n: i64) i64 {\n    var s = 0;\n    for i in 0..n { s = s + a[i]; }\n    return s;\n}\nfn offset_index(b: readonly i64[]) i64 {\n    var s = 0;\n    for i in 0..len(b) - 1 { s = s + b[i + 1]; }\n    return s;\n}\nfn other_base(a: readonly i64[], b: readonly i64[]) i64 {\n    var s = 0;\n    for i in 0..len(a) { s = s + b[i]; }\n    return s;\n}\nfn main() i64 {\n    var a: [4]i64 = [];\n    var b: [5]i64 = [];\n    var i = 0;\n    while (i < 5) { if (i < 4) { a[i] = i; } b[i] = i + 1; i = i + 1; }\n    return fixed_loops() + const_loop() + slice_loop(a) + runtime_bound(a, 3) + offset_index(b) + other_base(a, b);\n}\n";
+    let s17 = "const LOOP_N = 4;\nfn fixed_loops() i64 {\n    var a: [4]i64 = [];\n    var s = 0;\n    for i in 0..len(a) { a[i] = i; }\n    for i in 0..4 { s = s + a[i]; }\n    return s;\n}\nfn const_loop() i64 {\n    var a: [4]i64 = [];\n    var s = 0;\n    for i in 0..LOOP_N { a[i] = i; s = s + a[i]; }\n    return s;\n}\nfn slice_loop(a: readonly i64[]) i64 {\n    var s = 0;\n    for i in 0..len(a) { s = s + a[i]; }\n    return s;\n}\nfn runtime_bound(a: readonly i64[], n: i64) i64 {\n    var s = 0;\n    for i in 0..n { s = s + a[i]; }\n    return s;\n}\nfn offset_index(b: readonly i64[]) i64 {\n    var s = 0;\n    for i in 0..len(b) - 1 { s = s + b[i + 1]; }\n    return s;\n}\nfn other_base(a: readonly i64[], b: readonly i64[]) i64 {\n    var s = 0;\n    for i in 0..len(a) { s = s + b[i]; }\n    return s;\n}\nfn masked_index(x: i64) i64 {\n    var a: [16]i64 = [];\n    a[x & 15] = x;\n    return a[x & 15];\n}\nfn literal_index() i64 {\n    var a: [4]i64 = [];\n    a[2] = 7;\n    return a[2];\n}\nfn main() i64 {\n    var a: [4]i64 = [];\n    var b: [5]i64 = [];\n    var i = 0;\n    while (i < 5) { if (i < 4) { a[i] = i; } b[i] = i + 1; i = i + 1; }\n    return fixed_loops() + const_loop() + slice_loop(a) + runtime_bound(a, 3) + offset_index(b) + other_base(a, b) + masked_index(37) + literal_index();\n}\n";
     if (tst_write_str(src, s17, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
     r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
@@ -451,9 +451,15 @@ fn main(hp, sp) i64 {
     bn = opt_fn_body(ir, n, "other_base", body, 65535);
     opt_check(st, "indexing a different base than len() keeps the check",
               bn > 0 && opt_count(body, bn, "u64.ult") >= 1);
-    // 6 + 6 + 6 + 3 + 14 + 10 = 45
-    opt_rc(st, "proven and unproven loops agree at run time (45)",
-           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 45);
+    bn = opt_fn_body(ir, n, "masked_index", body, 65535);
+    opt_check(st, "an index masked with 2^k-1 over a longer fixed array needs no bounds check",
+              bn > 0 && opt_count(body, bn, "u64.ult") == 0);
+    bn = opt_fn_body(ir, n, "literal_index", body, 65535);
+    opt_check(st, "an in-range literal index over a fixed array needs no bounds check",
+              bn > 0 && opt_count(body, bn, "u64.ult") == 0);
+    // 6 + 6 + 6 + 3 + 14 + 10 + 37 + 7 = 89
+    opt_rc(st, "proven and unproven loops agree at run time (89)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 89);
 
     // A mutable slice binding can be rebound to a shorter slice, so its length
     // is not proof. `v` becomes a one-element view at i=1 and v[1] must trap.

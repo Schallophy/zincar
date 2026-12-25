@@ -310,6 +310,57 @@ fn ra_less(ist, ien, isl, a, b) {
 // the home table pointer in g+104. Returns 1 = allocation succeeded (home[] filled in);
 // 0 = gave up (home[] all -1, the caller uses the old emitter).
 
+// Physical home encoding for the x86 register emitter. GPR homes are 0..11
+// (see backend.zcr's e_rg_name); xmm homes are RA_XMM_BASE + 2..15. xmm0 and
+// xmm1 remain emitter scratch registers.
+const RA_XMM_BASE = 32;
+const RA_XMM_FIRST = 2;
+const RA_XMM_REGS = 14;
+
+// Value-class constraint bits used before linear scan: 1 = integer/GPR use,
+// 2 = binary64 xmm use. A name with only the float bit may be homed in xmm.
+fn ra_cls_req(g, cls, tag, num, bit) {
+    if (tag != 1 && tag != 2) { return 0; }
+    let s = kfind(g, tag, num);
+    if (s < 0) { return 0; }
+    let old = get8(cls + s);
+    let nw = old | bit;
+    if (nw != old) {
+        put8(cls + s, nw);
+        return 1;
+    }
+    return 0;
+}
+
+fn ra_cls_dst(g, cls, dst, bit) {
+    if (dst < 0) { return 0; }
+    let s = kfind(g, 1, dst);
+    if (s < 0) { return 0; }
+    let old = get8(cls + s);
+    let nw = old | bit;
+    if (nw != old) {
+        put8(cls + s, nw);
+        return 1;
+    }
+    return 0;
+}
+
+fn ra_cls_copy(g, cls, x) {
+    let s = kfind(g, 1, i_dst(x));
+    if (s < 0) { return 0; }
+    let tag = vtag(x + 32, 0);
+    if (tag != 1 && tag != 2) { return 0; }
+    let q = kfind(g, tag, vnum(x + 32, 0));
+    if (q < 0) { return 0; }
+    let a = get8(cls + s);
+    let b = get8(cls + q);
+    let m = a | b;
+    var changed = 0;
+    if (m != a) { put8(cls + s, m); changed = 1; }
+    if (m != b) { put8(cls + q, m); changed = 1; }
+    return changed;
+}
+
 // Offset 32 of the backend context is reserved for the allocator's packed
 // target sizes. Keeping them here avoids holding extra live parameters
 // through the CFG/liveness and interval loops when compiling the compiler.
@@ -321,6 +372,15 @@ fn ra_plan(g, f) {
 
 fn ra_plan_with_pool(g, f, leaf, callee, nonleaf) {
     put64(g + RA_POOL, leaf | (callee << 8) | (nonleaf << 16));
+    put64(g + 40, 0);
+    return ra_plan_target(g, f);
+}
+
+// The x86-64 emitter understands xmm homes (RA_XMM_BASE+2..15); the arm64
+// emitter has its own register file and reuses ra_plan() instead.
+fn ra_plan_x86(g, f, leaf, callee, nonleaf) {
+    put64(g + RA_POOL, leaf | (callee << 8) | (nonleaf << 16));
+    put64(g + 40, 1);
     return ra_plan_target(g, f);
 }
 
@@ -328,6 +388,133 @@ fn ra_target_nregs(g, f) {
     let packed = get64(g + RA_POOL);
     if (ra_eligible(f) != 0) { return packed & 255; }
     return packed >> 16;
+}
+
+// Compute the value class for every slot: 1 = integer/GPR, 2 = xmm. The fixed
+// point propagates classes across copies so a name keeps one consistent home.
+fn ra_classify(g, iv, ni, cls) {
+  var cs = 0;
+  while (cs < RA_SLOTS_MAX) {
+    put8(cls + cs, 0);
+    cs = cs + 1;
+  }
+  var cchanged = 1;
+  while (cchanged != 0) {
+    cchanged = 0;
+    var ci = 0;
+    while (ci < ni) {
+      let cx = get64(iv + ci * 8);
+      let ck = ik(cx);
+      if (ck == 2) {
+        cchanged = cchanged | ra_cls_copy(g, cls, cx);
+      } else if (ck == 3) {
+        let cop = i_f1(cx);
+        let cd = i_dst(cx);
+        if (ir_f64(cop)) {
+          if (cop >= IR_F64_FIRST && cop <= 35) {
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 2);
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 1), vnum(cx + 32, 1), 2);
+            cchanged = cchanged | ra_cls_dst(g, cls, cd, 2);
+          } else if (cop >= IR_F64_CMP && cop <= 41) {
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 2);
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 1), vnum(cx + 32, 1), 2);
+            cchanged = cchanged | ra_cls_dst(g, cls, cd, 1);
+          } else if (cop == 42) {
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 1);
+            cchanged = cchanged | ra_cls_dst(g, cls, cd, 2);
+          } else if (cop == 43) {
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 2);
+            cchanged = cchanged | ra_cls_dst(g, cls, cd, 1);
+          } else if (cop == IR_F64_SQRT) {
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 2);
+            cchanged = cchanged | ra_cls_dst(g, cls, cd, 2);
+          } else {
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 1);
+            cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 1), vnum(cx + 32, 1), 1);
+            cchanged = cchanged | ra_cls_dst(g, cls, cd, 1);
+          }
+        } else {
+          cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 1);
+          cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 1), vnum(cx + 32, 1), 1);
+          cchanged = cchanged | ra_cls_dst(g, cls, cd, 1);
+        }
+      } else if (ck == 4 || ck == 5 || ck == 8) {
+        cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 1);
+      } else if (ck == 9 || ck == 13) {
+        let cap = i_argp(cx);
+        var cj = 0;
+        while (cj < i_nargs(cx)) {
+          cchanged = cchanged | ra_cls_req(g, cls, get64(cap + cj * 16), get64(cap + cj * 16 + 8), 1);
+          cj = cj + 1;
+        }
+        if (i_dst(cx) != 0 - 1) {
+          cchanged = cchanged | ra_cls_dst(g, cls, i_dst(cx), 1);
+        }
+      } else if (ck == 10) {
+        if (i_dst(cx) != 0 - 1) {
+          cchanged = cchanged | ra_cls_req(g, cls, vtag(cx + 32, 0), vnum(cx + 32, 0), 1);
+        }
+      } else if (ck == 11 || ck == 12) {
+        cchanged = cchanged | ra_cls_dst(g, cls, i_dst(cx), 1);
+      }
+      ci = ci + 1;
+    }
+  }
+  return 0;
+}
+
+fn ra_call_after(iv, bs, be, nb, ni, ncall) {
+  var next = 0 - 1;
+  var b = nb - 1;
+  while (b >= 0) {
+    var trap = 0;
+    var i = get64(bs + b * 8);
+    while (i < get64(be + b * 8)) {
+      let xt = get64(iv + i * 8);
+      if (ik(xt) == 13 && zcr_strcmp(sdata(i_f1(xt)), "exit") == 0) { trap = 1; }
+      i = i + 1;
+    }
+    i = get64(be + b * 8) - 1;
+    while (i >= get64(bs + b * 8)) {
+      let xc = get64(iv + i * 8);
+      let kc = ik(xc);
+      if (trap == 0 && (kc == 9 || kc == 13)) { next = i; }
+      put64(ncall + i * 8, next);
+      i = i - 1;
+    }
+    b = b - 1;
+  }
+  put64(ncall + ni * 8, 0 - 1);
+  return 0;
+}
+
+// Preferred-home hints: a float Binop result or Copy can reuse its first
+// operand's home when that operand dies at the defining instruction. The
+// returned array holds pref[] followed by sint[] (both initialized to -1).
+fn ra_home_hints(g, fd, iv, nslots, ph) {
+  var s = 0;
+  while (s < nslots) {
+    put64(ph + s * 8, 0 - 1);
+    put64(ph + RA_SLOTS_MAX * 8 + s * 8, 0 - 1);
+    let di = get64(fd + s * 8);
+    if (di >= 0) {
+      let px = get64(iv + di * 8);
+      if (ik(px) == 3) {
+        let po = i_f1(px);
+        if ((po >= IR_F64_FIRST && po <= 35) || po == IR_F64_SQRT) {
+          if (vtag(px + 32, 0) == 1) {
+            let ps = kfind(g, 1, vnum(px + 32, 0));
+            if (ps >= 0 && ps != s) { put64(ph + s * 8, ps); }
+          }
+        }
+      } else if (ik(px) == 2 && vtag(px + 32, 0) == 1) {
+        let ps = kfind(g, 1, vnum(px + 32, 0));
+        if (ps >= 0 && ps != s) { put64(ph + s * 8, ps); }
+      }
+    }
+    s = s + 1;
+  }
+  return 0;
 }
 
 fn ra_plan_target(g,f){
@@ -359,6 +546,9 @@ fn ra_plan_target(g,f){
   if(ni==0){
     return 0; // an empty function has nothing to allocate; the old path suffices
   }
+
+  let cls = alloc(RA_SLOTS_MAX);
+  ra_classify(g, iv, ni, cls);
 
     // Leaders: the first instruction, every Label, and the instruction after every Jump/Branch/Ret.
   let lead=alloc(RA_INS_MAX);
@@ -421,8 +611,11 @@ fn ra_plan_target(g,f){
       a=ra_label_block(iv,bs,nb,i_f1(last));
       c=ra_label_block(iv,bs,nb,i_imm(last));
     }else if(k!=10){
-      if(b+1<nb){
-        a=b+1;
+      // A terminal exit syscall never falls through to the next block.
+      if(!(k==13&&zcr_strcmp(sdata(i_f1(last)),"exit")==0)){
+        if(b+1<nb){
+          a=b+1;
+        }
       }
     }
     put64(s1+b*8,a);
@@ -476,21 +669,8 @@ fn ra_plan_target(g,f){
     i=i+1;
   }
 
-    // The index of the nearest call/syscall after each instruction (-1 if none). Used to decide
-    // whether a name's value interval **crosses** a call: only a call strictly inside the interval
-    // is fatal; a definition or use landing exactly on a call is safe even in a caller-saved register.
-  let ncall=alloc(RA_INS_MAX*8);
-  put64(ncall+ni*8,0-1);
-  i=ni-1;
-  while(i>=0){
-    let xc=get64(iv+i*8);
-    if(ik(xc)==9||ik(xc)==13){
-      put64(ncall+i*8,i);
-    }else{
-      put64(ncall+i*8,get64(ncall+(i+1)*8));
-    }
-    i=i-1;
-  }
+  let ncall = alloc(RA_INS_MAX * 8);
+  ra_call_after(iv, bs, be, nb, ni, ncall);
 
     // ------------------------------------------------------------ liveness
   var words=(nslots+63)/64;
@@ -607,6 +787,8 @@ fn ra_plan_target(g,f){
   }
 
     // ------------------------------------------------------------ Intervals
+  let ph = alloc(RA_SLOTS_MAX * 16);
+  ra_home_hints(g, fd, iv, nslots, ph);
   let ist=alloc(RA_SLOTS_MAX*8);
   let ien=alloc(RA_SLOTS_MAX*8);
   let isl=alloc(RA_SLOTS_MAX*8);
@@ -652,6 +834,7 @@ fn ra_plan_target(g,f){
       put64(ireg+m*8,0-1);
       put64(ius+m*8,get64(uc+s*8));
       put64(icr+m*8,cross);
+      put64(ph+RA_SLOTS_MAX*8+s*8,m);
       m=m+1;
     }
     s=s+1;
@@ -688,8 +871,11 @@ fn ra_plan_target(g,f){
     var nk=0;
     while(k<an){
       let ii=get64(act+k*8);
-   if(get64(ien+ii*8)>cs||(get64(ien+ii*8)==cs&&
-    (get64(fd+get64(isl+cur*8)*8)!=cs||get8(ldef+RA_LIVE_WORDS*8-RA_SLOTS_MAX+get64(isl+ii*8))!=1))){
+      let ie=get64(ien+ii*8);
+      var keep=1;
+      if(ie<cs){keep=0;}
+      else if(ie==cs&&get64(fd+get64(isl+cur*8)*8)==cs&&get8(ldef+RA_LIVE_WORDS*8-RA_SLOTS_MAX+get64(isl+ii*8))==1){keep=0;}
+      if(keep!=0){
         put64(act+nk*8,ii);
         nk=nk+1;
       }
@@ -708,7 +894,29 @@ fn ra_plan_target(g,f){
     }
     var choice=0-1;
     let ccur=get64(icr+cur*8);
-    if(ccur!=0){
+    let cxmm=get8(cls+get64(isl+cur*8))==2&&get64(g+40)!=0;
+    let pslot=get64(ph+get64(isl+cur*8)*8);
+    if(pslot>=0&&cxmm!=0){
+      let pi=get64(ph+RA_SLOTS_MAX*8+pslot*8);
+      if(pi>=0){
+        let hp=get64(ireg+pi*8);
+        if(hp>=RA_XMM_BASE+RA_XMM_FIRST&&hp<RA_XMM_BASE+RA_XMM_FIRST+RA_XMM_REGS&&(busy&(1<<hp))==0){choice=hp;}
+      }
+    }
+    if(choice<0){
+    if(cxmm!=0){
+            // Float-only names live in xmm2..xmm15.
+      var xx=0;
+      while(xx<RA_XMM_REGS){
+        let xr=RA_XMM_BASE+RA_XMM_FIRST+xx;
+        if((busy&(1<<xr))==0){
+          choice=xr;
+          xx=RA_XMM_REGS;
+        }else{
+          xx=xx+1;
+        }
+      }
+    }else if(ccur!=0){
             // Crosses a call: only callee-saved (0..8).
       var rr2=0;
       while(rr2<((get64(g+RA_POOL)>>8)&255)){
@@ -746,6 +954,7 @@ fn ra_plan_target(g,f){
           }
         }
       }
+    }
     }
 
     var stolen=0;
@@ -786,7 +995,13 @@ fn ra_plan_target(g,f){
         let e=get64(ien+ii*8);
         let u=get64(ius+ii*8);
         let cu=get64(ius+cur*8);
-        if(kr>=vlo&&kr<vhi&&(u<cu||(u==cu&&u>0&&e>get64(ien+cur*8)))){
+        var okc=0;
+        if(cxmm!=0){
+          if(kr>=RA_XMM_BASE+RA_XMM_FIRST&&kr<RA_XMM_BASE+RA_XMM_FIRST+RA_XMM_REGS){okc=1;}
+        }else{
+          if(kr>=vlo&&kr<vhi){okc=1;}
+        }
+        if(okc!=0&&(u<cu||(u==cu&&u>0&&e>get64(ien+cur*8)))){
           if(vk<0||u<vuses||
             (u==vuses&&e>vend)||
             (u==vuses&&e==vend&&ks>vslot)){

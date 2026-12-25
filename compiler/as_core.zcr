@@ -1666,6 +1666,54 @@ fn sse_op(g, prefix, opcode, wide, reg, rm) {
     return 0;
 }
 
+// Scalar SSE with an x86 memory operand. The ModRM reg field is the xmm
+// register; REX.W is never used by these 64-bit scalar forms.
+fn sse_enc_mem(g, prefix, opcode, reg, disp, base, idx) {
+    let b = base & 7;
+    let has = idx != 0;
+    let ir = (idx & 255) - 1;
+    let sc = (idx >> 8) & 3;
+    var mod = 0;
+    if (disp == 0 && b != 5) { mod = 0; }
+    else if (disp >= 0 - 128 && disp <= 127) { mod = 1; }
+    else { mod = 2; }
+    var rv = ((reg >> 3) & 1) * 4 + ((base >> 3) & 1);
+    if (has != 0) { rv = rv + ((ir >> 3) & 1) * 2; }
+    if (prefix != 0) { b8(g, prefix); }
+    if (rv != 0) { b8(g, 64 + rv); }
+    b8(g, 0x0f);
+    b8(g, opcode);
+    var rm = b;
+    if (has != 0) { rm = 4; }
+    modrm(g, mod, reg, rm);
+    if (has != 0) { b8(g, sc * 64 + (ir & 7) * 8 + b); }
+    else if (b == 4) { b8(g, 36); }
+    if (mod == 1) { b8(g, low8(disp)); }
+    else if (mod == 2) { b32(g, disp); }
+    return 0;
+}
+
+fn sse_mov(g, mp, mn) {
+    need(g, mp, mn, 2);
+    let p = get64(OP_SLOT(g, 0));
+    let q = get64(OP_SLOT(g, 1));
+    let n = get64(OP_SLOT(g, 0) + 8);
+    let m = get64(OP_SLOT(g, 1) + 8);
+    let xd = sse_xmm(p, n);
+    let ys = sse_xmm(q, m);
+    if (xd >= 0 && ys >= 0) { return sse_op(g, 0xf2, 0x10, 0, xd, ys); }
+    if (xd >= 0 && m >= 2 && get8(q) == 91) {
+        op(g, 1, q, m);
+        return sse_enc_mem(g, 0xf2, 0x10, xd, OP_DISP(g, 1), OP_NUM(g, 1), OP_W(g, 1));
+    }
+    if (ys >= 0 && n >= 2 && get8(p) == 91) {
+        op(g, 0, p, n);
+        return sse_enc_mem(g, 0xf2, 0x11, ys, OP_DISP(g, 0), OP_NUM(g, 0), OP_W(g, 0));
+    }
+    a_fail2(get64(g + 88), mp, mn, " requires scalar xmm register operands");
+    return 0;
+}
+
 fn sse_ins(g, mp, mn, opc) {
     need(g, mp, mn, 2);
     let p = get64(OP_SLOT(g, 0));
@@ -1689,6 +1737,10 @@ fn sse_ins(g, mp, mn, opc) {
     if (opc == 0x6e) {
         if (x >= 0 && b >= 0) { return sse_op(g, 0x66, 0x6e, 1, x, b); }
         if (a >= 0 && y >= 0) { return sse_op(g, 0x66, 0x7e, 1, y, a); }
+    } else if (opc == 0x28) {
+        if (x >= 0 && y >= 0) { return sse_op(g, 0x66, 0x28, 0, x, y); }
+    } else if (opc == 0xef) {
+        if (x >= 0 && y >= 0) { return sse_op(g, 0x66, 0xef, 0, x, y); }
     } else if (opc == 0x2a) {
         if (x >= 0 && b >= 0) { return sse_op(g, 0xf2, opc, 1, x, b); }
     } else if (opc == 0x2c) {
@@ -1730,6 +1782,7 @@ fn ins(g, mp, mn, ip) {
             if (c1 == 103) { return jump(g, ip, 143, mp, mn); }                   // jg
             if (c1 == 98) { return jump(g, ip, 130, mp, mn); }                    // jb
             if (c1 == 97) { return jump(g, ip, 135, mp, mn); }                    // ja
+            if (c1 == 112) { return jump(g, ip, 138, mp, mn); }                   // jp
         }
     } else if (n == 3) {
         let c1 = get8(mp + 1) | 32;
@@ -1771,6 +1824,8 @@ fn ins(g, mp, mn, ip) {
             if (c1 == 108 && c2 == 101) { return jump(g, ip, 142, mp, mn); }      // jle
             if (c1 == 103 && c2 == 101) { return jump(g, ip, 141, mp, mn); }      // jge
             if (c1 == 97 && c2 == 101) { return jump(g, ip, 131, mp, mn); }       // jae
+            if (c1 == 98 && c2 == 101) { return jump(g, ip, 134, mp, mn); }       // jbe
+            if (c1 == 110 && c2 == 112) { return jump(g, ip, 139, mp, mn); }      // jnp
         }
     } else if (n == 4) {
         let c1 = get8(mp + 1) | 32;
@@ -1778,6 +1833,9 @@ fn ins(g, mp, mn, ip) {
         let c3 = get8(mp + 3) | 32;
         if (c0 == 112) {                                                          // p**
             if (c1 == 117 && c2 == 115 && c3 == 104) { return pushpop(g, mp, mn, 1); }
+            if (c1 == 120 && c2 == 111 && c3 == 114) {
+                return sse_ins(g, mp, mn, 0xef);                                  // pxor
+            }
         } else if (c0 == 109) {                                                   // m**
             if (c1 == 111 && c2 == 118) {
                 if (c3 == 113) { return sse_ins(g, mp, mn, 0x6e); }               // movq
@@ -1820,6 +1878,7 @@ fn ins(g, mp, mn, ip) {
         let c4 = get8(mp + 4) | 32;
         if (c0 == 109) {                                                          // m**
             if (c1 == 111 && c2 == 118 && c3 == 122 && c4 == 120) { return movzx(g, mp, mn); }
+            if (c1 == 111 && c2 == 118 && c3 == 115 && c4 == 100) { return sse_mov(g, mp, mn); } // movsd
             if (c1 == 117 && c2 == 108 && c3 == 115) {                            // mulsd/mulss
                 if (c4 == 100) { return sse_ins(g, mp, mn, 0x59); }
                 if (c4 == 115) { return sse_ins(g, mp, mn, 0x103); }
@@ -1849,23 +1908,21 @@ fn ins(g, mp, mn, ip) {
             }
         }
     } else if (n == 6) {
+        let c1 = get8(mp + 1) | 32;
+        let c2 = get8(mp + 2) | 32;
+        let c3 = get8(mp + 3) | 32;
+        let c4 = get8(mp + 4) | 32;
+        let c5 = get8(mp + 5) | 32;
         if (c0 == 109) {                                                          // movabs
-            let c1 = get8(mp + 1) | 32;
-            let c2 = get8(mp + 2) | 32;
-            let c3 = get8(mp + 3) | 32;
-            let c4 = get8(mp + 4) | 32;
-            let c5 = get8(mp + 5) | 32;
             if (c1 == 111 && c2 == 118 && c3 == 97 && c4 == 98 && c5 == 115 &&
                 !(get64(g + 144) == 1) && (!(get64(g + 144) == 3) || get64(g + 272) != 0)) {
                 return mov(g, mp, mn, 1);
             }
+            if (c1 == 111 && c2 == 118 && c3 == 97 && c4 == 112 && c5 == 100) {
+                return sse_ins(g, mp, mn, 0x28);                                  // movapd
+            }
         }
         if (c0 == 115) {                                                          // s**
-            let c1 = get8(mp + 1) | 32;
-            let c2 = get8(mp + 2) | 32;
-            let c3 = get8(mp + 3) | 32;
-            let c4 = get8(mp + 4) | 32;
-            let c5 = get8(mp + 5) | 32;
             if (c1 == 113 && c2 == 114 && c3 == 116 && c4 == 115 && c5 == 100) {
                 return sse_ins(g, mp, mn, 0x51);                                  // sqrtsd
             }
