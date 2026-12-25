@@ -1,0 +1,212 @@
+use std.io;
+// knucleotide.zcr — streaming k-nucleotide counts from FASTA stdin.
+//
+// Official task:
+//   https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/knucleotide.html
+//
+// Extracts the sequence after >THREE and counts 1/2-mer frequencies plus the
+// five requested longer k-mers in one pass. No input buffer is kept.
+
+include "clbg_util.zcr";
+
+fn kn_base_char(code: i64) i64 {
+    let c = code & 3;
+    if (c == 0) { return 65; }
+    if (c == 1) { return 67; }
+    if (c == 2) { return 71; }
+    return 84;
+}
+
+fn kn_emit_freq(klen: i64, key: i64, count: i64, total: i64) i64 {
+    var line: [64]u8 = [];
+    var pos = 0;
+    if (klen == 1) {
+        line[0] = kn_base_char(key).trunc_u8();
+        pos = 1;
+    } else {
+        line[0] = kn_base_char(key >> 2).trunc_u8();
+        line[1] = kn_base_char(key).trunc_u8();
+        pos = 2;
+    }
+    line[pos & 63] = 32u8;
+    pos = pos + 1;
+    let scaled = (count * 100000 + total / 2) / total;
+    let whole = scaled / 1000;
+    let frac = scaled - whole * 1000;
+    var tmp: [24]u8 = [];
+    var tn = 0;
+    var v = whole;
+    if (v == 0) {
+        tmp[0] = 48u8;
+        tn = 1;
+    } else {
+        while (v > 0) {
+            let q = v / 10;
+            tmp[tn & 23] = (48 + v - q * 10).trunc_u8();
+            tn = tn + 1;
+            v = q;
+        }
+    }
+    while (tn > 0) {
+        tn = tn - 1;
+        line[pos & 63] = tmp[tn & 23];
+        pos = pos + 1;
+    }
+    line[pos & 63] = 46u8;
+    pos = pos + 1;
+    line[pos & 63] = (48 + frac / 100).trunc_u8();
+    pos = pos + 1;
+    line[pos & 63] = (48 + (frac / 10) % 10).trunc_u8();
+    pos = pos + 1;
+    line[pos & 63] = (48 + frac % 10).trunc_u8();
+    pos = pos + 1;
+    line[pos & 63] = 10u8;
+    pos = pos + 1;
+    let w = io::write_all(io::STDOUT, line[0..pos]);
+    if (w != pos) { return 0 - 5; }
+    return 0;
+}
+
+fn kn_put_target(count: i64, text: str) i64 {
+    if (clbg_write_i64(io::STDOUT, count) != 0) { return 0 - 5; }
+    if (io::write_text(io::STDOUT, "\t") != 0) { return 0 - 5; }
+    if (io::write_text(io::STDOUT, text) != 0) { return 0 - 5; }
+    if (io::write_text(io::STDOUT, "\n") != 0) { return 0 - 5; }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    var c1: [4]i64 = [];
+    var c2: [16]i64 = [];
+    var targets: [8]i64 = [];
+    // ch & 7 maps a/A->1, c/C->3, g/G->7, t/T->4; everything else is invalid.
+    var tmap: [8]i64 = [];
+    tmap[0] = 0 - 1; tmap[1] = 0; tmap[2] = 0 - 1; tmap[3] = 1;
+    tmap[4] = 3; tmap[5] = 0 - 1; tmap[6] = 0 - 1; tmap[7] = 2;
+
+    var state = 0;
+    var line_start = 1;
+    var in_header = 0;
+    var hdr_pos = 0;
+    var hdr_ok = 0;
+    var base_count = 0;
+    var key36 = 0;
+    var inbuf: [16384]u8 = [];
+    var status = 0;
+
+    while (state != 2 && status == 0) {
+        let n = io::read(io::STDIN, inbuf[0..16384]);
+        if (n < 0) { status = 3; break; }
+        if (n == 0) { break; }
+        for i in 0..16384 {
+            if (i >= n || state == 2) { break; }
+            let ch = inbuf[i];
+            if (ch == 10) {
+                if (in_header != 0) {
+                    if (hdr_ok != 0 && hdr_pos >= 5) { state = 1; }
+                    in_header = 0;
+                }
+                line_start = 1;
+                continue;
+            }
+            if (line_start != 0) {
+                line_start = 0;
+                if (ch == 62) {
+                    if (state == 1) { state = 2; break; }
+                    in_header = 1;
+                    hdr_ok = 1;
+                    hdr_pos = 0;
+                    continue;
+                }
+            }
+            if (in_header != 0) {
+                if (hdr_pos < 5) {
+                    var expect = 0;
+                    if (hdr_pos == 0) { expect = 84; }
+                    else if (hdr_pos == 1) { expect = 72; }
+                    else if (hdr_pos == 2) { expect = 82; }
+                    else { expect = 69; }
+                    if (ch != expect) { hdr_ok = 0; }
+                    hdr_pos = hdr_pos + 1;
+                }
+                continue;
+            }
+            if (state == 1) {
+                let code = tmap[ch & 7];
+                if (code >= 0) {
+                    c1[code & 3] = c1[code & 3] + 1;
+                    key36 = ((key36 << 2) | code) & 68719476735;
+                    base_count = base_count + 1;
+                    if (base_count >= 2) {
+                        c2[key36 & 15] = c2[key36 & 15] + 1;
+                    }
+                    if (base_count >= 3 && (key36 & 63) == 43) { targets[0] = targets[0] + 1; }
+                    if (base_count >= 4 && (key36 & 255) == 172) { targets[1] = targets[1] + 1; }
+                    if (base_count >= 6 && (key36 & 4095) == 2767) { targets[2] = targets[2] + 1; }
+                    if (base_count >= 12 && (key36 & 16777215) == 11337487) { targets[3] = targets[3] + 1; }
+                    if (base_count >= 18 && (key36 & 68719476735) == 46438350027) { targets[4] = targets[4] + 1; }
+                }
+            }
+        }
+    }
+
+    var keys: [16]i64 = [];
+    var vals: [16]i64 = [];
+    for i in 0..4 {
+        keys[i] = i;
+        vals[i] = c1[i & 3];
+    }
+    var i = 1;
+    while (i < 4) {
+        let k = keys[i];
+        let v = vals[i];
+        var j = i - 1;
+        while (j >= 0 && (vals[j & 15] < v || (vals[j & 15] == v && keys[j & 15] > k))) {
+            keys[(j + 1) & 15] = keys[j & 15];
+            vals[(j + 1) & 15] = vals[j & 15];
+            j = j - 1;
+        }
+        keys[(j + 1) & 15] = k;
+        vals[(j + 1) & 15] = v;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 4 && status == 0) {
+        status = kn_emit_freq(1, keys[i & 15], vals[i & 15], base_count);
+        i = i + 1;
+    }
+    if (status == 0 && io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
+
+    i = 0;
+    while (i < 16) {
+        keys[i & 15] = i;
+        vals[i & 15] = c2[i & 15];
+        i = i + 1;
+    }
+    i = 1;
+    while (i < 16) {
+        let k = keys[i & 15];
+        let v = vals[i & 15];
+        var j = i - 1;
+        while (j >= 0 && (vals[j & 15] < v || (vals[j & 15] == v && keys[j & 15] > k))) {
+            keys[(j + 1) & 15] = keys[j & 15];
+            vals[(j + 1) & 15] = vals[j & 15];
+            j = j - 1;
+        }
+        keys[(j + 1) & 15] = k;
+        vals[(j + 1) & 15] = v;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 16 && status == 0) {
+        status = kn_emit_freq(2, keys[i & 15], vals[i & 15], base_count - 1);
+        i = i + 1;
+    }
+    if (status == 0 && io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
+    if (status == 0) { status = kn_put_target(targets[0], "GGT"); }
+    if (status == 0) { status = kn_put_target(targets[1], "GGTA"); }
+    if (status == 0) { status = kn_put_target(targets[2], "GGTATT"); }
+    if (status == 0) { status = kn_put_target(targets[3], "GGTATTTTAATT"); }
+    if (status == 0) { status = kn_put_target(targets[4], "GGTATTTTAATTTATAGT"); }
+    return status;
+}

@@ -1,0 +1,163 @@
+use std.io;
+// reversecomplement.zcr — reverse-complement FASTA records from stdin.
+//
+// Official task:
+//   https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/revcomp.html
+//
+// The current record grows by doubling from 16 KiB as input arrives, then its
+// sequence is reverse-complemented in place while preserving header and line
+// breaks. The record buffer lives at the raw memory boundary so large records
+// do not enlarge the stack frame.
+
+include "clbg_util.zcr";
+
+const RC_INITIAL = 16384;
+const RC_MAX_RECORD = 268435456;
+
+unsafe fn rc_copy(dst: i64, src: i64, count: i64) {
+    var i = 0;
+    while (i + 8 <= count) {
+        put64(dst + i, get64(src + i));
+        i = i + 8;
+    }
+    while (i < count) {
+        put8(dst + i, get8(src + i));
+        i = i + 1;
+    }
+}
+
+unsafe fn rc_process(base: i64, len: i64) i64 {
+    // Complement lookup indexed by byte; upper- and lower-case input fold to
+    // the same uppercase complement.
+    var comp: [256]u8 = [];
+    let from: str = "ABCDGHKMNRSTUVWY";
+    let to: str = "TVGHCDMKNYSAABWR";
+    var ci = 0;
+    while (ci < 16) {
+        let src_ch = get8(ptr(from) + ci);
+        let dst_ch = get8(ptr(to) + ci);
+        comp[src_ch & 255] = dst_ch.trunc_u8();
+        comp[(src_ch + 32) & 255] = dst_ch.trunc_u8();
+        ci = ci + 1;
+    }
+
+    var front = 0;
+    while (front < len) {
+        if (get8(base + front) == 10) { break; }
+        front = front + 1;
+    }
+    if (front >= len) { return 0; }
+    front = front + 1;
+    var back = len - 1;
+    while (front <= back) {
+        if (get8(base + front) != 10) { break; }
+        front = front + 1;
+    }
+    while (front <= back) {
+        if (get8(base + back) != 10) { break; }
+        back = back - 1;
+    }
+    // A non-newline sentinel at base[len] (and the header '>' at base[0])
+    // makes the inner newline skips bounded without a comparison per byte.
+    let saved = get8(base + len);
+    put8(base + len, 0);
+    while (front <= back) {
+        let cf = get8(base + front);
+        let cb = get8(base + back);
+        put8(base + front, comp[cb & 255]);
+        put8(base + back, comp[cf & 255]);
+        front = front + 1;
+        back = back - 1;
+        while (get8(base + front) == 10) {
+            front = front + 1;
+        }
+        while (get8(base + back) == 10) {
+            back = back - 1;
+        }
+    }
+    put8(base + len, saved);
+
+    var wrote = 0;
+    while (wrote < len) {
+        let r = sys_write(1, base + wrote, len - wrote);
+        if (r == 0 - 4) { continue; }
+        if (r < 0) { return 0 - 5; }
+        if (r == 0) { return 0 - 5; }
+        wrote = wrote + r;
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    var base = 0;
+    var cap = RC_INITIAL + 1;
+    unsafe { base = sys_mem_alloc(cap); }
+    if (base <= 0) { return 3; }
+
+    var rec_len = 0;
+    var status = 0;
+    unsafe {
+        while (status == 0) {
+            while (cap < rec_len + RC_INITIAL + 1) {
+                let ncap = cap * 2;
+                if (ncap > RC_MAX_RECORD) { status = 3; break; }
+                let nb = sys_mem_alloc(ncap);
+                if (nb <= 0) { status = 3; break; }
+                rc_copy(nb, base, rec_len);
+                let fr = sys_mem_free(base, cap);
+                if (fr != 0) { status = 3; break; }
+                base = nb;
+                cap = ncap;
+            }
+            if (status != 0) { break; }
+
+            var n = 0;
+            while (1) {
+                n = sys_read(0, base + rec_len, RC_INITIAL);
+                if (n == 0 - 4) { continue; }
+                if (n < 0) { status = 3; }
+                break;
+            }
+            if (status != 0) { break; }
+            if (n == 0) { break; }
+
+            var cur_len = rec_len + n;
+            var scan = rec_len;
+            if (scan == 0) { scan = 1; }
+            while (scan < cur_len) {
+                var pos = scan;
+                while (pos + 8 <= cur_len) {
+                    let w: u64 = get64(base + pos).trunc_u64() ^ 0x3E3E3E3E3E3E3E3Eu64;
+                    let z: u64 = (w - 0x0101010101010101u64) & (~w) & 0x8080808080808080u64;
+                    if (z != 0u64) { break; }
+                    pos = pos + 8;
+                }
+                while (pos < cur_len && get8(base + pos) != 62) {
+                    pos = pos + 1;
+                }
+                if (pos >= cur_len) { break; }
+                let r = rc_process(base, pos);
+                if (r != 0) { status = r; break; }
+                let rem = cur_len - pos;
+                if (pos >= 8) {
+                    rc_copy(base, base + pos, rem);
+                } else {
+                    var j = 0;
+                    while (j < rem) {
+                        put8(base + j, get8(base + pos + j));
+                        j = j + 1;
+                    }
+                }
+                cur_len = rem;
+                scan = 1;
+            }
+            if (status == 0) { rec_len = cur_len; }
+        }
+        if (status == 0 && rec_len > 0) {
+            status = rc_process(base, rec_len);
+        }
+        let freed = sys_mem_free(base, cap);
+        if (status == 0 && freed != 0) { status = 3; }
+    }
+    return status;
+}

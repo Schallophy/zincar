@@ -1,0 +1,319 @@
+use std.io;
+// regexredux.zcr — count DNA 8-mers and apply the benchmark's magic replacements.
+//
+// Official task:
+//   https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/regexredux.html
+//
+// Reads FASTA from stdin. The four working buffers are allocated from the raw
+// memory boundary so input size does not enlarge the stack. The nine count
+// patterns share one rolling 8-mer pass with independent per-pattern
+// non-overlap state (equivalent to nine leftmost non-overlapping scans); the
+// five magic replacements are applied one pass at a time, matching C.
+
+include "clbg_util.zcr";
+
+const RX_INPUT_MAX = 67108864;
+const RX_WORK_MAX = 134217728;
+
+unsafe fn rx_replace1(src: i64, len: i64, dst: i64) i64 {
+    var p = 0;
+    var o = 0;
+    while (p + 4 <= len) {
+        let a = get8(src + p);
+        let b = get8(src + p + 1);
+        let c = get8(src + p + 2);
+        let d = get8(src + p + 3);
+        if (a == 116 && b == 72 && c == 97 && (d == 78 || d == 116)) {
+            put8(dst + o, 60);
+            put8(dst + o + 1, 52);
+            put8(dst + o + 2, 62);
+            o = o + 3;
+            p = p + 4;
+        } else {
+            put8(dst + o, a);
+            o = o + 1;
+            p = p + 1;
+        }
+    }
+    while (p < len) {
+        put8(dst + o, get8(src + p));
+        o = o + 1;
+        p = p + 1;
+    }
+    return o;
+}
+
+unsafe fn rx_replace2(src: i64, len: i64, dst: i64) i64 {
+    var p = 0;
+    var o = 0;
+    while (p + 3 <= len) {
+        let a = get8(src + p);
+        let b = get8(src + p + 1);
+        let c = get8(src + p + 2);
+        if ((a == 97 && b == 78 && c == 68) ||
+            (a == 99 && b == 97 && c == 78) ||
+            (a == 72 && b == 97 && (c == 68 || c == 83)) ||
+            (a == 87 && b == 97 && c == 83)) {
+            put8(dst + o, 60);
+            put8(dst + o + 1, 51);
+            put8(dst + o + 2, 62);
+            o = o + 3;
+            p = p + 3;
+        } else {
+            put8(dst + o, a);
+            o = o + 1;
+            p = p + 1;
+        }
+    }
+    while (p < len) {
+        put8(dst + o, get8(src + p));
+        o = o + 1;
+        p = p + 1;
+    }
+    return o;
+}
+
+unsafe fn rx_replace3(src: i64, len: i64, dst: i64) i64 {
+    var p = 0;
+    var o = 0;
+    while (p + 2 <= len) {
+        let a = get8(src + p);
+        let b = get8(src + p + 1);
+        if ((a == 97 && (b == 78 || b == 83 || b == 116)) ||
+            (a == 66 && b == 89)) {
+            put8(dst + o, 60);
+            put8(dst + o + 1, 50);
+            put8(dst + o + 2, 62);
+            o = o + 3;
+            p = p + 2;
+        } else {
+            put8(dst + o, a);
+            o = o + 1;
+            p = p + 1;
+        }
+    }
+    while (p < len) {
+        put8(dst + o, get8(src + p));
+        o = o + 1;
+        p = p + 1;
+    }
+    return o;
+}
+
+unsafe fn rx_replace4(src: i64, len: i64, dst: i64) i64 {
+    var p = 0;
+    var o = 0;
+    while (p < len) {
+        let a = get8(src + p);
+        if (a == 60) {
+            var q = p + 1;
+            while (q < len && get8(src + q) != 62) {
+                q = q + 1;
+            }
+            if (q < len) {
+                put8(dst + o, 124);
+                o = o + 1;
+                p = q + 1;
+                continue;
+            }
+        }
+        put8(dst + o, a);
+        o = o + 1;
+        p = p + 1;
+    }
+    return o;
+}
+
+unsafe fn rx_replace5(src: i64, len: i64, dst: i64) i64 {
+    var p = 0;
+    var o = 0;
+    while (p < len) {
+        let a = get8(src + p);
+        if (a == 124 && p + 1 < len && get8(src + p + 1) != 124) {
+            var q = p + 2;
+            while (q < len && get8(src + q) != 124) {
+                q = q + 1;
+            }
+            if (q < len) {
+                put8(dst + o, 45);
+                o = o + 1;
+                p = q + 1;
+                continue;
+            }
+        }
+        put8(dst + o, a);
+        o = o + 1;
+        p = p + 1;
+    }
+    return o;
+}
+
+fn rx_emit_count(pattern: str, count: i64) i64 {
+    if (io::write_text(io::STDOUT, pattern) != 0) { return 0 - 5; }
+    if (io::write_text(io::STDOUT, " ") != 0) { return 0 - 5; }
+    if (clbg_write_i64(io::STDOUT, count) != 0) { return 0 - 5; }
+    if (io::write_text(io::STDOUT, "\n") != 0) { return 0 - 5; }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    var in_base = 0;
+    var seq_base = 0;
+    var w1 = 0;
+    var w2 = 0;
+    unsafe {
+        in_base = sys_mem_alloc(RX_INPUT_MAX);
+        seq_base = sys_mem_alloc(RX_INPUT_MAX);
+        w1 = sys_mem_alloc(RX_WORK_MAX);
+        w2 = sys_mem_alloc(RX_WORK_MAX);
+    }
+    if (in_base <= 0 || seq_base <= 0 || w1 <= 0 || w2 <= 0) { return 3; }
+
+    var inbuf: [16384]u8 = [];
+    var ilen = 0;
+    var status = 0;
+    unsafe {
+        while (status == 0) {
+            let n = io::read(io::STDIN, inbuf[0..16384]);
+            if (n < 0) { status = 3; break; }
+            if (n == 0) { break; }
+            if (ilen + n > RX_INPUT_MAX) { status = 3; break; }
+            for i in 0..16384 {
+                if (i >= n) { break; }
+                put8(in_base + ilen + i, inbuf[i]);
+            }
+            ilen = ilen + n;
+        }
+        if (status == 0) {
+            var slen = 0;
+            var p = 0;
+            while (p < ilen) {
+                let ch = get8(in_base + p);
+                if (ch == 62) {
+                    while (p < ilen && get8(in_base + p) != 10) { p = p + 1; }
+                    if (p < ilen) { p = p + 1; }
+                } else if (ch == 10) {
+                    p = p + 1;
+                } else {
+                    put8(seq_base + slen, ch);
+                    slen = slen + 1;
+                    p = p + 1;
+                }
+            }
+
+            // Each count pattern is the exact 8-mer agggtaaa (or tttaccct)
+            // with zero or one position changed; pattern i (1..8) is exactly
+            // the single-change case at one position. Encode ACGT as two bits
+            // and scan the sequence once, tracking each pattern's next allowed
+            // start so non-overlapping matches are counted per pattern.
+            // agggtaaa = 0x2AC0, tttaccct = 0xFC57.
+            var counts: [16]i64 = [];
+            var next_ok: [16]i64 = [];
+            var map: [256]u8 = [];
+            var mi = 0;
+            while (mi < 256) {
+                map[mi & 255] = 255u8;
+                mi = mi + 1;
+            }
+            map[97] = 0u8;
+            map[99] = 1u8;
+            map[103] = 2u8;
+            map[116] = 3u8;
+
+            var key = 0;
+            var run = 0;
+            var q = 0;
+            while (q < slen) {
+                let code = map[get8(seq_base + q) & 255];
+                if (code != 255u8) {
+                    let cv: i64 = code;
+                    key = ((key << 2) | cv) & 65535;
+                    run = run + 1;
+                    if (run >= 8) {
+                        var hit = 0 - 1;
+                        let xb = key ^ 0x2AC0;
+                        if (xb == 0) {
+                            hit = 0;
+                        } else {
+                            let yb = (xb | (xb >> 1)) & 0x5555;
+                            if (yb != 0 && (yb & (yb - 1)) == 0) {
+                                if (yb == 1) { hit = 8; }
+                                else if (yb == 4) { hit = 7; }
+                                else if (yb == 16) { hit = 6; }
+                                else if (yb == 64) { hit = 5; }
+                                else if (yb == 256) { hit = 4; }
+                                else if (yb == 1024) { hit = 3; }
+                                else if (yb == 4096) { hit = 2; }
+                                else if (yb == 16384) { hit = 1; }
+                            }
+                        }
+                        if (hit < 0) {
+                            let xr = key ^ 0xFC57;
+                            if (xr == 0) {
+                                hit = 0;
+                            } else {
+                                let yr = (xr | (xr >> 1)) & 0x5555;
+                                if (yr != 0 && (yr & (yr - 1)) == 0) {
+                                    if (yr == 1) { hit = 1; }
+                                    else if (yr == 4) { hit = 2; }
+                                    else if (yr == 16) { hit = 3; }
+                                    else if (yr == 64) { hit = 4; }
+                                    else if (yr == 256) { hit = 5; }
+                                    else if (yr == 1024) { hit = 6; }
+                                    else if (yr == 4096) { hit = 7; }
+                                    else if (yr == 16384) { hit = 8; }
+                                }
+                            }
+                        }
+                        if (hit >= 0) {
+                            let slot = hit & 15;
+                            let start = q - 7;
+                            if (start >= next_ok[slot]) {
+                                counts[slot] = counts[slot] + 1;
+                                next_ok[slot] = start + 8;
+                            }
+                        }
+                    }
+                } else {
+                    key = 0;
+                    run = 0;
+                }
+                q = q + 1;
+            }
+
+            var pi = 0;
+            while (pi < 9 && status == 0) {
+                if (pi == 0) { status = rx_emit_count("agggtaaa|tttaccct", counts[0]); }
+                else if (pi == 1) { status = rx_emit_count("[cgt]gggtaaa|tttaccc[acg]", counts[1]); }
+                else if (pi == 2) { status = rx_emit_count("a[act]ggtaaa|tttacc[agt]t", counts[2]); }
+                else if (pi == 3) { status = rx_emit_count("ag[act]gtaaa|tttac[agt]ct", counts[3]); }
+                else if (pi == 4) { status = rx_emit_count("agg[act]taaa|ttta[agt]cct", counts[4]); }
+                else if (pi == 5) { status = rx_emit_count("aggg[acg]aaa|ttt[cgt]ccct", counts[5]); }
+                else if (pi == 6) { status = rx_emit_count("agggt[cgt]aa|tt[acg]accct", counts[6]); }
+                else if (pi == 7) { status = rx_emit_count("agggta[cgt]a|t[acg]taccct", counts[7]); }
+                else { status = rx_emit_count("agggtaa[cgt]|[acg]ttaccct", counts[8]); }
+                pi = pi + 1;
+            }
+
+            var cur_len = rx_replace1(seq_base, slen, w1);
+            cur_len = rx_replace2(w1, cur_len, w2);
+            cur_len = rx_replace3(w2, cur_len, w1);
+            cur_len = rx_replace4(w1, cur_len, w2);
+            cur_len = rx_replace5(w2, cur_len, w1);
+            if (status == 0) {
+                if (io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
+                else if (clbg_write_i64(io::STDOUT, ilen) != 0) { status = 0 - 5; }
+                else if (io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
+                else if (clbg_write_i64(io::STDOUT, slen) != 0) { status = 0 - 5; }
+                else if (io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
+                else if (clbg_write_i64(io::STDOUT, cur_len) != 0) { status = 0 - 5; }
+                else if (io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
+            }
+        }
+        sys_mem_free(in_base, RX_INPUT_MAX);
+        sys_mem_free(seq_base, RX_INPUT_MAX);
+        sys_mem_free(w1, RX_WORK_MAX);
+        sys_mem_free(w2, RX_WORK_MAX);
+    }
+    return status;
+}
