@@ -607,6 +607,33 @@ fn opt_sink_copy(f,cc){
  }
  return changed;
 }
+// Case B support: once tX's producer is adjacent to the copy and tX has
+// multiple uses, rewrite same-block reads of tX to read tY if this block
+// accounts for every use. Returns 1 when folded.
+fn opt_copy_fwd(f,cc,x,prev,nx,snum,y){
+  if(ir_f64(i_f1(prev))==0){return 0;}
+  var used=0;
+  var ok=1;
+  var w=i_next(x);
+  while(w!=0){
+    let kw=ik(w);
+    if(kw==6||kw==7||kw==8||kw==10){break;}
+    if(i_isdef(w)!=0&&i_dst(w)==y){ok=0;break;}
+    used=used+opt_read_count(w,snum);
+    w=i_next(w);
+  }
+  if(ok==0){return 0;}
+  let ep=get64(cc+24);
+  let cnt=opt_cnt(get64(cc),snum,ep);
+  if(used+1!=cnt){return 0;}
+  put64(prev+8,y);
+  opt_unlink(f,prev,x,nx);
+  opt_replace_uses(f,snum,1,y);
+  opt_bump(get64(cc),snum,0-cnt,ep);
+  opt_bump(get64(cc),y,used,ep);
+  opt_dcnt_dec(cc,snum);
+  return 1;
+}
 fn opt_copy_fold(f,cc){
   let c=get64(cc);
   let ep=get64(cc+24);// count epoch (opt_cnt/opt_bump), not the value epoch
@@ -632,18 +659,28 @@ fn opt_copy_fold(f,cc){
       x=nx;
       continue;
     }
-    // Case B: the adjacent instruction is tX's unique def and the copy is its only read.
+    // Case B: the adjacent instruction is tX's unique def and the copy is
+    // followed only by same-block reads of tX. Those reads can use tY too, so
+    // the producer writes tY directly and the loop-carried copy disappears.
     if(prev!=0&&stag==1&&snum>=0&&snum<OPT_CAP&&snum!=y&&
       i_isdef(prev)!=0&&i_dst(prev)==snum&&
-      opt_dcnt(cc,snum)==1&&opt_cnt(c,snum,ep)==1){
-      put64(prev+8,y);// the def now writes tY
-      opt_bump(c,snum,0-1,ep);
-      opt_dcnt_dec(cc,snum);
-      // tY loses the copy's def and gains prev's: the count is unchanged.
-      opt_unlink(f,prev,x,nx);
-      folded=folded+1;
-      x=nx;// prev stays: the def is now the fold anchor
-      continue;
+      opt_dcnt(cc,snum)==1){
+      let cnt=opt_cnt(c,snum,ep);
+      if(cnt==1){
+        put64(prev+8,y);// the def now writes tY
+        opt_bump(c,snum,0-1,ep);
+        opt_dcnt_dec(cc,snum);
+        // tY loses the copy's def and gains prev's: the count is unchanged.
+        opt_unlink(f,prev,x,nx);
+        folded=folded+1;
+        x=nx;// prev stays: the def is now the fold anchor
+        continue;
+      }
+      if(opt_copy_fwd(f,cc,x,prev,nx,snum,y)!=0){
+        folded=folded+1;
+        x=nx;
+        continue;
+      }
     }
     // Case A: the entry-prefix copy dominates defined reads of its name.
     if(entry!=0&&stag==2&&opt_dcnt(cc,y)==1){
