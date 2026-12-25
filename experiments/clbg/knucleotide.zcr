@@ -12,6 +12,14 @@ use std.hashmap;
 
 const KN_MAX_SEQ = 67108864;
 
+unsafe fn kn_alloc(bytes: i64) i64 {
+    return sys_mem_alloc(bytes);
+}
+
+unsafe fn kn_free(base: i64, bytes: i64) i64 {
+    return sys_mem_free(base, bytes);
+}
+
 fn kn_base_char(code: i64) i64 {
     let c = code & 3;
     if (c == 0) { return 65; }
@@ -78,10 +86,47 @@ fn kn_put_target(count: i64, text: str) i64 {
     return 0;
 }
 
+fn kn_fill(seq_base: i64, slen: i64, k: i64, table: i64, table_bytes: i64) i64 {
+    var expected = slen - k + 1;
+    if (expected < 1) { expected = 1; }
+    if (k <= 6) {
+        let possible = 1 << (2 * k);
+        if (expected > possible) { expected = possible; }
+    }
+    let cap = hashmap::capacity_for(expected);
+    if (cap < 0) { return 3; }
+    var init = 0;
+    unsafe { init = hashmap::init_raw(table, table_bytes, cap); }
+    if (init != 0) { return 3; }
+    if (slen < k) { return 0; }
+    let mask = (1 << (2 * k)) - 1;
+    var key = 0;
+    var q = seq_base;
+    let start = seq_base + k - 1;
+    while (q < start) {
+        var code = 0;
+        unsafe { code = get8(q); }
+        key = ((key << 2) | code) & mask;
+        q = q + 1;
+    }
+    let end = seq_base + slen;
+    var p = start;
+    while (p < end) {
+        var code = 0;
+        unsafe { code = get8(p); }
+        key = ((key << 2) | code) & mask;
+        var added = 0;
+        unsafe { added = hashmap::add_dense_raw(table, key, 1); }
+        if (added < 0) { return 3; }
+        p = p + 1;
+    }
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     // Read FASTA from stdin and store the >THREE sequence as 2-bit base codes.
     var seq_base = 0;
-    unsafe { seq_base = sys_mem_alloc(KN_MAX_SEQ); }
+    unsafe { seq_base = kn_alloc(KN_MAX_SEQ); }
     if (seq_base <= 0) { return 3; }
 
     var tmap: [8]i64 = [];
@@ -157,7 +202,7 @@ fn main(hp, sp) i64 {
             table_bytes = hashmap::bytes_for_cap(max_cap);
             if (table_bytes < 0) { status = 3; }
             else {
-                unsafe { table = sys_mem_alloc(table_bytes); }
+                unsafe { table = kn_alloc(table_bytes); }
                 if (table <= 0) { status = 3; }
             }
         }
@@ -169,28 +214,7 @@ fn main(hp, sp) i64 {
     if (status == 0) {
         var k = 1;
         while (k <= 2 && status == 0) {
-            var expected = slen - k + 1;
-            if (expected > 16) { expected = 16; }
-            if (k == 1 && expected > 4) { expected = 4; }
-            let cap = hashmap::capacity_for(expected);
-            if (cap < 0) { status = 3; break; }
-            var init = 0;
-            unsafe { init = hashmap::init_raw(table, table_bytes, cap); }
-            if (init != 0) { status = 3; break; }
-            let mask = (1 << (2 * k)) - 1;
-            var key = 0;
-            var i = 0;
-            while (i < slen) {
-                var code = 0;
-                unsafe { code = get8(seq_base + i); }
-                key = ((key << 2) | code) & mask;
-                if (i + 1 >= k) {
-                    var added = 0;
-                    unsafe { added = hashmap::add_raw(table, key, 1); }
-                    if (added < 0) { status = 3; break; }
-                }
-                i = i + 1;
-            }
+            status = kn_fill(seq_base, slen, k, table, table_bytes);
             if (status != 0) { break; }
             let nkeys = 1 << (2 * k);
             var j = 0;
@@ -237,31 +261,7 @@ fn main(hp, sp) i64 {
         var t = 0;
         while (t < 5 && status == 0) {
             let k = target_lens[t & 7];
-            var expected = slen - k + 1;
-            if (expected < 1) { expected = 1; }
-            if (k <= 6) {
-                let possible = 1 << (2 * k);
-                if (expected > possible) { expected = possible; }
-            }
-            let cap = hashmap::capacity_for(expected);
-            if (cap < 0) { status = 3; break; }
-            var init = 0;
-            unsafe { init = hashmap::init_raw(table, table_bytes, cap); }
-            if (init != 0) { status = 3; break; }
-            let mask = (1 << (2 * k)) - 1;
-            var key = 0;
-            var i = 0;
-            while (i < slen) {
-                var code = 0;
-                unsafe { code = get8(seq_base + i); }
-                key = ((key << 2) | code) & mask;
-                if (i + 1 >= k) {
-                    var added = 0;
-                    unsafe { added = hashmap::add_raw(table, key, 1); }
-                    if (added < 0) { status = 3; break; }
-                }
-                i = i + 1;
-            }
+            status = kn_fill(seq_base, slen, k, table, table_bytes);
             if (status != 0) { break; }
             var count = 0;
             unsafe { count = hashmap::get_raw(table, target_keys[t & 7], 0); }
@@ -276,11 +276,11 @@ fn main(hp, sp) i64 {
 
     if (table > 0) {
         var freed = 0;
-        unsafe { freed = sys_mem_free(table, table_bytes); }
+        unsafe { freed = kn_free(table, table_bytes); }
         if (status == 0 && freed != 0) { status = 3; }
     }
     var freed_seq = 0;
-    unsafe { freed_seq = sys_mem_free(seq_base, KN_MAX_SEQ); }
+    unsafe { freed_seq = kn_free(seq_base, KN_MAX_SEQ); }
     if (status == 0 && freed_seq != 0) { status = 3; }
     return status;
 }

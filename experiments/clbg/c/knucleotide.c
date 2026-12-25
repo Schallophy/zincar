@@ -6,7 +6,7 @@
  *
  * Reads FASTA from stdin, extracts the sequence following >THREE, and counts
  * all 1/2-mers plus all k-mers for the five requested query lengths with a
- * fixed-capacity open-addressing hash table (splitmix64 hash, linear probing).
+ * fixed-capacity open-addressing hash table (multiplicative mix, linear probing).
  */
 
 #include <stdint.h>
@@ -24,10 +24,8 @@ typedef struct {
 } Map;
 
 static uint64_t mix64(uint64_t z) {
-    z += UINT64_C(0x9E3779B97F4A7C15);
-    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-    return z ^ (z >> 31);
+    z *= UINT64_C(11400714819323198485);
+    return z ^ (z >> 32);
 }
 
 static size_t capacity_for(size_t items) {

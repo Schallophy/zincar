@@ -15,6 +15,14 @@ use std.regex;
 const RX_INPUT_MAX = 67108864;
 const RX_WORK_MAX = 134217728;
 
+unsafe fn rx_alloc(bytes: i64) i64 {
+    return sys_mem_alloc(bytes);
+}
+
+unsafe fn rx_free(base: i64, bytes: i64) i64 {
+    return sys_mem_free(base, bytes);
+}
+
 fn rx_emit_count(pattern: str, count: i64) i64 {
     if (io::write_text(io::STDOUT, pattern) != 0) { return 0 - 5; }
     if (io::write_text(io::STDOUT, " ") != 0) { return 0 - 5; }
@@ -51,10 +59,10 @@ fn main(hp, sp) i64 {
     var w1 = 0;
     var w2 = 0;
     unsafe {
-        in_base = sys_mem_alloc(RX_INPUT_MAX);
-        seq_base = sys_mem_alloc(RX_INPUT_MAX);
-        w1 = sys_mem_alloc(RX_WORK_MAX);
-        w2 = sys_mem_alloc(RX_WORK_MAX);
+        in_base = rx_alloc(RX_INPUT_MAX);
+        seq_base = rx_alloc(RX_INPUT_MAX);
+        w1 = rx_alloc(RX_WORK_MAX);
+        w2 = rx_alloc(RX_WORK_MAX);
     }
     if (in_base <= 0 || seq_base <= 0 || w1 <= 0 || w2 <= 0) { return 3; }
 
@@ -148,10 +156,10 @@ fn main(hp, sp) i64 {
                 else if (io::write_text(io::STDOUT, "\n") != 0) { status = 0 - 5; }
             }
         }
-        sys_mem_free(in_base, RX_INPUT_MAX);
-        sys_mem_free(seq_base, RX_INPUT_MAX);
-        sys_mem_free(w1, RX_WORK_MAX);
-        sys_mem_free(w2, RX_WORK_MAX);
+        rx_free(in_base, RX_INPUT_MAX);
+        rx_free(seq_base, RX_INPUT_MAX);
+        rx_free(w1, RX_WORK_MAX);
+        rx_free(w2, RX_WORK_MAX);
     }
     return status;
 }
