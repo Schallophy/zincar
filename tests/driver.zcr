@@ -1132,28 +1132,24 @@ fn main(hp, sp) i64 {
     }
 
     let h1 = alloc(256);
-    let h2 = alloc(256);
-    let h3 = alloc(256);
-    dv_hash(shabin, z1, h1, env);
-    dv_hash(shabin, z2, h2, env);
-    dv_hash(shabin, z3, h3, env);
-    let l1 = zcr_strlen(h1);
-    let l2 = zcr_strlen(h2);
-    let l3 = zcr_strlen(h3);
-    if (l1 == l2 && l2 == l3 && tst_eq(h1, l1, h2, l2) == 1 && tst_eq(h2, l2, h3, l3) == 1) {
+    // Compare the complete independent images, not just their digests.
+    // Identical files have identical SHA-256; hash only one for the log and
+    // require a successful, well-formed digest before reporting success.
+    let l1 = dv_hash(shabin, z1, h1, env);
+    var digest_ok = l1 == 64;
+    var di = 0;
+    while (digest_ok && di < l1) {
+        let c = get8(h1 + di);
+        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) { digest_ok = false; }
+        di = di + 1;
+    }
+    if (digest_ok && tst_files_equal(z1, z2, env) && tst_files_equal(z2, z3, env)) {
         put64(st, get64(st) + 1);
         tst_out("  PASS Three-generation binaries have identical sha256: ");
         tst_outn(h1, 16);
         tst_out("...\n");
     } else {
-        tst_out("  FAIL hash mismatch: zincar1=");
-        tst_out(h1);
-        tst_out(" zincar2=");
-        tst_out(h2);
-        tst_out(" zincar3=");
-        tst_out(h3);
-        tst_out("\n");
-        put64(st + 8, get64(st + 8) + 1);
+        tst_bad(st, "three-generation binary byte comparison or SHA-256 calculation failed");
     }
 
     put64(av + 0, z3);
