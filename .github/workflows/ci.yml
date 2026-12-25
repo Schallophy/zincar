@@ -215,7 +215,7 @@ jobs:
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request && "$LINUX" == run &&
                 "$COLD" == skip && -n "$PREDECESSOR" ]]; then
-            echo 'lanes=["strict","installed","extra"]' >> "$GITHUB_OUTPUT"
+            echo 'lanes=["strict","installed-jit","installed-core-a","installed-core-b","extra"]' >> "$GITHUB_OUTPUT"
           else
             echo 'lanes=["full"]' >> "$GITHUB_OUTPUT"
           fi
@@ -297,7 +297,9 @@ jobs:
     env:
       CI_TARGET: linux-x86_64
       CI_LANE: ${{ matrix.lane }}
-      CI_PYTHON: '3.9'
+      # The ordinary native route can use the runner's cached Python 3.12.
+      # The full cold route retains its independent 3.9/3.12 replay.
+      CI_PYTHON: ${{ matrix.lane == 'full' && '3.9' || '3.12' }}
       # Independent worktrees own their build products and interpreter.
       BOOTSTRAP_DIR: ''
       PY: ''
@@ -630,7 +632,7 @@ jobs:
           # The verifier comes from the trusted base. A base from before
           # sharding was introduced cannot run only one acceptance lane.
           if [[ "$mode" == fast && "${CI_LANE:-full}" != full ]] &&
-             ! grep -Fq -- '--lane' trusted-base/tools/ci_fast_posix.py; then
+             ! grep -Fq -- 'installed-core-a' trusted-base/tools/ci_fast_posix.py; then
             mode=cold
             reason="trusted base does not implement independent acceptance lanes: full cold fallback"
           fi
@@ -656,8 +658,15 @@ jobs:
             printf '::notice title=CI route — %s::Cold bootstrap/source proof: %s\n' "$CI_TARGET" "$reason"
           fi
 
+      - name: Restore Python 3.9 when a daily shard needs a full cold fallback
+        id: linux-fallback-python39
+        if: ${{ env.CI_TARGET == 'linux-x86_64' && steps.decision.outputs.mode == 'cold' && env.CI_PYTHON != '3.9' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
       - name: Provision strict Linux JIT filesystem write denial
-        if: ${{ env.CI_TARGET == 'linux-x86_64' && (steps.decision.outputs.mode == 'cold' || env.CI_LANE == 'full' || env.CI_LANE == 'installed') }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' && (steps.decision.outputs.mode == 'cold' || env.CI_LANE == 'full' || env.CI_LANE == 'installed-jit') }}
         working-directory: installed-source
         shell: bash
         run: |
@@ -739,7 +748,7 @@ jobs:
         if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'linux-x86_64' }}
         working-directory: cold-source
         env:
-          PY39: ${{ steps.primary-python.outputs.python-path }}
+          PY39: ${{ steps.linux-fallback-python39.outputs.python-path || steps.primary-python.outputs.python-path }}
           PY312: ${{ steps.linux-python312.outputs.python-path }}
         shell: bash
         run: |
@@ -964,7 +973,7 @@ jobs:
           test "$LINUX_RESULT" = success
           if [[ "$SCOPE_RESULT" != success ]]; then LINUX_PLAN='["full"]'; fi
           case "$LINUX_PLAN" in
-            '["full"]'|'["strict","installed","extra"]') ;;
+            '["full"]'|'["strict","installed-jit","installed-core-a","installed-core-b","extra"]') ;;
             *) echo 'Unexpected Linux lane inventory' >&2; exit 1 ;;
           esac
           # In addition to the matrix result, require the exact job set and

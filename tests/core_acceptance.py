@@ -185,14 +185,31 @@ CORE_LINUX_SECTIONS = (
     "growing-reader-ir", "cli-and-ownership", "growing-filter-ir",
     "streaming-and-contracts", "numeric", "modules", "public-and-values", "resources",
 )
+# These independent hosted runner lanes partition the ordinary Linux core
+# inventory; each group still receives its own full prepared source copy.
+CORE_LINUX_LANES = {
+    "core-a": ("streaming-and-contracts", "modules", "public-and-values", "growing-filter-ir"),
+    "core-b": ("cli-and-ownership", "resources", "numeric", "growing-reader-ir"),
+}
+
+
+def linux_core_sections(lane):
+    inventory = tuple(section for group in CORE_LINUX_LANES.values() for section in group)
+    if sorted(inventory) != sorted(CORE_LINUX_SECTIONS) or len(set(inventory)) != len(inventory):
+        raise ValueError("Linux core runner lanes must partition the complete section inventory")
+    return CORE_LINUX_LANES[lane]
 
 
 def run_installed_core_shards(root, cli, *, env, compiler, growing_ir_workers,
-                              native_fixture_driver, workers):
+                              native_fixture_driver, workers, linux_lane=None):
     started = time.monotonic()
     root = Path(root).resolve()
     daily_linux = sys.platform.startswith("linux") and platform.machine() == "x86_64"
     sections = CORE_LINUX_SECTIONS if daily_linux else CORE_SECTIONS
+    if linux_lane is not None:
+        if not daily_linux:
+            raise ValueError("core runner lanes require native Linux x86-64")
+        sections = linux_core_sections(linux_lane)
     compiler = Path(compiler).resolve()
     compiler_relative = compiler.relative_to(root)
     assembler = compiler.with_name(compiler.name.replace("zincar1", "zincar-as", 1))
