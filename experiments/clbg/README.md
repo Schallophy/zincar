@@ -165,13 +165,13 @@ seconds; RSS is median maximum resident set size in KiB.
 ```text
 task                    N      z_cpu      c_cpu      z_rss      c_rss      ratio
 -------------- ---------- ---------- ---------- ---------- ---------- ----------
-nbody             2000000      0.270      0.280       1892       1900     0.96
-spectralnorm         1000      0.070      0.070       2304       2488     1.00
-fannkuchredux          10      0.220      0.250       1828       1900     0.88
-mandelbrot           2000      0.330      0.490       1828       1900     0.67
-fasta              500000      0.180      0.110       1892       1772     1.64
-binarytrees            15      0.140      0.320       2048       5996     0.44
-pidigits             5000      0.090      0.060       1892       2028     1.50
+nbody             2000000      0.270      0.280       1828       1900     0.96
+spectralnorm         1000      0.070      0.070       2304       2532     1.00
+fannkuchredux          10      0.230      0.260       1892       1900     0.88
+mandelbrot           2000      0.340      0.480       1892       1900     0.71
+fasta              500000      0.100      0.100       1828       1772     1.00
+binarytrees            15      0.130      0.320       2048       5996     0.41
+pidigits             5000      0.070      0.070       1828       2028     1.00
 ```
 
 These are checked Zincar `--opt` builds against GCC `-O2` C. The original four
@@ -181,10 +181,12 @@ fixed arrays are proved in range, f64 scalar results use xmm homes, and
 `cvtsi2sd` zeroes its destination to avoid a false loop-carried dependency. On
 this machine plain `cc -O3` only improves fannkuchredux (0.25 -> 0.22); the
 other three C rows are unchanged, so those rows also cover `-O3` parity. The
-newly added fasta and pidigits ports are correctness-first at about 1.6× and
-1.5× C; binarytrees pushes and pops every deleted node through an explicit
-free list in one allocated pool, which still avoids libc malloc/free overhead
-while exercising the same per-node build/delete structure as C.
+fasta uses a Barrett reduction for the LCG modulo instead of an integer
+division, and pidigits uses active-limb add/subtract plus single-quotient
+division/remainder updates, bringing both to parity on the table. binarytrees
+pushes and pops every deleted node through an explicit free list in one
+allocated pool, which still avoids libc malloc/free overhead while exercising
+the same per-node build/delete structure as C.
 
 RSS is measured with the child replacing the measuring shell (`sh -c 'exec …'`).
 Wrapping the program in `env` measures the wrapper instead, which reports a few
@@ -268,10 +270,11 @@ N=25,000,000 matched C with streaming hash
 - **mandelbrot output size.** At N=16,000 the PBM is 15 header bytes plus
   32,000,000 pixel bytes. Rows are packed in one caller-owned 2000-byte buffer
   and written with one `io::write_all` per row, not one write per byte or pixel.
-- **fasta / pidigits.** fasta uses a 64 KiB output buffer and the reference LCG
-  and cumulative probability tables; pidigits evaluates Machin's formula in
-  fixed-point base 1e9 limbs with guarded digits, so the C and Zincar
-  references agree without GMP. Both are currently correctness-first ports.
+- **fasta / pidigits.** fasta uses a 64 KiB output buffer, the reference LCG
+  and cumulative probability tables, and an exact Barrett reduction for the
+  modulo; pidigits evaluates Machin's formula in fixed-point base 1e9 limbs
+  with guarded digits, active-limb accumulation, and one division per
+  quotient/remainder update, so the C and Zincar references agree without GMP.
 - **No GC, explicit buffers.** The ports use fixed caller-owned stack arrays and
   explicit output buffers; binarytrees is the only one with an explicitly
   allocated/reset node pool. No runtime garbage collector.
