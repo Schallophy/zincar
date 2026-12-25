@@ -37,8 +37,7 @@ def check(work, clang, emit_only, arch):
     for backend in ("native", "llvm"):
         for opt in (False, True):
             emit = [DRIVER, "emit-c-abi", *flags, "--backend=" + backend]
-            if opt:
-                emit.append("--opt")
+            emit.append("--opt" if opt else "--no-opt")
             for stem, public, external in (
                 ("pointers", "_z_forward", "_c_choose"),
                 ("fncast", "_z_fncast_call", "_c_fn_symbol"),

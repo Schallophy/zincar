@@ -10,7 +10,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-llvm-narrow.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 for variant in default optimized; do
     set --
-    if [ "$variant" = optimized ]; then set -- --opt; fi
+    if [ "$variant" = optimized ]; then set -- --opt; else set -- --no-opt; fi
     "$compiler" tests/fixtures/llvm-narrow-width.zcr "--target=$target" --emit=llvm --safe "$@" > "$work/$variant.ll"
     "$compiler" tests/fixtures/compound-widths.zcr "--target=$target" --emit=llvm --safe "$@" > "$work/compound-$variant.ll"
     if [ "$variant" = default ]; then

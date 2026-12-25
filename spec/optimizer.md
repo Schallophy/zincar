@@ -1,6 +1,6 @@
 # Optimization architecture (decision document)
 
-> Status: **intra-block constant propagation + dead-code elimination are implemented** (`compiler/opt.zcr` + `--opt`, off by default);
+> Status: **intra-block constant propagation + dead-code elimination are implemented** (`compiler/opt.zcr`, on by default; `--no-opt` disables the passes; `--opt` remains accepted);
 > leaf-function register allocation (arm64) and non-leaf register allocation (callee-saved /
 > call sites) **are both implemented** (`compiler/regalloc.zcr`, part of the same `--opt`,
 > with `--no-regalloc` turning just that off). Inlining of single-basic-block leaf functions **is implemented**
@@ -13,6 +13,14 @@
 > Date: 2026-12-12 (register allocation, inlining, constant folding, LICM, address induction and DCE landed on 2026-12-13)
 > Scope: which layer the optimizations live in, in what order they are done, and what the first increment is.
 > Prototype: `experiments/opt_proto/` (implemented in zincar, see §7).
+>
+> **Current default (2026-12-25):** optimization is enabled by default across the
+> compiler, public CLI, standalone native driver, `mkexe` and JIT paths. `--no-opt`
+> selects the literal frontend/unoptimized path; `--opt` is accepted as a
+> compatibility/idempotent flag. Earlier sections that describe the optimizer as
+> "off by default" record the original rollout; tests and bootstrap baselines now
+> pin the optimized default and use explicit `--no-opt` where they need the old
+> literal path.
 
 ---
 
@@ -45,18 +53,17 @@ pass for differential investigation; optimized JIT uses it as well.
    It consumes and produces the same 13-instruction IR, knows no target and adds no instruction.
 2. **Register/stack-slot allocation and instruction selection stay in the backend**. The IR mentions no registers and no target.
 3. The frontend keeps its current "translate literally, do not rewrite" (`spec/v0.md` §5).
-   `--emit=ir` still prints the literal frontend translation by default; only with `--opt` does it print/compile the result of the passes.
+   `--emit=ir` prints the result of the passes by default; `--emit=ir --no-opt` prints the literal frontend translation.
 
 **The first increment (intra-block constant propagation + dead-code elimination, implemented)**: intra-block constant propagation + dead `Const`/`Copy` removal,
-enabled explicitly by `--opt`, with the default path byte-identical. The prototype measured the `matrix` median about 6% faster
+enabled by default (`--no-opt` keeps the literal path; `--opt` remains accepted). The prototype measured the `matrix` median about 6% faster
 (§7), with the other 7 cases within ±3.3%. It does not touch register allocation and does no inlining.
-The implementation lives in `compiler/opt.zcr`, called by `compiler/main.zcr` after `cc_front` when `--opt` is given;
-the current baseline of the default arm64 three-generation hash is `670eb727910c29ca…`, and under `--opt` there is a separate baseline
-(the `--opt` self-host hash `01af2836…`, which includes register allocation, inlining, constant folding, LICM and address induction).
+The implementation lives in `compiler/opt.zcr`, called by `compiler/main.zcr` after `cc_front` by default;
+`--no-opt` skips the passes. The historical unoptimized and `--opt` hashes below predate the default switch and are kept as rollout records.
 
 **The biggest risk**: turning the optimization on by default moves the goldens, the assembly, the three-generation hash and the semantics
-of `--emit=ir` at the same time, and afterwards it is hard to tell an "optimization bug" from an "expected change". So it is first
-made an explicit switch, off by default; once inlining and the loop passes are stable, do one deliberate rebaseline and write "on by default" into the edition change.
+of `--emit=ir` at the same time, and afterwards it is hard to tell an "optimization bug" from an "expected change". It was first
+introduced as an explicit switch, and the deliberate default-on rebaseline has now landed with `--no-opt` retained for the literal path.
 
 ---
 
@@ -170,8 +177,8 @@ makes every backend write the same algebraic rules.
 
 ### 2.2 The seams of the hybrid approach (they have to be written into the implementation)
 
-- `opt_module(h)` is called after `cc_front`; only when `--opt` is given.
-- `--emit=ir` prints the literal frontend translation **by default**; `--emit=ir --opt` prints the IR after the passes.
+- `opt_module(h)` is called after `cc_front` by default; `--no-opt` skips it.
+- `--emit=ir` prints the IR after the passes **by default**; `--emit=ir --no-opt` prints the literal frontend translation.
   This preserves the "the literal translation is diffable" of §5 and the existing goldens.
 - `ir/interp.py` stays frozen, but the output of the passes must be parseable and executable by it;
   as soon as a pass introduces a new instruction, that oracle is broken, so the first version introduces none.
@@ -184,7 +191,7 @@ makes every backend write the same algebraic rules.
 
 The ordering principle: first build the pass infrastructure that can be switched off and tested; then take the single cut with the widest coverage
 (stack-slot promotion / regalloc); finally do the inlining and loop optimizations whose gain is concentrated but whose analysis is complex.
-Every stage keeps the default path "byte-identical without `--opt`" until a deliberate rebaseline.
+Each stage originally kept the literal path byte-identical without `--opt`; the default-on rebaseline now makes the optimized path the default and preserves the literal path behind `--no-opt`.
 
 | Stage | What changes | What stays the same | Main beneficiaries | Acceptance (8 cases + full suite + hash) |
 |---|---|---|---|---|
@@ -366,20 +373,13 @@ a more complex pass just to smooth out a 1% fluctuation of some case.
 
 ## 6. Optional vs default: a recommendation
 
-**Now**:
+**Now (default-on edition)**:
 
-- `--opt` is enabled explicitly and off by default;
-- the default artifacts, `--emit=ir`, the goldens and the three-generation hashes are all unchanged;
-- the bench report gives both a "default" column and a "`--opt`" column, so that the optimization gain is not taken for the current compiler's
-  default behavior.
-
-**Later** (once register allocation and inlining are stable):
-
-- Do one deliberate edition/rebaseline: write "on by default" into the spec change, update the test expectations
-  and record the new three-generation hash;
-- change `tools/bootstrap.py` and the affected tests in the same commit, so that "default"
-  and "optimization" diverge only once;
-- do not change the default and the optimization algorithm at the same time -- then no golden diff can say where the change came from.
+- optimization is enabled by default; `--no-opt` selects the literal/unoptimized path;
+- `--opt` remains accepted as a compatibility/idempotent flag;
+- `--emit=ir`, the public CLI, the standalone native driver, `mkexe` and the JIT paths all share the same default;
+- tests and bootstrap baselines pin the optimized default and use explicit `--no-opt` where they need the literal path;
+- the bench report still records both optimized and unoptimized columns so gains are not confused with defaults.
 
 ---
 
@@ -452,6 +452,6 @@ This kind of error is exactly why `ir/interp.py` + a machine A/B must exist toge
 4. ~~Whether a `--no-regalloc` debug switch is needed, and in which test it is pinned down.~~
    **Decided**: `--no-regalloc` lives in `tests/regalloc.sh`; inlining adds
    `--no-inline`, pinned down in `tests/inline.sh`.
-5. When to turn it on by default: calls has dropped from 7.78× to about 5.2× (against clang -O2), matrix 1.29×
-   and arith 1.40×, but is still not close; re-evaluate the edition/rebaseline after LICM.
-   Before that, `--opt` is only for experiments and the bench.
+5. ~~When to turn it on by default?~~ **Decided:** optimization is now the default
+   across compiler, CLI, native driver, `mkexe` and JIT paths; `--no-opt` preserves
+   the literal/unoptimized path and `--opt` remains accepted for compatibility.

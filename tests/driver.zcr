@@ -408,13 +408,14 @@ fn dv_stack_graph(st, z1, tflag, scratch, env, count, label) {
         tst_bad(st, "cannot write stack graph fixture");
         return 0;
     }
-    let av = alloc(48);
+    let av = alloc(56);
     put64(av, z1);
     put64(av + 8, path);
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, "--stack-report");
-    put64(av + 40, 0);
+    put64(av + 40, "--no-opt");
+    put64(av + 48, 0);
     let report = alloc(65536);
     let r = tst_capture(av, env, report, 65535);
     var ok = tst_code(r) == 0 && tst_find(report, tst_len(r), "call main stack_node_0 ") >= 0;
@@ -596,7 +597,8 @@ fn main(hp, sp) i64 {
         put64(av + 8, file);
         put64(av + 16, lflag);
         put64(av + 24, "--emit=elf-asm");
-        put64(av + 32, 0);
+        put64(av + 32, "--no-opt");
+        put64(av + 40, 0);
         let r = tst_capture(av, env, buf, IR_CAP - 1);
         if (tst_code(r) != 0) {
             tst_out("  FAIL ");
@@ -631,7 +633,8 @@ fn main(hp, sp) i64 {
         put64(av + 0, z1);
         put64(av + 8, file);
         put64(av + 16, lflag);
-        put64(av + 24, 0);
+        put64(av + 24, "--no-opt");
+        put64(av + 32, 0);
         let dr = tst_capture(av, env, buf, IR_CAP - 1);
         if (tst_code(dr) != 0) {
             tst_out("  FAIL ");
@@ -703,7 +706,8 @@ fn main(hp, sp) i64 {
         put64(av + 8, file);
         put64(av + 16, lflag);
         put64(av + 24, "--emit=ir");
-        put64(av + 32, 0);
+        put64(av + 32, "--no-opt");
+        put64(av + 40, 0);
         let r = tst_capture(av, env, buf, IR_CAP - 1);
         if (tst_code(r) != 0) {
             tst_out("  FAIL ");
@@ -762,7 +766,8 @@ fn main(hp, sp) i64 {
     put64(av + 0, z1);
     put64(av + 8, "examples/fib.zcr");
     put64(av + 16, lflag);
-    put64(av + 24, 0);
+    put64(av + 24, "--no-opt");
+    put64(av + 32, 0);
     let noopt = tst_capture(av, env, buf, IR_CAP - 1);
     put64(av + 24, "--opt");
     let opt = tst_capture(av, env, rbuf, IR_CAP - 1);
@@ -771,6 +776,14 @@ fn main(hp, sp) i64 {
         tst_ok(st, "Option --opt changes assembly");
     } else {
         tst_bad(st, "Option --opt did not change assembly or failed");
+    }
+    put64(av + 24, 0);
+    let def_asm = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(def_asm) == 0 && tst_code(opt) == 0 && tst_len(def_asm) > 0 &&
+        tst_eq(buf, tst_len(def_asm), rbuf, tst_len(opt)) != 0) {
+        tst_ok(st, "Default assembly equals --opt");
+    } else {
+        tst_bad(st, "Default assembly did not match --opt");
     }
     if (tst_code(opt) == 0) {
         dv_asm_structure(st, "fib --opt: valid default assembly", rbuf, tst_len(opt), 0, "fib:", 0, 0);
@@ -797,7 +810,8 @@ fn main(hp, sp) i64 {
     put64(av + 8, "examples/fib.zcr");
     put64(av + 16, lflag);
     put64(av + 24, "--emit=ir");
-    put64(av + 32, 0);
+    put64(av + 32, "--no-opt");
+    put64(av + 40, 0);
     let noopt_ir = tst_capture(av, env, buf, IR_CAP - 1);
     put64(av + 24, "--opt");
     put64(av + 32, "--emit=ir");
@@ -809,6 +823,15 @@ fn main(hp, sp) i64 {
         tst_ok(st, "Option --opt changes --emit=ir output");
     } else {
         tst_bad(st, "Option --opt did not change --emit=ir output or failed");
+    }
+    put64(av + 24, "--emit=ir");
+    put64(av + 32, 0);
+    let def_ir = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(def_ir) == 0 && tst_code(opt_ir) == 0 && tst_len(def_ir) > 0 &&
+        tst_eq(buf, tst_len(def_ir), rbuf, tst_len(opt_ir)) != 0) {
+        tst_ok(st, "Default --emit=ir output equals --opt");
+    } else {
+        tst_bad(st, "Default --emit=ir output did not match --opt");
     }
     if (tst_code(opt_ir) == 0) {
         if (tst_write_n(irpath, rbuf, tst_len(opt_ir), env) != 0) {

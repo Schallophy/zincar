@@ -8,6 +8,10 @@ scalar `XXH32`/`XXH64` single-shot subset of
 compression/decompression API of
 [FastLZ](https://github.com/ariya/FastLZ).
 
+The benchmark and differential sections below use `default` and `--opt` labels from
+the original rollout. Optimization is now on by default; `--no-opt` selects the
+unoptimized baseline, and `--opt` remains accepted.
+
 The goal is not a demo syntax rewrite. Converted source must compile with the
 current Zincar mainline compiler alone, match the C semantics under an explicit
 target and preprocessor configuration, stay readable and deterministic, and be

@@ -31,7 +31,7 @@ def main():
             args += ["-o", str(exe)]
             subprocess.run(args, cwd=ROOT, check=True, timeout=120)
 
-        for name, flags in (("time-llvm", ()), ("time-llvm-opt", ("--opt",))):
+        for name, flags in (("time-llvm", ("--no-opt",)), ("time-llvm-opt", ("--opt",))):
             exe = work / name
             build_llvm(fixture)
             if not exe.is_file():

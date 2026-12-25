@@ -1,6 +1,6 @@
 // tools/mkexe.zcr — the native build entry for one source file.
 //
-//   mkexe <compiler> <assembler> <target> <src> <out> [--opt] [--safe] [--stack-guard] [--stack=NMiB|compiler|auto]
+//   mkexe <compiler> <assembler> <target> <src> <out> [--opt|--no-opt] [--safe] [--stack-guard] [--stack=NMiB|compiler|auto]
 //
 // This is what `bin/zincar build` does for one artifact, in Zincar: compare the source's
 // content with the artifact's stamp, capture the compiler's assembly through a pipe, feed
@@ -52,7 +52,7 @@ fn mk_cat(dst, a, b) i64 {
 }
 
 fn mk_usage() i64 {
-    zcr_eprintln("usage: mkexe <compiler> <assembler> <target> <src> <out> [--opt] [--safe] [--stack-guard] [--stack=NMiB|compiler|auto]");
+    zcr_eprintln("usage: mkexe <compiler> <assembler> <target> <src> <out> [--opt|--no-opt] [--safe] [--stack-guard] [--stack=NMiB|compiler|auto]");
     return 2;
 }
 
@@ -572,6 +572,7 @@ fn main(hp, sp) i64 {
     for (var i = 6; i < argc; i = i + 1) {
         let arg = zcr_argv(sp, i);
         if (zcr_strcmp(arg, "--opt") == 0) { flags = flags | 1; }
+        else if (zcr_strcmp(arg, "--no-opt") == 0) { flags = flags | 8; }
         else if (zcr_strcmp(arg, "--safe") == 0) { flags = flags | 2; }
         else if (zcr_strcmp(arg, "--stack-guard") == 0) { flags = flags | 4; }
         else if (zcr_strncmp(arg, "--module-source=", 16) == 0) { listed = listed + 1; }
@@ -685,7 +686,10 @@ fn main(hp, sp) i64 {
         put64(cargv + narg * 8, "--emit=coff-asm");
         narg = narg + 1;
     }
-    if ((flags & 1) != 0) {
+    if ((flags & 8) != 0) {
+        put64(cargv + narg * 8, "--no-opt");
+        narg = narg + 1;
+    } else if ((flags & 1) != 0) {
         put64(cargv + narg * 8, "--opt");
         narg = narg + 1;
     }

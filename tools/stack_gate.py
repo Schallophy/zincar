@@ -161,7 +161,7 @@ fn main() { let b = alloc(1073741824); put64(b, 42); return get64(b); }
         small_report = cc(tiny, target, auto, "--stack-report").stdout
         assert small_report == cc(tiny, target, auto, "--stack-report").stdout
         assert proposed(small_report)[0] == MIB
-        for opts in ((), ("--opt", "--no-inline")):
+        for opts in (("--no-opt",), ("--opt", "--no-inline")):
             # Both branches are executable. A structural max is sufficient;
             # summing mutually exclusive callees would need more than 3 MiB.
             report = cc(branch, target, auto, "--stack-report", *opts).stdout

@@ -146,8 +146,7 @@ def emit_ir(source, target, opt, modules=()):
     args = [str(compiler), checkout_arg(source) if WINDOWS_CLI else str(source), "--emit=ir", "--target=" + target, "--safe"]
     for module in modules:
         args.append("--module-source=" + module)
-    if opt:
-        args.append("--opt")
+    args.append("--opt" if opt else "--no-opt")
     p = run(*args)
     assert p.returncode == 0 and not p.stderr, (args, p)
     return p.stdout
@@ -157,7 +156,7 @@ def f64(work):
     path = work / "case.zcr"
     exe = executable(work, "case")
     for backend in ("native", "llvm"):
-        for opt in ([], ["--opt"]):
+        for opt in (["--no-opt"], ["--opt"]):
             args = [DRIVER, "build", "--safe", f"--backend={backend}", *opt, "-o", exe]
             p = run(*args, ROOT / "tests/fixtures/f64/typed.zcr")
             assert p.returncode == 0, p
@@ -171,7 +170,7 @@ def f64(work):
                 assert p.returncode == 1 and b"i64_from_f64 out of range" in p.stderr, p
     # Ordinary fixed arrays and views of f64/f32.
     for backend in ("native", "llvm"):
-        for opt_index, opt in enumerate(([], ["--opt"])):
+        for opt_index, opt in enumerate((["--no-opt"], ["--opt"])):
             built = executable(work, f"arrays-{backend}-{opt_index}")
             args = [DRIVER, "build", "--safe", f"--backend={backend}", *opt,
                     "-o", built, ROOT / "tests/fixtures/f64/arrays.zcr"]
@@ -188,7 +187,7 @@ def f64(work):
             assert p.returncode == 1 and b"index out of bounds" in p.stderr, (args, p)
     # Ordinary f64 square root: one correctly rounded hardware instruction.
     for backend in ("native", "llvm"):
-        for opt_index, opt in enumerate(([], ["--opt"])):
+        for opt_index, opt in enumerate((["--no-opt"], ["--opt"])):
             root = executable(work, f"sqrt-{backend}-{opt_index}")
             args = [DRIVER, "build", "--safe", f"--backend={backend}", *opt,
                     "-o", root, ROOT / "tests/fixtures/f64/sqrt.zcr"]
@@ -199,7 +198,7 @@ def f64(work):
     # Target-independent bit-pattern kernel through native and LLVM, plus
     # actual f64 runtime values through the same public API.
     for backend in ("native", "llvm"):
-        for index, opt in enumerate(([], ["--opt"])):
+        for index, opt in enumerate((["--no-opt"], ["--opt"])):
             built = executable(work, f"format-group-{backend}-{index}")
             p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
                     "--module-source", "lib/f64_format.zcr",
@@ -264,7 +263,7 @@ def f64_diagnostics(work):
 def f32(work):
     # Ordinary binary32: native and LLVM, default/--opt, checked and raw modes.
     for backend in ("native", "llvm"):
-        for opt_index, opt in enumerate(([], ["--opt"])):
+        for opt_index, opt in enumerate((["--no-opt"], ["--opt"])):
             for mode_index, mode in enumerate(([], ["--safe"], ["--raw"])):
                 built = executable(work, f"f32-{backend}-{opt_index}-{mode_index}")
                 args = [DRIVER, "build", *mode, f"--backend={backend}", *opt,
@@ -278,7 +277,7 @@ def f32(work):
 def f32_format(work):
     # Ordinary binary32 f-string formatting through the same public entry points.
     for backend in ("native", "llvm"):
-        for opt_index, opt in enumerate(([], ["--opt"])):
+        for opt_index, opt in enumerate((["--no-opt"], ["--opt"])):
             for mode_index, mode in enumerate(([], ["--safe"], ["--raw"])):
                 built = executable(work, f"f32-fstring-{backend}-{opt_index}-{mode_index}")
                 args = [DRIVER, "build", *mode, f"--backend={backend}", *opt,
@@ -316,7 +315,7 @@ def ir(work):
         # Native and LLVM produce the same exact deterministic bits as the IR
         # fixture for the transcendental kernel.
         for backend in ("native", "llvm"):
-            for opt_index, opt in enumerate(([], ["--opt"])):
+            for opt_index, opt in enumerate((["--no-opt"], ["--opt"])):
                 built = executable(work, f"transcend-bits-{backend}-{opt_index}")
                 p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
                         "--module-source", "lib/transcend.zcr",
@@ -331,7 +330,7 @@ def f32_traps(work):
     # i64_from_f32 traps are identical across native/LLVM (default, --opt) and IR.
     for trap in F32_TRAPS:
         for backend in ("native", "llvm"):
-            for opt_index, opt in enumerate(([], ["--opt"])):
+            for opt_index, opt in enumerate((["--no-opt"], ["--opt"])):
                 built = executable(work, f"{trap.stem}-{backend}-{opt_index}")
                 p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
                         "-o", built, trap)

@@ -156,7 +156,7 @@ def exercise(compiler, root, target, *, env=None, workers=1):
         src = root / source.relative_to(ROOT)
         # The raw loader finds relative imports using forward slashes. The
         # installed CLI normalizes paths, but this direct IR invocation does not.
-        command = [compiler, src.as_posix(), "--safe", "--emit=ir", "--target=" + target,
+        command = [compiler, src.as_posix(), "--safe", "--emit=ir", "--no-opt", "--target=" + target,
                    "--stdlib-root=" + (root / "lib").as_posix(),
                    "--source-cwd=" + str(root.resolve()),
                    "--module-source=lib/line_reader.zcr"]

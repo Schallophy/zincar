@@ -581,7 +581,7 @@ fn fv_golden(st, tc, env, bufs, name, gold) i64 {
     let gp = alloc(1024);
     fv_join3(gp, "examples/", gold, ".ir");
     let d = alloc(1024);
-    let r = fv_cc(tc, env, bufs, src, "--emit=ir", 0, 0);
+    let r = fv_cc(tc, env, bufs, src, "--emit=ir", "--no-opt", 0);
     if ((r >> 32) != 0) {
         var p = tst_append(d, 0, name);
         p = tst_append(d, p, ".zcr compilation failed");
@@ -699,7 +699,7 @@ fn fv_ir_rt(st, tc, env, bufs, name, irpath, opt) i64 {
             return 0;
         }
     } else {
-        r = fv_cc(tc, env, bufs, src, "--emit=ir", 0, irpath);
+        r = fv_cc(tc, env, bufs, src, "--emit=ir", "--no-opt", irpath);
     }
     let av = alloc(3 * 8);
     put64(av, get64(tc + 16));
@@ -746,7 +746,7 @@ fn fv_opt(st, tc, env, bufs, scratch, name) i64 {
     let eb = get64(bufs + B_EBUF);
     let stats = get64(bufs + B_STATS);
     let d = alloc(1024);
-    fv_cc(tc, env, bufs, src, "--emit=ir", 0, base);
+    fv_cc(tc, env, bufs, src, "--emit=ir", "--no-opt", base);
 
     let av = alloc(4 * 8);
     put64(av, get64(tc + 40));
@@ -1025,7 +1025,7 @@ fn main(hp, sp) i64 {
         if (tst_write_str(p_src, typed, env) != 0) {
             tst_bad(st, "cannot write the typed fib fixture");
         } else {
-            let r = fv_cc(tc, env, bufs, p_src, "--emit=ir", 0, 0);
+            let r = fv_cc(tc, env, bufs, p_src, "--emit=ir", "--no-opt", 0);
             if ((r >> 32) != 0) {
                 fv_bad(st, "typed fib compilation failed", eb, tst_len(r));
             } else {
@@ -1217,7 +1217,7 @@ fn main(hp, sp) i64 {
         if (tst_write_str(p_src, ptrs, env) != 0) {
             tst_bad(st, "cannot write the ptr fixture");
         } else {
-            let r = fv_cc(tc, env, bufs, p_src, "--emit=ir", 0, 0);
+            let r = fv_cc(tc, env, bufs, p_src, "--emit=ir", "--no-opt", 0);
             if ((r >> 32) == 0 && tst_find(cbuf, get64(stats + 8), "index out of bounds") < 0) {
                 tst_ok(st, "*i64 subscript: no bounds check (IR has no trap message)");
             } else {
@@ -1227,7 +1227,7 @@ fn main(hp, sp) i64 {
         if (tst_write_str(p_src, idx, env) != 0) {
             tst_bad(st, "cannot write the idx fixture");
         } else {
-            fv_cc(tc, env, bufs, p_src, "--emit=ir", 0, 0);
+            fv_cc(tc, env, bufs, p_src, "--emit=ir", "--no-opt", 0);
             if (tst_find(cbuf, get64(stats + 8), "index out of bounds") >= 0) {
                 tst_ok(st, "[N]T index did indeed insert a trap");
             } else {

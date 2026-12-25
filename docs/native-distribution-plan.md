@@ -252,7 +252,7 @@ touching the filesystem.
   are propagated (a crash reports `terminated by signal N` and exits `128+N`),
   and `SIGINT` returns 130 without a traceback. Script code is not sandboxed
   and may perform its own file I/O.
-- **Single-file `run` options:** optimized by default (`--opt` is accepted),
+- **Single-file `run` options:** optimized by default (`--no-opt` disables optimization; `--opt` is accepted),
   `--safe`/`--raw` select checking mode, `--stack=NMiB|compiler` selects the
   script stack reserve, `--backend=native` and the explicit host `--target` are
   accepted, and arguments after `--` are forwarded verbatim. `--cache` (with

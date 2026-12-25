@@ -61,8 +61,7 @@ def verify(repo, work, emit_cmd, target, clang, clang_target=None,
             exe = work / (tag + exe_suffix)
             emit_args = [str(x) for x in emit_cmd] + [str(zsrc), "--target=" + target,
                                                        "--backend=" + backend, "--safe"]
-            if opt:
-                emit_args.append("--opt")
+            emit_args.append("--opt" if opt else "--no-opt")
             emitted = invoke(emit_args, cwd=cwd or repo, env=env)
             if not emitted.strip():
                 raise AssertionError((emit_args, "empty emission"))

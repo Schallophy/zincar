@@ -79,7 +79,7 @@ def verify(repo, fixtures, cmd, env):
         try:
             expected = invoke([*cmd, sample.name, "--backend", "llvm",
                                "--target", "windows-x86_64", "--safe", "--opt"], repo, env)
-            plain = invoke([*cmd, sample.name, "--backend", "llvm", "--safe"], repo, env)
+            plain = invoke([*cmd, sample.name, "--backend", "llvm", "--safe", "--no-opt"], repo, env)
             assert expected != plain, "fixture must expose --opt being skipped"
             for flags in ('"--backend=llvm" --opt "--target=windows-x86_64" --safe',
                           '"--target=windows-x86_64" --opt "--backend=llvm" --safe'):
@@ -103,7 +103,7 @@ def verify(repo, fixtures, cmd, env):
                      "extended", "float_bridge", "ffi_smoke", "ffi_out"):
             for backend in ("native", "llvm"):
                 for opt in (False, True):
-                    flags = ["--opt"] if opt else []
+                    flags = ["--opt"] if opt else ["--no-opt"]
                     tag = f"{name}-{backend}-{int(opt)}"
                     src = work / (tag + (".s" if backend == "native" else ".ll"))
                     obj = work / (tag + ".obj")
@@ -142,7 +142,7 @@ def verify(repo, fixtures, cmd, env):
         try:
             for backend in ("native", "llvm"):
                 for opt in (False, True):
-                    flags = ["--opt"] if opt else []
+                    flags = ["--opt"] if opt else ["--no-opt"]
                     for entry, host in (("named.zcr", "modules.c"),
                                         ("ffi_entry.zcr", "ffi_modules.c")):
                         tag = entry[:-4] + "-" + backend + "-" + str(int(opt))

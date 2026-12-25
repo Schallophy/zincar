@@ -21,7 +21,7 @@ def run(argv):
 def build(out):
     out.mkdir(parents=True, exist_ok=True)
     driver = [sys.executable, "-B", ROOT / "bin/zincar"]
-    for name, opts in [("plain", []), ("opt", ["--opt"])]:
+    for name, opts in [("plain", ["--no-opt"]), ("opt", ["--opt"])]:
         path = out / (name + ".exe")
         prefix = [*driver, "build", SOURCE, TARGET, "--safe", *opts, "-o"]
         compiled = run([*prefix, path])
@@ -29,7 +29,7 @@ def build(out):
         check_pe(path.read_bytes(), True)
         stdout = run([*prefix, "-"])
         assert stdout.returncode == 0 and stdout.stdout == path.read_bytes(), stdout.stderr
-    asm = run([*driver, "emit-coff-asm", SOURCE, TARGET, "--safe"])
+    asm = run([*driver, "emit-coff-asm", SOURCE, TARGET, "--safe", "--no-opt"])
     assert asm.returncode == 0 and not asm.stderr, asm.stderr
     for pattern in (b".seh_proc ", b"bl zcr_stack_probe", b".equ ZCR_AOT, 1",
                     b"adrp x9, .g2147483647", b"bl zcr_windows_mem_alloc"):

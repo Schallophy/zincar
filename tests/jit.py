@@ -468,7 +468,7 @@ def test_safe_option(work, installed):
     legacy = write_script(work / "legacy-raw.zcr",
                           "fn main() i64 { let storage = alloc(8); return 42; }\n")
     for runner in (run_default, run_native_option):
-        for flags in ((), ("--opt",)):
+        for flags in (("--no-opt",), ("--opt",)):
             result = runner(cli, legacy, flags=(*flags, "--raw"), cwd=work, timeout=120)
             must((result.returncode, result.stdout, result.stderr) == (42, b"", b""),
                  "explicit raw mode must support legacy code", result)

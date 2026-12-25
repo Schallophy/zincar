@@ -2,14 +2,19 @@
 
 > Status: **whole-function register allocation is implemented**: leaf-function allocation covers leaf functions (8 caller-saved registers),
 > and non-leaf allocation covers non-leaf functions (9 callee-saved registers `x19..x27` + 8 caller-saved registers;
-> only values whose range crosses a `Call`/`Syscall` are forced into callee-saved). Enabled by `--opt`,
-> disabled by `--no-regalloc`. Inlining, LICM and address induction are implemented; see
+> only values whose range crosses a `Call`/`Syscall` are forced into callee-saved). Enabled by default
+> with the optimizer; `--no-opt` disables optimization and `--no-regalloc` disables allocation only. Inlining, LICM and address induction are implemented; see
 > [`optimizer.md`](optimizer.md).
 > Date: 2026-12-12 (leaf-function and non-leaf allocation landed on 2026-12-13)
 > Upstream: the register-allocation stage of `spec/optimizer.md` §3 (backend stack-slot promotion, arm64 first).
 > Prototype: `experiments/regalloc_proto/` (Python, reads `.ir` only, not on the product path).
 > Evidence: the `--emit=ir` output of the 8 benches plus the compiler itself (`compiler/main.zcr`),
 > its IR: 568 functions and 9030 values in total.
+>
+> **Current default (2026-12-25):** optimization (including register allocation) is
+> enabled by default; `--no-opt` selects the unoptimized emitter and `--opt` remains
+> accepted. Historical references below to "the default path without `--opt`" describe
+> the original rollout and are superseded by this default-on baseline.
 
 ## x86-64 SysV native backend
 
@@ -464,12 +469,12 @@ The optimizer must not make a program that could be compiled unable to compile:
 
 ## 5. Switches and the product path
 
-* `--opt`: the switch of `spec/optimizer.md`, which also turns on the intra-block constant propagation + DCE pass and register allocation.
-  It is off by default; without `--opt` the IR/assembly is byte-identical to what it was before the optimization was introduced (the three-generation hash follows
-  the compiler source, see §0.2 for the current value).
+* Optimization: the switch of `spec/optimizer.md`, including the intra-block constant
+  propagation + DCE passes and register allocation, is **on by default**. `--no-opt`
+  disables the optimizer and selects the literal/unoptimized IR and assembly path;
+  `--opt` remains accepted as a compatibility/idempotent flag.
 * `--no-regalloc`: **for debugging only**, so that "the two landings of the same IR" can be A/B compared.
-  It is not a language feature and does not enter the goldens; the tests pin down "the assembly of `--opt --no-regalloc`
-  == the assembly of the old `--opt`".
+  It disables allocation only while keeping the other optimization passes; it is not a language feature and does not enter the goldens.
 * No change at all to `--emit=ir`: register allocation happens in the backend, and the IR text is completely unchanged.
 
 ---
@@ -696,9 +701,10 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 
 ### 8.3 Determinism / hashes / goldens
 
-* Off by default: without `--opt` the IR/assembly is byte-identical to the old path; a change to the compiler source
-  still moves its own hash (the current default arm64 three-generation hash `670eb727910c29ca…`).
-* With `--opt` on: the `--opt` baseline moves; this is a **deliberate rebaseline**.
+* Default-on: optimized IR/assembly and the three-generation hash are now the primary
+  baseline; `--no-opt` preserves the literal/unoptimized path for A/B comparison.
+* Changing an optimization pass deliberately moves the default baseline; record the new
+  hash in the same commit and keep `--no-opt` convergence checked.
   Record the new `--opt` three-generation hash in the same commit, add structural/behavioral
   `--opt` assembly checks to the tests (generated golden snapshots were later retired), and
   **do not** silently bless an allocation bug.
@@ -730,9 +736,10 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 
 ### 8.6 Interaction with intra-block optimization / the default path
 
-* `--opt` now turns on the intra-block constant propagation + DCE pass and register allocation together. If register allocation has to be rolled back separately,
-  `--no-regalloc` must have the semantics "allocation off only, intra-block optimization kept";
-  acceptance test B pins exactly this.
+* Optimization runs by default and turns on the intra-block constant propagation + DCE pass and register allocation together.
+  If register allocation has to be rolled back separately, `--no-regalloc` must have the semantics
+  "allocation off only, other optimizations kept"; `--no-opt` disables the whole optimization path.
+  Acceptance test B pins the `--no-regalloc` semantics.
 * The `am_inst` of the default path is not changed by a single line; the new path is a separate function plus a selection point,
   which avoids dirtying the default artifacts.
 

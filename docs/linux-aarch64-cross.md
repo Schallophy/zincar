@@ -11,7 +11,8 @@ zincar build examples/hello.zcr --raw --target=linux-aarch64 -o hello
 This uses Zincar's current frontend, AArch64 backend and native assembler.
 It produces a freestanding ELF64 executable, with no system linker, target
 sysroot, dynamic loader, LLVM or emulation. The current frontend retains
-`--safe` and the native optimizer retains `--opt`. The image has an NX
+`--safe`; optimization is on by default (`--no-opt` disables it, `--opt` remains
+accepted). The image has an NX
 stack; generated writable globals have their own non-executable mapping.
 
 To inspect the intermediate assembly, use

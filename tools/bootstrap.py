@@ -512,8 +512,8 @@ def install_from_native_root(target):
     if target != "windows-x86_64":
         # Publish the same verified current development tools used by AOT.
         # A later ordinary build must not replace an installed pair behind
-        # the JIT manifest. The unoptimized test pair remains separately
-        # checked against the auditable root by the checkout builder.
+        # the JIT manifest. The test pair remains separately checked against
+        # the auditable root by the checkout builder.
         tools = runpy.run_path(str(root / "bin/zincar"))["Tools"](target, "native")
         tools.ensure_native_tools()
         publish_posix_install(root, target, tools.c1, tools.asm)

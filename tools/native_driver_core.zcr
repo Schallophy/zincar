@@ -22,7 +22,7 @@ const ND_FILE_RUN = 493;
 const ND_ST_CMD = 0;        // 0 build, 1 check, 2 emit-c-abi
 const ND_ST_SRC = 8;
 const ND_ST_OUT = 16;
-const ND_ST_OPT = 24;       // bit 0: --opt
+const ND_ST_OPT = 24;       // 1 optimized (default), 0 --no-opt
 const ND_ST_SAFE = 32;      // 1 unless --raw
 const ND_ST_STDLIB = 40;    // full --stdlib-root=... argument or 0
 const ND_ST_MODS = 48;      // array of --module-source=... strings
@@ -59,20 +59,20 @@ fn nd_cat(a, b) i64 {
 
 fn nd_usage(success, target) i64 {
     if (success != 0) {
-        zcr_print(self::nd_cat(self::nd_cat("usage: zincar build FILE [-o OUT] [", target), "] [--opt] [--safe|--raw]\n"));
-        zcr_print(self::nd_cat(self::nd_cat("       zincar check FILE [", target), "] [--safe|--raw] [--opt]\n"));
-        zcr_print("       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n");
-        zcr_print(self::nd_cat(self::nd_cat("       zincar run FILE [", target), "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n"));
+        zcr_print(self::nd_cat(self::nd_cat("usage: zincar build FILE [-o OUT] [", target), "] [--no-opt] [--safe|--raw]\n"));
+        zcr_print(self::nd_cat(self::nd_cat("       zincar check FILE [", target), "] [--safe|--raw] [--no-opt]\n"));
+        zcr_print("       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--no-opt] [--c-entry]\n");
+        zcr_print(self::nd_cat(self::nd_cat("       zincar run FILE [", target), "] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n"));
         zcr_print("       --module-source PATH        register an explicit local module source\n");
         zcr_print("       --stack=NMiB|compiler|auto   native stack reserve\n");
         zcr_print("       --stack-guard                bound user program stack use\n");
         zcr_print("       --stdlib-root=PATH           debug: use filesystem stdlib instead of embedded std\n");
         return 0;
     }
-    zcr_eprint(self::nd_cat(self::nd_cat("usage: zincar build FILE [-o OUT] [", target), "] [--opt] [--safe|--raw]\n"));
-    zcr_eprint(self::nd_cat(self::nd_cat("       zincar check FILE [", target), "] [--safe|--raw] [--opt]\n"));
-    zcr_eprint("       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n");
-    zcr_eprint(self::nd_cat(self::nd_cat("       zincar run FILE [", target), "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n"));
+    zcr_eprint(self::nd_cat(self::nd_cat("usage: zincar build FILE [-o OUT] [", target), "] [--no-opt] [--safe|--raw]\n"));
+    zcr_eprint(self::nd_cat(self::nd_cat("       zincar check FILE [", target), "] [--safe|--raw] [--no-opt]\n"));
+    zcr_eprint("       zincar emit-c-abi FILE [--target=TARGET] [--backend=native|llvm] [--safe|--raw] [--no-opt] [--c-entry]\n");
+    zcr_eprint(self::nd_cat(self::nd_cat("       zincar run FILE [", target), "] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n"));
     zcr_eprint("       --module-source PATH        register an explicit local module source\n");
     zcr_eprint("       --stack=NMiB|compiler|auto   native stack reserve\n");
     zcr_eprint("       --stack-guard                bound user program stack use\n");
@@ -436,6 +436,7 @@ fn nd_run(opt, cwd_arg, target, emit) i64 {
     }
     if (safe != 0) { ac = self::nd_reserve_arg(av, ac, "--safe"); }
     if (flags != 0) { ac = self::nd_reserve_arg(av, ac, "--opt"); }
+    else { ac = self::nd_reserve_arg(av, ac, "--no-opt"); }
     if (stack != 0) { ac = self::nd_reserve_arg(av, ac, stack); }
     if (guard != 0) { ac = self::nd_reserve_arg(av, ac, "--stack-guard"); }
     var mi = 0;
@@ -498,6 +499,7 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
     let mods = self::nd_alloc(8 * self::ND_MOD_MAX);
     put64(opt + self::ND_ST_MODS, mods);
     put64(opt + self::ND_ST_SAFE, 1);
+    put64(opt + self::ND_ST_OPT, 1);
 
     var ai = 1;
     var cmd = 0;
@@ -541,6 +543,8 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
             out = zcr_argv(sp, ai);
         } else if (zcr_strcmp(a, "--opt") == 0) {
             put64(opt + self::ND_ST_OPT, 1);
+        } else if (zcr_strcmp(a, "--no-opt") == 0) {
+            put64(opt + self::ND_ST_OPT, 0);
         } else if (zcr_strcmp(a, "--safe") == 0) {
             if (safety_mode == 2) { return self::nd_bad("--safe and --raw are mutually exclusive", 0); }
             safety_mode = 1;

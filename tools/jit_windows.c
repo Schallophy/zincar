@@ -445,7 +445,7 @@ int wmain(int argc, wchar_t **argv) {
     if (argc < 6 || wcscmp(argv[4], L"run")) goto usage;
     wchar_t *cc = argv[1], *as = argv[2], *lib = argv[3];
     wchar_t *flags[4] = {0};
-    int source_i = 0, native = 0, opt = 0, checked = 0, raw = 0, guard = 0;
+    int source_i = 0, native = 0, opt = 1, checked = 0, raw = 0, guard = 0;
     wchar_t *stack = NULL;
     int sep = argc;
     for (int i = 5; i < argc; ++i) {
@@ -453,6 +453,7 @@ int wmain(int argc, wchar_t **argv) {
         if (!wcscmp(s, L"--")) { sep = i; break; }
         if (!wcscmp(s, L"--native")) native = 1;
         else if (!wcscmp(s, L"--opt")) opt = 1;
+        else if (!wcscmp(s, L"--no-opt")) opt = 0;
         else if (!wcscmp(s, L"--safe")) checked = 1;
         else if (!wcscmp(s, L"--raw")) raw = 1;
         else if (!wcscmp(s, L"--stack-guard")) guard = 1;
@@ -466,7 +467,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (!source_i || (!native && (guard || (stack && !wcscmp(stack, L"--stack=auto"))))) goto usage;
     unsigned f = 0;
-    if (opt) flags[f++] = L"--opt";
+    flags[f++] = opt ? L"--opt" : L"--no-opt";
     if (!raw) flags[f++] = L"--safe";
     if (guard) flags[f++] = L"--stack-guard";
     if (stack) flags[f++] = stack;
@@ -498,7 +499,7 @@ int wmain(int argc, wchar_t **argv) {
     free(script_command); free(args); free(image);
     return (int)result;
 usage:
-    fputs("usage: zincar run [--native] file.zcr [--safe|--raw] [--opt] [--stack=NMiB|compiler] -- [args...]\n"
+    fputs("usage: zincar run [--native] file.zcr [--safe|--raw] [--no-opt] [--stack=NMiB|compiler] -- [args...]\n"
           "       --stack-guard and --stack=auto require --native\n", stderr);
     return 2;
 }

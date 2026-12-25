@@ -17,19 +17,20 @@ if /i "%~2"=="-h" goto command_help
 if "%~2"=="" goto usage
 set "src=%~2"
 set "out=%~dpn2.exe"
-set "flags="
+set "flags=--opt"
 set "safety="
 set "listed_flags="
 set "listed_paths="
 set "stack="
 set "use_llvm="
-set "llvm_o=-O0"
+set "llvm_o=-O2"
 shift /1
 shift /1
 :options
 if "%~1"=="" goto build
 if /i "%~1"=="-o" if not defined cabi goto output
 if /i "%~1"=="--opt" goto opt
+if /i "%~1"=="--no-opt" goto no_opt
 if /i "%~1"=="--safe" goto safe
 if /i "%~1"=="--raw" goto raw
 if defined cabi if /i "%~1"=="--backend" goto abi_backend_value
@@ -66,8 +67,13 @@ set "abimode=--emit=coff-asm"
 shift /1
 goto options
 :opt
-set "flags=%flags% --opt"
+set "flags=--opt"
 set "llvm_o=-O2"
+shift /1
+goto options
+:no_opt
+set "flags=--no-opt"
+set "llvm_o=-O0"
 shift /1
 goto options
 :backend_llvm
@@ -305,11 +311,11 @@ exit /b 0
 call :print_usage 1>&2
 exit /b 2
 :print_usage
-echo Usage: zincar.cmd run [--native] source.zcr [--opt] [--safe^|--raw] -- [script args...]
-echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe^|--raw] [--stack NMiB or compiler or auto]
-echo Usage: zincar.cmd check source.zcr [--opt] [--safe^|--raw] [--module-source PATH ...]
-echo Usage: zincar.cmd build source.zcr [--module-source PATH ...] [-o program.exe] [--backend native or llvm] [--target=windows-x86_64] [--opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
-echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--opt] [--safe^|--raw]
+echo Usage: zincar.cmd run [--native] source.zcr [--no-opt] [--safe^|--raw] -- [script args...]
+echo Usage: zincar.cmd stack-report source.zcr [--no-opt] [--safe^|--raw] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd check source.zcr [--no-opt] [--safe^|--raw] [--module-source PATH ...]
+echo Usage: zincar.cmd build source.zcr [--module-source PATH ...] [-o program.exe] [--backend native or llvm] [--target=windows-x86_64] [--no-opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--no-opt] [--safe^|--raw]
 echo        --safe / --raw  checked subset ^(default^) / raw mode; mutually exclusive
 echo        -h, --help  show this help without building
 exit /b 0

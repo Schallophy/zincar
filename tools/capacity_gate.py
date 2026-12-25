@@ -265,6 +265,8 @@ def verify(target, compiler, assembler):
         def run_fixture(source, *flags):
             nonlocal fixture_id
             fixture_id += 1
+            if "--opt" not in flags and "--no-opt" not in flags:
+                flags = (*flags, "--no-opt")
             # Absolute tool paths; fixture sources remain relative to their cwd.
             cas = work / "program.cas"
             cas.write_bytes(invoke([compiler, source, flag, *flags], cwd=work).stdout)
@@ -447,7 +449,7 @@ def verify(target, compiler, assembler):
         usage = parse_usage(invoke([compiler, source, flag, "--capacity-usage"], cwd=work).stdout)
         if not HISTORICAL_LABEL_MAX < usage[6] == labels or usage[7] is not None:
             raise ValueError(f"expected {labels} generated labels without a separate limit: {usage[6:8]}")
-        ir = invoke([compiler, source, flag, "--emit=ir"], cwd=work).stdout
+        ir = invoke([compiler, source, flag, "--emit=ir", "--no-opt"], cwd=work).stdout
         # IR label identifiers are function-local. Compare scoped
         # definitions and ignore the reserved L0 function entry.
         ids = []
@@ -484,7 +486,7 @@ def verify(target, compiler, assembler):
         if measured[6:8] != [FORMER_LIVE_LABEL_MAX, None]:
             raise ValueError(f"mixed workload did not reach the former label limit: {measured}")
         mixed_cas = work / "mixed-symbol-budget.cas"
-        mixed_cas.write_bytes(invoke([compiler, mixed.name, flag], cwd=work).stdout)
+        mixed_cas.write_bytes(invoke([compiler, mixed.name, flag, "--no-opt"], cwd=work).stdout)
         used, ceiling = assembler_usage(assembler, mixed_cas, flag, work)["symbol_slots"]
         if used <= FORMER_LIVE_LABEL_MAX or ceiling is not None:
             raise ValueError(f"mixed workload did not exercise dynamic growth: {used}/{ceiling}")

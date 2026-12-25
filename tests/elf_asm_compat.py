@@ -127,7 +127,7 @@ def verify_compiler_imul(compiler, assembler, asm_driver, linker, root):
         target = "--target=linux-x86_64"
         ordinary = [b"imul rax, rcx"] * 5
         optimized = [b"imul rax, rax, -2147483648", b"imul rax, rax, 2147483647"] + ordinary[:3]
-        for opts, expected in (([], ordinary), (["--opt"], optimized)):
+        for opts, expected in ((["--no-opt"], ordinary), (["--opt"], optimized)):
             args = [compiler, name, target, "--no-inline", "--no-regalloc", *opts]
             for form, emit in (("legacy.cas", []), ("standard.s", ["--emit=elf-asm"])):
                 listing = run([*args, *emit], work).stdout
@@ -154,7 +154,7 @@ def verify_register_homes(compiler, assembler, asm_driver, linker, root):
         target = "--target=linux-x86_64"
         args = [compiler, name, target, "--emit=elf-asm", "--no-inline"]
         for mode, opts in (
-            ("default", []),
+            ("default", ["--no-opt"]),
             ("opt", ["--opt"]),
             ("no-regalloc", ["--opt", "--no-regalloc"]),
             ("guarded", ["--opt", "--stack-guard"]),

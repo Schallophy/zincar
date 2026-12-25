@@ -2,11 +2,11 @@
 # bin/zincar — build entry point: one command from .zcr to executable.
 #
 #     zincar <file.zcr> [-o out]
-#     zincar build [file] [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=llvm]
-#     zincar run   [file] [--opt] [--safe|--raw] -- [args...]   (single-file JIT, optimized by default)
-#     zincar run --cache [--cache-dir=DIR] [file] [--opt] [--safe|--raw] -- [args...]  (opt-in repeat-run cache)
-#     zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]  (legacy native build+exec)
-#     zincar check [file] [--target=T] [--safe|--raw]
+#     zincar build [file] [-o out] [--target=T] [--no-opt] [--safe|--raw] [--backend=llvm]
+#     zincar run   [file] [--no-opt] [--safe|--raw] -- [args...]   (single-file JIT, optimized by default)
+#     zincar run --cache [--cache-dir=DIR] [file] [--no-opt] [--safe|--raw] -- [args...]  (opt-in repeat-run cache)
+#     zincar run --native [file] [--target=T] [--no-opt] [--safe|--raw] -- [args...]  (legacy native build+exec)
+#     zincar check [file] [--target=T] [--no-opt] [--safe|--raw]
 #     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--trust] [--keep-scratch]
 #
 # This is the host bootstrap, rewritten from shell to Python so the repository has no
@@ -202,17 +202,17 @@ KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_6
 def usage(success=False):
     stream = sys.stdout if success else sys.stderr
     stream.write(
-        "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
-        "       zincar build [file] [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; optimized by default, writes no cache)\n"
+        "usage: zincar <file.zcr> [-o out] [--target=T] [--no-opt] [--safe|--raw] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
+        "       zincar build [file] [-o out] [--target=T] [--no-opt] [--safe|--raw] [--backend=native|llvm]\n"
+        "       zincar run <file.zcr> [--no-opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; optimized by default, writes no cache)\n"
         "       zincar run --cache [--cache-dir=DIR] <file.zcr> [...] -- [args...]         (opt-in repeat-run cache; standalone native driver only)\n"
-        "       zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]     (legacy native build + exec)\n"
-        "       zincar check [file] [--target=T] [--safe|--raw]\n"
-        "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
-        "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--opt] > file.s\n"
-        "       zincar emit-coff-asm [file] --target=windows-aarch64 [--opt] > file.s\n"
-        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64|macos-x86_64] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n"
-        "       zincar stack-report [file] [--target=T] [--opt] [--safe|--raw] [--stack=NMiB|compiler|auto]\n"
+        "       zincar run --native [file] [--target=T] [--no-opt] [--safe|--raw] -- [args...]     (legacy native build + exec)\n"
+        "       zincar check [file] [--target=T] [--no-opt] [--safe|--raw]\n"
+        "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--no-opt] > file.s\n"
+        "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--no-opt] > file.s\n"
+        "       zincar emit-coff-asm [file] --target=windows-aarch64 [--no-opt] > file.s\n"
+        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64|macos-x86_64] [--backend=native|llvm] [--safe|--raw] [--no-opt] [--c-entry]\n"
+        "       zincar stack-report [file] [--target=T] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler|auto]\n"
         "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--trust] [--keep-scratch]\n"
         "       --safe / --raw  checked subset (default) / raw mode; mutually exclusive\n"
         "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
@@ -546,8 +546,7 @@ class Tools:
 
     def compile_to(self, compiler, src, out, opt=False):
         args = [compiler, os.path.join(ROOT, src), "--target=" + self.target]
-        if opt:
-            args.append("--opt")
+        args.append("--opt" if opt else "--no-opt")
         rc, cas = self.capture_stage(args)
         if rc != 0:
             return 1
@@ -653,7 +652,7 @@ class Tools:
         return 0
 
     def build_test_tools(self, compiler, assembler, label, main_assembly=None):
-        """The unoptimized test pair. The new zincar-as assembles zincar1 and zincar-be."""
+        """The bootstrap test pair. The new zincar-as assembles zincar1 and zincar-be."""
         d = os.path.join(CACHE, "test")
         for src, out, asm in (
                 ("compiler/as.zcr", os.path.join(d, "zincar-as"), assembler),
@@ -839,8 +838,8 @@ class Tools:
         return run(args, stdout=subprocess.DEVNULL)
 
     def ensure_test_tools(self):
-        """The suites are calibrated against an unoptimized zincar1/zincar-as, the same
-        pair the experiment helper builds. The release tools are --opt self-builds."""
+        """The suites use the bootstrap test pair; individual checks select --no-opt
+        when they need the literal/unoptimized path. The release tools are --opt self-builds."""
         d = os.path.join(CACHE, "test")
         if self.bootstrap in ("native", "native-auto"):
             self.ensure_native_tools()
@@ -1364,6 +1363,7 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                 argv.append("--cache-dir=" + cache_dir)
         if not safe:
             argv.append("--raw")
+        argv.append("--opt" if opt else "--no-opt")
         if stack is not None:
             argv.append("--stack=" + stack)
         if target:
@@ -1392,8 +1392,7 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
         return 1
 
     flags = []
-    if opt:
-        flags.append("--opt")
+    flags.append("--opt" if opt else "--no-opt")
     if safe:
         flags.append("--safe")
     if stack is not None:
@@ -1456,7 +1455,7 @@ def windows_arm64_aot(cmd, src, out, safe, opt, bootstrap):
     tools.ensure_tools()
     argv = [tools.c1, src, "--target=windows-aarch64", "--emit=coff-asm",
             "--source-cwd=" + os.getcwd(), stdlib_arg()]
-    argv += (["--safe"] if safe else []) + (["--opt"] if opt else [])
+    argv += (["--safe"] if safe else []) + (["--opt"] if opt else ["--no-opt"])
     comp = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE)
     if comp.returncode:
         return comp.returncode
@@ -1538,7 +1537,7 @@ def main(argv):
     src = ""
     out = ""
     target = ""
-    opt = False
+    opt = True
     safety_mode = None
     backend = "native"
     llvm_o = ""
@@ -1567,6 +1566,8 @@ def main(argv):
             module_sources.append(a)
         elif a == "--opt":
             opt = True
+        elif a == "--no-opt":
+            opt = False
         elif a.startswith("--backend="):
             backend = a.split("=", 1)[1]
             if backend not in ("native", "llvm"):
@@ -1646,7 +1647,6 @@ def main(argv):
         sys.exit(2)
     explicit_src = bool(src)
     if cmd == "run" and not native_run:
-        opt = True
         if out or llvm_o or bootstrap_explicit:
             sys.stderr.write("zincar: -o, --llvm-O and --bootstrap select build behavior and are not "
                              "supported by single-file JIT run; use zincar build or run --native\n")
@@ -1661,6 +1661,8 @@ def main(argv):
             target = m["target"]
         if m["opt"] == "true":
             opt = True
+        elif m["opt"] == "false":
+            opt = False
         if not src and m["entry"]:
             src = os.path.join(os.path.dirname(mf), m["entry"])
         if not out and m["out"]:
@@ -1726,8 +1728,7 @@ def main(argv):
                 nav = [native, "emit-c-abi", src, "--target=" + target,
                        "--backend=" + backend, stdlib_arg(),
                        "--safe" if safe else "--raw", *module_sources]
-                if opt:
-                    nav.append("--opt")
+                nav.append("--opt" if opt else "--no-opt")
                 if c_entry:
                     nav.append("--c-entry")
                 try:
@@ -1738,7 +1739,7 @@ def main(argv):
         tools.ensure_tools()
         mode = "--emit=llvm" if backend == "llvm" else (
             "--emit=coff-asm" if target == "windows-x86_64" else "--emit=elf-asm" if target == "linux-x86_64" else "--emit=macho-intel-asm" if target == "macos-x86_64" else "--emit=asm")
-        flags = list(module_sources) + (["--opt"] if opt else []) + (["--safe"] if safe else []) + (["--c-entry"] if c_entry else [])
+        flags = list(module_sources) + (["--opt"] if opt else ["--no-opt"]) + (["--safe"] if safe else []) + (["--c-entry"] if c_entry else [])
         sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi", source_cwd, stdlib_arg()] + flags))
 
     if c_entry:
@@ -1792,8 +1793,7 @@ def main(argv):
             sys.exit(2)
     tools = Tools(tool_target, bootstrap)
     flags = list(module_sources)
-    if opt:
-        flags.append("--opt")
+    flags.append("--opt" if opt else "--no-opt")
     if safe:
         flags.append("--safe")
 
@@ -1816,8 +1816,7 @@ def main(argv):
                     nav.append("--raw")
                 elif safety_mode == "--safe":
                     nav.append("--safe")
-                if opt:
-                    nav.append("--opt")
+                nav.append("--opt" if opt else "--no-opt")
                 if stack is not None:
                     nav.append("--stack=" + stack)
                 if stack_guard:

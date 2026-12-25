@@ -212,7 +212,7 @@ fn main() i64 {
     return s.x;
 }
 """)
-    ir = emit_ir(cwd, compiler, source, work, env=env)
+    ir = emit_ir(cwd, compiler, source, work, env=env, flags=("--no-opt",))
     body = ir.split("fn bump(", 1)[1].split("\n\nfn ", 1)[0]
     assert "alloca" not in body, body
     assert "load[p0" in body or "load2[p0" in body, body
@@ -235,7 +235,7 @@ fn main() i64 {
     return both(mut p.left, mut p.right.inner);
 }
 """)
-    ir = emit_ir(cwd, compiler, source, work, target=target, env=env)
+    ir = emit_ir(cwd, compiler, source, work, target=target, env=env, flags=("--no-opt",))
     main = ir.split("fn main(", 1)[1]
     args = re.search(r"call both\(([^,]+), ([^)]+)\)", main)
     assert args is not None, main
@@ -294,7 +294,7 @@ def exercise(work, cwd=ROOT, env=None):
         run_ir(cwd, cc, fixture, work, env=env)
     run_ir(cwd, cc, METHODS_FIXTURE, work, env=env)
     run_ir(cwd, cc, METHODS_FIXTURE, work, env=env, flags=("--opt",))
-    for flags in ((), ("--opt",)):
+    for flags in (("--no-opt",), ("--opt",)):
         run_ir(cwd, cc, FIELDS_FIXTURE, work, env=env, flags=flags)
     check_ir_shape(cwd, cc, work, env=env)
     check_field_shape(cwd, cc, work, env=env)

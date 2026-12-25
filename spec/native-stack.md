@@ -1,10 +1,12 @@
 # Native stack accounting
 
-`./bin/zincar stack-report program.zcr [--target=T] [--opt] [--safe] [--stack=NMiB|compiler|auto]`
+`./bin/zincar stack-report program.zcr [--target=T] [--no-opt] [--safe] [--stack=NMiB|compiler|auto]`
 prints native stack information without creating an executable. The Windows
 equivalent is `bin\zincar.cmd stack-report program.zcr --stack 48MiB`. The low-level
 compiler accepts `--stack-report`, including with `--no-inline` or
-`--no-regalloc` for analysis of the actual alternative layouts.
+`--no-regalloc` for analysis of the actual alternative layouts. Optimization is
+enabled by default; `--no-opt` selects the unoptimized layout (`--opt` remains
+accepted).
 
 Ordinary native builds still reserve 32 MiB. The compiler profile is still
 320 MiB. Selecting a reserve does not silently change it or implicitly enable runtime checks. The explicit stack option triggers a
