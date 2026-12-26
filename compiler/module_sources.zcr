@@ -57,6 +57,7 @@ fn ld_register_file(l, path) {
     if (ld_is_embedded(path, pl) != 0) { raw = ld_read_embedded(l, path, pl); }
     else { raw = ld_read(l, path, 0, 0, 0); }
     let count = get64(l + LD_REGISTRY_COUNT);
+    ld_registry_reserve(l, count);
     let record = get64(l + LD_REGISTRY) + count * LD_REGISTRY_ROW;
     if (get64(l + 168) != 0) {
         // Header parsing strips comments in place.
@@ -80,8 +81,30 @@ fn ld_register_file(l, path) {
     return 0;
 }
 
+fn ld_registry_reserve(l, count) {
+    // A registration may also be discovered as a standard module companion.
+    // Grow from actual registrations, not a preset module/companion quota.
+    if (count < 0 || count >= LD_BYTE_MAX / LD_REGISTRY_ROW) {
+        ld_fail(l, "<module sources>", 1, "module registry byte extent is not representable");
+    }
+    let need = (count + 1) * LD_REGISTRY_ROW;
+    let old = get64(l + LD_REGISTRY) - 16;
+    let cap = get64(old + 8) - 17;
+    if (need <= cap) { return 0; }
+    let fresh = ld_raw_alloc(l, "<module sources>", ld_next(cap, need));
+    if (count != 0) {
+        zcr_memcpy(fresh + 16, old + 16, count * LD_REGISTRY_ROW);
+    }
+    ld_raw_free(l, "<module sources>", old);
+    put64(l + LD_REGISTRY, fresh + 16);
+    return 0;
+}
+
 fn ld_registry_init(l, sp, count) {
-    let memory = ld_raw_alloc(l, "<module sources>", (count + LD_STD_COMPANIONS) * LD_REGISTRY_ROW);
+    if (count < 0 || count >= LD_BYTE_MAX / LD_REGISTRY_ROW) {
+        ld_fail(l, "<module sources>", 1, "module registry byte extent is not representable");
+    }
+    let memory = ld_raw_alloc(l, "<module sources>", (count + 1) * LD_REGISTRY_ROW);
     put64(l + LD_REGISTRY, memory + 16);
     put64(l + LD_REGISTRY_COUNT, 0);
     for (var i = 1; i < zcr_argc(sp); i = i + 1) {

@@ -498,37 +498,40 @@ def verify(target, compiler, assembler):
             print(invoke(["sh", "tools/check-label-growth.sh", compiler, assembler]).stdout.decode(),
                   end="", flush=True)
 
-        # Exercise every available active source frame with tiny files.
-        # This is also run by the native Windows bootstrap (no cross-run).
-        depth = 512
-        for i in range(depth - 1):
-            (work / f"n{i}.zcr").write_bytes(f'include "n{i + 1}.zcr";\n'.encode("ascii"))
-        leaf = work / f"n{depth - 1}.zcr"
-        leaf.write_bytes(main)
-        run_fixture("n0.zcr")
-        leaf.write_bytes(f'include "n{depth}.zcr";\n'.encode("ascii"))
-        (work / f"n{depth}.zcr").write_bytes(main)
-        failed = invoke([compiler, "n0.zcr", flag], cwd=work, check=False)
-        if failed.returncode != 1 or failed.stdout or b"too many included files" not in failed.stderr:
-            raise ValueError(f"deep include capacity failed without normal diagnostic: {failed!r}")
-        print("Capacity fixture: 512 active source files succeeded, 513 rejected cleanly", flush=True)
+        # Exercise the historic boundary, one beyond it, and a larger tree
+        # whose pinned path names cross the former 64 KiB pool.
+        # Native Windows executes the same checks.
+        names = ["n0.zcr"] + [f"n{i:04d}-{'p' * 80}.zcr" for i in range(1, 1024)]
+        for i, name in enumerate(names):
+            leaf = work / name
+            if i in (511, 512, len(names) - 1):
+                leaf.write_bytes(main)
+                run_fixture(names[0])
+            if i + 1 < len(names):
+                leaf.write_bytes(f'include "{names[i + 1]}";\n'.encode("ascii"))
+        leaf.write_bytes(f'include "{names[0]}";\n'.encode("ascii"))
+        failed = invoke([compiler, names[0], flag], cwd=work, check=False)
+        if failed.returncode != 1 or failed.stdout or b"circular include" not in failed.stderr:
+            raise ValueError(f"deep include cycle failed without normal diagnostic: {failed!r}")
+        print("Source growth: 512, 513, and 1024 active files executed; deep cycle rejected", flush=True)
 
-        # Exact decoded capacity permits the closing quote and an empty
-        # next literal. One additional decoded byte is diagnosed, including
-        # when it is produced by an escape in a separate literal.
+        # Exact former decoded capacity and a byte beyond remain valid;
+        # verify plain and escaped literals with native execution.
         string_budget = 256 * 1024
         blob = work / "decoded.zcr"
         prefix = b'fn main() i64 { let a: str = "' + b'a' * string_budget
         tail = b'"; let b: str = "'
-        finish = b'"; return 42; }'
-        blob.write_bytes(prefix + tail + finish)
-        invoke([compiler, blob.name, flag, "--capacity-usage"], cwd=work)
+        blob.write_bytes(prefix + tail + b'"; return 42; }')
+        run_fixture(blob.name)
+        finish = b'"; if (len(a) != 262144 || b != "b") { return 1; } return 42; }'
         for extra in (b"b", b"\\x62"):
             blob.write_bytes(prefix + tail + extra + finish)
-            failed = invoke([compiler, blob.name, flag], cwd=work, check=False)
-            if failed.returncode != 1 or failed.stdout or b"Decoded string byte pool exhausted" not in failed.stderr:
-                raise ValueError(f"decoded string overflow did not diagnose: {failed!r}")
-        print("Capacity fixture: exact decoded string budget accepted, next plain/escaped byte rejected",
+            run_fixture(blob.name)
+        blob.write_bytes(prefix + tail + b"\\x0G" + finish)
+        failed = invoke([compiler, blob.name, flag], cwd=work, check=False)
+        if failed.returncode != 1 or failed.stdout or b"hexadecimal digits" not in failed.stderr:
+            raise ValueError(f"invalid decoded escape did not diagnose: {failed!r}")
+        print("Source growth: former decoded string budget and next plain/escaped byte executed",
               flush=True)
 
         run_fixture("at-limit.zcr")
