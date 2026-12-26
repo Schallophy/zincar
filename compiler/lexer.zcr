@@ -11,6 +11,8 @@
 // newlines, non-ASCII), the two implementations never have to agree on escaping rules.
 
 include "lex.zcr";
+include "loader.zcr";
+include "module_sources.zcr";
 // ---------------------------------------------------------------------------
 // Dump: byte-for-byte identical to the format of tools/dumplex.zcr
 //   tokens <n>
@@ -152,20 +154,9 @@ fn main(heap, sp) {
     }
     let file = zcr_argv(sp, 1);
 
-    let src = alloc(SRC_BUF);
-    let n = zcr_readfile(file, src, SRC_MAX);
-    if (n < 0) {
-        zcr_eprint(file);
-        zcr_eprintln(":1: error: cannot read file");
-        return 1;
-    }
-    if (n > SRC_MAX) {
-        zcr_eprint(file);
-        zcr_eprint(":1: error: file too large (limit ");
-        zcr_eputn(SRC_MAX / 1024);
-        zcr_eprintln(" KiB)");
-        return 1;
-    }
+    let source = ld_read(0, file, 0, 1, 1);
+    let src = source + 16;
+    let n = get64(source);
 
     let h = alloc(128);
     put64(h + 0, 1);            // line
@@ -175,7 +166,6 @@ fn main(heap, sp) {
     put64(h + 32, 0);           // i
     put64(h + 40, src);
     put64(h + 48, n);
-    put64(h + 72, alloc(BLOB_MAX));   // aggregate decoded-string budget, enforced by lex()
     put64(h + 80, 0);               // line map: single-file input, nothing was expanded
     put64(h + 88, alloc(64 * 1024)); // dump output buffer
     put64(h + 96, 0);
@@ -184,5 +174,6 @@ fn main(heap, sp) {
     lex(h);
     lx_dump(h);
     lx_release(h);
+    ld_raw_free(0, file, source);
     return 0;
 }
