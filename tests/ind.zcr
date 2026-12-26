@@ -332,6 +332,69 @@ fn main(hp, sp) i64 {
         ind_bad_pair(st, "Behavior differs (ind, no-ind)", ri, rn);
     }
 
+    // The former recursive expression proof stopped at depth 24 and kept
+    // at most 64 nodes. An 80-link single-use address chain now moves as a
+    // whole, so its entire addition sequence leaves the loop body.
+    var dp=tst_append(casbuf,0,"fn f(p,k,n) i64 { var s=0; var i=0; while i<n { s=s+get64(p+i*8");
+    var di=0;
+    while(di<80){dp=tst_append(casbuf,dp,"+k");di=di+1;}
+    dp=tst_append(casbuf,dp,"); i=i+1; } return s; }\nfn main() i64 { let p=alloc(24); put64(p,40); put64(p+8,2); put64(p+16,0); return f(p,get64(p+16),2); }\n");
+    if(tst_write_n(loop,casbuf,dp,env)!=0){tst_bad(st,"cannot write deep address fixture");return tst_summary(st,"ind");}
+    r=ind_ir(z1,loop,tflag,env,"--opt","",1,ir,IR_CAP-1);
+    let deep_n=tst_len(r);
+    let deep_head=tst_find(ir,deep_n,"\nL1:");
+    let deep_end=tst_find(ir,deep_n,"\nL3:");
+    if(tst_code(r)==0&&deep_head>=0&&deep_end>deep_head&&
+       tst_find_from(ir,0,deep_head," + p1")>=0&&tst_find_from(ir,deep_head,deep_end," + p1")<0){
+        tst_ok(st,"complete deep address DAG moved out of the loop");
+    }else{tst_bad(st,"deep address DAG retained arithmetic or was incompletely moved");}
+    ri=ind_run(z1,zas,loop,tflag,env,"--opt","--no-inline",2,cas,bin,casbuf,binbuf,IR_CAP-1);
+    rn=ind_run(z1,zas,loop,tflag,env,"--opt","--no-ind",2,cas,bin,casbuf,binbuf,IR_CAP-1);
+    if(ri==42&&rn==42){tst_ok(st,"deep address DAG preserves runtime result");}
+    else{ind_bad_pair(st,"deep address DAG runtime (ind, no-ind)",ri,rn);}
+
+    // Distinct induction coefficients avoid a shared intermediate. More
+    // than 128 eligible addresses must all be reduced, not a prefix.
+    var mp=tst_append(casbuf,0,"fn f(p,n) i64 { var s=0; var i=0; while i<n {\n");
+    var mi=1;
+    while(mi<=140){
+        mp=tst_append(casbuf,mp,"s=s+get64(p+i*");
+        mp=tst_append_dec(casbuf,mp,mi*8);
+        mp=tst_append(casbuf,mp,");\n");
+        mi=mi+1;
+    }
+    mp=tst_append(casbuf,mp,"i=i+1; } return s; }\nfn main() i64 { let p=alloc(1128); var k=0; while k<141 { put64(p+k*8,0); k=k+1; } put64(p,1); return f(p,2) & 127; }\n");
+    if(tst_write_n(loop,casbuf,mp,env)!=0){tst_bad(st,"cannot write many-address fixture");return tst_summary(st,"ind");}
+    r=ind_ir(z1,loop,tflag,env,"--opt","",1,ir,IR_CAP-1);
+    let many_n=tst_len(r);
+    let many_head=tst_find(ir,many_n,"\nL1:");
+    let many_end=tst_find(ir,many_n,"\nL3:");
+    if(tst_code(r)==0&&many_head>=0&&many_end>many_head&&
+       tst_find_from(ir,many_head,many_end," * ")<0&&tst_find_from(ir,many_head,many_end," << ")<0){
+        tst_ok(st,"all 140 address recurrences are strength-reduced");
+    }else{tst_bad(st,"many-address loop retained scaling operations");}
+    ri=ind_run(z1,zas,loop,tflag,env,"--opt","--no-inline",2,cas,bin,casbuf,binbuf,IR_CAP-1);
+    rn=ind_run(z1,zas,loop,tflag,env,"--opt","--no-ind",2,cas,bin,casbuf,binbuf,IR_CAP-1);
+    if(ri==12&&rn==12){tst_ok(st,"140 transformed addresses preserve runtime result");}
+    else{ind_bad_pair(st,"many-address runtime (ind, no-ind)",ri,rn);}
+
+    // An invariant division in an address can still trap: no speculative
+    // preheader execution is allowed when the loop makes zero iterations.
+    let div_src="fn f(p,n,d) i64 { var i=0; var s=42; while i<n { s=s+get64(p+i*8+8/d); i=i+1; } return s; }\nfn main() i64 { let p=alloc(8); put64(p,0); return f(p,get64(p),get64(p)); }\n";
+    if(tst_write_str(loop,div_src,env)!=0){tst_bad(st,"cannot write address trap fixture");return tst_summary(st,"ind");}
+    ri=ind_run(z1,zas,loop,tflag,env,"--opt","--no-inline",2,cas,bin,casbuf,binbuf,IR_CAP-1);
+    rn=ind_run(z1,zas,loop,tflag,env,"--opt","--no-ind",2,cas,bin,casbuf,binbuf,IR_CAP-1);
+    if(ri==42&&rn==42){tst_ok(st,"zero-trip address division is not speculatively hoisted");}
+    else{ind_bad_pair(st,"zero-trip address division (ind, no-ind)",ri,rn);}
+
+    // An invariant left operand does not make a varying shift invariant.
+    let shift_src="fn f(p,n) i64 { var i=0; var s=0; while i<n { s=s+get64(p+i*8+(8<<i)-8); i=i+1; } return s; }\nfn main() i64 { let p=alloc(24); put64(p,40); put64(p+8,13); put64(p+16,2); return f(p,2); }\n";
+    if(tst_write_str(loop,shift_src,env)!=0){tst_bad(st,"cannot write varying address shift fixture");return tst_summary(st,"ind");}
+    ri=ind_run(z1,zas,loop,tflag,env,"--opt","--no-inline",2,cas,bin,casbuf,binbuf,IR_CAP-1);
+    rn=ind_run(z1,zas,loop,tflag,env,"--opt","--no-ind",2,cas,bin,casbuf,binbuf,IR_CAP-1);
+    if(ri==42&&rn==42){tst_ok(st,"varying address shift remains nonlinear");}
+    else{ind_bad_pair(st,"varying address shift (ind, no-ind)",ri,rn);}
+
     tst_rm(loop);
     tst_rm(multi);
     tst_rm(cas);

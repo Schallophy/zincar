@@ -42,8 +42,7 @@ const OPT_GMT_BYTES=OPT_CAP*16;
 // Mask context: [epoch table, join table, join generation, mode], 32 bytes. The hot walk
 // passes this single pointer instead of four words; mode 0 is the main walk (epoch table
 // first, join as the cross-block fallback), mode 1 is the join fixed point (the join
-// itself, seeded at bottom for names defined in this function). Mode 2 disables
-// global facts when the iteration budget is exhausted.
+// itself, seeded at bottom for names defined in this function).
 const MC_BYTES=32;
 fn opt_mget(mt,n,ep){
   if(get64(mt+n*16+8)!=ep){return 0-1;}
@@ -92,7 +91,6 @@ fn opt_rmask(x,slot,mc,ep){
     if(get64(mc+24)==1){return opt_gget(mc,n);}
     let mt=get64(mc);
     if(get64(mt+n*16+8)==ep){return opt_mget(mt,n,ep);}
-    if(get64(mc+24)==2){return 0-1;}
     return opt_gget(mc,n);// cross-block: fall back to the join
   }
   return 0-1;
@@ -185,29 +183,112 @@ fn opt_redundant_and(x,mc,ep){
 // re-masked on every iteration even when every definition already keeps it inside the
 // mask. The join table closes that hole: one fixed point per function giving, for every
 // tN, the union of the possible-one bits of all values it can hold (including back-edges).
-// Only destinations are seeded at bottom. Entries only ever grow. Iterate with a
-// fixed work budget; a partial lattice result must never justify an optimization.
-fn opt_join(f,mc){
-  put64(mc+24,1);// join mode for the transfer below
+// Only destinations are seeded at bottom. Entries only ever grow (at most 64
+// new bits per defined name). A complete fixed point has no arbitrary round limit.
+fn opt_join_scan(f,mc){
+  var changed=0;
   var x=fn_head(f);
   while(x!=0){
-    if(i_isdef(x)!=0){opt_gupd(mc,i_dst(x),0);}
+    if(i_isdef(x)!=0&&opt_defmask(x,mc,0,i_dst(x))!=0){changed=1;}
     x=i_next(x);
   }
-  var changed=1;
-  var budget=64;
-  while(changed!=0&&budget>0){
-    changed=0;
-    budget=budget-1;
-    x=fn_head(f);
-    while(x!=0){
-      if(i_isdef(x)!=0){
-        if(opt_defmask(x,mc,0,i_dst(x))!=0){changed=1;}
+  return changed;
+}
+// Queue records are sized from actual definition instructions, with two
+// embedded reverse-use edges (only Copy and Binop transfers read operands).
+// A queued bit coalesces duplicate updates. Every successful transfer adds
+// bits, and only those changes can enqueue consumers again.
+fn opt_join_push(q,row){
+  if(get64(row+16)!=0){return 0;}
+  put64(row+16,1);
+  put64(row+8,0);
+  let tail=get64(q+8);
+  if(tail==0){put64(q,row);}else{put64(tail+8,row);}
+  put64(q+8,row);
+  return 0;
+}
+fn opt_join_edge(heads,x,s,row,edge){
+  if(vtag(x+32,s)!=1){return 0;}
+  let n=vnum(x+32,s);
+  if(n<0||n>=OPT_CAP){return 0;}
+  let head=heads+n*8;
+  put64(edge,row);
+  put64(edge+8,get64(head));
+  put64(head,edge);
+  return 0;
+}
+fn opt_join_work(f,mc,rows,heads){
+  let q=alloc(16);
+  put64(q,0);put64(q+8,0);
+  var row=rows;
+  var x=fn_head(f);
+  while(x!=0){
+    if(i_isdef(x)!=0){
+      let d=i_dst(x);
+      if(d>=0&&d<OPT_CAP){
+        put64(row,x);put64(row+16,0);
+        opt_join_push(q,row);
+        if(ik(x)==2||ik(x)==3){opt_join_edge(heads,x,0,row,row+24);}
+        if(ik(x)==3){opt_join_edge(heads,x,1,row,row+40);}
+        row=row+56;
       }
-      x=i_next(x);
+    }
+    x=i_next(x);
+  }
+  while(get64(q)!=0){
+    let curr=get64(q);
+    let nx=get64(curr+8);
+    put64(q,nx);
+    if(nx==0){put64(q+8,0);}
+    put64(curr+16,0);
+    let ins=get64(curr);
+    let dst=i_dst(ins);
+    if(opt_defmask(ins,mc,0,dst)!=0){
+      var edge=get64(heads+dst*8);
+      while(edge!=0){
+        opt_join_push(q,get64(edge));
+        edge=get64(edge+8);
+      }
     }
   }
-  put64(mc+24,changed*2);
+  return 0;
+}
+fn opt_join_finish(f,mc,count){
+  // If a graph cannot be allocated, retain the exact monotone scan rather
+  // than disabling analysis (the bound here is byte-count representability).
+  if(count<=0||count>(9223372036854775807-OPT_CAP*8)/56){
+    while(opt_join_scan(f,mc)!=0){}
+    return 0;
+  }
+  let bytes=count*56+OPT_CAP*8;
+  let p=sys_mem_alloc(bytes);
+  if(p<=0){
+    while(opt_join_scan(f,mc)!=0){}
+    return 0;
+  }
+  let heads=p+count*56;
+  zcr_memset(heads,0,OPT_CAP*8);
+  opt_join_work(f,mc,p,heads);
+  fn_meta_free(p,bytes);
+  return 0;
+}
+fn opt_join(f,mc){
+  put64(mc+24,1);// join mode for the transfer below
+  var count=0;
+  var x=fn_head(f);
+  while(x!=0){
+    if(i_isdef(x)!=0){
+      let d=i_dst(x);
+      if(d>=0&&d<OPT_CAP){opt_gupd(mc,d,0);count=count+1;}
+    }
+    x=i_next(x);
+  }
+  // Two cheap forward scans cover ordinary straight-line and short cyclic
+  // functions. Only longer dependence chains pay for the reverse-use graph.
+  if(opt_join_scan(f,mc)!=0&&opt_join_scan(f,mc)!=0){
+    opt_join_finish(f,mc,count);
+  }
+  put64(mc+24,0);
   return 0;
 }
 // Replace an operand with a known value. slot is relative to the instruction's x+32. With allow_imm == 0
@@ -950,8 +1031,10 @@ fn opt_def_begin(ct,vt,dst,e){
 }
 fn opt_alias(ct,vt,n,e){
   var cur=n;
-  var steps=0;
-  while(steps<8&&cur>=0&&cur<OPT_CAP){
+  // A valid non-self alias points to the source version that existed before
+  // the destination definition. Those definitions are strictly older, so a
+  // cycle is impossible. Do not discard a known alias after eight links.
+  while(cur>=0&&cur<OPT_CAP){
     if(get64(ct+cur*32+16)!=e){return cur;}
     let src=get64(ct+cur*32);
     let sv=get64(ct+cur*32+8);
@@ -959,7 +1042,6 @@ fn opt_alias(ct,vt,n,e){
     if(opt_ver_get(vt,src,e)!=sv){return cur;}
     if(src==cur){return cur;}
     cur=src;
-    steps=steps+1;
   }
   return cur;
 }

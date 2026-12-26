@@ -26,50 +26,96 @@
 // Depends on licm.zcr's loop/back-edge/preheader utilities.
 include "ir.zcr";
 include "licm.zcr";
+include "fnmeta.zcr";
 const IND_BAD=9223372036854775807;
 const IND_NOCONST=9223372036854775806;
-const IND_MAX_NODES=64;
-const IND_DEF_MAP=32+IND_MAX_NODES*8;
-const IND_DEF_EPOCH=IND_DEF_MAP+8;
-// ctx: +0 count, +8 ind, +16 step, +32 nodes[64].
-// Must be allocated in ind_module's own frame: alloc is a stack allocation, so returning it dangles.
+// Reusable heap scratch, sized from the actual loop definition count:
+// +0 postorder count, +8 ind, +16 step, +24 latch,
+// +32 postorder pointer, +40 number of allocated node/stack slots,
+// +48 hash table, +56 table row count, +64 index epoch, +72 candidate epoch.
+// Hash row: id, definition (or -2 for multiple definitions), index epoch,
+// candidate epoch, DFS state, coefficient.
+const IND_ROW=48;
+const IND_CTX_BYTES=80;
 fn ind_count(c){return get64(c);}
 fn ind_set_count(c,n){put64(c,n);}
 fn ind_ind(c){return get64(c+8);}
 fn ind_step(c){return get64(c+16);}
 fn ind_set_ind(c,v){put64(c+8,v);}
 fn ind_set_step(c,v){put64(c+16,v);}
-fn ind_node(c,i){return get64(c+32+i*8);}
-fn ind_in_list(c,x){
-  var i=0;
-  while(i<ind_count(c)){
-    if(ind_node(c,i)==x){return 1;}
-    i=i+1;
+fn ind_node(c,i){return get64(get64(c+32)+i*8);}
+fn ind_map_row(c,t){
+  let cap=get64(c+56);
+  let ep=get64(c+64);
+  let map=get64(c+48);
+  var k=(t^(t>>11)^(t>>23))&(cap-1);
+  while(1){
+    let p=map+k*IND_ROW;
+    if(get64(p+16)!=ep||get64(p)==t){return p;}
+    k=(k+1)&(cap-1);
   }
   return 0;
 }
-fn ind_push(c,x){
-  let n=ind_count(c);
-  if(n>=IND_MAX_NODES){return 0;}
-  put64(c+32+n*8,x);
-  put64(c,n+1);
+fn ind_find(c,t){
+  if(t<0){return 0;}
+  let p=ind_map_row(c,t);
+  if(get64(p+16)!=get64(c+64)){return 0;}
+  return p;
+}
+fn ind_marked(c,t){
+  let p=ind_find(c,t);
+  if(p==0||get64(p+24)!=get64(c+72)||get64(p+32)!=2){return 0;}
+  return p;
+}
+fn ind_in_list(c,x){
+  if(i_isdef(x)==0){return 0;}
+  let p=ind_marked(c,i_dst(x));
+  return p!=0&&get64(p+8)==x;
+}
+fn ind_reserve(c,h,count){
+  if(count<1||count>9223372036854775807/24){fail(h,"induction scratch size overflow");}
+  var cap=get64(c+56);
+  if(cap<2){cap=2;}
+  while(cap/2<count){
+    if(cap>9223372036854775807/(2*IND_ROW)){fail(h,"induction index size overflow");}
+    cap=cap*2;
+  }
+  if(cap!=get64(c+56)){
+    let map=fn_meta_alloc(cap*IND_ROW);
+    zcr_memset(map,0,cap*IND_ROW);
+    if(get64(c+48)!=0){fn_meta_free(get64(c+48),get64(c+56)*IND_ROW);}
+    put64(c+48,map);put64(c+56,cap);
+  }
+  if(count>get64(c+40)){
+    // One postorder slot and one two-word DFS frame per possible definition.
+    // No recursion or fixed expression-depth cutoff is needed.
+    let mem=fn_meta_alloc(count*24);
+    if(get64(c+32)!=0){fn_meta_free(get64(c+32),get64(c+40)*24);}
+    put64(c+32,mem);put64(c+40,count);
+  }
   return 0;
 }
 // Index the exact loop body once, before looking up operands. A successful
 // transform restarts the loop walk, so no query observes a mutated body.
-fn ind_index(c,l,b){
-  let map=get64(c+IND_DEF_MAP);
-  let ep=get64(c+IND_DEF_EPOCH)+1;
-  put64(c+IND_DEF_EPOCH,ep);
+fn ind_index(c,h,l,b){
+  var count=0;
   var x=i_next(l);
   while(x!=0){
-    if(i_isdef(x)!=0){
+    if(i_isdef(x)!=0&&i_dst(x)>=0){count=count+1;}
+    if(x==b){break;}
+    x=i_next(x);
+  }
+  // The latch itself defines at least one value, so count cannot be zero.
+  ind_reserve(c,h,count);
+  let ep=get64(c+64)+1;
+  put64(c+64,ep);
+  x=i_next(l);
+  while(x!=0){
+    if(i_isdef(x)!=0&&i_dst(x)>=0){
       let t=i_dst(x);
-      if(t>=0&&t<TMP_MAX){
-        let p=map+t*16;
-        if(get64(p+8)==ep){put64(p,0-2);}
-        else{put64(p,x);put64(p+8,ep);}
-      }
+      let p=ind_map_row(c,t);
+      if(get64(p+16)==ep){put64(p+8,0-2);}
+      else{put64(p,t);put64(p+8,x);put64(p+16,ep);put64(p+24,0);}
     }
     if(x==b){break;}
     x=i_next(x);
@@ -77,112 +123,131 @@ fn ind_index(c,l,b){
   return 0;
 }
 // The unique def of temp t in the loop body; 0 = outside the loop/no def, -2 = multiple defs.
-fn ind_def(c,l,b,t){
-  if(t>=0&&t<TMP_MAX){
-    let p=get64(c+IND_DEF_MAP)+t*16;
-    if(get64(p+8)!=get64(c+IND_DEF_EPOCH)){return 0;}
-    return get64(p);
-  }
-  // Preserve the scan for IR using a temp outside the native table.
-  var seen=0;
-  var d=0;
-  var x=i_next(l);
-  while(x!=0){
-    if(i_isdef(x)!=0&&i_dst(x)==t){
-      if(seen!=0){return 0-2;}
-      seen=1;
-      d=x;
-    }
-    if(x==b){break;}
-    x=i_next(x);
-  }
-  return d;
+fn ind_def(c,t){
+  let p=ind_find(c,t);
+  if(p==0){return 0;}
+  return get64(p+8);
 }
 // The constant value in a slot; returns IND_NOCONST if it is not a constant.
-fn ind_const_slot(c,l,b,x,s){
+fn ind_const_slot(c,x,s){
   if(vtag(x+32,s)==0){return vnum(x+32,s);}
   if(vtag(x+32,s)!=1){return IND_NOCONST;}
-  let d=ind_def(c,l,b,vnum(x+32,s));
+  let d=ind_def(c,vnum(x+32,s));
   if(d==0||d==0-2){return IND_NOCONST;}
   if(ik(d)==1){return i_imm(d);}
   if(ik(d)==2&&vtag(d+32,0)==0){return vnum(d+32,0);}
   return IND_NOCONST;
 }
-// Partial derivative w.r.t. the induction variable: returns coef (0 = loop-invariant), IND_BAD = nonlinear/unknown.
-fn ind_slot_coef(c,l,b,ind,x,s,depth){
-  if(depth>24){return IND_BAD;}
+// Coefficient from the completed postorder traversal.
+fn ind_slot_coef(c,x,s){
   if(vtag(x+32,s)!=1){return 0;}
   let t=vnum(x+32,s);
-  if(t==ind){return 1;}
-  let d=ind_def(c,l,b,t);
-  if(d==0){return 0;}
-  if(d==0-2){return IND_BAD;}
+  if(t==ind_ind(c)){return 1;}
+  let p=ind_find(c,t);
+  if(p==0){return 0;}
+  if(get64(p+24)!=get64(c+72)||get64(p+32)!=2){return IND_BAD;}
+  return get64(p+40);
+}
+// Partial derivative w.r.t. the induction variable. All children have
+// already been evaluated; cycles and ambiguous definitions are rejected.
+fn ind_coef(c,d){
   let k=ik(d);
   if(k==1||k==12){return 0;}
-  if(k==2){return ind_slot_coef(c,l,b,ind,d,0,depth+1);}
-  if(k!=3){return IND_BAD;}
+  if(k==2){return ind_slot_coef(c,d,0);}
+  if(licm_pure(d)==0){return IND_BAD;}
   let op=i_f1(d);
-  let c0=ind_slot_coef(c,l,b,ind,d,0,depth+1);
-  let c1=ind_slot_coef(c,l,b,ind,d,1,depth+1);
+  let c0=ind_slot_coef(c,d,0);
+  let c1=ind_slot_coef(c,d,1);
   if(c0==IND_BAD||c1==IND_BAD){return IND_BAD;}
   if(op==1){return c0+c1;}
   if(op==2){return c0-c1;}
   if(op==3){
     if(c0==0&&c1==0){return 0;}
     if(c0==0){
-      let v=ind_const_slot(c,l,b,d,0);
+      let v=ind_const_slot(c,d,0);
       if(v==IND_NOCONST){return IND_BAD;}
       return c1*v;
     }
     if(c1==0){
-      let v=ind_const_slot(c,l,b,d,1);
+      let v=ind_const_slot(c,d,1);
       if(v==IND_NOCONST){return IND_BAD;}
       return c0*v;
     }
     return IND_BAD;
   }
   if(op==9){
+    if(c1!=0){return IND_BAD;}
     if(c0==0){return 0;}
-    let v=ind_const_slot(c,l,b,d,1);
+    let v=ind_const_slot(c,d,1);
     if(v==IND_NOCONST){return IND_BAD;}
     return c0<<(v&63);
   }
-  if(op==10){
-    if(c0==0){return 0;}
+  if(op==10||op==IR_U64_USHR){
+    if(c0==0&&c1==0){return 0;}
     return IND_BAD;
   }
   // / % & | ^ and comparisons: invariant only when neither operand depends on i
   if(c0==0&&c1==0){return 0;}
   return IND_BAD;
 }
-fn ind_collect_t(c,f,l,b,t,ind){
-  if(t==ind){return 0;}
-  let d=ind_def(c,l,b,t);
-  if(d==0||d==0-2){return 0;}
-  if(ind_in_list(c,d)!=0){return 0;}
-  var s=0;
-  while(s<3){
-    if(vtag(d+32,s)==1){
-      ind_collect_t(c,f,l,b,vnum(d+32,s),ind);
+// Iterative DFS, memoized by unique definition. Stack depth and postorder
+// length cannot exceed the counted definitions. No recursion limit and no
+// partial truncated chain: either the whole DAG is proved or nothing moves.
+fn ind_dag(c,t){
+  ind_set_count(c,0);
+  let ep=get64(c+72)+1;
+  put64(c+72,ep);
+  let p=ind_find(c,t);
+  if(p==0||t==ind_ind(c)){return 0;}
+  if(get64(p+8)==0-2){return IND_BAD;}
+  let stack=get64(c+32)+get64(c+40)*8;
+  let nodes=get64(c+32);
+  put64(stack,p);put64(stack+8,0);
+  put64(p+24,ep);put64(p+32,1);
+  var depth=1;
+  while(depth>0){
+    let frame=stack+(depth-1)*16;
+    let row=get64(frame);
+    let d=get64(row+8);
+    let k=ik(d);
+    if(k!=1&&k!=2&&k!=12&&licm_pure(d)==0){return IND_BAD;}
+    let s=get64(frame+8);
+    let nargs=(k==2)+(k==3)*2;
+    if(s<nargs){
+      put64(frame+8,s+1);
+      if(vtag(d+32,s)==1&&vnum(d+32,s)!=ind_ind(c)){
+        let child=ind_find(c,vnum(d+32,s));
+        if(child!=0){
+          if(get64(child+8)==0-2){return IND_BAD;}
+          if(get64(child+24)==ep){
+            if(get64(child+32)==1){return IND_BAD;}// back edge in expression DAG
+          }else{
+            if(depth>=get64(c+40)){return IND_BAD;}// counted-storage invariant
+            let next=stack+depth*16;
+            put64(next,child);put64(next+8,0);
+            put64(child+24,ep);put64(child+32,1);
+            depth=depth+1;
+          }
+        }
+      }
+    }else{
+      let coef=ind_coef(c,d);
+      if(coef==IND_BAD){return IND_BAD;}
+      put64(row+40,coef);put64(row+32,2);
+      let n=ind_count(c);
+      if(n>=get64(c+40)){return IND_BAD;}// counted-storage invariant
+      put64(nodes+n*8,d);ind_set_count(c,n+1);
+      depth=depth-1;
     }
-    s=s+1;
   }
-  ind_push(c,d);
-  return 0;
+  return get64(p+40);
 }
-fn ind_in_body(y,l,b){
-  var x=l;
-  while(x!=0){
-    if(x==y){return 1;}
-    if(x==b){break;}
-    x=i_next(x);
-  }
-  return 0;
-}
-// Whether a use is legal: it must be inside the loop body; intermediates may only be used by instructions in the chain.
-fn ind_use_ok(f,c,l,b,base_t,d,y){
-  if(ind_in_body(y,l,b)==0){return 0;}
-  if(d!=base_t&&ind_in_list(c,y)==0){return 0;}
+// Every use of a collected intermediate must also be in the chain. Only
+// the final address may be used elsewhere in the loop, never after it.
+fn ind_use_ok(c,body,base_t,t,y){
+  if(ind_marked(c,t)==0){return 1;}
+  if(body==0){return 0;}
+  if(t!=base_t&&ind_in_list(c,y)==0){return 0;}
   return 1;
 }
 // Intermediates on the chain may only be used inside the chain; B may be used freely in the loop body, but not outside it.
@@ -191,35 +256,28 @@ fn ind_use_ok(f,c,l,b,base_t,d,y){
 // Looking only at slots 0..2 misses an intermediate passed out as an argument, so after moving the chain
 // the argument gets the old value. That is how as.zcr broke compiling itself with --opt: a stripped address was passed as an argument.
 fn ind_uses_ok(f,c,l,b,base_t){
-  var i=0;
-  while(i<ind_count(c)){
-    let d=i_dst(ind_node(c,i));
-    let tail=fn_tail(f);
-    var y=fn_head(f);
-    while(y!=0){
-      var s=0;
-      while(s<3){
-        if(vtag(y+32,s)==1&&vnum(y+32,s)==d){
-          if(ind_use_ok(f,c,l,b,base_t,d,y)==0){return 0;}
-        }
-        s=s+1;
-      }
-      let k=ik(y);
-      if(k==9||k==13){
-        let ap=i_argp(y);
-        var j=0;
-        while(j<i_nargs(y)){
-          if(get64(ap+j*16)==1&&
-            get64(ap+j*16+8)==d){
-            if(ind_use_ok(f,c,l,b,base_t,d,y)==0){return 0;}
-          }
-          j=j+1;
-        }
-      }
-      if(y==tail){break;}
-      y=i_next(y);
+  var body=0;
+  let tail=fn_tail(f);
+  var y=fn_head(f);
+  while(y!=0){
+    if(y==l){body=1;}
+    var s=0;
+    while(s<3){
+      if(vtag(y+32,s)==1&&ind_use_ok(c,body,base_t,vnum(y+32,s),y)==0){return 0;}
+      s=s+1;
     }
-    i=i+1;
+    let k=ik(y);
+    if(k==9||k==13){
+      let ap=i_argp(y);
+      var j=0;
+      while(j<i_nargs(y)){
+        if(get64(ap+j*16)==1&&ind_use_ok(c,body,base_t,get64(ap+j*16+8),y)==0){return 0;}
+        j=j+1;
+      }
+    }
+    if(y==b){body=0;}
+    if(y==tail){break;}
+    y=i_next(y);
   }
   return 1;
 }
@@ -358,7 +416,7 @@ fn ind_try(h,c,f,l,b,stack_x64){
   }
   if(ent>1){return 0;}
   if(ent==1&&entx!=prev){return 0;}
-  ind_index(c,l,b);
+  ind_index(c,h,l,b);
   let ind=ind_ind(c);
   var x=i_next(l);
   while(x!=0){
@@ -366,10 +424,8 @@ fn ind_try(h,c,f,l,b,stack_x64){
     if((k==4||k==5)&&vtag(x+32,0)==1){
       let base_t=vnum(x+32,0);
       if(base_t!=ind){
-        let coef=ind_slot_coef(c,l,b,ind,x,0,0);
+        let coef=ind_dag(c,base_t);
         if(coef!=IND_BAD&&coef!=0){
-          ind_set_count(c,0);
-          ind_collect_t(c,f,l,b,base_t,ind);
           if(ind_count(c)>0&&ind_uses_ok(f,c,l,b,base_t)!=0){
             let delta=coef*ind_step(c);
             if(delta!=0&&(stack_x64==0||ind_single_add(c)==0)){
@@ -394,9 +450,12 @@ fn ind_try(h,c,f,l,b,stack_x64){
   return 0;
 }
 fn ind_func(h,c,f,labels,stack_x64){
-  var budget=128;
   var changed=1;
-  while(changed!=0&&budget>0){
+  // A successful transform moves at least one expression node across a
+  // loop header, strictly earlier. Its new self-dependent recurrence cannot
+  // enter another expression DAG (DFS rejects cycles). This is a finite
+  // sequence of moves, not a fixed transform budget.
+  while(changed!=0){
     changed=0;
     licm_labels_restart(labels);
     var b=fn_head(f);
@@ -410,7 +469,6 @@ fn ind_func(h,c,f,labels,stack_x64){
           l=licm_label_before(labels,f,b,i_imm(b));
         }
         if(l!=0&&ind_try(h,c,f,l,b,stack_x64)!=0){
-          budget=budget-1;
           changed=1;
           break;
         }
@@ -422,16 +480,18 @@ fn ind_func(h,c,f,labels,stack_x64){
   return 0;
 }
 fn ind_module(h,stack_x64){
-  let c=alloc(IND_DEF_EPOCH+8);
-  put64(c+IND_DEF_MAP,alloc(TMP_MAX*16));
-  zcr_memset(get64(c+IND_DEF_MAP),0,TMP_MAX*16);
-  put64(c+IND_DEF_EPOCH,0);
-  let labels=alloc(LICM_LABEL_BYTES);
-  licm_labels_init(labels);
+  let c=alloc(IND_CTX_BYTES);
+  zcr_memset(c,0,IND_CTX_BYTES);
+  let cap=licm_label_capacity(h);
+  let labels=fn_meta_alloc(24+cap*16);
+  licm_labels_init_sized(labels,cap);
   var f=fns(h);
   while(f!=0){
     ind_func(h,c,f,labels,stack_x64);
     f=get64(f);
   }
+  if(get64(c+32)!=0){fn_meta_free(get64(c+32),get64(c+40)*24);}
+  if(get64(c+48)!=0){fn_meta_free(get64(c+48),get64(c+56)*IND_ROW);}
+  fn_meta_free(labels,24+cap*16);
   return 0;
 }
