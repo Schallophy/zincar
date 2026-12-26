@@ -66,6 +66,19 @@ the resulting program. Whole-function use counts (including loop back-edges)
 drive a deletion worklist, and another reachability walk removes callees
 or data made unreachable by the optimization.
 
+
+Interprocedural constant propagation computes monotone argument and result
+facts over the direct call graph before rewriting any instructions. Metadata
+is sized from the module's functions, parameters, and call edges, rather than
+a fixed function or arity threshold. Unknown values, conflicting callers,
+and unresolved recursive facts remain dynamic. Straight-line scalar leaves
+also have a call-site abstract evaluator: constant actual inputs can expose
+a constant result through a long call chain without copying function bodies
+or waiting for every callee's module-wide summary. A known return value does
+not prove a call is pure or terminating; the original call is still executed.
+Hosted C ABI functions have external callers and are not specialized by this
+closed-world pass.
+
 ## 0. Conclusion
 
 **The recommended approach is the hybrid one:**

@@ -1283,9 +1283,9 @@ fn opt_mul_norm(f,cc){
 // 0 = not yet observed, 1 = one constant, 2 = dynamic/conflicting. A pending
 // value is not a proof: seed unresolved facts as dynamic and drain once more
 // before using any result. No call graph cloning or recursive evaluation.
-const IPA_ROW_BYTES = 48;
+const IPA_ROW_BYTES = 56;
 const IPA_EDGE_BYTES = 16;
-const IPA_STATE_BYTES = 80;
+const IPA_STATE_BYTES = 96;
 fn opt_ipa_sub(y,j,t){
  var s=0;
  while(s<3){if(vtag(y+32,s)==2&&vnum(y+32,s)==j){vset(y+32,s,1,t);}s=s+1;}
@@ -1302,7 +1302,7 @@ fn opt_ipa_max(ff){
  return mx;
 }
 // Map canonical IR name records to rows; identity is the same lookup used by
-// fn_find. Row: function, parameter facts, return fact, reverse edges, queued.
+// fn_find. Row: function, parameter facts, return fact, reverse edges, queued, scalar leaf flag.
 fn ipa_lookup(s,name){
  let table=get64(s);let cap=get64(s+16);
  var k=((name>>4)^(name>>13))&(cap-1);
@@ -1330,13 +1330,13 @@ fn ipa_enqueue(s,row){
  if(get64(row+40)!=0){return 0;}
  let tail=get64(s+48);let n=get64(s+24);
  put64(get64(s+32)+tail*8,row);
- put64(s+48,(tail+1)%n);put64(s+56,get64(s+56)+1);put64(row+40,1);
+ var next=tail+1;if(next==n){next=0;}put64(s+48,next);put64(s+56,get64(s+56)+1);put64(row+40,1);
  return 0;
 }
 fn ipa_dequeue(s){
  let head=get64(s+40);let n=get64(s+24);
  let row=get64(get64(s+32)+head*8);
- put64(s+40,(head+1)%n);put64(s+56,get64(s+56)-1);put64(row+40,0);
+ var next=head+1;if(next==n){next=0;}put64(s+40,next);put64(s+56,get64(s+56)-1);put64(row+40,0);
  return row;
 }
 fn ipa_arg(s,row,j,tag,value){
@@ -1396,6 +1396,45 @@ fn ipa_split_call(h,f,x,value){
  put64(nd+104,after);put64(x+104,nd);put64(x+8,0-1);
  if(fn_tail(f)==x){put64(f+32,nd);}
 }
+// Straight-line scalar leaves have a cheap call-site transfer function.
+// Evaluating their IR abstractly on constant actual arguments batches facts
+// through long chains of calls in one caller scan, even if other sites pass
+// dynamic arguments. This is not inlining: the call is still executed.
+fn ipa_leaf(f){
+ var x=fn_head(f);
+ while(x!=0){
+  let k=ik(x);
+  if(k==10){return i_next(x)==0&&i_dst(x)==0;}
+  if(k!=1&&k!=2&&k!=3){return 0;}
+  x=i_next(x);
+ }
+ return 0;
+}
+fn ipa_eval_leaf(s,row,x,target,out){
+ let ls=get64(s+80);let lr=get64(s+88);
+ let params=get64(lr+8);let ap=i_argp(x);var j=0;
+ while(j<i_nargs(x)){
+  if(ipa_value(s,row,get64(ap+j*16),get64(ap+j*16+8),out)!=1){return 0;}
+  put64(params+j*16,1);put64(params+j*16+8,get64(out));j=j+1;
+ }
+ let other=alloc(8);put64(other,0);
+ ipa_new_block(ls);
+ var y=fn_head(get64(target));
+ while(y!=0){
+  let k=ik(y);
+  if(k==1){ipa_define(ls,i_dst(y),1,i_imm(y));}
+  else if(k==2){
+   if(ipa_slot(ls,lr,y,0,out)!=1){return 0;}
+   ipa_define(ls,i_dst(y),1,get64(out));
+  }else if(k==3){
+   if(ipa_binary(ls,lr,y,out,other,0)!=1){return 0;}
+   ipa_define(ls,i_dst(y),1,get64(out));
+  }else if(k==10){return ipa_slot(ls,lr,y,0,out)==1;}
+  else{return 0;}
+  y=i_next(y);
+ }
+ return 0;
+}
 fn ipa_call(h,s,row,x,a,apply){
  var target=0;
  if(ik(x)==9){target=ipa_lookup(s,i_f1(x));}
@@ -1420,7 +1459,10 @@ fn ipa_call(h,s,row,x,a,apply){
  }
  if(i_dst(x)>=0){
   let d=i_dst(x);var tag=2;var value=0;
-  if(target!=0){tag=get64(target+16);value=get64(target+24);}
+  if(target!=0){
+   tag=get64(target+16);value=get64(target+24);
+   if(get64(target+48)!=0&&ipa_eval_leaf(s,row,x,target,a)){tag=1;value=get64(a);}
+  }
   ipa_define(s,d,tag,value);
   if(apply&&tag==1){ipa_split_call(h,get64(row),x,value);}
  }
@@ -1493,9 +1535,10 @@ fn opt_ipa(h){
  if(c_abi(h)!=0){return 0;} // Exported functions and indirect calls have open callers.
  let n=ir_fn_count(h);if(n<=0){return 0;}
  // Count actual records; no arbitrary function or parameter threshold.
- var np=0;var nc=0;var mx=0;var f=fns(h);
+ var np=0;var nc=0;var mx=0;var leaf_mx=0;var leaf_np=0;var f=fns(h);
  while(f!=0){
   np=np+fn_np(f);let fm=opt_ipa_max(f);if(fm>mx){mx=fm;}
+  if(ipa_leaf(f)){if(fm>leaf_mx){leaf_mx=fm;}if(fn_np(f)>leaf_np){leaf_np=fn_np(f);}}
   var x=fn_head(f);
   while(x!=0){if(ik(x)==9){nc=nc+1;}x=i_next(x);}
   f=get64(f);
@@ -1508,10 +1551,15 @@ fn opt_ipa(h){
  let queue=fn_meta_alloc(n*8);
  let temps=fn_meta_alloc((mx+1)*24);zcr_memset(temps,0,(mx+1)*24);
  let s=alloc(IPA_STATE_BYTES);zcr_memset(s,0,IPA_STATE_BYTES);
+ let ls=alloc(IPA_STATE_BYTES);zcr_memset(ls,0,IPA_STATE_BYTES);
+ let lr=alloc(IPA_ROW_BYTES);zcr_memset(lr,0,IPA_ROW_BYTES);
+ let leaf_temps=fn_meta_alloc((leaf_mx+1)*24);zcr_memset(leaf_temps,0,(leaf_mx+1)*24);
+ let leaf_params=fn_meta_alloc((leaf_np+1)*16);
+ put64(ls+64,leaf_temps);put64(lr+8,leaf_params);put64(s+80,ls);put64(s+88,lr);
  put64(s,map);put64(s+8,rows);put64(s+16,cap);put64(s+24,n);put64(s+32,queue);put64(s+64,temps);
  f=fns(h);var i=0;var p=0;
  while(f!=0){
-  let row=rows+i*IPA_ROW_BYTES;put64(row,f);put64(row+8,params+p*16);
+  let row=rows+i*IPA_ROW_BYTES;put64(row,f);put64(row+8,params+p*16);put64(row+48,ipa_leaf(f));
   ipa_insert(s,fn_name(f),row);p=p+fn_np(f);
   if(zcr_strcmp(sdata(fn_name(f)),"main")==0){
    // The process entry has external arguments.
@@ -1555,6 +1603,7 @@ fn opt_ipa(h){
   i=i+1;
  }
  fn_meta_free(temps,(mx+1)*24);fn_meta_free(queue,n*8);
+ fn_meta_free(leaf_temps,(leaf_mx+1)*24);fn_meta_free(leaf_params,(leaf_np+1)*16);
  fn_meta_free(edges,(nc+1)*IPA_EDGE_BYTES);fn_meta_free(params,(np+1)*16);
  fn_meta_free(rows,n*IPA_ROW_BYTES);fn_meta_free(map,cap*16);
  return 0;
