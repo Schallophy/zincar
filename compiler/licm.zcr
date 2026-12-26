@@ -16,7 +16,6 @@
 // defined in the loop body, and the instruction's own dst must not be redefined there. This
 // avoids a dominator tree and never hoists a loop-carried value by mistake.
 include "ir.zcr";
-const LICM_BUDGET=256;// max moved instructions per function
 fn licm_is_ctrl(x){
   let k=ik(x);
   return k==7||k==8;
@@ -443,9 +442,12 @@ fn licm_hoist_consts(h,f,l,b,after){
   return 1;
 }
 fn licm_func(h,f,labels,defs){
-  var budget=LICM_BUDGET;
   var changed=1;
-  while(changed!=0&&budget>0){
+  // Every move crosses a loop header in the earlier direction. Constant
+  // hoisting removes at least one original large immediate from a Binop;
+  // the new Const does not introduce further candidates. A finite function
+  // therefore reaches a fixed point without a guessed movement count.
+  while(changed!=0){
     changed=0;
     licm_labels_restart(labels);
     var indexed=0;
@@ -465,7 +467,6 @@ fn licm_func(h,f,labels,defs){
             // definition table. A moved instruction restarts both indexes.
             if(indexed==0){licm_defs_build(defs,f);indexed=1;}
             if(licm_try(h,f,l,last,defs)!=0){
-              budget=budget-1;
               changed=1;
               break;
             }

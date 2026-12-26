@@ -662,5 +662,47 @@ fn main(hp, sp) i64 {
               tst_code(r) == 0 && opt_count(ir, n, "add i64 %") == 1 &&
               opt_count(ir, n, "ret i64 42") == 0);
 
+    // Reverse-ordered loop-carried copies need more than 64 forward scans.
+    // The load must reach the first variable even when it contributes unknown
+    // high bits. In the narrowed case the only surviving mask is at the load.
+    var jm=0;
+    while(jm<2){
+        var jp=tst_append(casbuf,0,"fn maskchain(n:i64,p:*i64) i64 {\n");
+        var ji=0;
+        while(ji<80){
+            jp=tst_append(casbuf,jp,"var a");
+            jp=tst_append_dec(casbuf,jp,ji);
+            jp=tst_append(casbuf,jp,"=0;\n");
+            ji=ji+1;
+        }
+        jp=tst_append(casbuf,jp,"var j=0; while j<n {\n");
+        ji=0;
+        while(ji<79){
+            jp=tst_append(casbuf,jp,"a");
+            jp=tst_append_dec(casbuf,jp,ji);
+            jp=tst_append(casbuf,jp,"=a");
+            jp=tst_append_dec(casbuf,jp,ji+1);
+            jp=tst_append(casbuf,jp,";\n");
+            ji=ji+1;
+        }
+        jp=tst_append(casbuf,jp,"a79=p[0]");
+        if(jm==0){jp=tst_append(casbuf,jp," & 255");}
+        jp=tst_append(casbuf,jp,"; j=j+1; } return a0 & 255; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=298; return maskchain(80,p); }\n");
+        if(tst_write_n(src,casbuf,jp,env)!=0){tst_bad(st,"cannot write long bit-join chain");return tst_summary(st,"opt");}
+        r=opt_ir(z1,src,tflag,env,"--no-inline","",1,ir,OPT_IR_CAP-1);
+        n=tst_len(r);
+        bn=opt_fn_body(ir,n,"maskchain",body,65535);
+        if(jm==0){
+            opt_check(st,"known bits converge across 80 reverse dependencies",
+                tst_code(r)==0&&bn>0&&opt_count(body,bn," & 255")==1&&opt_count(body,bn,"ret t0")==1);
+        }else{
+            opt_check(st,"unknown bits propagate across the entire reverse dependency chain",
+                tst_code(r)==0&&bn>0&&opt_count(body,bn," & 255")==1&&opt_count(body,bn,"ret t0")==0);
+        }
+        opt_rc(st,"long bit-join chain retains runtime result",
+            opt_run(z1,zas,src,tflag,env,"--no-inline","",1,cas,bin,casbuf,binbuf,OPT_IR_CAP-1),42);
+        jm=jm+1;
+    }
+
     return tst_summary(st, "opt");
 }
