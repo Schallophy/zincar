@@ -107,7 +107,7 @@ fn il_tmp_max(f){
   return m;
 }
 // State: function index, slots, reusable label index, label slots, label epoch,
-// reusable generated-label cache and its capacity.
+// reusable generated-label cache and its capacity, hosted/open-world flag.
 // IR's interned name identity is shared by the call graph and symbol table.
 fn il_fn_slot(s,name){
  let table=get64(s);let mask=get64(s+8)-1;
@@ -439,7 +439,7 @@ fn il_caller_budget(f,credit,s){
    let na=i_nargs(x);
    if(na>6){n=n+2*(na-6);}
    let p=il_fn_slot(s,i_f1(x));
-   if(get64(p)!=0){
+   if(get64(s+56)==0&&get64(p)!=0){
     let share=credit/(get64(p+16)+1);
     if(share>removal){removal=share;}
    }
@@ -453,7 +453,8 @@ fn il_site_credit(x,credit,s){
  let shares=get64(il_fn_slot(s,i_f1(x))+16);
  // A body already shared by many sites is less likely to be profitable to
  // duplicate. A single-site callee can often disappear after inlining.
- var cap=credit+2*na+credit/(shares+1);
+ var cap=credit+2*na;
+ if(get64(s+56)==0){cap=cap+credit/(shares+1);}
  var j=0;
  while(j<na){
   if(get64(ap+j*16)==0){cap=cap+2;}
@@ -533,9 +534,17 @@ fn il_module(h,credit,extended){
  let table=sys_mem_alloc(slots*24);
  if(table<=0){return 0;}
  zcr_memset(table,0,slots*24);
- let s=alloc(56);
- zcr_memset(s,0,56);
+ let s=alloc(64);
+ zcr_memset(s,0,64);
  put64(s,table);put64(s+8,slots);
+ // A hosted module keeps all callable definitions live (open-world DCE).
+ // Unlike a closed native program, cloned bodies cannot be credited against
+ // the eventual removal of the original function. Charge a conservative
+ // call-elimination benefit in this case.
+ let hosted=c_abi(h)!=0;
+ put64(s+56,hosted);
+ var allowance=credit;
+ if(hosted){allowance=credit/2;}
  var f=fns(h);
  while(f!=0){
   let name=fn_name(f);let p=il_fn_slot(s,name);
@@ -556,7 +565,7 @@ fn il_module(h,credit,extended){
  }
  f=fns(h);
  while(f!=0){
-  inline_func(h,f,credit,extended,s);
+  inline_func(h,f,allowance,extended,s);
   f=get64(f);
  }
  if(get64(s+16)>0){fn_meta_free(get64(s+16),get64(s+24)*24);}
