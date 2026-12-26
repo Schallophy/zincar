@@ -21,16 +21,16 @@ sh tools/package-native.sh install --from-source "$HOME/.local/bin"
 This publishes one verified executable without changing PATH or overwriting a
 different file. Use `zincar check`, `zincar build` and `zincar run` when its
 directory is on PATH. Otherwise invoke the executable by its full path.
-The examples below also describe the checkout launcher, which is still needed
-for development commands and Intel Mac installation. It requires Python
-3.9 or later. Checkout installation is local to the checkout, under `.build/`,
+The examples below also describe the checkout launcher, which is needed
+for development commands and Intel Mac installation. Checkout tooling needs
+no Python runtime. Checkout installation is local to the checkout, under `.build/`,
 and does not install a system command, change your PATH, or require pip. On
 POSIX, after installation you may add the checkout's `bin/` to your PATH or
 link `bin/zincar` into an existing PATH directory. Keep the checkout with
 its installed tools; when Clang is available on Linux x86-64 or Apple Silicon,
 the installer also builds the standalone native driver and `bin/zincar`
 dispatches supported commands to it. Without Clang, installation still
-succeeds and uses the Python/source launcher and installed JIT path.
+succeeds and uses the source launcher and installed JIT path.
 
 Keep the printed commit ID if you want someone else to reproduce your build.
 Create `first.zcr` in this directory. The file is a complete program:
@@ -68,7 +68,7 @@ commands without the source checkout, Clang or Python at runtime.
 Run these commands from a POSIX shell:
 
 ```sh
-python3 tools/bootstrap.py --install
+sh tools/bootstrap.sh --install
 ./bin/zincar build first.zcr -o first
 ./first
 ```
@@ -77,8 +77,15 @@ On Apple Silicon macOS and Linux x86-64, `./bin/zincar run first.zcr` runs a sin
 the installed native JIT with optimization enabled by default, without creating a cache or
 executable. On Windows x64, `.\bin\zincar.cmd run first.zcr` runs the same installed JIT path.
 When a valid standalone native driver is installed and current on Linux/macOS, `bin/zincar`
-validates and dispatches `run`, `build` and `check` to it (falling back to the Python launcher
-when it is absent, stale or unsupported). On Windows x64, build the standalone
+is a shell entry that validates and dispatches `build`, `check`, `run` (including `--native`
+and `--cache`), `emit-elf-asm`, `emit-macho-asm`, `emit-c-abi`, `stack-report`,
+`rebootstrap`, `--backend=llvm` builds, `run --native --backend=llvm`, `test` (including
+`--cached` and CI strict partitions) and project `zincar.pkg` defaults for
+build/check/run/emit/stack-report/emit-c-abi without invoking Python. The launcher
+file itself is POSIX shell; when no installed native driver is usable it uses the
+native source tool helper `tools/checkout-tools.sh`. Source-JIT execution uses
+native hosts on Linux x86-64/AArch64 and both macOS architectures, with installed
+manifests validated by `tools/jit-status.sh`. On Windows x64, build the standalone
 `zincar.exe` candidate with `sh tools/package-native.sh build --from-source` in Git Bash.
 `./bin/zincar run --cache first.zcr` is the explicit opt-in
 repeat-run cache described in [the installed JIT contract](jit-run.md#opt-in-repeat-run-cache).
@@ -97,14 +104,13 @@ With Clang/lld and the Windows SDK available for source installation, run
 these commands from PowerShell in the checkout root:
 
 ```powershell
-python tools/bootstrap.py --install
+pwsh -NoProfile -File tools/bootstrap.ps1 -Install
 .\bin\zincar.cmd build first.zcr -o first.exe
 .\first.exe
 $LASTEXITCODE
 ```
 
-Use `python --version` to check the interpreter. If you use the Python launcher
-instead, use `py -3` in place of `python`. For usage, run `.\bin\zincar.cmd --help`.
+For usage, run `.\bin\zincar.cmd --help`.
 Alternatively, `.\bin\zincar.cmd run first.zcr` runs the file through
 the [installed Windows JIT](jit-windows.md) without creating an executable.
 A standalone Windows single-binary `zincar.exe` candidate can also be built and
@@ -128,7 +134,7 @@ unoptimized baselines, while `--opt` remains accepted. To pass
 the run command's `--` separator. Re-run source installation to update
 installed JIT tools when upgrading.
 
-Default and explicit checked builds share cache entries in the Python source-launch build path;
+Default and explicit checked builds share cache entries in the source-launch build path;
 neither reuses an unchecked entry. The dispatched standalone native driver builds the requested
 output directly without a sidecar build cache. New code should use checked APIs and keep `unsafe`
 scopes small. Prefer `--raw` only when deliberately running legacy code.
@@ -396,16 +402,16 @@ extractor reads the named Markdown fences. The test checks the first
 program's output and the undefined-variable diagnostic, using the exact
 source shown above.
 
-- **Linux/macOS:** `python3 tools/bootstrap.py --install` builds and installs
+- **Linux/macOS:** `sh tools/bootstrap.sh --install` builds and installs
 the compiler, assembler, installed script tools, and (when Clang is available)
 the standalone native driver on Linux x86-64 and Apple Silicon.
 List suites with `./bin/zincar test --list`. Run the strict
   suite and trust checks with `./bin/zincar test --trust`.
   The full suite uses host developer tools such as Clang; see the repository's
   [workflows](../.github/workflows) and [macOS notes](../MAC.md).
-- **Windows:** `python tools/bootstrap.py --cold` runs the native source
-  bootstrap and Windows suite. `python -I -B tests/windows_install.py`
-  is the separate source-installation and recovery check.
+- **Windows:** `pwsh -NoProfile -File tools/bootstrap.ps1 -Install` installs the
+  checkout tools, and `pwsh -NoProfile -File tools/bootstrap.ps1 -Cold` runs the
+  native source bootstrap. Build and run examples through `.\bin\zincar.cmd`.
 
 To upgrade or compare revisions, use a **fresh checkout** at a chosen commit,
 repeat the install above and rebuild your program. This keeps the old
@@ -418,8 +424,10 @@ git checkout --detach YOUR_COMMIT_SHA
 ```
 
 To reproduce the compiler itself from source without reusing installed
-tools, run `sh tools/bootstrap.sh --cold` on Linux x86-64 and either
-native Mac architecture, or `pwsh -File tools/bootstrap.ps1 -Cold` on
-Windows x64. This verifies source-only native bootstrap without Python;
-it does not install the CLI. The historical verifier remains available
-during migration through `tools/bootstrap.py --cold`.
+tools, run `sh tools/bootstrap.sh --cold` on Linux x86-64 and either native Mac
+architecture, or `pwsh -NoProfile -File tools/bootstrap.ps1 -Cold` on Windows
+x64. This verifies source-only native bootstrap without installing the CLI;
+the native entries also support `--install` (Windows `-Install`), `--audit`
+(`-Audit`), `--toolchain` (`-Toolchain`), `--verify-sources`
+(`-VerifySources`), `--manifest-only` (`-ManifestOnly`) and `--verbose`
+(`-VerboseOutput`) (see the [bootstrap specification](../spec/bootstrap.md)).

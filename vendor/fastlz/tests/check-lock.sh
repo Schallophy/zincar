@@ -1,64 +1,54 @@
 #!/bin/sh
-# Verify the single provenance manifest against the committed source artifacts.
+# Verify the FastLZ provenance manifest against the committed source artifacts.
 set -eu
-HERE=$(cd "$(dirname "$0")" && pwd)
-exec python3 -I -B - "$HERE/.." <<'PY'
-import hashlib
-from pathlib import Path
-import re
-import sys
-import tomllib
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT=$(CDPATH= cd -- "$HERE/.." && pwd -P)
+LOCK="$ROOT/vendor.lock"
+HASH=sha256sum
+command -v sha256sum >/dev/null 2>&1 || HASH="shasum -a 256"
 
-root = Path(sys.argv[1]).resolve()
-meta = tomllib.loads((root / "vendor.lock").read_text(encoding="utf-8"))
-upstream = meta["upstream"]
-assert upstream["url"] == "https://github.com/ariya/FastLZ"
-assert re.fullmatch(r"[0-9a-f]{40}", upstream["commit"])
-assert upstream["license"] == "MIT" and upstream["license_file"] == "LICENSE"
-assert meta["conversion"]["entries"] == [
-    "fastlz_compress_level", "fastlz_decompress", "fastlz_compress"
-]
-assert meta["conversion"]["defines"] == ["FASTLZ_USE_MEMMOVE=0"]
-assert meta["conversion"]["module"] == "fastlz"
-assert "unsafe module" in meta["zincar_compiler"]["required_language_features"]
-assert meta["zincar_compiler"]["compiler_dependency_on_clang"].startswith("none ")
+file_sha() { $HASH "$1" | cut -d ' ' -f 1 | tr -d '\r'; }
+check_hash() {
+    rel=$1 digest=$2
+    printf '%s\n' "$digest" | grep -Eq '^[0-9a-f]{64}$' || { echo "FAIL invalid digest: $rel" >&2; exit 1; }
+    [ -f "$ROOT/$rel" ] || { echo "FAIL missing: $rel" >&2; exit 1; }
+    [ "$(file_sha "$ROOT/$rel")" = "$digest" ] || { echo "FAIL hash: $rel" >&2; exit 1; }
+    echo "PASS lock hash $rel"
+}
+upstream_sha() {
+    sed -n "s/^ *\"$1 sha256=\([0-9a-f][0-9a-f]*\)\",\{0,1\}$/\1/p" "$LOCK" | head -n 1
+}
+section_sha() {
+    awk -v section="$1" '
+        $0 == "[" section "]" { inside = 1; next }
+        inside && /^\[/ { exit }
+        inside && /^sha256 = "/ { gsub(/[^0-9a-f]/, ""); print; exit }
+    ' "$LOCK"
+}
+grep -Fq 'url = "https://github.com/ariya/FastLZ"' "$LOCK"
+grep -Eq '^commit = "[0-9a-f]{40}"$' "$LOCK"
+grep -Fq 'license = "MIT"' "$LOCK" && grep -Fq 'license_file = "LICENSE"' "$LOCK"
+grep -Fq 'entries = ["fastlz_compress_level", "fastlz_decompress", "fastlz_compress"]' "$LOCK"
+grep -Fq '"FASTLZ_USE_MEMMOVE=0"' "$LOCK"
+grep -Fq 'module = "fastlz"' "$LOCK"
+grep -Fq 'unsafe module' "$LOCK"
+grep -Fq 'compiler_dependency_on_clang = "none ' "$LOCK"
 
-def check(relative, digest):
-    assert re.fullmatch(r"[0-9a-f]{64}", digest), relative
-    path = root / relative
-    assert path.resolve().is_relative_to(root), relative
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, relative
-    print("PASS lock hash", relative)
+check_hash LICENSE "$(upstream_sha LICENSE)"
+check_hash upstream/fastlz.c "$(upstream_sha fastlz.c)"
+check_hash upstream/fastlz.h "$(upstream_sha fastlz.h)"
+check_hash baseline/fastlz.zcr "$(section_sha baseline)"
+check_hash src/fastlz.zcr "$(section_sha output)"
+cmp -s "$ROOT/baseline/fastlz.zcr" "$ROOT/src/fastlz.zcr"
+[ "$(find "$ROOT/patches" -name '*.patch' -type f | wc -l | tr -d ' ')" = 0 ]
 
-files = {}
-for entry in upstream["files"]:
-    name, digest = entry.split(" sha256=", 1)
-    assert name not in files
-    files[name] = digest
-assert set(files) == {"LICENSE", "fastlz.c", "fastlz.h"}
-for name, digest in files.items():
-    check(name if name == "LICENSE" else f"upstream/{name}", digest)
-
-patches = set()
-for entry in meta["patches"]["files"]:
-    path, digest = entry.split(" sha256=", 1)
-    assert path.startswith("patches/") and path not in patches
-    patches.add(path)
-    check(path, digest)
-assert patches == {str(p.relative_to(root)) for p in (root / "patches").glob("*.patch")}
-assert not patches, "FastLZ conversion needs no persistent manual patches"
-for section, required in (("baseline", "baseline/fastlz.zcr"), ("output", "src/fastlz.zcr")):
-    item = meta[section]
-    assert item["file"] == required
-    check(item["file"], item["sha256"])
-assert (root / "baseline/fastlz.zcr").read_bytes() == (root / "src/fastlz.zcr").read_bytes()
-
-source = (root / "src/fastlz.zcr").read_text(encoding="utf-8")
-assert "\nunsafe module fastlz;\n" in source
-for name in ("fastlz_compress_level", "fastlz_decompress", "fastlz_compress"):
-    assert re.search(rf"^pub fn {name}\(", source, re.MULTILINE), name
-assert "fn fastlz_memmove(" in source and "fn flz_readu32(" in source
-assert "ztr_" not in source
-assert ".trunc_u32()" in source and ".trunc_u8()" in source
-print("PASS lock provenance, compiler contract and generated entries")
-PY
+grep -Fq 'unsafe module fastlz;' "$ROOT/src/fastlz.zcr"
+for name in fastlz_compress_level fastlz_decompress fastlz_compress; do
+    grep -Eq "^pub fn $name\\(" "$ROOT/src/fastlz.zcr"
+done
+grep -Fq 'fn fastlz_memmove(' "$ROOT/src/fastlz.zcr"
+grep -Fq 'fn flz_readu32(' "$ROOT/src/fastlz.zcr"
+! grep -Fq 'ztr_' "$ROOT/src/fastlz.zcr"
+grep -Fq '.trunc_u32()' "$ROOT/src/fastlz.zcr"
+grep -Fq '.trunc_u8()' "$ROOT/src/fastlz.zcr"
+echo "PASS lock provenance, compiler contract and generated entries"

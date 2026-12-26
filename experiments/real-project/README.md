@@ -24,7 +24,7 @@ bin/zincar run experiments/real-project/run_compare.zcr --raw -- --quick "$PATH"
 On Windows x64, from the checkout root:
 
 ```bat
-python -I -B tools/bootstrap.py --install
+sh tools/bootstrap.sh --install
 bin\zincar.cmd build experiments/real-project/zjq.zcr --raw ^
     --module-source experiments/real-project/jsonparse.zcr ^
     --module-source experiments/real-project/jsonchars.zcr -o zjq.exe

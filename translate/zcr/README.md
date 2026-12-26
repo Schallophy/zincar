@@ -46,7 +46,7 @@ Build the legacy translator and the new adapter (requires the pinned Clang
 ```sh
 cmake -S translate -B .build/translate -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build .build/translate                  # builds zincartr and zincar-cdump
-python3 tools/bootstrap.py --install            # builds ./bin/zincar
+sh tools/bootstrap.sh --install            # builds ./bin/zincar
 ./bin/zincar build translate/zcr/main.zcr --module-source lib/bytes.zcr -o .build/translate/zincar-ztr
 ```
 

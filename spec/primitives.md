@@ -10,7 +10,9 @@
 
 ## Why these four
 
-`bin/zincar` is Python because a Zincar program cannot yet do what the driver does every run:
+Historically `bin/zincar` was Python because a Zincar program could not yet do
+what the driver does every run; the POSIX entry is now a shell/native-tool
+launcher, while these are the host primitives that launcher and driver need:
 
 | Need | Linux | macOS | What the driver uses it for |
 |---|---|---|---|

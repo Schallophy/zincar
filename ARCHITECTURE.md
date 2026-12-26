@@ -50,8 +50,8 @@ zincar has exactly three waists:
 **This number must be 3, not 30.**
 Every extra waist is one more place that "must not be touched", one less area that can be replaced.
 
-**`limits` is not a fourth waist, it is data.** `layers.toml` has a `limits` layer
-and archcheck reviews it; the reasoning is written out here so the next person does not think "the waist got thicker again".
+**`limits` is not a fourth waist, it is data.** `compiler/limits.zcr` holds the
+limits and `tools/capcheck.zcr` reviews them; the reasoning is written out here so the next person does not think "the waist got thicker again".
 
 The test is the definition of a waist itself: **changing it forces others to rewrite**. Compare the three waists — change IR and every backend
 is rewritten; change the C ABI and the ecosystem is void; change the syscall wrapper and the whole user space follows. All are "N places
@@ -80,13 +80,10 @@ adding names are in `spec/v0.md §3.11`, and `tests/syscalls.zcr` keeps the spec
 The reason is hard: you cannot prove an interface is "enough" until a second implementation tries to use it.
 An interface with a single implementation always privatises, because nobody objects.
 
-> **Scope update (2026-12)**: the "daily maintenance" part of the two-implementation law is frozen. The Python side
-> (`cc/` + `asm0/`) only builds `seed/` and **no longer syncs with `compiler/`**. The table below is the pre-freeze
-> historical comparison table: it proves the interfaces were once enough, but **it is no longer the acceptance criterion for current zincar**.
->
-> The second implementation after the freeze is: **the old `zincar1` binary**, **the frozen `ir/interp.py`**,
-> **golden expected output**. zincar may diverge from Python; new optimisations change zincar only. See the Trust Anchor's
-> update below.
+> **Scope update:** the historical Python compiler/assembler and interpreter have been removed from
+> the repository. The records below document why the boundaries were shaped this way; current
+> acceptance uses inline expected values, structural assertions and native-to-native generation
+> checks. Independent restricted seeds and native test suites provide the second implementation.
 
 Landing table (pre-freeze):
 
@@ -130,7 +127,7 @@ That is the only source of the feeling "rewriting is safe" — feelings need str
 
 ### Automated Dependency Direction
 
-`layers.toml` declares the allowed dependencies, and `tools/archcheck.zcr` runs before commit.
+The compiler dependency direction is checked by its include structure and the capacity guard; the test runner executes both before running contracts.
 
 Human discipline is not a constraint; CI is. The point of this mechanism is to **abolish dependencies of the form "I remembered this was not allowed"**.
 
@@ -295,24 +292,13 @@ Code within an edition always compiles; to change edition, run `zincar migrate`.
 ## 5. Pre-commit checks
 
 ```sh
-./bin/zincar run --native tools/archcheck.zcr --raw -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # Automated Dependency Direction
-./bin/zincar test             # contract tests (pre-freeze two-implementation items are handled as history/seed items)
+./bin/zincar test             # native contract suites, capacity guard and independent trust checks
 ```
 
 No pass, no merge, no exceptions.
 
-The Trust Anchor check comes in two forms:
-
-- **after the freeze (current)**: build the current `compiler/` with the previous generation `zincar1`, then compare behaviour
-  against the old compiler/IR interpreter for the same input; finally run the three-generation hash. The hash only verifies determinism and cannot be a merge criterion on its own.
-- **reset / suspected contamination**: build `seed/` with `cc/` to get `seed1`/`seed-as`, then rebuild from them;
-  this chain can only return to the frozen snapshot and **cannot build current zincar**.
-
-**After manually fixing a bug in the lowering layer or backend you cannot just run the "current zincar1 self-compiles" round** — that copies the bug
-onward. You must keep the old compiler or IR interpreter as an independent referee; if you suspect codegen itself,
-reset from `seed/` (or the most recent rebaseline).
-
-This discipline cannot be automated into a hook (the tool does not know what you changed), so it rests on the §0 standard: a repository where "after a fix you dare not rebuild" is already dead.
+The language specifies the IR and capacity contracts; `compiler/` is the live implementation of them.
+When code and spec conflict, change the code, not the spec — unless an edition change is explicitly recorded.
 
 ---
 
@@ -321,17 +307,12 @@ This discipline cannot be automated into a hook (the tool does not know what you
 ```
 zincar/            repository root (the compiler sources are in compiler/)
   spec/          language spec — the only source of truth; everything else is its implementation
-  ir/            IR definition + printer + interpreter (reference implementation)
-  cc/            frozen seed compiler: only builds seed/, no longer follows compiler/
-    front/       lex → parse → AST → lower to IR
-    back/        IR → .cas (can be several, each backend independent)
-  asm0/          frozen Python assembler: only used for seed/
-  seed/          frozen bootstrap snapshot: Python only builds here (seed freeze / frozen 2026-12)
-  compiler/          the self-hosted implementation (limits.zcr is the only source of all capacity limits)
+  seed/          frozen restricted bootstrap snapshot (Zincar-authored)
+  compiler/      the live self-hosted implementation (limits.zcr is the single capacity source)
   bin/           build entry (30 lines of shell: start processes, connect pipes, rename — not part of the compiler)
-  tests/        contract tests (CLI only)
-  bench/        performance baselines (record numbers, prevent unconscious regression)
-  tools/        archcheck etc.
+  tests/         native contract suites and fixtures
+  bench/         performance baselines (record numbers, prevent unconscious regression)
+  tools/         native helpers, gates and formatter
 ```
 
 `spec/` sits at the top because: **it belongs to no layer, it is the referee for every layer**.

@@ -162,7 +162,7 @@ plus `experiments/global_var.zcr`, `tests/global.sh` and this document.
 ### 5.1 End to end
 
 ```sh
-PY=python3.12 tools/bootstrap.py
+sh tools/bootstrap.sh
 # the three sha256 values are equal (the old layout is byte-for-byte unchanged without globals)
 bin/zincar run experiments/global_var.zcr --raw
 # counter=5 total=45
@@ -304,7 +304,7 @@ and the diff was reviewed: only a new AST kind, new constants and shifted line n
 ## 8. Reproduction commands
 
 ```sh
-PY=python3.12 tools/bootstrap.py     # the three sha256 values are equal
+sh tools/bootstrap.sh     # the three sha256 values are equal
 B=.build/bootstrap/macos-aarch64
 $B/zincar1 experiments/global_var.zcr --target=macos-aarch64 > /tmp/g.s
 $B/zincar-as /tmp/g.s --target=macos-aarch64 > /tmp/g && chmod +x /tmp/g

@@ -171,7 +171,7 @@ fn arm_large_macho(st, z1, zas, tflag, scratch, env, native) {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: arm64.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: arm64.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -362,14 +362,7 @@ fn main(hp, sp) i64 {
         tst_bad(st, "emit=asm has no _start");
     }
 
-    let ccmain = tst_read("cc/main.py", buf, IR_CAP - 1);
-    if (ccmain >= 0 && arm_has(buf, ccmain, "clang") == 1) {
-        tst_bad(st, "cc/main.py still mentions clang -- arm64 is not independent of host tools");
-    } else {
-        tst_ok(st, "arm64 does not invoke clang when writing output to disk");
-    }
-
-    tst_out("[6/6] zincar-as AArch64 encoder + self-hosting (Python only compiles the seed)\n");
+    tst_out("[6/6] zincar-as AArch64 encoder + self-hosting\n");
     let zincaras = alloc(1024);
     tst_path(zincaras, scratch, "zincar-as.arm64");
     if (arm_compile(z1, zas, "compiler/as.zcr", tflag, "--stack=compiler", cas, zincaras, env, buf, IR_CAP - 1) == 0) {
@@ -387,54 +380,6 @@ fn main(hp, sp) i64 {
     if (live_main_modules(av, 4, main_flags) == 0 || tst_output(av, env, c1) != 0) {
         tst_bad(st, "compiling compiler/main.zcr for arm64 failed");
         return tst_summary(st, "arm64");
-    }
-
-    // zincar-as is byte-for-byte identical to the Python assembler. The reference
-    // assembler is frozen and supports exactly the forms cc/back/aarch64.py emits, so
-    // the shared input comes from that backend (--emit=asm through cc/main.py).
-    let refs = alloc(1024);
-    tst_path(refs, scratch, "reference.s");
-    let refav = alloc(8 * 8);
-    put64(refav + 0, py);
-    put64(refav + 8, "cc/main.py");
-    put64(refav + 16, "examples/hello.zcr");
-    put64(refav + 24, "--emit=asm");
-    put64(refav + 32, "--target=macos-aarch64");
-    put64(refav + 40, 0);
-    let refr = tst_capture(refav, env, buf, IR_CAP - 1);
-    if (tst_code(refr) != 0 || tst_write_n(refs, buf, tst_len(refr), env) != 0) {
-        tst_bad(st, "cc/main.py --emit=asm failed");
-        return tst_summary(st, "arm64");
-    }
-
-    let hellopy = alloc(1024);
-    tst_path(hellopy, scratch, "hello.pyasm");
-    let helloz = alloc(1024);
-    tst_path(helloz, scratch, "hello.zincaras");
-    let pyav = alloc(6 * 8);
-    put64(pyav + 0, py);
-    put64(pyav + 8, "asm0/arm64asm.py");
-    put64(pyav + 16, refs);
-    put64(pyav + 24, "-o");
-    put64(pyav + 32, hellopy);
-    put64(pyav + 40, 0);
-    if (tst_run_quiet(pyav, env) != 0) {
-        tst_bad(st, "asm0/arm64asm.py failed");
-        return tst_summary(st, "arm64");
-    }
-    put64(av + 0, zincaras);
-    put64(av + 8, refs);
-    put64(av + 16, tflag);
-    put64(av + 24, 0);
-    let hzr = tst_capture(av, env, buf, IR_CAP - 1);
-    if (tst_code(hzr) != 0 || tst_write_n(helloz, buf, tst_len(hzr), env) != 0) {
-        tst_bad(st, "zincar-as failed on reference.s");
-        return tst_summary(st, "arm64");
-    }
-    if (tst_files_equal(helloz, hellopy, env)) {
-        tst_ok(st, "zincar-as is byte-for-byte identical to asm0/arm64asm.py");
-    } else {
-        tst_bad(st, "zincar-as differs from the Python assembler");
     }
 
     // Three generations: zincar1 -> zincar2 -> zincar3.

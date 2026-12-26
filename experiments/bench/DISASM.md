@@ -167,7 +167,7 @@ register allocation acceptance shape in `spec/optimizer.md §3` (list/strscan me
 ## 6. Reproduce
 
 ```sh
-PY=python3.12 ./tools/bootstrap.py
+sh tools/bootstrap.sh
 python3.12 experiments/bench/disasm.py            # main table
 python3.12 experiments/bench/disasm.py --all      # plus every loop of every non-lib function
 python3.12 experiments/bench/disasm.py --keep /tmp/zincar-disasm

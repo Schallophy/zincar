@@ -1,7 +1,7 @@
 #!/bin/sh
 # Feature-level C -> Zincar translation tests.
 # Requires: clang-18 (reference C compiler), the built zincartr converter,
-# and a built zincar compiler (./bin/zincar from tools/bootstrap.py --install).
+# and a built zincar compiler (./bin/zincar from sh tools/bootstrap.sh --install).
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 ZTR=${ZTR:-"$ROOT/.build/translate/zincartr"}
@@ -512,19 +512,6 @@ for src in "$ROOT/translate/tests/unsupported"/*.c; do
     fi
     echo "PASS unsupported/$name"; pass=$((pass+1))
 done
-
-# Deterministic randomized differential tests against the Clang reference.
-if command -v python3 >/dev/null 2>&1; then
-    ZTR="$ZTR" ZINCAR="$ZINCAR" CLANG="$CLANG" \
-        python3 "$ROOT/translate/tests/random_diff.py" \
-        --seed "${ZTR_RANDOM_SEED:-20261219}" --count "${ZTR_RANDOM_CASES:-8}"
-    rc=$?
-    if [ "$rc" -eq 0 ]; then
-        echo "PASS randomized differential tests"; pass=$((pass+1))
-    else
-        echo "FAIL randomized differential tests"; fail=$((fail+1))
-    fi
-fi
 
 # Experimental Zincar neutral-dump translator subset (additive until parity).
 if [ -x "$ROOT/.build/translate/zincar-ztr" ]; then

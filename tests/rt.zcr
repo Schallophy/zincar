@@ -142,7 +142,7 @@ fn rt_memory_words() i64 {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: rt.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: rt.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -192,7 +192,7 @@ fn main(hp, sp) i64 {
         built = rt_build_shell(z1, zas, "compiler/irprint.zcr", ircas, irprint, tflag, env, buf, IR_CAP - 1);
     }
     if (built == 1) {
-        tst_ok(st, "Runtime tooling ready (Python only compiles the seed)");
+        tst_ok(st, "Runtime tooling ready");
     } else {
         tst_bad(st, "Tool build failed");
         return tst_summary(st, "rt");
@@ -228,34 +228,9 @@ fn main(hp, sp) i64 {
         tst_bad(st, "u64-ops.ir (self-hosted IR round-trip)");
     }
 
-    tst_out("[3/6] Interpreter: data segment, stack allocation, system calls\n");
-    put64(av + 0, py);
-    put64(av + 8, "ir/interp.py");
-    put64(av + 16, "examples/hello.ir");
-    put64(av + 24, 0);
-    r = tst_capture(av, env, outb, OUT_CAP - 1);
-    let hn = tst_trim_nl(outb, tst_len(r));
-    if (tst_code(r) == 0 && tst_eq(outb, hn, "hello, zincar", 13)) {
-        tst_ok(st, "hello.ir output is correct");
-    } else {
-        tst_out("  FAIL hello.ir output: [");
-        tst_outn(outb, hn);
-        tst_out("]\n");
-        put64(st + 8, get64(st + 8) + 1);
-    }
-    put64(av + 0, py);
-    put64(av + 8, "ir/interp.py");
-    put64(av + 16, "examples/buf.ir");
-    put64(av + 24, 0);
-    let rc = tst_run_quiet(av, env);
-    if (rc == 44) {
-        tst_ok(st, "buf.ir exit code 44 (300 stored in 1 byte truncates to 44)");
-    } else {
-        tst_out("  FAIL buf.ir exit code ");
-        tst_putn(rc);
-        tst_out("\n");
-        put64(st + 8, get64(st + 8) + 1);
-    }
+    tst_out("[3/6] IR data segment, stack allocation and system calls\n");
+    rt_run_ir(st, zbe, zas, "examples/hello.ir", 0, tflag, env, buf, caspath, binpath);
+    rt_run_ir(st, zbe, zas, "examples/buf.ir", 44, tflag, env, buf, caspath, binpath);
 
     tst_out("[4/6] Bare-metal path: Alloca / data section / loop\n");
     rt_run_ir(st, zbe, zas, "examples/buf.ir", 44, tflag, env, buf, caspath, binpath);

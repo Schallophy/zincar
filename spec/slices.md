@@ -311,7 +311,7 @@ The order (consistent with `spec/json-language-features.md` §4 and `seed/README
 
 1. Implement `readonly T[]`, slices and
    `len`/`ptr` with the **old syntax** in `compiler/parser.zcr` / `compiler/codegen.zcr`; `compiler/` itself does not write `readonly T[]`;
-2. `PY=python3.12 ./tools/bootstrap.py` for the three-generation hash; `seed1` compiles only `seed/`,
+2. `sh tools/bootstrap.sh` for the three-generation hash; `seed1` compiles only `seed/`,
    and `seed/` has no slices, so the first step is unaffected;
 3. Add tests and goldens: the new test files may write slices; not a single byte of the existing goldens changes;
 4. Rewrite `experiments/json_safe.zcr` with the new syntax (the goal: `st.n`, `wl` and `cap` disappear from
@@ -380,7 +380,7 @@ are inlined; **no** slice fields, slice returns, slice comparison or struct slic
    `s[3..2]` / `s[0..len(s)+1]` → exit 1 + `<file>:<line>: slice out of range`; a negative index behaves the same.
 4. **null/empty**: `var n: readonly u8[] = 0; if (n == 0) ...` is legal; `len(n) == 0`;
    `n[0]` traps; `n[0..0]` is still null and does not trap.
-5. **Regression**: `PY=python3.12 ./tools/bootstrap.py` gives the same three-generation hash;
+5. **Regression**: `sh tools/bootstrap.sh` gives the same three-generation hash;
    `tests/front.sh` and `tests/semantics.sh` pass; `experiments/json_safe.zcr`
    still compiles without being rewritten (the old type path is unaffected).
 6. **Prototype differential comparison**: the four outputs of `experiments/slices_proto/run.zcr` are identical; the accessor
@@ -431,7 +431,7 @@ The run result is `ctx=40320000 pair=40320000 static=40320000 checked=40320000`,
 all four are identical and it exits 0. To reproduce:
 
 ```sh
-PY=python3.12 ./tools/bootstrap.py
+sh tools/bootstrap.sh
 bin/zincar run experiments/slices_proto/run.zcr --raw
 ```
 

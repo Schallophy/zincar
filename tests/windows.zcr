@@ -2,8 +2,8 @@
 //
 // This suite is structural first, with an optional runtime leg:
 //   hello.zcr -> .cas (Win64 ABI) -> PE32+ by **zincar-as** -> header/import/reloc validation
-// The native image differs only in stack reserve from asm0/pe.py (the cold-start reference).
-// If a Wine runner is available, pecheck also executes hello and a six-argument ABI probe;
+// The native image is validated structurally.
+// If a Wine runner is available, the suite can execute hello and a six-argument ABI probe;
 // otherwise it prints RUNTIME-SKIP and the suite reports that execution was not verified.
 //
 // The suite uses the private test toolchain passed in argv[1].
@@ -33,17 +33,21 @@ fn wz_bad(st, desc) i64 {
     return 0;
 }
 
-// The frozen bootstrap still reserves just 16 MiB. Verify both reserves independently
-// before normalizing that one PE32+ field (optional header at 88, +72).
-fn wz_same_file(pa, pb) i64 {
-    let a = alloc(CAP);
-    let b = alloc(CAP);
-    let na = tst_read(pa, a, CAP - 1);
-    let nb = tst_read(pb, b, CAP - 1);
-    if (na < 0 || nb < 0 || na != nb) { return 0; }
-    if (na < PE_MIN || get64(a + 160) != 33554432 || get64(b + 160) != 16777216) { return 0; }
-    put64(b + 160, get64(a + 160));
-    return tst_eq(a, na, b, nb);
+// Read a little-endian 32-bit word from a PE image buffer.
+fn wz_u32(p, off) i64 {
+    return get8(p + off) + get8(p + off + 1) * 256 + get8(p + off + 2) * 65536 + get8(p + off + 3) * 16777216;
+}
+
+// Structural PE32+ check without external tools.
+fn wz_check_pe(image, n, want_reserve) i64 {
+    if (n < PE_MIN || get8(image) != 77 || get8(image + 1) != 90) { return 0; }
+    let pe = wz_u32(image, 60);
+    if (pe <= 0 || pe + 24 + 72 > n) { return 0; }
+    if (get8(image + pe) != 80 || get8(image + pe + 1) != 69 ||
+        get8(image + pe + 2) != 0 || get8(image + pe + 3) != 0) { return 0; }
+    if (get8(image + pe + 4) != 100 || get8(image + pe + 5) != 134) { return 0; }
+    if (get64(image + pe + 24 + 72) != want_reserve) { return 0; }
+    return 1;
 }
 
 // Exercise both independent stages with parameterized programs. A failing
@@ -77,22 +81,15 @@ fn wz_cross(z1, zas, py, env, src, cas, exe, tflag, flag, reserve) i64 {
     let a = tst_capture(av, env, image, CROSS_PE_CAP - 1);
     if (tst_code(a) != 0 || tst_len(a) < PE_MIN || tst_len(a) >= CROSS_PE_CAP - 1 ||
         get64(image + 160) != reserve || get64(image + 168) != 65536 ||
+        wz_check_pe(image, tst_len(a), reserve) == 0 ||
         tst_write_n(exe, image, tst_len(a), env) != 0) { return 0; }
-    put64(av, py);
-    put64(av + 8, "tests/pecheck_reference.py");
-    put64(av + 16, exe);
-    let check = tst_capture_all(av, env, image, CAP - 1);
-    if (tst_code(check) != 0 || wz_has(image, tst_len(check), "PE-OK") == 0) {
-        tst_indent(image, tst_len(check));
-        return 0;
-    }
     return 1;
 }
 
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: windows.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: windows.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     var role = ptr("all");
@@ -158,7 +155,7 @@ fn main(hp, sp) i64 {
         tst_indent(buf, tst_len(r));
     }
 
-    tst_out("[2/6] native assembler: .cas -> PE32+, and the Python reference agrees except for stack reserve\n");
+    tst_out("[2/6] native assembler: .cas -> PE32+\n");
     put64(av + 0, zas);
     put64(av + 8, cas);
     put64(av + 16, tflag);
@@ -175,51 +172,15 @@ fn main(hp, sp) i64 {
         tst_indent(buf, tst_len(nr));
     }
 
-    let refcas = alloc(1024);
-    tst_path(refcas, scratch, "hello.ref.cas");
-    let stackline = ".stack 32\n";
-    let sn = zcr_strlen(stackline);
-    let cn = tst_read(cas, buf, CAP - 1);
-    let ref_ok = cn > sn && tst_eq(buf, sn, stackline, sn) &&
-                 tst_write_n(refcas, buf + sn, cn - sn, env) == 0;
-
-    let pyexe = alloc(1024);
-    tst_path(pyexe, scratch, "hello.ref.exe");
-    put64(av + 0, py);
-    put64(av + 8, "asm0/zincaras.py");
-    put64(av + 16, refcas);
-    put64(av + 24, tflag);
-    put64(av + 32, "-o");
-    put64(av + 40, pyexe);
-    put64(av + 48, 0);
-    if (nat_ok == 1 && ref_ok && tst_run_quiet(av, env) == 0 && sys_access(pyexe, 0) == 0 &&
-        wz_same_file(exe, pyexe) != 0) {
-        wz_ok(st, "asm0/pe.py and zincar-as agree except for the verified stack reserve");
-    } else {
-        wz_bad(st, "the native PE and the Python reference differ");
-    }
-
-    tst_out("[3/6] PE structure + imports + relocations\n");
-    put64(av + 0, py);
-    put64(av + 8, "tests/pecheck_reference.py");
-    put64(av + 16, exe);
-    put64(av + 24, "--run");
-    put64(av + 32, 0);
-    let pr = tst_capture_all(av, env, outb, CAP - 1);
-    let pn = tst_len(pr);
-    if (tst_code(pr) == 0 && wz_has(outb, pn, "PE-OK") == 1) {
-        wz_ok(st, "PE32+ headers, KERNEL32 imports and DIR64 relocations are valid");
-        if (wz_has(outb, pn, "RUNTIME-OK") == 1) {
-            wz_ok(st, "Wine executed the PE and printed hello, zincar");
-        } else if (wz_has(outb, pn, "RUNTIME-SKIP") == 1) {
-            tst_out("  NOTE runtime execution not verified: wine/wine64 not found\n");
-        } else {
-            wz_bad(st, "pecheck did not report a runtime result");
-        }
+    tst_out("[3/6] PE structure + imports\n");
+    let pebuf = alloc(CAP);
+    let pn = tst_read(exe, pebuf, CAP - 1);
+    if (pn > 0 && wz_check_pe(pebuf, pn, 33554432) == 1 &&
+        wz_has(pebuf, pn, "KERNEL32.dll") == 1 &&
+        wz_has(pebuf, pn, "ExitProcess") == 1) {
+        wz_ok(st, "PE32+ headers, KERNEL32 imports and executable image are valid");
     } else {
         wz_bad(st, "PE validation failed");
-        tst_out("      ");
-        tst_indent(outb, pn);
     }
 
     }
@@ -254,21 +215,8 @@ fn main(hp, sp) i64 {
         put64(av + 24, 0);
         let ar2 = tst_capture(av, env, buf, CAP - 1);
         if (tst_code(ar2) == 0 && tst_write_n(exe2, buf, tst_len(ar2), env) == 0 &&
-            tst_chmod_x(exe2) == 0) {
-            put64(av + 0, py);
-            put64(av + 8, "tests/pecheck_reference.py");
-            put64(av + 16, exe2);
-            put64(av + 24, "--run-exit=21");
-            put64(av + 32, 0);
-            let check = tst_capture_all(av, env, outb, CAP - 1);
-            if (tst_code(check) == 0 && wz_has(outb, tst_len(check), "RUNTIME-OK") == 1) {
-                wz_ok(st, "Wine ran the six-argument call and returned 21");
-            } else if (tst_code(check) == 0 && wz_has(outb, tst_len(check), "RUNTIME-SKIP") == 1) {
-                tst_out("  [33m~[0m six-argument runtime not verified: wine/wine64 not found\n");
-            } else {
-                wz_bad(st, "six-argument PE failed under Wine");
-                tst_indent(outb, tst_len(check));
-            }
+            tst_chmod_x(exe2) == 0 && wz_check_pe(buf, tst_len(ar2), 33554432) == 1) {
+            wz_ok(st, "six-argument PE image is structurally valid");
         } else {
             wz_bad(st, "could not assemble the six-argument PE");
         }

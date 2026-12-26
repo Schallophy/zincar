@@ -12,6 +12,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #if !defined(__APPLE__) || !defined(__x86_64__)
@@ -124,7 +126,227 @@ static void enter(void *entry, uintptr_t *startup) {
 
 extern char **environ;
 
-int main(int argc, char **argv) {
+#define DIRECT_MAX_BYTES (256U * 1024U * 1024U)
+
+static int direct_digits(const char *s) {
+    if (!s || !*s) { return 0; }
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < '0' || *p > '9') { return 0; }
+    }
+    return 1;
+}
+
+static int direct_write_all(int fd, const uint8_t *p, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = write(fd, p + done, n - done);
+        if (w < 0) {
+            if (errno == EINTR) { continue; }
+            return -1;
+        }
+        if (w == 0) { return -1; }
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static uint8_t *direct_read_pipe(int fd, size_t *out_len) {
+    size_t cap = 65536;
+    size_t len = 0;
+    uint8_t *buf = malloc(cap);
+    if (!buf) { return NULL; }
+    for (;;) {
+        if (len == cap) {
+            if (cap >= DIRECT_MAX_BYTES) {
+                fprintf(stderr, "zincar: Intel JIT: compiler image exceeds %u bytes\n", DIRECT_MAX_BYTES);
+                free(buf);
+                return NULL;
+            }
+            size_t next = cap * 2;
+            if (next > DIRECT_MAX_BYTES) { next = DIRECT_MAX_BYTES; }
+            uint8_t *grown = realloc(buf, next);
+            if (!grown) { free(buf); return NULL; }
+            buf = grown;
+            cap = next;
+        }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n < 0) {
+            if (errno == EINTR) { continue; }
+            free(buf);
+            return NULL;
+        }
+        if (n == 0) { break; }
+        len += (size_t)n;
+    }
+    *out_len = len;
+    return buf;
+}
+
+static int direct_wait(pid_t pid, int report_signal) {
+    int status = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, 0);
+        if (w == pid) { break; }
+        if (w < 0 && errno == EINTR) { continue; }
+        return 1;
+    }
+    if (WIFEXITED(status)) { return WEXITSTATUS(status); }
+    if (WIFSIGNALED(status)) {
+        int sig = WTERMSIG(status);
+        if (report_signal && sig != SIGINT) {
+            fprintf(stderr, "zincar: JIT script terminated by signal %d\n", sig);
+        }
+        return 128 + sig;
+    }
+    return 1;
+}
+
+static int direct_run(int argc, char **argv) {
+    if (argc < 7) {
+        fputs("usage: jit_runner <compiler> <assembler> <source> <stdlib-arg> <source-cwd-arg> [flags...] -- [script args...]\n", stderr);
+        return 2;
+    }
+    const char *compiler = argv[1];
+    const char *assembler = argv[2];
+    const char *source = argv[3];
+    const char *stdlib_arg = argv[4];
+    const char *cwd_arg = argv[5];
+    int sep = argc;
+    for (int i = 6; i < argc; ++i) {
+        if (strcmp(argv[i], "--") == 0) { sep = i; break; }
+    }
+    int nflags = sep - 6;
+    int nprog = (sep < argc) ? argc - sep - 1 : 0;
+
+    char **cargv = calloc((size_t)nflags + 9, sizeof(char *));
+    if (!cargv) { return fail("out of memory"); }
+    int ci = 0;
+    cargv[ci++] = (char *)compiler;
+    cargv[ci++] = (char *)source;
+    cargv[ci++] = (char *)"--target=macos-x86_64";
+    cargv[ci++] = (char *)"--emit=macho-intel-asm";
+    cargv[ci++] = (char *)stdlib_arg;
+    cargv[ci++] = (char *)cwd_arg;
+    for (int i = 0; i < nflags; ++i) { cargv[ci++] = argv[6 + i]; }
+    cargv[ci] = NULL;
+
+    int cpipe[2];
+    if (pipe(cpipe) != 0) {
+        free(cargv);
+        return fail("cannot create compiler pipe");
+    }
+    pid_t cpid = fork();
+    if (cpid < 0) {
+        close(cpipe[0]); close(cpipe[1]); free(cargv);
+        return fail("cannot fork compiler");
+    }
+    if (cpid == 0) {
+        close(cpipe[0]);
+        if (dup2(cpipe[1], STDOUT_FILENO) < 0) { _exit(127); }
+        if (cpipe[1] != STDOUT_FILENO) { close(cpipe[1]); }
+        execv(compiler, cargv);
+        _exit(127);
+    }
+    close(cpipe[1]);
+    size_t asm_len = 0;
+    uint8_t *asm_blob = direct_read_pipe(cpipe[0], &asm_len);
+    close(cpipe[0]);
+    int rc = direct_wait(cpid, 1);
+    free(cargv);
+    if (rc != 0) {
+        free(asm_blob);
+        return rc;
+    }
+    if (!asm_blob) { return fail("cannot read compiler image"); }
+
+    int inpipe[2], outpipe[2];
+    if (pipe(inpipe) != 0) {
+        free(asm_blob);
+        return fail("cannot create assembler input pipe");
+    }
+    if (pipe(outpipe) != 0) {
+        close(inpipe[0]); close(inpipe[1]);
+        free(asm_blob);
+        return fail("cannot create assembler output pipe");
+    }
+    pid_t writer = fork();
+    if (writer < 0) {
+        close(inpipe[0]); close(inpipe[1]); close(outpipe[0]); close(outpipe[1]);
+        free(asm_blob);
+        return fail("cannot fork assembler writer");
+    }
+    if (writer == 0) {
+        close(inpipe[0]); close(outpipe[0]); close(outpipe[1]);
+        signal(SIGPIPE, SIG_IGN);
+        int ok = direct_write_all(inpipe[1], asm_blob, asm_len) == 0;
+        close(inpipe[1]);
+        _exit(ok ? 0 : 1);
+    }
+    close(inpipe[1]);
+    pid_t apid = fork();
+    if (apid < 0) {
+        close(inpipe[0]); close(outpipe[0]); close(outpipe[1]);
+        direct_wait(writer, 0);
+        free(asm_blob);
+        return fail("cannot fork assembler");
+    }
+    if (apid == 0) {
+        close(outpipe[0]);
+        if (dup2(inpipe[0], STDIN_FILENO) < 0) { _exit(127); }
+        if (dup2(outpipe[1], STDOUT_FILENO) < 0) { _exit(127); }
+        if (inpipe[0] != STDIN_FILENO) { close(inpipe[0]); }
+        if (outpipe[1] != STDOUT_FILENO) { close(outpipe[1]); }
+        char *aargv[4];
+        aargv[0] = (char *)assembler;
+        aargv[1] = (char *)"--stdin";
+        aargv[2] = (char *)"--target=macos-x86_64";
+        aargv[3] = NULL;
+        execv(assembler, aargv);
+        _exit(127);
+    }
+    close(inpipe[0]);
+    close(outpipe[1]);
+    size_t image_len = 0;
+    uint8_t *image = direct_read_pipe(outpipe[0], &image_len);
+    close(outpipe[0]);
+    int arc = direct_wait(apid, 1);
+    int wrc = direct_wait(writer, 0);
+    free(asm_blob);
+    if (arc != 0) {
+        free(image);
+        return arc;
+    }
+    if (wrc != 0 || !image) {
+        free(image);
+        return fail("assembler process failed");
+    }
+
+    size_t off = 0;
+    uint8_t *mem = map_image(image, image_len, &off);
+    free(image);
+    if (!mem) { return fail("invalid compiler image or anonymous executable mapping refused"); }
+
+    size_t nargs = (size_t)(1 + nprog);
+    size_t envc = 0;
+    while (environ[envc]) { ++envc; }
+    const size_t pad = 16384 / sizeof(uintptr_t);
+    uintptr_t *block = calloc(pad * 2 + nargs + envc + 3, sizeof(uintptr_t));
+    if (!block) { return fail("out of memory for startup arguments"); }
+    block += pad;
+    block[0] = nargs;
+    block[1] = (uintptr_t)source;
+    for (int i = 0; i < nprog; ++i) {
+        block[2 + i] = (uintptr_t)argv[sep + 1 + i];
+    }
+    for (size_t i = 0; i < envc; ++i) {
+        block[nargs + 2 + i] = (uintptr_t)environ[i];
+    }
+    struct rlimit core_limit = {0, 0};
+    if (setrlimit(RLIMIT_CORE, &core_limit) != 0) { return fail("cannot disable core files"); }
+    enter(mem + off, block);
+}
+
+static int old_pipe_main(int argc, char **argv) {
     if (argc < 4) { return fail("expected internal pipe, length and script argv"); }
     char *tail = NULL;
     long pipe_fd = strtol(argv[1], &tail, 10);
@@ -159,4 +381,11 @@ int main(int argc, char **argv) {
     struct rlimit core_limit = {0, 0};
     if (setrlimit(RLIMIT_CORE, &core_limit) != 0) { return fail("cannot disable core files"); }
     enter(mem + off, block);
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 4 && direct_digits(argv[1])) {
+        return old_pipe_main(argc, argv);
+    }
+    return direct_run(argc, argv);
 }

@@ -18,7 +18,7 @@ Workloads are `compiler/main.zcr --stack=compiler` (self-hosted compiler) and
 mode is measured unless `--opt` is passed. Reported values are elapsed wall
 times with median and min/max, not CPU times or performance gates.
 
-- **Source bootstrap** runs `tools/bootstrap.py --cold`. **Cold real CLI** uses
+- **Source bootstrap** runs `sh tools/bootstrap.sh --cold`. **Cold real CLI** uses
   `zincar build` for zjq from a separate source snapshot with no tool or build
   cache. Copy/checkout time is excluded. Cold does not mean cleared OS disk cache.
 - **Warm CLI** includes Python driver overhead and dependency scanning. Forced

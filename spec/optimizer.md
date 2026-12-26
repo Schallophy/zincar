@@ -269,7 +269,7 @@ The default path (without `--opt`):
 
 1. `./test.sh` is all green; the goldens of `tests/codegen.sh`, `tests/asm.sh` and `tests/driver.sh`
    stay byte-identical;
-2. `tools/bootstrap.py` converges on the three-generation sha256 and matches the default baseline recorded in this commit
+2. `sh tools/bootstrap.sh` converges on the three-generation sha256 and matches the default baseline recorded in this commit
    (`670eb727910c29ca…`);
 3. The output of `--emit=ir` stays byte-identical.
 
@@ -297,7 +297,7 @@ fails, treat it as a semantic bug and do not merge.
 - The state table is allocated fixed-size by the `tN` index (the prototype uses 8192, the same order of magnitude as `VAL_MAX`
   of `backend.zcr`); a value that exceeds the capacity simply skips the optimization, **without an error** -- the optimizer must not turn
   a program that could be compiled into one that cannot.
-- `tools/bootstrap.py` does not add `--opt` for now; to test the optimization self-hosting use
+- `sh tools/bootstrap.sh` does not add `--opt` for now; to test the optimization self-hosting use
   `ZINCAR_OPT=1` or a manual command. Change the build script when it becomes on by default.
 
 ---
@@ -395,7 +395,7 @@ a more complex pass just to smooth out a 1% fluctuation of some case.
 To reproduce:
 
 ```sh
-PY=python3.12 ./tools/bootstrap.py
+sh tools/bootstrap.sh
 python3.12 experiments/opt_proto/measure.py --rounds=15
 ```
 

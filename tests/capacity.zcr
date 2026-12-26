@@ -229,7 +229,7 @@ fn ca_dump_size(ast, ref, small, big, env, ob, ob2, eb, stats) i64 {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: capacity.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: capacity.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     var part = ptr("all");
@@ -267,10 +267,6 @@ fn main(hp, sp) i64 {
     tst_path(dumpast, scratch, "dumpast");
     let dumpastcas = alloc(1024);
     tst_path(dumpastcas, scratch, "dumpast.cas");
-    let limpy = alloc(1024);
-    tst_path(limpy, scratch, "limits.py");
-    let recpy = alloc(1024);
-    tst_path(recpy, scratch, "recursion.py");
     let w33 = alloc(1024);
     tst_path(w33, scratch, "w33.zcr");
     let w32 = alloc(1024);
@@ -311,13 +307,6 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "zincar1 / zincar-ast / dumpast build failed");
         ca_diag(ebuf, get64(stats));
-        return tst_summary(st, "capacity");
-    }
-
-    if (
-        tst_write_str(limpy, "import sys, pathlib\nsys.path.insert(0, '.')\nfrom limits.limits import STACK_BYTES, AST_MAX, STACK_FRAME\nok = True\nif STACK_BYTES != AST_MAX * STACK_FRAME:\n    print(f\"      STACK_BYTES={STACK_BYTES} != AST_MAX({AST_MAX}) * STACK_FRAME({STACK_FRAME})\")\n    ok = False\n# The reference still has its frozen fixed reserve; the live native stack policy\n# and real image sizes are tested by tools/stack_gate.py during cold bootstrap.\nback = pathlib.Path('cc/back/x86_64.py').read_text(encoding='utf-8')\nif 'STACK_BYTES' not in back or str(STACK_BYTES) in back:\n    print(\"      cc/back/x86_64.py does not use STACK_BYTES\")\n    ok = False\n# The per-frame upper bound must cover the measured value (about 1.4 KB).\nif STACK_FRAME < 1458:\n    print(f\"      STACK_FRAME={STACK_FRAME} is less than the measured 1458 bytes per frame\")\n    ok = False\nsys.exit(0 if ok else 1)\n", env) != 0 ||
-        tst_write_str(recpy, "import sys, pathlib\ntmp = pathlib.Path(sys.argv[1])\nsys.path.insert(0, '.')\nfrom limits.limits import RECURSION_LIMIT, AST_MAX, apply_recursion_limit\nif RECURSION_LIMIT < AST_MAX:\n    print(f\"      RECURSION_LIMIT={RECURSION_LIMIT} < AST_MAX={AST_MAX}\")\n    sys.exit(1)\napply_recursion_limit()\n# Measured: a 65000-level prefix chain must still parse.\nsrc = 'fn main(a) { return ' + '-' * 65000 + 'a; }\\n'\np = tmp / \"deep.zcr\"; p.write_text(src, encoding='utf-8')\nfrom cc.front.parser import parse_source\ntry:\n    parse_source(src)\nexcept RecursionError as e:\n    print(f\"      65000 levels still RecursionError: {e}\")\n    sys.exit(1)\nsys.exit(0)\n", env) != 0) {
-        tst_bad(st, "cannot write the generators");
         return tst_summary(st, "capacity");
     }
 
@@ -444,80 +433,23 @@ fn main(hp, sp) i64 {
             tst_bad(st, "Dump size is not linear or the dump formats differ");
         }
 
-        tst_out("[5/7] Note: guardrails unique to the self-hosted implementation; the reference implementation does not set them per spec\n");
-        if (depth == 0 && ca_gen("unary", 40000, u40k, env) != 0) {
-            tst_bad(st, "cannot generate the 40000-level prefix fixture");
+        tst_out("[5/7] Live source growth beyond the old 384 KiB limit\n");
+        if (ca_gen("big", 0, big, env) != 0) {
+            tst_bad(st, "cannot generate the oversized source fixture");
             return tst_summary(st, "capacity");
         }
-    put64(av + 0, py);
-    put64(av + 8, "zincarc");
-    put64(av + 16, u40k);
-    put64(av + 24, "--emit=ir");
-    put64(av + 32, 0);
-    r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    en = get64(stats);
-    if (tst_code(r) == 0) {
-        tst_ok(st, "Python side: per spec, this guard is not set");
-    } else {
-        tst_bad(st, "Python side: expected exit 0 (the spec says the reference implementation does not set it)");
-        ca_diag(ebuf, en);
-    }
-
-    if (ca_gen("big", 0, big, env) != 0) {
-        tst_bad(st, "cannot generate the oversized source fixture");
-        return tst_summary(st, "capacity");
-    }
-    put64(av + 0, z1);
-    put64(av + 8, big);
-    put64(av + 16, "--emit=ir");
-    put64(av + 24, 0);
-    r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    let crc = tst_code(r);
-    let en1 = get64(stats);
-    put64(av + 0, py);
-    put64(av + 8, "zincarc");
-    put64(av + 16, big);
-    put64(av + 24, "--emit=ir");
-    put64(av + 32, 0);
-    r = ca_run(av, env, obuf2, CAP - 1, ebuf2, ER_CAP - 1, stats);
-    let prc = tst_code(r);
-    let en2 = get64(stats);
-    if (crc == 0 && en1 == 0 && prc == 1 &&
-        tst_find(ebuf2, en2, "too large (limit 384 KiB)") >= 0) {
-        tst_ok(st, "Live grows past the old source limit; historical seed keeps 384 KiB");
-    } else {
-        tst_bad(st, "Expected live source growth and historical seed limit refusal");
-        ca_diag(ebuf, en1);
-        ca_diag(ebuf2, en2);
-    }
-
-    tst_out("[6/7] The stack size is derived from AST_MAX, not a guessed integer\n");
-    put64(av + 0, py);
-    put64(av + 8, limpy);
-    put64(av + 16, 0);
-    r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    if (tst_len(r) > 0) { tst_outn(obuf, tst_len(r)); }
-    if (get64(stats) > 0) { tst_outn(ebuf, get64(stats)); }
-    if (tst_code(r) == 0) {
-        tst_ok(st, "historical reference stack derives from AST_MAX x STACK_FRAME");
-    } else {
-        tst_bad(st, "stack size not inferred (see above)");
-    }
-
-    tst_out("[7/7] Python recursion limit covers reachable depth\n");
-    put64(av + 0, py);
-    put64(av + 8, recpy);
-    put64(av + 16, scratch);
-    put64(av + 24, 0);
-    r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    if (tst_len(r) > 0) { tst_outn(obuf, tst_len(r)); }
-    if (get64(stats) > 0) { tst_outn(ebuf, get64(stats)); }
-    if (tst_code(r) == 0) {
-        tst_ok(st, "RECURSION_LIMIT >= AST_MAX; 65000-level prefix chain can be parsed");
-    } else {
-        tst_bad(st, "Python recursion limit is insufficient (see above)");
-    }
-
+        put64(av + 0, z1);
+        put64(av + 8, big);
+        put64(av + 16, "--emit=ir");
+        put64(av + 24, 0);
+        r = ca_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        en = get64(stats);
+        if (tst_code(r) == 0 && en == 0) {
+            tst_ok(st, "Live source budget accepts input past the old 384 KiB limit");
+        } else {
+            tst_bad(st, "Expected live source growth past the old 384 KiB limit");
+            ca_diag(ebuf, en);
+        }
     }
     return tst_summary(st, "capacity");
 }

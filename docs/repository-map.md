@@ -7,9 +7,9 @@ where a change belongs and what should stay reproducible.
 | --- | --- | --- |
 | Live compiler and assembler | [`compiler/`](../compiler/), [`limits/`](../limits/) | Fix language, lowering and target behavior here, with spec and tests. |
 | Live libraries and runtime | [`lib/`](../lib/), [`rt/`](../rt/) | Public APIs and implementation code. Check callers and platform contracts before changing either. |
-| Toolchain entry points | [`bin/`](../bin/), [`tools/`](../tools/), [`ir/`](../ir/) | The user launcher selects tools; the verifier and interpreter also have live responsibilities. A file is not historical just because it is Python. |
-| Native source bootstrap | [`bootstrap/native/`](../bootstrap/native/), [`tools/bootstrap.sh`](../tools/bootstrap.sh), [`tools/bootstrap.ps1`](../tools/bootstrap.ps1) | Shared source-only seed and production verification, with native platform-specific roots. |
-| Independent historical references | [`seed/`](../seed/), [`cc/`](../cc/), [`asm0/`](../asm0/), [`zincarc`](../zincarc) | The old Python compiler/assembler and frozen seed remain independent test inputs. The native root is the production bootstrap; frozen production snapshots have been retired. |
+| Toolchain entry points | [`bin/`](../bin/), [`tools/`](../tools/) | The user launcher selects native tools and source-built helpers. `bin/zincar` is a POSIX shell entry using the installed native driver fast paths or native source tool helpers (`tools/checkout-tools.sh`, `tools/native-driver-status.sh`, `tools/tool-policy.sh`) for build/check/run/emit/stack-report/rebootstrap, LLVM build/run, `test` (including cached/strict partitions) and project manifests. |
+| Native source bootstrap | [`bootstrap/native/`](../bootstrap/native/), [`tools/bootstrap.sh`](../tools/bootstrap.sh), [`tools/bootstrap.ps1`](../tools/bootstrap.ps1), [`tools/install-posix.sh`](../tools/install-posix.sh) | Native source verification and checkout installation without any Python dependency. |
+| Frozen seed | [`seed/`](../seed/) | The frozen Zincar source snapshot used by independent histories and restricted seeds; no Python compiler/assembler remains in the tree. |
 | Standalone historical exhibit | [`seed0/`](../seed0/) | The hand-written ELF hello demonstrates an earlier starting point. It is not a compiler bootstrap input, but its own demonstration and tests are intentional. |
 | Tests and deterministic fixtures | [`tests/`](../tests/), [`tests/fixtures/`](../tests/fixtures/) | These encode observable behavior and regressions through structural, behavioral and inline assertions; generated golden snapshots are intentionally not maintained. |
 | Examples and experiments | [`examples/`](../examples/), [`experiments/`](../experiments/), [`bench/`](../bench/) | Check dependencies and reproduce before retiring anything. Some files double as native acceptance fixtures or performance baselines. |
@@ -21,29 +21,27 @@ where a change belongs and what should stay reproducible.
 The source cycle verifies that the compiler can be rebuilt with **no saved
 Zincar tools**. The native source-only entry decodes a restricted seed from
 the auditable native root and rebuilds the live compiler and assembler.
-The transitional Python installer and checkout launcher use the native root.
+The native source installer wrapper and POSIX shell checkout launcher use the native root.
 There is no historical production lock or chain in the current checkout.
 Generation convergence is evidence of reproducibility, not proof that
 generated programs are correct. Keep semantic expectations, IR-interpreter
-comparisons and target-native tests as independent evidence. See
-[the bootstrap rules](../spec/bootstrap.md) and [CI phases](ci-phases.md).
+comparisons and target-native tests as independent evidence. See the [bootstrap rules](../spec/bootstrap.md) and the [test guide](../tests/README.md).
 
 From a checkout of the intended commit:
 
 ```sh
-# Linux/macOS: clean source provenance, then the independent test suite.
+# Linux/macOS: native entry for clean source provenance, then the independent test suite.
 sh tools/bootstrap.sh --cold
 ./bin/zincar test --trust
 ```
 
-On Windows, run `pwsh -File tools/bootstrap.ps1 -Cold` and
-`python -I -B tests/windows_install.py`. Use the existing `tools/bootstrap.py --install` if you want
-checkout-local tools for ordinary work; the native `--cold` verifies but does not keep
-the binaries. For comparisons, use two fresh checkouts or worktrees pinned
-to exact commits. The [test guide](../tests/README.md) lists suite names and
-local quick, cached and full testing options.
+On Windows, run `pwsh -NoProfile -File tools/bootstrap.ps1 -Install` and
+`.\bin\zincar.cmd build examples\hello-checked.zcr -o hello.exe`. Use `-Cold`
+through the same native entry for source-only verification. The
+[test guide](../tests/README.md) lists suite names and local quick, cached and
+full testing options.
 
-On Linux x86-64 and either native macOS architecture, the transitional
+On Linux x86-64 and either native macOS architecture, the POSIX shell
 checkout launcher can explicitly use the native source root to prepare its
 development tools:
 
@@ -55,7 +53,9 @@ development tools:
 
 These commands rebuild the current test, base and optimized tools from the
 verified native pair, without preparing or using historical seed binaries
-or production anchors. The checkout launcher itself still uses Python.
+or production anchors. The launcher itself is POSIX shell; source-JIT execution is
+native on Linux x86-64/AArch64 and both macOS architectures, with installed
+manifests validated by `tools/jit-status.sh`.
 The explicit native mode forces a source rebuild per invocation. On a POSIX
 checkout ordinary builds and named live suites select the native root automatically. Subsequent development invocations
 check the exact source inventory and content digests and all six cached tools
@@ -93,17 +93,3 @@ Use the base and candidate checkouts for a full diff. Do not add whole-AST,
 whole-IR or token snapshot files as regression fixtures; extend structural,
 behavioral or inline checks instead. Frozen-source provenance, binary fixtures
 and multi-generation convergence are separate.
-
-## Notes from the entrance audit
-
-Do not equate “no CI import” with unused. At the documentation audit
-baseline `ba0cd80`, literal references to `tools/lexdiff.py` and
-`tools/parsediff.py` in the active non-frozen tree were their own help,
-the test guide and the translation map, not an automated runner invocation.
-They are candidates for a future **manual-tool** review, not deletion
-recommendations; confirm their reference path and external use first.
-
-Conversely, `experiments/line-reader/jsonl-transform.zcr` still runs as
-a framing fixture in [shared native acceptance](../tests/core_acceptance.py),
-even though the [public filter example](../examples/jsonl-active.zcr) now
-does real JSON transformation. Do not remove it based on its filename.

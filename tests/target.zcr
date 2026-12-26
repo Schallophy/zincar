@@ -87,7 +87,7 @@ fn ta_path_ext(dst, dir, name, ext) i64 {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: target.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: target.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -143,53 +143,14 @@ fn main(hp, sp) i64 {
         tst_bad(st, "failed to build compiler/main.zcr or seed tool");
         return tst_summary(st, "target");
     }
-    tst_ok(st, "compiler/main.zcr compiled successfully (Python only builds seed)");
+    tst_ok(st, "compiler/main.zcr compiled successfully");
 
-    tst_out("[2/7] default: user entry probes host; zincar1 low level still linux\n");
-    // The Python entry probes the host; zincar1 keeps linux-x86_64 as its low-level default.
-    put64(av + 0, py);
-    put64(av + 8, "cc/main.py");
-    put64(av + 16, "examples/hello.zcr");
-    put64(av + 24, "--emit=asm");
-    put64(av + 32, 0);
-    var r = tst_capture(av, env, buf, CAP - 1);
-    var py_ok = 0;
-    if (tst_code(r) == 0) {
-        py_ok = 1;
-    } else {
-        tst_bad(st, "zincarc failed to emit asm");
-    }
-    if (py_ok == 1) {
-        if (tst_write_n(defpy, buf, tst_len(r), env) != 0) { py_ok = 0; }
-    }
-    if (py_ok == 1) {
-        put64(av + 0, py);
-        put64(av + 8, "cc/main.py");
-        put64(av + 16, "examples/hello.zcr");
-        put64(av + 24, "--emit=asm");
-        put64(av + 32, tflag);
-        put64(av + 40, 0);
-        r = tst_capture(av, env, buf, CAP - 1);
-        if (tst_code(r) != 0 || tst_write_n(hostpy, buf, tst_len(r), env) != 0) { py_ok = 0; }
-    }
-    if (py_ok == 1) {
-        let na = tst_read(defpy, buf, CAP - 1);
-        let nb = tst_read(hostpy, rbuf, CAP - 1);
-        if (na >= 0 && nb >= 0 && tst_eq(buf, na, rbuf, nb) == 1) {
-            put64(st, get64(st) + 1);
-            tst_out("  PASS zincarc default == explicit ");
-            tst_out(target);
-            tst_out("\n");
-        } else {
-            tst_bad(st, "zincarc does not detect the host machine by default");
-        }
-    }
-
+    tst_out("[2/7] default: low-level tools keep linux-x86_64 as their default\n");
     put64(av + 0, z1);
     put64(av + 8, "examples/hello.zcr");
     put64(av + 16, "--no-opt");
     put64(av + 24, 0);
-    r = tst_capture(av, env, buf, CAP - 1);
+    var r = tst_capture(av, env, buf, CAP - 1);
     var z_ok = 0;
     if (tst_code(r) == 0 && tst_write_n(defcas, buf, tst_len(r), env) == 0) { z_ok = 1; }
     if (z_ok == 1) {

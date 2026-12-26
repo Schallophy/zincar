@@ -5,11 +5,12 @@
 On Apple Silicon or Intel macOS and Linux x86-64, after source installation:
 
 ```sh
-python3 tools/bootstrap.py --install
+sh tools/bootstrap.sh --install
 zincar run ./script.zcr -- arg1 "arg two"
 ```
 
-On Windows x64, install with `python tools/bootstrap.py --install` and run
+On Windows x64, install with
+`pwsh -NoProfile -File tools\bootstrap.ps1 -Install` and run
 `bin\zincar.cmd run script.zcr -- arg1 "arg two"`. See
 [Windows installation and usage](jit-windows.md) for Clang/SDK requirements.
 
@@ -18,8 +19,8 @@ single-binary driver on Linux x86-64, Apple Silicon macOS and Windows x64. On
 Linux/macOS the source installer builds and publishes it automatically when
 Clang is found (skipping gracefully otherwise); `bin/zincar` validates its
 manifest/source hash and dispatches `run`, `build` and `check` to it by
-default, falling back to the Python/source launcher when it is absent, stale
-or unsupported. On Windows x64, build the packaged standalone candidate with
+default, falling back to the source launcher and its installed JIT path when
+it is absent, stale or unsupported. On Windows x64, build the packaged standalone candidate with
 `sh tools/package-native.sh build`. The binary embeds the compiler, assembler
 and standard-library table (no runtime Python, Clang or checkout), uses
 anonymous sealed `memfd` execution on Linux, `MAP_JIT` in-memory execution on
@@ -28,8 +29,7 @@ exception exit mapping on Windows x64, and writes no cache or temporary files
 without the explicit opt-in `--cache`. Build commands are in
 [native distribution prerequisites](native-distribution-plan.md#build-and-publish-the-native-single-binary-driver).
 A corrupt installed native driver or manifest fails closed with reinstall
-guidance; set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the Python/source
-launcher. On that binary, `run` rejects non-host targets, external LLVM,
+guidance; set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the source launcher. On that binary, `run` rejects non-host targets, external LLVM,
 `--stack=auto`,
 `--stack-guard`, `--module-source`, and the legacy `run --native` path (use
 `zincar build` and execute the artifact). On Windows the script executes in
@@ -128,7 +128,7 @@ The old development-only switches `--jit`, `--no-write` and `prepare-jit` are re
 
 ## Installation layout and tool lookup
 
-`python3 tools/bootstrap.py --install` is the only place that builds and publishes JIT tools and
+`sh tools/bootstrap.sh --install` is the only place that builds and publishes JIT tools and
 the standalone native driver. On macOS arm64 it installs alongside the compiler and assembler
 under the checkout-local install directory `.build/`:
 
@@ -150,15 +150,15 @@ of `zincar-native`; it is written when Clang is available to build the driver. T
 these installed files from the installation directory relative to itself, validates the manifest
 versions and binary hashes, and never builds, repairs, or writes them at script execution time.
 `bin/zincar` dispatches supported `run`/`build`/`check` commands to a valid `zincar-native`;
-otherwise it continues to the Python JIT or source path, which validates the installed JIT files
+otherwise it continues to the native source-JIT or source-AOT path, which validates the installed JIT files
 independently. It works with read-only checkout, working-directory and cache permissions. The
 whole installed tree can be moved to a new path; keep the checkout sources and installed tools
 together because validation reads those sources. A stripped binary-only distribution is not
 implemented.
 
 If the platform is unsupported, the tools are missing, a binary is corrupt, or the launcher and
-installed tools come from different source versions, the Python JIT path exits with a clear error
-and the command to reinstall (`python3 tools/bootstrap.py --install`). No write or fallback occurs.
+installed tools come from different source versions, the source JIT path exits with a clear error
+and the command to reinstall (`sh tools/bootstrap.sh --install`). No write or fallback occurs.
 For native dispatch specifically, an absent/stale/unsupported native driver falls back to that
 source path; a corrupt native manifest or binary fails closed with the same reinstall command.
 Set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the source path.
@@ -188,9 +188,11 @@ local smoke test only and does not satisfy that native gate.
 
 ## Linux x86-64 implementation
 
-The POSIX `bin/zincar` is still a Python driver. On Linux, the source
-installer publishes the native pair, compatibility manifest, and (with Clang)
-the standalone single-binary driver and its manifest:
+The POSIX `bin/zincar` is a shell launcher using the installed native driver or
+native source tools; source-JIT execution uses native hosts on Linux
+x86-64/AArch64 and both macOS architectures. On Linux, the source installer publishes the
+native pair, compatibility manifest, and (with Clang) the standalone
+single-binary driver and its manifest:
 
 ```text
 .build/
@@ -209,8 +211,8 @@ anonymous `memfd`. The driver checks the ELF layout, seals the image against
 modification, and executes it by file descriptor in a child process. It
 does not write an ELF file to disk, invoke clang or install another tool on
 first use. This is in-memory native compilation, not a hot-code tiering
-engine. For this source-launcher path the installed checkout, Python, tools and
-source/manifest metadata remain part of the distribution. The standalone
+engine. For this source-launcher path the installed checkout, source-JIT host
+and helper tools and source/manifest metadata remain part of the distribution. The standalone
 native single-binary driver on Linux x86-64 removes that runtime dependency for
 `build`, `check` and `run`; see
 [native distribution prerequisites](native-distribution-plan.md). Measured
@@ -229,7 +231,7 @@ free to perform their requested file I/O.
 Linux AArch64 uses the same anonymous, sealed ELF execution as x86-64, but
 its native compiler, assembler and explicit-build driver come from a
 version-matched **cross-built package**. Native frozen-seed replay,
-`tools/bootstrap.py --install`, and the source-based full suite are not
+`sh tools/bootstrap.sh --install`, and the source-based full suite are not
 implemented on Linux AArch64.
 
 For a trusted package, build from an exact checkout on a supported build
@@ -238,9 +240,10 @@ checkout (which must not already have a `.build` directory):
 
 ```sh
 # On the supported cross-build host:
-python3 -I -B tests/linux_aarch64_cross.py package /path/to/zincar-arm64
+See `.github/workflows/linux-aarch64-cross-pilot.yml` for the native Linux
+x86-64 cross-build and Linux AArch64 execution commands.
 # On the matching target checkout on Linux AArch64:
-python3 -I -B tools/jit_linux.py --install-cross /path/to/zincar-arm64
+sh tools/install-linux-aarch64.sh --install-cross /path/to/zincar-arm64
 ./bin/zincar run ./script.zcr -- arg
 ```
 
@@ -256,28 +259,8 @@ The scoped Linux AArch64 pilot transfers tools built on Linux x86-64 to a
 native Linux AArch64 runner in the same run, then runs the public installed
 JIT acceptance under OS filesystem write denial. It does not rely on
 QEMU or claim native source bootstrap.
+## Verification
 
-## Inventory of changed test/tool call sites
-
-The existing native-run tests and gates now select the legacy path explicitly:
-
-- `tests/build.zcr` manifest/argument/error run cases use `zincar run --native`.
-- `tools/stack_gate.py` and `tools/guard_gate.py` use `zincar run --native` for stack-guard
-  execution.
-- `docs/quickstart.md` and `docs/external-projects.md` use `--native` where the old project
-  or Linux workflow is described.
-- `tests/jit.py` stages a fresh checkout, runs `tools/bootstrap.py --install`, and accepts the
-  installed default `zincar run ./script.zcr -- args` under read-only directories and a
-  write-denying macOS sandbox, without any preparation/warm-up step.
-- `tests/jit_linux.py` exercises native Linux source installs and proves actual
-  kernel filesystem write denial using Landlock or bubblewrap. The shared CI
-  install phase calls it with the already installed root. The expanded standalone
-  fixture also checks relocated install, missing tools, default `bin/zincar`
-  dispatch with source tools hidden, native manifest validation/fallback, and the
-  opt-in run cache including corruption recovery, concurrent writers and the
-  no-write default.
-- `tests/jit_windows.py` runs the shared argv and binary I/O contract against
-  the native runner and verifies the public installed CMD driver, access
-  violation handling, and unchanged source/install and working trees.
-  This checks snapshots and an unusable temp location, not an OS deny-write
-  sandbox.
+Native source-JIT and source-AOT behavior is covered by the Zincar test suites listed in
+[`tests/README.md`](../tests/README.md), the standalone native-driver suite, and
+`tools/native-trust-gates.sh`. No Python test or launcher path remains.

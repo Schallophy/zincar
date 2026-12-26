@@ -12,8 +12,8 @@ platform changes. Write them down as a table first, so the code can gradually mo
 
 | # | Dimension | Value | Where it lives today |
 |---|---|---|---|
-| 1 | Object file format | ELF64, a single `PT_LOAD`, R+X, no dynamic linking | `emit_elf` in `compiler/as.zcr`, `link` in `asm0/zincaras.py` |
-| 2 | Machine type | `EM_X86_64` = 62 | `compiler/as.zcr:1197`, `asm0/zincaras.py` |
+| 1 | Object file format | ELF64, a single `PT_LOAD`, R+X, no dynamic linking | `emit_elf` / `link` in `compiler/as.zcr` |
+| 2 | Machine type | `EM_X86_64` = 62 | `compiler/as.zcr` |
 | 3 | Load base | `0x400000` | `ASM_BASE` / `BASE` |
 | 4 | Entry point | base + 120 (ELF header 64 + one program header 56) | `ASM_HDR` / `HDR`, written into `e_entry` |
 | 5 | Syscall numbers | read 0 · write 1 · open 2 · close 3 · mmap 9 · exit 60 | `SYS_NUM` / `sys_num_of`; `_start` goes through `mmap_num` / `exit_num` |
@@ -24,9 +24,8 @@ platform changes. Write them down as a table first, so the code can gradually mo
 The current Win64 compiler writes one `.stack N` CAS directive (reserve in MiB); the
 native assembler writes it to `SizeOfStackReserve`. The bytecode-independent directive
 does not change the entry instructions or `SizeOfStackCommit`. The Windows assembler
-retains the compiler reserve for legacy CAS without the directive so historical anchor
-output still produces the same headers. The frozen Python reference does not interpret
-this directive.
+retains the compiler reserve for legacy CAS without the directive so earlier source
+snapshots still produce the same headers.
 
 On POSIX the private stack mmap does not have a guard page. Exceeding the chosen
 reserve is unsupported, not a guaranteed trap: a process might fault or write
@@ -58,12 +57,14 @@ being passed down**: the backend's syscall numbers / mmap flag bits / error norm
 
 | Entry point | When `--target` is not given |
 |---|---|
-| `bin/zincar` / `zincarc` (user entry point) | probes the host: Linux/x86_64 → `linux-x86_64`, Darwin/arm64 → `macos-aarch64`, Darwin/x86_64 → `macos-x86_64`; if the probe fails it is a usage error and an explicit target is required |
-| `zincar1` / `zincar-as` / `zincar-backend` / `asm0` (low-level tools) | `linux-x86_64` (the deterministic baseline of the self-hosting chain; internally the target is always passed explicitly) |
+| `bin/zincar` (user entry point) | probes the host: Linux/x86_64 → `linux-x86_64`, Darwin/arm64 → `macos-aarch64`, Darwin/x86_64 → `macos-x86_64`; if the probe fails it is a usage error and an explicit target is required |
+| `zincar1` / `zincar-as` / `zincar-backend` (low-level tools) | `linux-x86_64` (the deterministic baseline of the self-hosting chain; internally the target is always passed explicitly) |
 
 The POSIX build entry does not probe Windows: request Windows output explicitly.
-`tools/bootstrap.py` detects native Windows x64 for `--cold` and `--install`.
-The native Windows batch driver selects PE explicitly.
+`tools/bootstrap.sh` and `tools/bootstrap.ps1` provide the native `--cold`,
+`--audit`, `--toolchain`, `--verify-sources`, `--manifest-only` and `--install`
+(`-Cold`, `-Audit`, `-Toolchain`, `-VerifySources`, `-ManifestOnly`,
+`-Install`) modes. The native Windows batch driver selects PE explicitly.
 
 Explicit values:
 
@@ -72,7 +73,7 @@ Explicit values:
 | `--target=linux-x86_64` | ELF; the default of the low-level tools |
 | `--target=macos-x86_64` | Mach-O; both implementations are byte-for-byte identical |
 | `--target=macos-aarch64` | dynamic Mach-O; both backends are byte-for-byte identical |
-| `--target=windows-x86_64` | PE32+; host compiler emits Win64, the native `zincar-as` writes the image; `asm0/pe.py` is the frozen reference with a fixed 16 MiB stack reserve |
+| `--target=windows-x86_64` | PE32+; host compiler emits Win64, the native `zincar-as` writes the image with a fixed stack reserve |
 | Any other value | usage error, exit 2; both implementations reject it the same way and the diagnostics are byte-for-byte identical |
 | Used together with `--emit=ir` | the target does not affect the IR: the IR is platform-neutral, only the legality of the option is checked |
 
@@ -254,36 +255,36 @@ and empty imports and symbols at offset 52. An 8-byte empty export trie follows.
 All 64 bytes are covered by the ad-hoc signature. See [bootstrap §6.1](bootstrap.md)
 for rebuilding the historical snapshots on this host.
 
-**Implementation status**: both backends (`cc/back/aarch64.py` and `compiler/backend_arm64.zcr`) are done and their
-artifacts are byte-for-byte identical; the AArch64 encoders in `asm0/arm64asm.py` and `compiler/as.zcr` can also
-write native arm64 dynamic Mach-O, byte for byte identically. After the cold start, zincar1 → zincar2 → zincar3
-only uses zincar's own tools, no Python and no clang anymore.
+**Implementation status**: the live backends (`compiler/backend_arm64.zcr` for macOS and the
+shared AArch64 backend for ELF) and `compiler/as.zcr` produce native arm64 images directly.
+After the source bootstrap, zincar1 → zincar2 → zincar3 uses only Zincar's own tools, with no
+host Python or clang dependency.
 
 ## 4.7 windows-x86_64: PE32+, Win64 ABI and native tools
 
 Both the compiler and assembler can be built and verified on Windows itself.
-A clean checkout needs native x64 Python and the frozen source seed, not a
-downloaded Zincar binary or a Windows SDK.
+A clean checkout uses PowerShell 7, Clang/lld and the Windows SDK; no Python,
+downloaded Zincar binary or historical seed executable is required.
 
 ### 4.7.1 Reproduce the source-to-Windows chain
 
-From a fresh Windows x64 checkout (CI uses Python 3.12):
+For a fresh Windows x64 checkout, run the native entry from a checkout root:
 
-```bat
-python -I -B tools/bootstrap.py --cold
+```powershell
+pwsh -NoProfile -File tools\bootstrap.ps1 -Cold
 ```
 
-This stages only source inputs, bootstraps the text seed and frozen source
-anchors using a limited ABI bridge, then runs the current native tools and
-`tests/windows-native.cmd`. It compares compiler and assembler generations and
-runs fresh hello and payload-enum programs from the final compiler. No outputs are installed.
+This stages only source inputs, verifies the restricted native seed and live
+compiler/assembler generations, and runs native smoke programs from the final
+compiler. No outputs are installed.
 
 To keep a usable pair in the checkout, run the following **instead** in
-Command Prompt. The install rebuilds from the same isolated text inputs and
-requires the same tests and byte comparisons, even if a cache already exists:
+PowerShell. The `-Install` path rebuilds from the same isolated text inputs,
+builds `zincar-jit.exe` separately with Clang and lld-link, and requires the same
+tests and byte comparisons even if a cache already exists:
 
-```bat
-python -I -B tools/bootstrap.py --install
+```powershell
+pwsh -NoProfile -File tools\bootstrap.ps1 -Install
 bin\zincar.cmd build examples\hello.zcr --raw -o "local hello.exe"
 "local hello.exe"
 ```
@@ -358,8 +359,7 @@ Use cmd.exe rather than a shell that decodes and re-encodes native stdout.
 | 7 | Page size | Section alignment 4096, file alignment 512 | No explicit dependency |
 | 8 | Stack | 32 MiB default (or the explicit reserve); loader commits 64 KiB and grows through guard pages | `_start` maps its own stack |
 
-The frozen Python reference and native assembler differ only in the stack
-reserve field on the hello fixture. Before moving RSP down by a page or
+The native assembler owns the PE layout and stack reserve field directly. Before moving RSP down by a page or
 more, a private probe touches every crossed page without destroying
 argument registers. There is no SEH unwind metadata or general C FFI.
 

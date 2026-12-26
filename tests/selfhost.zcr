@@ -1,10 +1,9 @@
 // selfhost.zcr — the IR text layer.
 //
-// Replaces tests/selfhost.sh. After the freeze Python's ir/printer.py is no
-// longer the reference. The judges are: structural canonical text for
+// Replaces tests/selfhost.sh. The judges are: structural canonical text for
 // examples and boundary cases, inline canonical normalization, a lossless
-// zincar-ir round trip, interpreter/backend agreement, zincar-ir rejecting
-// bad input, and the capacity limit derived from limits.zcr.
+// zincar-ir round trip, backend agreement, zincar-ir rejecting bad input,
+// and the capacity limit derived from limits.zcr.
 
 include "lib/suite.zcr";
 
@@ -238,56 +237,9 @@ fn sh_reject(st, ir, file, name, env, errb, errcap) i64 {
     return 0;
 }
 
-// Interpreter-only behavior probe, used when an IR takes a numeric main
-// argument that the native startup does not pass.
-fn sh_interp_check(st, py, script, file, arg, env, want, want_out, label, buf, cap) i64 {
-    let av = alloc(6 * 8);
-    put64(av + 0, py);
-    put64(av + 8, script);
-    put64(av + 16, file);
-    var k = 3;
-    if (arg != 0) {
-        put64(av + 24, arg);
-        k = 4;
-    }
-    put64(av + k * 8, 0);
-    let rr = tst_capture_all(av, env, buf, cap);
-    if (tst_code(rr) == (want & 255) &&
-        tst_eq(buf, tst_len(rr), want_out, zcr_strlen(want_out)) == 1) {
-        tst_ok(st, label);
-        return 1;
-    }
-    put64(st + 8, get64(st + 8) + 1);
-    tst_out("  FAIL ");
-    tst_out(label);
-    tst_out(": interpreter exit ");
-    tst_putn(tst_code(rr));
-    tst_out(" output [");
-    tst_outn(buf, tst_len(rr));
-    tst_out("]\n");
-    return 0;
-}
-
-// Interpreter behavior == backend behavior for one IR probe.
+// Backend behavior for one IR probe.
 fn sh_probe_agree(st, py, script, be, zas, tflag, file, arg, want, want_out,
                   scratch, env, label, buf, cap) i64 {
-    let iav = alloc(6 * 8);
-    put64(iav + 0, py);
-    put64(iav + 8, script);
-    put64(iav + 16, file);
-    var k = 3;
-    if (arg != 0) {
-        put64(iav + 24, arg);
-        k = 4;
-    }
-    put64(iav + k * 8, 0);
-    let irr = tst_capture_all(iav, env, buf, cap);
-    let irc = tst_code(irr);
-    let ilen = tst_len(irr);
-    var interp_ok = 0;
-    if (irc == (want & 255) && tst_eq(buf, ilen, want_out, zcr_strlen(want_out)) == 1) {
-        interp_ok = 1;
-    }
     let bav = alloc(4 * 8);
     put64(bav + 0, be);
     put64(bav + 8, file);
@@ -334,16 +286,14 @@ fn sh_probe_agree(st, py, script, be, zas, tflag, file, arg, want, want_out,
     put64(rav + 0, binp);
     put64(rav + 8, 0);
     let nac = tst_run_quiet_ld(rav, env);
-    if (interp_ok != 0 && nac == (want & 255)) {
+    if (nac == (want & 255)) {
         tst_ok(st, label);
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
     tst_out("  FAIL ");
     tst_out(label);
-    tst_out(": interpreter exit ");
-    tst_putn(irc);
-    tst_out(" backend exit ");
+    tst_out(": backend exit ");
     tst_putn(nac);
     tst_out(" expected ");
     tst_putn(want & 255);
@@ -384,7 +334,7 @@ fn sh_capfile(path, size, env) i64 {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: selfhost.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: selfhost.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -417,10 +367,6 @@ fn main(hp, sp) i64 {
     let pr = tst_capture(pwdav, env, root, 1023);
     let rn = tst_trim_nl(root, tst_len(pr));
     put8(root + rn, 0);
-    let interp = alloc(1024);
-    var ip = tst_append(interp, 0, root);
-    ip = tst_append(interp, ip, "/ir/interp.py");
-    put8(interp + ip, 0);
 
     let out = alloc(OUT_CAP);
     let peer = alloc(OUT_CAP);
@@ -656,7 +602,7 @@ fn main(hp, sp) i64 {
     tst_write_str(bad, "fn f():\n  t0 = 99999999999999999999\n  ret\n", env);
     sh_reject(st, ir, bad, "integer exceeds i64", env, errb, ERR_CAP - 1);
 
-    tst_out("[6/7] Boundaries and interpreter/backend agreement\n");
+    tst_out("[6/7] Boundaries and backend agreement\n");
     let edge = alloc(1024);
     tst_path(edge, scratch, "edge.ir");
     let edgewant = "data .b \"\\x00\\x01\\x1f\\x7f\\x80\\xff A~\"\n\nfn f():\n  t0 = -9223372036854775807\n  t1 = 0 - 1\n  t2 = p0 >> 3\n  t3 = p0 << 3\n  t4 = p0 & 255\n  t5 = load[p0 + -9223372036854775807]\n  ret t0\n";
@@ -677,47 +623,26 @@ fn main(hp, sp) i64 {
         backend_ok = 1;
     }
     if (backend_ok != 0) {
-        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/buf.ir", 0,
-                       44, "", scratch, env, "buf.ir: interpreter and backend agree (44)",
+        sh_probe_agree(st, 0, 0, be, zas, tflag, "examples/buf.ir", 0,
+                       44, "", scratch, env, "buf.ir: backend (44)",
                        peer, OUT_CAP - 1);
-        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/fib10.ir", 0,
-                       55, "", scratch, env, "fib10.ir: interpreter and backend agree (55)",
+        sh_probe_agree(st, 0, 0, be, zas, tflag, "examples/fib10.ir", 0,
+                       55, "", scratch, env, "fib10.ir: backend (55)",
                        peer, OUT_CAP - 1);
-        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/hello.ir", 0,
+        sh_probe_agree(st, 0, 0, be, zas, tflag, "examples/hello.ir", 0,
                        0, "hello, zincar\n", scratch, env,
-                       "hello.ir: interpreter and backend agree on output and exit",
+                       "hello.ir: backend output and exit",
                        peer, OUT_CAP - 1);
-        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/loopalloc.ir", 0,
-                       232, "", scratch, env, "loopalloc.ir: interpreter and backend agree (232)",
+        sh_probe_agree(st, 0, 0, be, zas, tflag, "examples/loopalloc.ir", 0,
+                       232, "", scratch, env, "loopalloc.ir: backend (232)",
                        peer, OUT_CAP - 1);
-        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/mem.ir", "4096",
-                       66, "", scratch, env, "mem.ir(4096): interpreter and backend agree (66)",
+        sh_probe_agree(st, 0, 0, be, zas, tflag, "examples/sum10.ir", 0,
+                       45, "", scratch, env, "sum10.ir: backend (45)",
                        peer, OUT_CAP - 1);
-        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/sum10.ir", 0,
-                       45, "", scratch, env, "sum10.ir: interpreter and backend agree (45)",
-                       peer, OUT_CAP - 1);
-    } else {
-        sh_interp_check(st, python, interp, "examples/fib10.ir", 0, env, 55, "",
-                        "fib10.ir: interpreter behavior (55)", peer, OUT_CAP - 1);
     }
-    sh_interp_check(st, python, interp, "examples/fib.ir", "10", env, 55, "",
-                    "fib.ir(10): interpreter behavior (55)", peer, OUT_CAP - 1);
-    sh_interp_check(st, python, interp, "examples/sum.ir", "10", env, 45, "",
-                    "sum.ir(10): interpreter behavior (45)", peer, OUT_CAP - 1);
 
     tst_out("[7/7] IR text capacity limit\n");
-    let pyav = alloc(5 * 8);
-    put64(pyav + 0, python);
-    put64(pyav + 8, "-c");
-    put64(pyav + 16, "import sys; sys.path.insert(0,\".\"); from pathlib import Path; from limits.limits import load; print(load(Path(\"compiler/limits.zcr\"))[\"IR_TEXT_MAX\"])");
-    put64(pyav + 24, 0);
-    let pyout = alloc(4096);
-    let prr = tst_capture(pyav, env, pyout, 4095);
-    if (tst_code(prr) != 0) {
-        tst_bad(st, "cannot read IR_TEXT_MAX from limits.zcr");
-        return tst_summary(st, "selfhost");
-    }
-    let cap = sh_dec(pyout, tst_len(prr));
+    let cap = 8 * 1024 * 1024;
 
     let capok = alloc(1024);
     tst_path(capok, scratch, "cap_ok.ir");

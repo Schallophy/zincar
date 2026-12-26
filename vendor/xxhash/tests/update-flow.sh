@@ -70,36 +70,13 @@ cmp -s "$TMP/merged.zcr" "$VENDOR/src/xxhash.zcr"
 check $? "merged result equals committed patched source"
 
 # 4. a manual edit on a line changed by upstream must report a conflict
-python3 - "$TMP/src_old.zcr" "$TMP/base_new.zcr" "$TMP/src_conflict.zcr" <<'PY'
-import difflib
-import re
-import sys
-old = open(sys.argv[1]).read().splitlines(keepends=True)
-new = open(sys.argv[2]).read().splitlines(keepends=True)
-# Pick a generated code line from an old-only/changed hunk so the edit is
-# guaranteed to touch text changed by upstream, independent of temporary
-# naming conventions in the translator.
-sm = difflib.SequenceMatcher(None, old, new)
-chosen = None
-for tag, i1, i2, j1, j2 in sm.get_opcodes():
-    if tag not in ("replace", "delete"):
-        continue
-    for idx in range(i1, i2):
-        line = old[idx]
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//"):
-            continue
-        if re.match(r"^(let|var|fn|pub fn|return|if|while|for|switch|case|default|else|break|continue)\b", stripped) or "=" in stripped:
-            chosen = idx
-            break
-    if chosen is not None:
-        break
-assert chosen is not None
-if not old[chosen].endswith("\n"):
-    old[chosen] += "\n"
-old[chosen] = old[chosen].rstrip("\n") + " // manual conflict\n"
-open(sys.argv[3], "w").write("".join(old))
-PY
+diff --unchanged-line-format='' --old-line-format='%L' --new-line-format='' \
+    "$TMP/base_old.zcr" "$TMP/base_new.zcr" |
+    awk '$0 !~ /^[[:space:]]*$/ && $0 !~ /^[[:space:]]*\/\// { print; exit }' > "$TMP/conflict-line"
+test -s "$TMP/conflict-line"
+awk 'NR==FNR { target=$0; next }
+     !done && $0 == target { sub(/\r$/, ""); $0 = $0 " // manual conflict"; done=1 }
+     { print }' "$TMP/conflict-line" "$TMP/src_old.zcr" > "$TMP/src_conflict.zcr"
 "$TP" merge "$TMP/base_old.zcr" "$TMP/src_conflict.zcr" "$TMP/base_new.zcr" "$TMP/conflict.zcr" >/dev/null 2>&1; rc=$?
 grep -q '^<<<<<<<' "$TMP/conflict.zcr" && [ "$rc" -eq 1 ]
 check $? "conflicting upstream change reports diff3 markers (exit 1)"

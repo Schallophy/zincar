@@ -1,0 +1,1820 @@
+// acceptance.zcr — native regression coverage for the former Python acceptance corpus.
+//
+// Runs maintained language/library fixtures through the current compiler and
+// assembler for both unoptimized and optimized checked builds, checks file
+// cleanup/result/option/UTF-8 behavior, checked arithmetic edges, and rejects
+// representative ownership/safety errors with inline diagnostics.
+
+include "lib/suite.zcr";
+
+const OUT_CAP = 65536;
+
+fn ac_build2(c1, as, env, target, stdlib, src, out, module_arg, module_arg2, mode) i64 {
+    let cas = alloc(1024);
+    tst_cat(cas, out, ".cas");
+    let av = alloc(16 * 8);
+    var k = 0;
+    put64(av + k * 8, c1); k = k + 1;
+    put64(av + k * 8, src); k = k + 1;
+    put64(av + k * 8, target); k = k + 1;
+    if (mode == 0 || mode == 2) {
+        if (mode == 0) { put64(av + k * 8, "--safe"); }
+        else { put64(av + k * 8, "--raw"); }
+        k = k + 1;
+        put64(av + k * 8, "--opt"); k = k + 1;
+    } else {
+        if (mode == 1) { put64(av + k * 8, "--safe"); }
+        else { put64(av + k * 8, "--raw"); }
+        k = k + 1;
+        put64(av + k * 8, "--no-opt"); k = k + 1;
+    }
+    put64(av + k * 8, stdlib); k = k + 1;
+    if (module_arg != 0) {
+        put64(av + k * 8, module_arg); k = k + 1;
+    }
+    if (module_arg2 != 0) {
+        put64(av + k * 8, module_arg2); k = k + 1;
+    }
+    put64(av + k * 8, 0);
+    if (tst_output(av, env, cas) != 0) { return 0; }
+    let aav = alloc(4 * 8);
+    put64(aav + 0, as);
+    put64(aav + 8, cas);
+    put64(aav + 16, target);
+    put64(aav + 24, 0);
+    if (tst_output(aav, env, out) != 0) { return 0; }
+    return tst_chmod_x(out) == 0;
+}
+
+fn ac_build(c1, as, env, target, stdlib, src, out, module_arg, mode) i64 {
+    return ac_build2(c1, as, env, target, stdlib, src, out, module_arg, 0, mode);
+}
+
+// Build src in one mode under <scratch>/<stem>[-opt|-noopt].
+fn ac_build_named(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, stem, mode) i64 {
+    let bin = alloc(1024);
+    var p = tst_path(bin, scratch, stem);
+    if (mode == 0) { p = tst_append(bin, p, "-opt"); }
+    else if (mode == 1) { p = tst_append(bin, p, "-noopt"); }
+    else if (mode == 2) { p = tst_append(bin, p, "-raw-opt"); }
+    else { p = tst_append(bin, p, "-raw-noopt"); }
+    put8(bin + p, 0);
+    if (ac_build2(c1, as, env, target, stdlib, src, bin, mod1, mod2, mode) == 0) {
+        tst_bad(st, stem);
+        return 0;
+    }
+    return bin;
+}
+
+fn ac_build_raw_named(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, stem, mode) i64 {
+    return ac_build_named(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, stem, mode);
+}
+
+fn ac_mode_label(stem, mode) *u8 {
+    let d = alloc(1200);
+    var dn = tst_append(d, 0, stem);
+    if (mode == 0) {
+        dn = tst_append(d, dn, "-opt");
+        dn = tst_append(d, dn, " optimized");
+    } else if (mode == 1) {
+        dn = tst_append(d, dn, "-noopt");
+        dn = tst_append(d, dn, " unoptimized");
+    } else if (mode == 2) {
+        dn = tst_append(d, dn, "-raw-opt");
+        dn = tst_append(d, dn, " raw optimized");
+    } else {
+        dn = tst_append(d, dn, "-raw-noopt");
+        dn = tst_append(d, dn, " raw unoptimized");
+    }
+    put8(d + dn, 0);
+    return d;
+}
+
+fn ac_run_expect(st, env, exe, arg1, arg2, arg3, want, label) i64 {
+    let av = alloc(6 * 8);
+    var k = 0;
+    put64(av + k * 8, exe); k = k + 1;
+    if (arg1 != 0) {
+        put64(av + k * 8, arg1); k = k + 1;
+        if (arg2 != 0) {
+            put64(av + k * 8, arg2); k = k + 1;
+            if (arg3 != 0) {
+                put64(av + k * 8, arg3); k = k + 1;
+            }
+        }
+    }
+    put64(av + k * 8, 0);
+    let buf = alloc(OUT_CAP);
+    let r = tst_capture_all(av, env, buf, OUT_CAP - 1);
+    if (tst_code(r) == want && tst_len(r) == 0) {
+        tst_ok(st, label);
+    } else {
+        tst_out("  FAIL ");
+        tst_out(label);
+        tst_out(": exit ");
+        tst_putn(tst_code(r));
+        tst_out(" expected ");
+        tst_putn(want);
+        tst_out(", output [");
+        tst_outn(buf, tst_len(r));
+        tst_out("]\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn ac_check_capture(st, env, av, want_code, want, want_len, label) i64 {
+    let buf = alloc(OUT_CAP);
+    let r = tst_capture_all(av, env, buf, OUT_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) == want_code && n == want_len &&
+        tst_eq(buf, n, want, want_len) == 1) {
+        tst_ok(st, label);
+    } else {
+        tst_out("  FAIL ");
+        tst_out(label);
+        tst_out(": exit ");
+        tst_putn(tst_code(r));
+        tst_out(" expected ");
+        tst_putn(want_code);
+        tst_out(" output [");
+        tst_outn(buf, n);
+        tst_out("] want [");
+        if (want_len > 0) { tst_outn(want, want_len); }
+        tst_out("]\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn ac_check_output(st, env, exe, arg1, arg2, want_code, want, label) i64 {
+    let av = alloc(5 * 8);
+    var k = 0;
+    put64(av + k * 8, exe); k = k + 1;
+    if (arg1 != 0) {
+        put64(av + k * 8, arg1); k = k + 1;
+        if (arg2 != 0) {
+            put64(av + k * 8, arg2); k = k + 1;
+        }
+    }
+    put64(av + k * 8, 0);
+    return ac_check_capture(st, env, av, want_code, want, zcr_strlen(want), label);
+}
+
+fn ac_check_in(st, env, av, dir, want_code, want, want_len, label) i64 {
+    let buf = alloc(OUT_CAP);
+    let r = tst_capture_all_in(av, dir, env, buf, OUT_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) == want_code && n == want_len &&
+        tst_eq(buf, n, want, want_len) == 1) {
+        tst_ok(st, label);
+    } else {
+        tst_out("  FAIL ");
+        tst_out(label);
+        tst_out(": exit ");
+        tst_putn(tst_code(r));
+        tst_out(" expected ");
+        tst_putn(want_code);
+        tst_out(" output [");
+        tst_outn(buf, n);
+        tst_out("] want [");
+        if (want_len > 0) { tst_outn(want, want_len); }
+        tst_out("]\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn ac_check_exit(st, env, av, want_code, label) i64 {
+    let buf = alloc(OUT_CAP);
+    let r = tst_capture_all(av, env, buf, OUT_CAP - 1);
+    if (tst_code(r) == want_code) {
+        tst_ok(st, label);
+    } else {
+        tst_out("  FAIL ");
+        tst_out(label);
+        tst_out(": exit ");
+        tst_putn(tst_code(r));
+        tst_out(" expected ");
+        tst_putn(want_code);
+        tst_out(" output [");
+        tst_outn(buf, tst_len(r));
+        tst_out("]\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn ac_fixture2(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, name,
+               arg1, arg2, arg3, want) i64 {
+    var ok = 0;
+    var mode = 1;
+    while (mode >= 0) {
+        let bin = ac_build_named(st, c1, as, env, target, stdlib, scratch, src,
+                                 mod1, mod2, name, mode);
+        if (bin == 0) { return 0; }
+        ac_run_expect(st, env, bin, arg1, arg2, arg3, want, ac_mode_label(name, mode));
+        ok = 1;
+        mode = mode - 1;
+    }
+    return ok;
+}
+
+fn ac_fixture(st, c1, as, env, target, stdlib, scratch, src, module_arg, name,
+              arg1, arg2, arg3, want) i64 {
+    return ac_fixture2(st, c1, as, env, target, stdlib, scratch, src, module_arg, 0,
+                       name, arg1, arg2, arg3, want);
+}
+
+// Build both modes and require an exact exit code plus exact stdout+stderr bytes.
+fn ac_fixture_out(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, name,
+                  arg1, arg2, want_code, want, want_len) i64 {
+    var mode = 1;
+    while (mode >= 0) {
+        let bin = ac_build_named(st, c1, as, env, target, stdlib, scratch, src,
+                                 mod1, mod2, name, mode);
+        if (bin == 0) { return 0; }
+        let av = alloc(5 * 8);
+        var k = 0;
+        put64(av + k * 8, bin); k = k + 1;
+        if (arg1 != 0) {
+            put64(av + k * 8, arg1); k = k + 1;
+            if (arg2 != 0) { put64(av + k * 8, arg2); k = k + 1; }
+        }
+        put64(av + k * 8, 0);
+        ac_check_capture(st, env, av, want_code, want, want_len, ac_mode_label(name, mode));
+        mode = mode - 1;
+    }
+    return 1;
+}
+
+// Build both modes and require an exact exit code, ignoring variable output.
+fn ac_fixture_code(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, name,
+                   arg1, want_code) i64 {
+    var mode = 1;
+    while (mode >= 0) {
+        let bin = ac_build_named(st, c1, as, env, target, stdlib, scratch, src,
+                                 mod1, mod2, name, mode);
+        if (bin == 0) { return 0; }
+        let av = alloc(3 * 8);
+        var k = 0;
+        put64(av + k * 8, bin); k = k + 1;
+        if (arg1 != 0) { put64(av + k * 8, arg1); k = k + 1; }
+        put64(av + k * 8, 0);
+        ac_check_exit(st, env, av, want_code, ac_mode_label(name, mode));
+        mode = mode - 1;
+    }
+    return 1;
+}
+
+fn ac_capture_input_av(argv, env, inpath, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid < 0) {
+        sys_close(rfd); sys_close(wfd);
+        return (127 << 32);
+    }
+    if (pid == 0) {
+        sys_close(rfd);
+        sys_dup2(wfd, 1);
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        let infd = sys_open(inpath, 0);
+        if (infd < 0) { sys_exit(126); }
+        sys_dup2(infd, 0);
+        if (infd != 0) { sys_close(infd); }
+        sys_execve(get64(argv), argv, env);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tst_wait(pid) << 32) | total;
+}
+
+fn ac_input_expect(st, env, av, inpath, want_code, want, want_len, label) i64 {
+    let buf = alloc(OUT_CAP);
+    let r = ac_capture_input_av(av, env, inpath, buf, OUT_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) == want_code && n == want_len &&
+        tst_eq(buf, n, want, want_len) == 1) {
+        tst_ok(st, label);
+    } else {
+        tst_out("  FAIL ");
+        tst_out(label);
+        tst_out(": exit ");
+        tst_putn(tst_code(r));
+        tst_out(" expected ");
+        tst_putn(want_code);
+        tst_out(" output [");
+        tst_outn(buf, n);
+        tst_out("] want [");
+        if (want_len > 0) { tst_outn(want, want_len); }
+        tst_out("]\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn ac_fixture_input(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, name,
+                    arg1, inpath, want_code, want, want_len) i64 {
+    var mode = 1;
+    while (mode >= 0) {
+        let bin = ac_build_named(st, c1, as, env, target, stdlib, scratch, src,
+                                 mod1, mod2, name, mode);
+        if (bin == 0) { return 0; }
+        let av = alloc(4 * 8);
+        var k = 0;
+        put64(av + k * 8, bin); k = k + 1;
+        if (arg1 != 0) { put64(av + k * 8, arg1); k = k + 1; }
+        put64(av + k * 8, 0);
+        ac_input_expect(st, env, av, inpath, want_code, want, want_len,
+                        ac_mode_label(name, mode));
+        mode = mode - 1;
+    }
+    return 1;
+}
+
+fn ac_reject(st, compiler, env, target, stdlib, scratch, name, src, needle) i64 {
+    let path = alloc(1024);
+    tst_path(path, scratch, name);
+    if (tst_write_str(path, src, env) != 0) {
+        tst_bad(st, "cannot write rejection fixture");
+        return 0;
+    }
+    let av = alloc(10 * 8);
+    put64(av + 0, compiler);
+    put64(av + 8, path);
+    put64(av + 16, target);
+    put64(av + 24, "--safe");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, stdlib);
+    put64(av + 48, 0);
+    let buf = alloc(OUT_CAP);
+    let r = tst_capture_all(av, env, buf, OUT_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) != 0 && tst_find(buf, n, needle) >= 0) {
+        tst_ok(st, name);
+    } else {
+        tst_out("  FAIL ");
+        tst_out(name);
+        tst_out(": exit ");
+        tst_putn(tst_code(r));
+        tst_out(" output [");
+        tst_outn(buf, n);
+        tst_out("]\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn ac_hex_nibble(c) i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return -1;
+}
+
+fn ac_hex_decode(dst, hex, hexlen) i64 {
+    var i = 0;
+    while (i * 2 < hexlen) {
+        let hi = ac_hex_nibble(get8(hex + i * 2));
+        let lo = ac_hex_nibble(get8(hex + i * 2 + 1));
+        if (hi < 0 || lo < 0) { return -1; }
+        put8(dst + i, hi * 16 + lo);
+        i = i + 1;
+    }
+    return i;
+}
+
+fn ac_file_eq(path, want, want_len) i64 {
+    let buf = alloc(OUT_CAP);
+    let n = tst_read(path, buf, OUT_CAP - 1);
+    if (n != want_len) { return 0; }
+    return tst_eq(buf, n, want, want_len);
+}
+
+fn ac_startup_many(st, c1, as, env, tflag, stdlib, work) i64 {
+    let payload = "\xe8\xaf\x8d \xf0\x9f\x98\x80 \"quote\" \\";
+    let av = alloc(2502 * 8);
+    var mode = 1;
+    while (mode >= 0) {
+        let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                 "tests/fixtures/startup-args-many.zcr", 0, 0,
+                                 "startup-args-many", mode);
+        if (bin == 0) { return 0; }
+        put64(av + 0, bin);
+        var i = 1;
+        while (i < 2500) {
+            put64(av + i * 8, "a");
+            i = i + 1;
+        }
+        put64(av + 2500 * 8, payload);
+        put64(av + 2501 * 8, 0);
+        ac_check_exit(st, env, av, 42, ac_mode_label("startup-args-many", mode));
+        mode = mode - 1;
+    }
+    return 1;
+}
+
+fn ac_enc_case(buf, pos, kind, mode, src, src_len, enc, enc_len) i64 {
+    var q = pos;
+    put8(buf + q, kind);
+    put8(buf + q + 1, mode);
+    put8(buf + q + 2, src_len);
+    put8(buf + q + 3, enc_len & 255);
+    put8(buf + q + 4, (enc_len >> 8) & 255);
+    q = q + 5;
+    zcr_memcpy(buf + q, src, src_len);
+    q = q + src_len;
+    zcr_memcpy(buf + q, enc, enc_len);
+    return q + enc_len;
+}
+
+fn ac_encoding_corpus(path, env) i64 {
+    let buf = alloc(4096);
+    var p = 0;
+    p = ac_enc_case(buf, p, 0, 0, "f", 1, "Zg==", 4);
+    p = ac_enc_case(buf, p, 0, 1, "f", 1, "Zg", 2);
+    p = ac_enc_case(buf, p, 0, 2, "f", 1, "Zg==", 4);
+    p = ac_enc_case(buf, p, 0, 3, "f", 1, "Zg", 2);
+    p = ac_enc_case(buf, p, 0, 0, "\xfb\xff\xef", 3, "+//v", 4);
+    p = ac_enc_case(buf, p, 0, 1, "\xfb\xff\xef", 3, "+//v", 4);
+    p = ac_enc_case(buf, p, 0, 2, "\xfb\xff\xef", 3, "-__v", 4);
+    p = ac_enc_case(buf, p, 0, 3, "\xfb\xff\xef", 3, "-__v", 4);
+    p = ac_enc_case(buf, p, 0, 0, "", 0, "", 0);
+    p = ac_enc_case(buf, p, 1, 0, " !~*+/%", 7, "%20%21~%2A%2B%2F%25", 19);
+    p = ac_enc_case(buf, p, 1, 1, " !~*+/%", 7, "+%21%7E*%2B%2F%25", 17);
+    p = ac_enc_case(buf, p, 1, 0, "\xe4\xb8\xad", 3, "%E4%B8%AD", 9);
+    p = ac_enc_case(buf, p, 1, 1, "", 0, "", 0);
+    return tst_write_n(path, buf, p, env);
+}
+
+fn ac_lines_ok(path, ch, count) i64 {
+    let buf = alloc(OUT_CAP);
+    let n = tst_read(path, buf, OUT_CAP - 1);
+    if (n != count * 2) { return 0; }
+    var i = 0;
+    while (i < count) {
+        if (get8(buf + i * 2) != ch || get8(buf + i * 2 + 1) != 10) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn ac_spawn_in(argv, dir, env) i64 {
+    let pid = zcr_fork();
+    if (pid == 0) {
+        if (sys_chdir(dir) != 0) { sys_exit(126); }
+        sys_execve(get64(argv), argv, env);
+        sys_exit(127);
+    }
+    return pid;
+}
+
+fn ac_append_concurrent(exe, path, dir, env) i64 {
+    let ava = alloc(4 * 8);
+    put64(ava + 0, exe);
+    put64(ava + 8, path);
+    put64(ava + 16, "A");
+    put64(ava + 24, 0);
+    let avb = alloc(4 * 8);
+    put64(avb + 0, exe);
+    put64(avb + 8, path);
+    put64(avb + 16, "B");
+    put64(avb + 24, 0);
+    let pa = ac_spawn_in(ava, dir, env);
+    let pb = ac_spawn_in(avb, dir, env);
+    if (pa < 0 || pb < 0) { return 0; }
+    let ra = tst_wait(pa);
+    let rb = tst_wait(pb);
+    if (ra != 0 || rb != 0) { return 0; }
+    let buf = alloc(OUT_CAP);
+    let n = tst_read(path, buf, OUT_CAP - 1);
+    if (n != 512) { return 0; }
+    var a = 0;
+    var b = 0;
+    var i = 0;
+    while (i < 256) {
+        let ch = get8(buf + i * 2);
+        if (get8(buf + i * 2 + 1) != 10) { return 0; }
+        if (ch == 65) { a = a + 1; }
+        else if (ch == 66) { b = b + 1; }
+        else { return 0; }
+        i = i + 1;
+    }
+    return a == 128 && b == 128;
+}
+
+fn ac_checked_source(dst, env) i64 {
+    let buf = alloc(8192);
+    var p = 0;
+    p = tst_append(buf, p, "use std.option\nuse checked_int\n");
+    p = tst_append(buf, p, "fn add_ok(a:i64,b:i64,fits:bool,wrap:i64) bool {\n");
+    p = tst_append(buf, p, "    let v=checked_int::checked_add_i64(a,b);\n");
+    p = tst_append(buf, p, "    if (checked_int::wrapping_add_i64(a,b)!=wrap) { return false; }\n");
+    p = tst_append(buf, p, "    if (option::is_some(v)!=fits) { return false; }\n");
+    p = tst_append(buf, p, "    return !fits || option::get_or(v,~wrap)==wrap;\n}\n");
+    p = tst_append(buf, p, "fn mul_ok(a:i64,b:i64,fits:bool,wrap:i64) bool {\n");
+    p = tst_append(buf, p, "    let v=checked_int::checked_mul_i64(a,b);\n");
+    p = tst_append(buf, p, "    if (checked_int::wrapping_mul_i64(a,b)!=wrap) { return false; }\n");
+    p = tst_append(buf, p, "    if (option::is_some(v)!=fits) { return false; }\n");
+    p = tst_append(buf, p, "    return !fits || option::get_or(v,~wrap)==wrap;\n}\n");
+    p = tst_append(buf, p, "fn main() i64 {\n");
+    p = tst_append(buf, p, "    if (!add_ok(40,2,true,42)) { return 1; }\n");
+    p = tst_append(buf, p, "    if (!add_ok(9223372036854775807,1,false,-9223372036854775807-1)) { return 2; }\n");
+    p = tst_append(buf, p, "    if (!add_ok(-9223372036854775807-1,-1,false,9223372036854775807)) { return 3; }\n");
+    p = tst_append(buf, p, "    if (!add_ok(-9223372036854775807-1,1,true,-9223372036854775807)) { return 4; }\n");
+    p = tst_append(buf, p, "    if (!mul_ok(3037000500,3037000500,false,-9223372036709301616)) { return 5; }\n");
+    p = tst_append(buf, p, "    if (!mul_ok(-3037000499,3037000499,true,-9223372030926249001)) { return 6; }\n");
+    p = tst_append(buf, p, "    return 0;\n}\n");
+    put8(buf + p, 0);
+    return tst_write_str(dst, buf, env);
+}
+
+fn main(hp, sp) i64 {
+    if (zcr_argc(sp) < 6) {
+        tst_out("usage: acceptance.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(16384);
+    let env = alloc(64);
+    tst_env(envb, env, path);
+
+    let c1 = alloc(1024); tst_path(c1, tools, "zincar1");
+    let as = alloc(1024); tst_path(as, tools, "zincar-as");
+    let tflag = alloc(256); tst_cat(tflag, "--target=", target);
+    let root = alloc(4096);
+    if (sys_getcwd(root, 4096) != 0) { tst_bad(st, "cannot determine root"); return tst_summary(st, "acceptance"); }
+    let stdlib = alloc(4200);
+    var q = tst_append(stdlib, 0, "--stdlib-root=");
+    q = tst_append(stdlib, q, root);
+    q = tst_append(stdlib, q, "/lib");
+    put8(stdlib + q, 0);
+
+    let work = alloc(1024);
+    tst_path(work, scratch, "acceptance");
+    sys_mkdir(work, 511);
+
+    // Maintained fixture programs through both checked build modes.
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/generics-first.zcr", 0,
+               "generics", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/generic-enums.zcr", 0,
+               "generic-enums", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/borrow-fields.zcr", 0,
+               "borrow-fields", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/borrow-mut.zcr", 0,
+               "borrow-mut", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/borrow-try.zcr", 0,
+               "borrow-try", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/byte-snapshot-range.zcr", 0,
+               "byte-snapshot-range", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/byte-values.zcr", 0,
+               "byte-values", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/checked-int.zcr",
+               "--module-source=lib/checked_int.zcr", "checked-int", 0, 0, 0, 0);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/compound-assign.zcr", 0,
+               "compound-assign", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/compound-widths.zcr", 0,
+               "compound-widths", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/generic-enum-templates.zcr", 0,
+               "generic-enum-templates", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/methods.zcr", 0,
+               "methods", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/owned-bytes.zcr", 0,
+               "owned-bytes", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/owned-return.zcr",
+               "--module-source=lib/utf8.zcr", "owned-return", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/owned-transfer.zcr",
+               "--module-source=lib/utf8.zcr", "owned-transfer", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/path-bytes.zcr",
+               "--module-source=lib/path_bytes.zcr", "path-bytes", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/record-fn.zcr", 0,
+               "record-fn", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/record-local.zcr", 0,
+               "record-local", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/record-nested.zcr", 0,
+               "record-nested", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/result-discard.zcr", 0,
+               "result-discard-std", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/safe-buffer.zcr", 0,
+               "safe-buffer", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/scalar-conversions.zcr", 0,
+               "scalar-conversions", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/scalar-ssa.zcr", 0,
+               "scalar-ssa", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/slice-u16.zcr", 0,
+               "slice-u16", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/text-match.zcr", 0,
+               "text-match", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/text-result.zcr", 0,
+               "text-result", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/text-swap.zcr", 0,
+               "text-swap", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/transcend_bits.zcr",
+               "--module-source=lib/transcend.zcr", "transcend-bits", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/u64-ops.zcr", 0,
+               "u64-ops", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/u64-order.zcr", 0,
+               "u64-order", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/value-semantics.zcr", 0,
+               "value-semantics", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/while-let.zcr", 0,
+               "while-let", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/range-for.zcr", 0,
+               "range-for", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/range-legacy.zcr", 0,
+               "range-legacy", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/decimal.zcr",
+               "--module-source=lib/decimal.zcr", "decimal", "-42", 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "vendor/xxhash/tests/portable.zcr",
+               "--module-source=vendor/xxhash/src/xxhash.zcr", "vendor-xxhash", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "vendor/fastlz/tests/portable.zcr",
+               "--module-source=vendor/fastlz/src/fastlz.zcr", "vendor-fastlz", 0, 0, 0, 42);
+    ac_fixture2(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/f64/format.zcr",
+                "--module-source=lib/f64_format.zcr",
+                "--module-source=tests/fixtures/f64/case_f64_format.zcr",
+                "f64-format-vectors", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/f32/format.zcr",
+               "--module-source=lib/f32_format.zcr", "f32-format-vectors", 0, 0, 0, 42);
+    ac_fixture2(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/f64/parse.zcr",
+                "--module-source=lib/f64_parse.zcr",
+                "--module-source=tests/fixtures/numeric_cases/case_f64_parse.zcr",
+                "f64-parse-vectors", 0, 0, 0, 42);
+    ac_fixture2(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/f32/parse.zcr",
+                "--module-source=lib/f32_parse.zcr",
+                "--module-source=tests/fixtures/numeric_cases/case_f32_parse.zcr",
+                "f32-parse-vectors", 0, 0, 0, 42);
+    ac_fixture2(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/math.zcr",
+                "--module-source=lib/math.zcr",
+                "--module-source=tests/fixtures/numeric_cases/case_math.zcr",
+                "math-vectors", 0, 0, 0, 42);
+    ac_fixture2(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/transcend.zcr",
+                "--module-source=lib/transcend.zcr",
+                "--module-source=tests/fixtures/numeric_cases/case_transcend.zcr",
+                "transcend-vectors", 0, 0, 0, 42);
+    ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/f32/typed.zcr", 0,
+               "f32-typed", 0, 0, 0, 42);
+
+    // Exact-output fixtures: JSON view/writer, owned Text, startup arguments and UTF-8.
+    ac_fixture_out(st, c1, as, env, tflag, stdlib, work,
+                   "tests/fixtures/owned-bytes-view.zcr", 0, 0, "owned-bytes-view", 0, 0, 42,
+                   "{\"name\":\"Ada\",\"ok\":true}", 24);
+    ac_fixture_out(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/json.zcr", 0, 0,
+                   "std-json", 0, 0, 0, "{\"ok\":true}\n", 12);
+    ac_fixture_out(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/text-value.zcr",
+                   "--module-source=lib/utf8.zcr", 0, "text-value", 0, 0, 42,
+                   "A\0\xe4\xb8\xad\xf0\x9f\x98\x80\n\n", 11);
+    ac_fixture_out(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/startup-args.zcr",
+                   0, 0, "startup-args", "with space", "", 0, "with space\n", 11);
+    ac_fixture_out(st, c1, as, env, tflag, stdlib, work, "examples/text-join.zcr", 0, 0,
+                   "text-join", "", "\xe7\x8c\xab", 0, " \xe7\x8c\xab\n", 5);
+    ac_fixture_out(st, c1, as, env, tflag, stdlib, work, "examples/utf8-count.zcr",
+                   "--module-source=lib/utf8.zcr", 0, "utf8-count", "A\xe8\xaf\x8d\xf0\x9f\x98\x80",
+                   0, 0, "3\n", 2);
+    ac_fixture_out(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/path-bytes.zcr",
+                   "--module-source=lib/path_bytes.zcr", 0, "path-bytes-args",
+                   "C:/\xe8\xaf\x8d", "n.\xf0\x9f\x98\x80", 42,
+                   "C:/\xe8\xaf\x8d\\n.\xf0\x9f\x98\x80", 13);
+
+    // Runtime/clock fixtures with deterministic or variable positive output.
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work,
+                    "tests/fixtures/text-returned-snapshot.zcr", 0, 0,
+                    "text-returned-snapshot", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work,
+                    "tests/fixtures/text-storage.zcr", 0, 0, "text-storage", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work,
+                    "tests/fixtures/text-prepared-local.zcr", 0, 0,
+                    "text-prepared-local", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/time.zcr",
+                    0, 0, "std-time", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work,
+                    "tests/fixtures/time_duration.zcr", 0, 0, "std-time-duration", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work,
+                    "tests/fixtures/time_duration_fake.zcr",
+                    "--module-source=tests/fixtures/time_fake_clock.zcr", 0,
+                    "std-time-injected", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work,
+                    "tests/fixtures/time_timestamp.zcr", 0, 0, "std-time-timestamp", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work,
+                    "tests/fixtures/time_wall_decode.zcr",
+                    "--module-source=lib/time_wall_clock.zcr", 0,
+                    "std-wall-decode", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/time_wall_now.zcr",
+                    0, 0, "std-wall-now", 0, 0);
+    ac_fixture_code(st, c1, as, env, tflag, stdlib, work, "tools/now_ms.zcr", 0, 0,
+                    "now-ms", 0, 0);
+    ac_startup_many(st, c1, as, env, tflag, stdlib, work);
+
+    // Standard-input and framing fixtures.
+    let in_samples = alloc(1024); tst_path(in_samples, work, "in-samples");
+    let in_jsonl = alloc(1024); tst_path(in_jsonl, work, "in-jsonl");
+    let in_frame = alloc(1024); tst_path(in_frame, work, "in-frame");
+    let in_lines = alloc(1024); tst_path(in_lines, work, "in-lines");
+    let in_filter = alloc(1024); tst_path(in_filter, work, "in-filter");
+    let in_stdio = alloc(1024); tst_path(in_stdio, work, "in-stdio");
+    let in_encoding = alloc(1024); tst_path(in_encoding, work, "in-encoding");
+    if (tst_write_n(in_samples, "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f", 15, env) != 0 ||
+        tst_write_str(in_jsonl, "{\"a\":1}\n{\"b\":2}\n", env) != 0 ||
+        tst_write_str(in_frame, "{\"a\":1}\n", env) != 0 ||
+        tst_write_str(in_lines, "a\nb\n", env) != 0 ||
+        tst_write_str(in_filter, "hit\nnope\nhit2\n", env) != 0 ||
+        tst_write_str(in_stdio, "input", env) != 0 ||
+        ac_encoding_corpus(in_encoding, env) != 0) {
+        tst_bad(st, "cannot write standard-input fixtures");
+    } else {
+        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
+                         "tests/fixtures/encoding.zcr", 0, 0,
+                         "std-encoding", 0, in_encoding, 42, 0, 0);
+        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
+                         "tests/fixtures/time_wall_fake.zcr",
+                         "--module-source=tests/fixtures/time_fake_wall_clock.zcr", 0,
+                         "time-wall-fake", 0, in_samples, 0, 0, 0);
+        let w_jsonl = "{\"a\":1,\"active\":true}\n{\"b\":2,\"active\":true}\n";
+        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
+                         "examples/jsonl-active.zcr", "--module-source=lib/decimal.zcr",
+                         "--module-source=lib/line_reader.zcr", "jsonl-active", 0,
+                         in_jsonl, 0, w_jsonl, zcr_strlen(w_jsonl));
+        let w_frame = "{\"a\":1}\n";
+        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
+                         "experiments/line-reader/jsonl-transform.zcr",
+                         "--module-source=lib/line_reader.zcr", 0, "jsonl-transform",
+                         "--frame-only", in_frame, 0, w_frame, zcr_strlen(w_frame));
+        let w_lines = "a\nb\n";
+        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
+                         "examples/text-lines.zcr", "--module-source=lib/line_reader.zcr",
+                         0, "text-lines", 0, in_lines, 0, w_lines, zcr_strlen(w_lines));
+        let w_filter = "hit\nhit2\n";
+        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
+                         "experiments/line-reader/line-filter.zcr",
+                         "--module-source=lib/decimal.zcr",
+                         "--module-source=lib/line_reader.zcr", "line-filter", "-",
+                         in_filter, 0, w_filter, zcr_strlen(w_filter));
+        let w_stdio = "input|ok\nnote\n\xe8\xaf\x8d\xf0\x9f\x98\x80\n\n\xe8\xaf\x8d\xf0\x9f\x98\x80\n\n";
+        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
+                         "tests/fixtures/stdio-first.zcr", 0, 0, "stdio-first", 0,
+                         in_stdio, 0, w_stdio, zcr_strlen(w_stdio));
+    }
+
+    // File ownership, borrow, append, directory-open and atomic replacement.
+    {
+    let ofdir = alloc(1024);
+    tst_path(ofdir, work, "acceptance-owned-file");
+    sys_mkdir(ofdir, 511);
+    let ofin = alloc(1024);
+    tst_path(ofin, ofdir, "input");
+    if (tst_write_str(ofin, "*", env) != 0) {
+        tst_bad(st, "cannot prepare owned-file fixture");
+    } else {
+        var mode = 1;
+        while (mode >= 0) {
+            let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                     "tests/fixtures/owned-file.zcr", 0, 0,
+                                     "owned-file", mode);
+            if (bin != 0) {
+                let av = alloc(5 * 8);
+                put64(av + 0, bin);
+                put64(av + 8, "input");
+                put64(av + 16, "owned-file-missing");
+                put64(av + 24, 0);
+                ac_check_in(st, env, av, ofdir, 42, "D", 1,
+                            ac_mode_label("owned-file", mode));
+            }
+            mode = mode - 1;
+        }
+    }
+
+    }
+
+    {
+    let owdir = alloc(1024);
+    tst_path(owdir, work, "acceptance-owned-write");
+    sys_mkdir(owdir, 511);
+    let ow_replace = alloc(1024); tst_path(ow_replace, owdir, "replace");
+    let ow_append = alloc(1024); tst_path(ow_append, owdir, "append");
+    let ow_protected = alloc(1024); tst_path(ow_protected, owdir, "protected");
+    let ow_new = alloc(1024); tst_path(ow_new, owdir, "new");
+    let ow_newappend = alloc(1024); tst_path(ow_newappend, owdir, "new-append");
+    var mode = 1;
+    while (mode >= 0) {
+        if (tst_write_str(ow_replace, "must disappear", env) != 0 ||
+            tst_write_n(ow_append, "preserved\0", 10, env) != 0 ||
+            tst_write_str(ow_protected, "untouched", env) != 0) {
+            tst_bad(st, "cannot prepare owned-file-write fixture");
+        } else {
+            let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                     "tests/fixtures/owned-file-write.zcr", 0, 0,
+                                     "owned-file-write", mode);
+            if (bin != 0) {
+                let av = alloc(2 * 8);
+                put64(av + 0, bin);
+                put64(av + 8, 0);
+                ac_check_in(st, env, av, owdir, 42, 0, 0,
+                            ac_mode_label("owned-file-write", mode));
+                let lw = ac_mode_label("owned-file-write-files", mode);
+                if (ac_file_eq(ow_replace, "A\0\xff\r\nBC", 7) &&
+                    ac_file_eq(ow_append, "preserved\0A\0\xff\r\nBC", 17) &&
+                    ac_file_eq(ow_protected, "untouched", 9) &&
+                    ac_file_eq(ow_new, "A\0\xff\r\nBC", 7) &&
+                    ac_file_eq(ow_newappend, "\0\xff\r\nB", 5)) {
+                    tst_ok(st, lw);
+                } else {
+                    tst_bad(st, lw);
+                }
+            }
+        }
+        mode = mode - 1;
+    }
+
+    }
+
+    {
+    let fbdir = alloc(1024);
+    tst_path(fbdir, work, "acceptance-file-borrow");
+    sys_mkdir(fbdir, 511);
+    let fbin = alloc(1024); tst_path(fbin, fbdir, "input");
+    let fbout = alloc(1024); tst_path(fbout, fbdir, "output");
+    var mode = 1;
+    while (mode >= 0) {
+        if (tst_write_n(fbin, "A\0\r\xffE", 5, env) != 0) {
+            tst_bad(st, "cannot prepare file-borrow fixture");
+        } else {
+            let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                     "tests/fixtures/file-borrow.zcr", 0, 0,
+                                     "file-borrow", mode);
+            if (bin != 0) {
+                let av = alloc(2 * 8);
+                put64(av + 0, bin);
+                put64(av + 8, 0);
+                ac_check_in(st, env, av, fbdir, 42, "D", 1,
+                            ac_mode_label("file-borrow", mode));
+                if (ac_file_eq(fbout, "\0\r\xff", 3)) {
+                    tst_ok(st, ac_mode_label("file-borrow-output", mode));
+                } else {
+                    tst_bad(st, ac_mode_label("file-borrow-output", mode));
+                }
+            }
+        }
+        mode = mode - 1;
+    }
+
+    }
+
+    {
+    let ftdir = alloc(1024);
+    tst_path(ftdir, work, "acceptance-file-try");
+    sys_mkdir(ftdir, 511);
+    let ftsrc = alloc(1024); tst_path(ftsrc, ftdir, "src.bin");
+    let ftout = alloc(1024); tst_path(ftout, ftdir, "out.bin");
+    var mode = 1;
+    while (mode >= 0) {
+        if (tst_write_n(ftsrc, "copy\0payload\n", 13, env) != 0) {
+            tst_bad(st, "cannot prepare file-try fixture");
+        } else {
+            let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                     "tests/fixtures/file-try.zcr", 0, 0,
+                                     "file-try", mode);
+            if (bin != 0) {
+                let av = alloc(5 * 8);
+                put64(av + 0, bin);
+                put64(av + 8, "src.bin");
+                put64(av + 16, "out.bin");
+                put64(av + 24, 0);
+                ac_check_in(st, env, av, ftdir, 0, 0, 0,
+                            ac_mode_label("file-try", mode));
+                if (ac_file_eq(ftout, "copy\0payload\n", 13)) {
+                    tst_ok(st, ac_mode_label("file-try-copy", mode));
+                } else {
+                    tst_bad(st, ac_mode_label("file-try-copy", mode));
+                }
+                put64(av + 8, "missing.bin");
+                put64(av + 16, "out2.bin");
+                ac_check_in(st, env, av, ftdir, 2, 0, 0,
+                            ac_mode_label("file-try-missing", mode));
+            }
+        }
+        mode = mode - 1;
+    }
+
+    }
+
+    {
+    let apdir = alloc(1024);
+    tst_path(apdir, work, "acceptance-append");
+    sys_mkdir(apdir, 511);
+    var mode = 1;
+    while (mode >= 0) {
+        let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                 "tests/fixtures/append.zcr", 0, 0,
+                                 "append", mode);
+        if (bin != 0) {
+            let p_created = alloc(1024);
+            var cp = tst_path(p_created, work, "append-created");
+            if (mode == 0) { cp = tst_append(p_created, cp, "-opt"); }
+            else { cp = tst_append(p_created, cp, "-noopt"); }
+            cp = tst_append(p_created, cp, ".log");
+            put8(p_created + cp, 0);
+            let p_existing = alloc(1024);
+            var ep = tst_path(p_existing, work, "append-existing");
+            if (mode == 0) { ep = tst_append(p_existing, ep, "-opt"); }
+            else { ep = tst_append(p_existing, ep, "-noopt"); }
+            ep = tst_append(p_existing, ep, ".log");
+            put8(p_existing + ep, 0);
+            let p_conc = alloc(1024);
+            var np = tst_path(p_conc, work, "append-concurrent");
+            if (mode == 0) { np = tst_append(p_conc, np, "-opt"); }
+            else { np = tst_append(p_conc, np, "-noopt"); }
+            np = tst_append(p_conc, np, ".log");
+            put8(p_conc + np, 0);
+            let p_missing = alloc(1024);
+            var mp = tst_path(p_missing, work, "append-missing-dir");
+            if (mode == 0) { mp = tst_append(p_missing, mp, "-opt"); }
+            else { mp = tst_append(p_missing, mp, "-noopt"); }
+            mp = tst_append(p_missing, mp, "/append.log");
+            put8(p_missing + mp, 0);
+            let av = alloc(4 * 8);
+            put64(av + 0, bin);
+            put64(av + 8, p_created);
+            put64(av + 16, "one");
+            put64(av + 24, 0);
+            ac_check_exit(st, env, av, 0, ac_mode_label("append-create", mode));
+            if (ac_file_eq(p_created, "one\n", 4)) {
+                tst_ok(st, ac_mode_label("append-create-content", mode));
+            } else {
+                tst_bad(st, ac_mode_label("append-create-content", mode));
+            }
+            if (tst_write_str(p_existing, "seed bytes without newline", env) == 0) {
+                put64(av + 8, p_existing);
+                ac_check_exit(st, env, av, 0, ac_mode_label("append-existing", mode));
+                if (ac_file_eq(p_existing, "seed bytes without newlineone\n", 30)) {
+                    tst_ok(st, ac_mode_label("append-existing-content", mode));
+                } else {
+                    tst_bad(st, ac_mode_label("append-existing-content", mode));
+                }
+            }
+            put64(av + 8, p_conc);
+            put64(av + 16, "A");
+            ac_check_exit(st, env, av, 0, ac_mode_label("append-A", mode));
+            put64(av + 16, "B");
+            put64(av + 8, p_conc);
+            let p_conc_b = alloc(1024);
+            var bp = tst_path(p_conc_b, work, "append-b");
+            if (mode == 0) { bp = tst_append(p_conc_b, bp, "-opt"); }
+            else { bp = tst_append(p_conc_b, bp, "-noopt"); }
+            bp = tst_append(p_conc_b, bp, ".log");
+            put8(p_conc_b + bp, 0);
+            put64(av + 8, p_conc_b);
+            ac_check_exit(st, env, av, 0, ac_mode_label("append-B", mode));
+            if (ac_lines_ok(p_conc, 65, 128) && ac_lines_ok(p_conc_b, 66, 128)) {
+                tst_ok(st, ac_mode_label("append-lines", mode));
+            } else {
+                tst_bad(st, ac_mode_label("append-lines", mode));
+            }
+            let p_conc2 = alloc(1024);
+            var qp = tst_path(p_conc2, work, "append-concurrent-spawn");
+            if (mode == 0) { qp = tst_append(p_conc2, qp, "-opt"); }
+            else { qp = tst_append(p_conc2, qp, "-noopt"); }
+            qp = tst_append(p_conc2, qp, ".log");
+            put8(p_conc2 + qp, 0);
+            if (ac_append_concurrent(bin, p_conc2, work, env) == 1) {
+                tst_ok(st, ac_mode_label("append-two-process", mode));
+            } else {
+                tst_bad(st, ac_mode_label("append-two-process", mode));
+            }
+            put64(av + 8, p_missing);
+            put64(av + 16, "ioerr");
+            ac_check_exit(st, env, av, 0, ac_mode_label("append-ioerr-missing", mode));
+            if (sys_access(p_missing, 0) != 0) {
+                tst_ok(st, ac_mode_label("append-ioerr-no-file", mode));
+            } else {
+                tst_bad(st, ac_mode_label("append-ioerr-no-file", mode));
+            }
+            put64(av + 8, work);
+            ac_check_exit(st, env, av, 0, ac_mode_label("append-ioerr-dir", mode));
+        }
+        mode = mode - 1;
+    }
+
+    }
+
+    {
+    let dodir = alloc(1024);
+    tst_path(dodir, work, "acceptance-directory-open");
+    sys_mkdir(dodir, 511);
+    let dotree = alloc(1024); tst_path(dotree, dodir, "tree");
+    sys_mkdir(dotree, 511);
+    let domember = alloc(1024); tst_path(domember, dotree, "member");
+    let doplain = alloc(1024); tst_path(doplain, dodir, "plain.txt");
+    if (tst_write_str(domember, "entry", env) != 0 || tst_write_str(doplain, "K", env) != 0) {
+        tst_bad(st, "cannot prepare directory-open fixture");
+    } else {
+        var mode = 1;
+        while (mode >= 0) {
+            let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                     "tests/fixtures/directory-open.zcr", 0, 0,
+                                     "directory-open", mode);
+            if (bin != 0) {
+                let av = alloc(5 * 8);
+                put64(av + 0, bin);
+                put64(av + 8, "plain");
+                put64(av + 16, "plain.txt");
+                put64(av + 24, 0);
+                ac_check_in(st, env, av, dodir, 42, 0, 0,
+                            ac_mode_label("directory-open", mode));
+            }
+            mode = mode - 1;
+        }
+    }
+
+    }
+
+    {
+    let atdir = alloc(1024);
+    tst_path(atdir, work, "acceptance-atomic");
+    sys_mkdir(atdir, 511);
+    let atdata = alloc(1024); tst_path(atdata, atdir, "data");
+    var mode = 1;
+    while (mode >= 0) {
+        if (tst_write_str(atdata, "old bytes", env) != 0) {
+            tst_bad(st, "cannot prepare atomic fixture");
+        } else {
+            let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                     "tests/fixtures/atomic-replace.zcr", 0, 0,
+                                     "atomic-replace", mode);
+            if (bin != 0) {
+                let av = alloc(5 * 8);
+                put64(av + 0, bin);
+                put64(av + 8, "data");
+                put64(av + 16, "--small");
+                put64(av + 24, 0);
+                ac_check_in(st, env, av, atdir, 0, 0, 0,
+                            ac_mode_label("atomic-small", mode));
+                if (ac_file_eq(atdata, "\0\x01\x02\xff\n", 5)) {
+                    tst_ok(st, ac_mode_label("atomic-small-bytes", mode));
+                } else {
+                    tst_bad(st, ac_mode_label("atomic-small-bytes", mode));
+                }
+                put64(av + 16, "--invalid");
+                ac_check_in(st, env, av, atdir, 32, 0, 0,
+                            ac_mode_label("atomic-invalid", mode));
+                if (ac_file_eq(atdata, "\0\x01\x02\xff\n", 5)) {
+                    tst_ok(st, ac_mode_label("atomic-invalid-preserved", mode));
+                } else {
+                    tst_bad(st, ac_mode_label("atomic-invalid-preserved", mode));
+                }
+                put64(av + 16, "--empty");
+                ac_check_in(st, env, av, atdir, 0, 0, 0,
+                            ac_mode_label("atomic-empty", mode));
+                if (ac_file_eq(atdata, "", 0)) {
+                    tst_ok(st, ac_mode_label("atomic-empty-bytes", mode));
+                } else {
+                    tst_bad(st, ac_mode_label("atomic-empty-bytes", mode));
+                }
+            }
+        }
+        mode = mode - 1;
+    }
+
+    }
+
+    // Line reader framing, overlong recovery, zero capacity and drain errors.
+    {
+        let lr_empty = alloc(1024); tst_path(lr_empty, work, "lr-empty");
+        let lr_crlf = alloc(1024); tst_path(lr_crlf, work, "lr-crlf");
+        let lr_split = alloc(1024); tst_path(lr_split, work, "lr-split");
+        let lr_over = alloc(1024); tst_path(lr_over, work, "lr-over");
+        let lr_zero = alloc(1024); tst_path(lr_zero, work, "lr-zero");
+        let lr_overlap = alloc(1024); tst_path(lr_overlap, work, "lr-overlap");
+        let lr_drain = alloc(1024); tst_path(lr_drain, work, "lr-drain");
+        if (tst_write_str(lr_empty, "", env) != 0 ||
+            tst_write_str(lr_crlf, "\r\n", env) != 0 ||
+            tst_write_str(lr_split, "ab\r\n\n", env) != 0 ||
+            tst_write_str(lr_over, "abcde\na\r\nbcde\rx", env) != 0 ||
+            tst_write_str(lr_zero, "\r\nx\n\n\r", env) != 0 ||
+            tst_write_str(lr_overlap, "!\nab\r\ncd\nX", env) != 0 ||
+            tst_write_str(lr_drain, "\nabcdef", env) != 0) {
+            tst_bad(st, "cannot write line-reader inputs");
+        } else {
+            let w_crlf = "CRLF:\n";
+            let w_split = "CRLF:ab\nLF:\n";
+            let w_over = "overlong\nCRLF:a\noverlong\n";
+            let w_zero = "CRLF:\noverlong\nLF:\noverlong\n";
+            var mode = 1;
+            while (mode >= 0) {
+                let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                         "tests/fixtures/line-reader.zcr",
+                                         "--module-source=lib/line_reader.zcr", 0,
+                                         "line-reader", mode);
+                if (bin != 0) {
+                    let av = alloc(4 * 8);
+                    put64(av + 0, bin);
+                    put64(av + 8, 0);
+                    put64(av + 16, 0);
+                    ac_input_expect(st, env, av, lr_empty, 0, 0, 0,
+                                    ac_mode_label("line-empty", mode));
+                    ac_input_expect(st, env, av, lr_crlf, 0, w_crlf, zcr_strlen(w_crlf),
+                                    ac_mode_label("line-crlf", mode));
+                    ac_input_expect(st, env, av, lr_split, 0, w_split, zcr_strlen(w_split),
+                                    ac_mode_label("line-split", mode));
+                    ac_input_expect(st, env, av, lr_over, 0, w_over, zcr_strlen(w_over),
+                                    ac_mode_label("line-overlong", mode));
+                    put64(av + 8, "--zero");
+                    ac_input_expect(st, env, av, lr_zero, 0, w_zero, zcr_strlen(w_zero),
+                                    ac_mode_label("line-zero", mode));
+                    put64(av + 8, "--overlap");
+                    ac_input_expect(st, env, av, lr_overlap, 0, 0, 0,
+                                    ac_mode_label("line-overlap", mode));
+                    put64(av + 8, lr_drain);
+                    ac_input_expect(st, env, av, lr_empty, 0, 0, 0,
+                                    ac_mode_label("line-drain-error", mode));
+                }
+                mode = mode - 1;
+            }
+        }
+    }
+
+    // JSON Lines summary with the live parser modules.
+    let in_jsonl_stats = alloc(1024); tst_path(in_jsonl_stats, work, "in-jsonl-stats");
+    if (tst_write_str(in_jsonl_stats, "{\"a\":1}\n\n[]\nbad\n", env) != 0) {
+        tst_bad(st, "cannot write jsonl-stats input");
+    } else {
+        let w_stats = "{\"lines\":4,\"valid\":2,\"blank\":1,\"invalid\":1,\"too_long\":0,\"null\":0,\"boolean\":0,\"number\":0,\"string\":0,\"array\":1,\"object\":1}\n";
+        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
+                         "experiments/real-project/zjsonl.zcr",
+                         "--module-source=experiments/real-project/jsonparse.zcr",
+                         "--module-source=experiments/real-project/jsonchars.zcr",
+                         "jsonl-stats", 0, in_jsonl_stats, 1, w_stats, zcr_strlen(w_stats));
+    }
+
+    // zscan directory walk, sorting and usage contract.
+    {
+        let zsd = alloc(1024); tst_path(zsd, work, "acceptance-zscan");
+        sys_mkdir(zsd, 511);
+        let zssub = alloc(1024); tst_path(zssub, zsd, "sub");
+        sys_mkdir(zssub, 511);
+        let zsa = alloc(1024); tst_path(zsa, zsd, "alpha.txt");
+        let zsb = alloc(1024); tst_path(zsb, zssub, "b.txt");
+        let zsc = alloc(1024); tst_path(zsc, zsd, "nomatch.txt");
+        if (tst_write_str(zsa, "aaab\n", env) != 0 ||
+            tst_write_str(zsb, "aaab\n", env) != 0 ||
+            tst_write_str(zsc, "aaaa\n", env) != 0) {
+            tst_bad(st, "cannot prepare zscan fixture");
+        } else {
+            let w_scan = "alpha.txt\nsub/b.txt\n";
+            let w_usage = "usage: zscan TEXT DIR\n";
+            var mode = 1;
+            while (mode >= 0) {
+                let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                         "experiments/real-project/zscan.zcr", 0, 0,
+                                         "zscan", mode);
+                if (bin != 0) {
+                    let av = alloc(5 * 8);
+                    put64(av + 0, bin);
+                    put64(av + 8, "aaab");
+                    put64(av + 16, "acceptance-zscan");
+                    put64(av + 24, 0);
+                    ac_check_in(st, env, av, work, 0, w_scan, zcr_strlen(w_scan),
+                                ac_mode_label("zscan", mode));
+                    put64(av + 8, 0);
+                    put64(av + 16, 0);
+                    ac_check_in(st, env, av, work, 2, w_usage, zcr_strlen(w_usage),
+                                ac_mode_label("zscan-usage", mode));
+                }
+                mode = mode - 1;
+            }
+        }
+    }
+
+    // Optional statement terminators, bare condition delimiters, local module
+    // source sets and standard use declarations.
+    {
+        let semi_mod = alloc(1024); tst_path(semi_mod, work, "semi-arith.zcr");
+        let semi_src = alloc(1024); tst_path(semi_src, work, "semi-main.zcr");
+        let semi_mod_flag = alloc(1200);
+        var sf = tst_append(semi_mod_flag, 0, "--module-source=");
+        sf = tst_append(semi_mod_flag, sf, semi_mod);
+        put8(semi_mod_flag + sf, 0);
+        if (tst_write_str(semi_mod, "module arith\npub fn add(a: i64, b: i64) i64 {\n    return a +\n        b\n}\n", env) != 0 ||
+            tst_write_str(semi_src, "use arith\nconst seed = 38\nfn noop() {\n    return\n}\nfn main() i64 {\n    var n = arith::add(\n        seed,\n        1\n    )\n    n = n + 1\n    noop()\n    for (var i = 0; i < 2; i = i + 1) {\n        n = n + 1\n    }\n    return n\n}\n", env) != 0) {
+            tst_bad(st, "cannot write optional-semicolons fixture");
+        } else {
+            ac_fixture_out(st, c1, as, env, tflag, stdlib, work, semi_src,
+                           semi_mod_flag, 0, "optional-semicolons", 0, 0, 42, 0, 0);
+        }
+        ac_reject(st, c1, env, tflag, stdlib, work, "semicolon-same-line.zcr",
+            "fn main() i64 {\n    let a = 1 let b = 41\n    return a + b\n}\n",
+            "Expected ';'");
+
+        let cond_src = alloc(1024); tst_path(cond_src, work, "condition-forms.zcr");
+        if (tst_write_str(cond_src, "struct Flag { x: i64 }\nenum Choice { None, Some(i64) }\nvar calls: i64 = 0;\nfn tick() i64 { calls = calls + 1; return calls; }\nfn main() i64 {\n    var n = 0\n    while tick() < 4 {\n        n = n + 1\n    }\n    while false {}\n    if n {\n        let answer = 40\n        n = answer\n    }\n    if false && tick() {\n        return 1\n    } else if n == 40 /* continuation */ && n != 0 {\n        n = n + 2\n    } else {\n        return 2\n    }\n    let choice = Choice.Some(n)\n    match choice {\n        case None() { return 5; }\n        case Some(value) { if value != n { return 6; } }\n    }\n    switch n {\n        case 42 { }\n        default { return 7; }\n    }\n    if calls != 4 { return 4; }\n    return n\n}\n", env) != 0) {
+            tst_bad(st, "cannot write condition-forms fixture");
+        } else {
+            ac_fixture_out(st, c1, as, env, tflag, stdlib, work, cond_src, 0, 0,
+                           "condition-forms", 0, 0, 42, 0, 0);
+        }
+        ac_reject(st, c1, env, tflag, stdlib, work, "condition-empty-if.zcr",
+            "fn main() i64 {\n    if {}\n    return 42\n}\n", "Expected expression");
+        ac_reject(st, c1, env, tflag, stdlib, work, "condition-unclosed-while.zcr",
+            "fn main() i64 {\n    while (true {}\n    return 42\n}\n", "Expected ')'");
+
+        let geo = alloc(1024); tst_path(geo, work, "oddname.zcr");
+        let decoy = alloc(1024); tst_path(decoy, work, "decoy.zcr");
+        let local_main = alloc(1024); tst_path(local_main, work, "local-main.zcr");
+        let geo_flag = alloc(1200);
+        var gp = tst_append(geo_flag, 0, "--module-source=");
+        gp = tst_append(geo_flag, gp, geo);
+        put8(geo_flag + gp, 0);
+        let decoy_flag = alloc(1200);
+        var dp = tst_append(decoy_flag, 0, "--module-source=");
+        dp = tst_append(decoy_flag, dp, decoy);
+        put8(decoy_flag + dp, 0);
+        if (tst_write_str(geo, "module geometry\npub fn value() i64 { return 40; }\npub fn add(a: i64, b: i64) i64 { return a + b; }\n", env) != 0 ||
+            tst_write_str(decoy, "module decoy;\npub fn value() i64 { return 2; }\n", env) != 0 ||
+            tst_write_str(local_main, "use geometry\nuse decoy\nuse std.io\nfn main() i64 {\n    io::println(\"local source set\");\n    return geometry::value().geometry::add(decoy::value());\n}\n", env) != 0) {
+            tst_bad(st, "cannot write local-module fixture");
+        } else {
+            let w_local = "local source set\n";
+            ac_fixture_out(st, c1, as, env, tflag, stdlib, work, local_main,
+                           geo_flag, decoy_flag, "local-module-use", 0, 0, 42,
+                           w_local, zcr_strlen(w_local));
+        }
+        ac_reject(st, c1, env, tflag, stdlib, work, "local-module-absent.zcr",
+            "use geometry\nfn main() i64 { return 0; }\n", "unknown local module");
+
+        let stduse_src = alloc(1024); tst_path(stduse_src, work, "std-use.zcr");
+        if (tst_write_str(stduse_src, "use std.io;\nuse std.option\nuse std.result\nfn main() i64 {\n    io::println(\"use std.io\");\n    if (option::is_some(option::some(19))) { return 42; }\n    return 1;\n}\n", env) != 0) {
+            tst_bad(st, "cannot write std-use fixture");
+        } else {
+            let w_stduse = "use std.io\n";
+            ac_fixture_out(st, c1, as, env, tflag, stdlib, work, stduse_src, 0, 0,
+                           "std-use", 0, 0, 42, w_stduse, zcr_strlen(w_stduse));
+        }
+    }
+
+    // zcat file streaming and usage contract.
+    {
+        let zcdir = alloc(1024); tst_path(zcdir, work, "acceptance-zcat");
+        sys_mkdir(zcdir, 511);
+        let zcf1 = alloc(1024); tst_path(zcf1, zcdir, "f1");
+        let zcf2 = alloc(1024); tst_path(zcf2, zcdir, "f2");
+        if (tst_write_n(zcf1, "first\0second\n", 13, env) != 0 ||
+            tst_write_str(zcf2, "", env) != 0) {
+            tst_bad(st, "cannot prepare zcat fixture");
+        } else {
+            let w_cat = "first\0second\n";
+            let w_zcusage = "usage: zcat FILE...\n";
+            var mode = 1;
+            while (mode >= 0) {
+                let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                         "examples/zcat.zcr",
+                                         "--module-source=lib/stream.zcr", 0,
+                                         "zcat", mode);
+                if (bin != 0) {
+                    let av = alloc(6 * 8);
+                    put64(av + 0, bin);
+                    put64(av + 8, "f1");
+                    put64(av + 16, "f2");
+                    put64(av + 24, 0);
+                    ac_check_in(st, env, av, zcdir, 0, w_cat, 13,
+                                ac_mode_label("zcat", mode));
+                    put64(av + 8, 0);
+                    put64(av + 16, 0);
+                    ac_check_in(st, env, av, zcdir, 2, w_zcusage,
+                                zcr_strlen(w_zcusage),
+                                ac_mode_label("zcat-usage", mode));
+                }
+                mode = mode - 1;
+            }
+        }
+    }
+
+    // std.lock basic acquire, exclusive-handle close and error distinction.
+    {
+        let lkdir = alloc(1024); tst_path(lkdir, work, "acceptance-lock");
+        sys_mkdir(lkdir, 511);
+        let lkpath = alloc(1024); tst_path(lkpath, lkdir, "operation.lock");
+        let lkmissing = alloc(1024); tst_path(lkmissing, lkdir, "missing/operation.lock");
+        let w_error = "error\n";
+        let w_acquired = "acquired\n";
+        var mode = 1;
+        while (mode >= 0) {
+            let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
+                                     "tests/fixtures/lock.zcr", 0, 0, "lock", mode);
+            if (bin != 0) {
+                let av = alloc(5 * 8);
+                put64(av + 0, bin);
+                put64(av + 8, lkmissing);
+                put64(av + 16, "t");
+                put64(av + 24, 0);
+                ac_check_capture(st, env, av, 0, w_error, zcr_strlen(w_error),
+                                 ac_mode_label("lock-missing-error", mode));
+                put64(av + 8, lkpath);
+                ac_check_capture(st, env, av, 0, w_acquired, zcr_strlen(w_acquired),
+                                 ac_mode_label("lock-acquire", mode));
+                ac_check_capture(st, env, av, 0, w_acquired, zcr_strlen(w_acquired),
+                                 ac_mode_label("lock-reacquire", mode));
+                put64(av + 16, "d");
+                ac_check_capture(st, env, av, 0, w_acquired, zcr_strlen(w_acquired),
+                                 ac_mode_label("lock-dropper", mode));
+                if (sys_access(lkpath, 0) == 0) {
+                    tst_ok(st, ac_mode_label("lock-file-kept", mode));
+                } else {
+                    tst_bad(st, ac_mode_label("lock-file-kept", mode));
+                }
+            }
+            mode = mode - 1;
+        }
+    }
+
+    // zjq public runtime smoke with the live JSON modules.
+    {
+        let zjdir = alloc(1024); tst_path(zjdir, work, "acceptance-zjq");
+        sys_mkdir(zjdir, 511);
+        let zjdoc = alloc(1024); tst_path(zjdoc, zjdir, "doc.json");
+        let zjempty = alloc(1024); tst_path(zjempty, zjdir, "empty.json");
+        let zjbad = alloc(1024); tst_path(zjbad, zjdir, "bad.json");
+        if (tst_write_str(zjdoc, "{\"a\":[1,{\"b\":\"x\"}]}", env) != 0 ||
+            tst_write_str(zjempty, "{}", env) != 0 ||
+            tst_write_str(zjbad, "{\"key\":", env) != 0) {
+            tst_bad(st, "cannot prepare zjq fixtures");
+        } else {
+            let m1 = "--module-source=experiments/real-project/jsonparse.zcr";
+            let m2 = "--module-source=experiments/real-project/jsonchars.zcr";
+            let w_x = "\"x\"\n";
+            let w_empty = "{}\n";
+            let w_parse = "zjq: parse error at offset 7: unexpected end of input\n";
+            let w_missing = "zjq: path not found: .missing\n";
+            let w_usage = "usage: zjq [-c] [-p] [-q PATH] [FILE]\n";
+            var mode = 3;
+            while (mode >= 2) {
+                let bin = ac_build_raw_named(st, c1, as, env, tflag, stdlib, work,
+                                             "experiments/real-project/zjq.zcr",
+                                             m1, m2, "zjq", mode);
+                if (bin != 0) {
+                    let av = alloc(7 * 8);
+                    put64(av + 0, bin);
+                    put64(av + 8, "-c");
+                    put64(av + 16, "-q");
+                    put64(av + 24, ".a[1].b");
+                    put64(av + 32, "-");
+                    put64(av + 40, 0);
+                    ac_input_expect(st, env, av, zjdoc, 0, w_x, zcr_strlen(w_x),
+                                    ac_mode_label("zjq-query", mode));
+                    put64(av + 16, 0);
+                    ac_input_expect(st, env, av, zjempty, 0, w_empty, zcr_strlen(w_empty),
+                                    ac_mode_label("zjq-compact", mode));
+                    ac_input_expect(st, env, av, zjbad, 1, w_parse, zcr_strlen(w_parse),
+                                    ac_mode_label("zjq-parse-error", mode));
+                    put64(av + 8, 0);
+                    ac_input_expect(st, env, av, zjempty, 2, w_usage, zcr_strlen(w_usage),
+                                    ac_mode_label("zjq-usage", mode));
+                    put64(av + 8, "-c");
+                    put64(av + 16, "-q");
+                    put64(av + 24, ".missing");
+                    put64(av + 32, 0);
+                    ac_input_expect(st, env, av, zjempty, 3, w_missing,
+                                    zcr_strlen(w_missing),
+                                    ac_mode_label("zjq-missing-path", mode));
+                }
+                mode = mode - 1;
+            }
+        }
+    }
+
+    // SHA-256 padding and multiblock vectors against fixed standard digests.
+    {
+        let sha_src = alloc(4096);
+        var sp = 0;
+        sp = tst_append(sha_src, sp, "include \"");
+        sp = tst_append(sha_src, sp, root);
+        sp = tst_append(sha_src, sp, "/rt/zcr.zcr\";\ninclude \"");
+        sp = tst_append(sha_src, sp, root);
+        sp = tst_append(sha_src, sp, "/lib/sha256.zcr\";\nfn main() i64 {\n    let p = alloc(4096);\n    let out = alloc(32);\n    var i = 0;\n    while (i < 4096) { put8(p + i, (i * 109 + 97) & 255); i = i + 1; }\n    sha256(\"abc\", 3, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 0, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 1, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 3, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 55, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 56, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 57, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 63, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 64, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 65, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 119, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 120, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 127, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 128, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 129, out); zcr_write_n(1, out, 32);\n");
+        sp = tst_append(sha_src, sp, "    sha256(p, 4096, out); zcr_write_n(1, out, 32);\n    return 0;\n}\n");
+        put8(sha_src + sp, 0);
+        let sha_path = alloc(1024); tst_path(sha_path, work, "sha-vectors.zcr");
+        if (tst_write_str(sha_path, sha_src, env) != 0) {
+            tst_bad(st, "cannot write sha256 vector fixture");
+        } else {
+            let sha_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ade3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb2243e0b45ca3ee6c45251d21372f32cda1cad6349c0d0547e2c8bbce171382ef56929262a0a1192d896aac6a54a65f309db4c395bb6d57e849dfab9c6153aca53456f5d537152d90d498b579512539799591de1258eac3d1a72ca2038b6b24ffd4249f41d367d709a1b154f284fed7edc92b18b9ea376bee281b2ef1cc1d9db45bf88d975b1eb223cb66cd0ef01186cf69ed9e8ac7f17068b61275f0f41d73f46e05f24e250748f1ab4d35bcc16f1d48cccc14e604a4f75ffb21ddecc1c0575edcd0dbb53f5182969bf9f067f061d03975af4edb4c67e09f0cea7de98cb14843c4707c83dd57407f956926c9bc05a60329f0e69fd2787ad268e2515ea3b38af57327fcf6fdd105fdb30ff7124b92bdc188aa8c11355185109d1007cee7d99b6fbbee351375ebfddd87ba6c6fa0ed2c5b3f7d2b00b97b312611284c10273a93420d4d6301211f04b998190ee2eb2e10c93fc3b4fb77c207ead7f19bd34227b7da1b5da4ae09c46e0e4b28dc0f3126049a477b70e9dfde4eac1d515abfa6cfdbbfb4368163525fe5a34b7ff03c6a2a60fc79ed4fe38e4ca17f9cb4b40dc53e2de4";
+            let sha_exp = alloc(512);
+            if (ac_hex_decode(sha_exp, sha_hex, zcr_strlen(sha_hex)) != 512) {
+                tst_bad(st, "sha256 expected vector decode");
+            } else {
+                var mode = 3;
+                while (mode >= 2) {
+                    let bin = ac_build_raw_named(st, c1, as, env, tflag, stdlib, work,
+                                                 sha_path, 0, 0, "sha256-vectors", mode);
+                    if (bin != 0) {
+                        let av = alloc(2 * 8);
+                        put64(av + 0, bin);
+                        put64(av + 8, 0);
+                        ac_check_capture(st, env, av, 0, sha_exp, 512,
+                                         ac_mode_label("sha256-vectors", mode));
+                    }
+                    mode = mode - 1;
+                }
+            }
+        }
+    }
+
+    // Ownership positive forms and early-cleanup fixture with native allocator.
+    {
+        let own_src = alloc(1024); tst_path(own_src, work, "ownership-positive.zcr");
+        let own_text = "fn set(r:u8[]) { r[0] = 42; return 0; }\nfn read(a:readonly u8[]) i64 { return a[0]; }\nunsafe fn alloc_cases() i64 {\n    let a:readonly u8[] = alloc(2);\n    let rw:u8[] = alloc(2);\n    let ro:readonly u8[] = rw;\n    rw[1] = 42;\n    if (ro[1] != 42) { return 1; }\n    let p:u8[] = alloc(2);\n    p[0] = 7;\n    if (p[0] != 7) { return 2; }\n    return 0;\n}\nfn main() i64 {\n    var a:[2]u8 = [];\n    a[1] = 42;\n    if (a[1] != 42) { return 3; }\n    var b:[2]u8 = [];\n    let r:u8[] = b[0..2];\n    set(r);\n    if (b[0] != 42) { return 4; }\n    var c:[2]u8 = [];\n    let ro:readonly u8[] = c;\n    if (ro[0] != 0) { return 5; }\n    c[0] = 9;\n    if (read(c) != 9) { return 6; }\n    var e:[2]u8 = [];\n    set(e);\n    if (e[0] != 42) { return 7; }\n    var f:[2]u8 = [];\n    let fr = f[0..2];\n    fr[1] = 42;\n    if (f[1] != 42) { return 8; }\n    unsafe { if (alloc_cases() != 0) { return 9; } }\n    let ea:readonly u8[] = 0;\n    let eb:u8[] = 0;\n    if (len(ea) != 0 || len(eb) != 0) { return 10; }\n    return 42;\n}\n";
+        if (tst_write_str(own_src, own_text, env) != 0) {
+            tst_bad(st, "cannot write ownership-positive fixture");
+        } else {
+            ac_fixture_out(st, c1, as, env, tflag, stdlib, work, own_src, 0, 0,
+                           "ownership-positive", 0, 0, 42, 0, 0);
+        }
+        let clean_buf = alloc(OUT_CAP);
+        let clean_n = tst_read("tests/fixtures/owned-bytes-cleanup.zcr", clean_buf, OUT_CAP - 1);
+        if (clean_n <= 0) {
+            tst_bad(st, "cannot read owned-bytes-cleanup fixture");
+        } else {
+            let ci = tst_find(clean_buf, clean_n, "-12");
+            if (ci < 0) {
+                tst_bad(st, "owned-bytes-cleanup injection point missing");
+            } else {
+                put8(clean_buf + ci, 48);
+                put8(clean_buf + ci + 1, 32);
+                put8(clean_buf + ci + 2, 32);
+                let clean_src = alloc(1024);
+                tst_path(clean_src, work, "owned-bytes-cleanup-native.zcr");
+                if (tst_write_n(clean_src, clean_buf, clean_n, env) != 0) {
+                    tst_bad(st, "cannot write owned-bytes-cleanup native fixture");
+                } else {
+                    ac_fixture_code(st, c1, as, env, tflag, stdlib, work, clean_src,
+                                    0, 0, "owned-bytes-cleanup", 0, 0);
+                }
+            }
+        }
+    }
+
+    let hit = alloc(1024); tst_path(hit, work, "hit.txt");
+    let empty = alloc(1024); tst_path(empty, work, "empty.txt");
+    let missing = alloc(1024); tst_path(missing, work, "missing.txt");
+    let data = alloc(1024); tst_path(data, work, "data.txt");
+    if (tst_write_str(hit, ")", env) != 0 || tst_write_str(empty, "", env) != 0 ||
+        tst_write_str(data, "*", env) != 0) {
+        tst_bad(st, "cannot write acceptance files");
+    } else {
+        ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/defer-first.zcr", 0,
+                   "defer", hit, empty, missing, 42);
+        ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/propagation-first.zcr", 0,
+                   "propagation", hit, empty, missing, 42);
+        ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/utf8-owned.zcr",
+                   "--module-source=lib/utf8.zcr", "utf8-owned", 0, 0, 0, 42);
+        let arg = alloc(64);
+        tst_cat(arg, "A", "\xe8\xaf\x8d\xf0\x9f\x98\x80");
+        ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/utf8.zcr",
+                   "--module-source=lib/utf8.zcr", "utf8", arg, 0, 0, 42);
+        ac_fixture(st, c1, as, env, tflag, stdlib, work, "examples/option-result.zcr", 0,
+                   "option-result", data, 0, 0, 42);
+        ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/result-discard-explicit.zcr", 0,
+                   "result-discard", 0, 0, 0, 42);
+        ac_fixture_out(st, c1, as, env, tflag, stdlib, work,
+                       "tests/fixtures/stdio-file.zcr", 0, 0, "stdio-file",
+                       data, missing, 0, 0, 0);
+    }
+
+    // Short let/var binding semantics and retired ':=' diagnostics.
+    let short_src = alloc(4096);
+    var ssp = 0;
+    ssp = tst_append(short_src, ssp, "struct Counter { value: i64, }\n");
+    ssp = tst_append(short_src, ssp, "fn increment(c: mut Counter) i64 { c.value = c.value + 1; return c.value; }\n");
+    ssp = tst_append(short_src, ssp, "fn main() i64 {\n");
+    ssp = tst_append(short_src, ssp, "    var x = 39; var y = Counter { value: x }; let rounds: i64 = 2; var old: i64 = 1;\n");
+    ssp = tst_append(short_src, ssp, "    for (var i = 0; i < rounds; i = i + 1) { old = old + increment(mut y) - x; }\n");
+    ssp = tst_append(short_src, ssp, "    { let x = 99; if (x != 99) { return 2; } }\n");
+    ssp = tst_append(short_src, ssp, "    x = x + old; if (x != 43 || y.value != 41) { return 1; } return 42;\n}\n");
+    put8(short_src + ssp, 0);
+    let short_path = alloc(1024);
+    tst_path(short_path, work, "short-binding.zcr");
+    if (tst_write_str(short_path, short_src, env) != 0) {
+        tst_bad(st, "cannot write short-binding fixture");
+    } else {
+        ac_fixture(st, c1, as, env, tflag, stdlib, work, short_path, 0,
+                   "short-binding", 0, 0, 0, 42);
+    }
+    ac_reject(st, c1, env, tflag, stdlib, work, "short-retired.zcr",
+        "fn main() { x := 1; return x; }\n", "short ':=' declaration is no longer supported");
+    ac_reject(st, c1, env, tflag, stdlib, work, "short-immutable.zcr",
+        "fn main() { let x = 1; x = 2; return x; }\n", "let binding and cannot be reassigned");
+    ac_reject(st, c1, env, tflag, stdlib, work, "short-duplicate.zcr",
+        "fn main() { var x = 1; var x = 2; return x; }\n", "duplicate definition in the same scope");
+    ac_reject(st, c1, env, tflag, stdlib, work, "discard-owned.zcr",
+        "use std.result\nfn action() result::Result<Text,i64> { let t = text(); return result::Result<Text,i64>.Ok(t); }\nfn main() i64 { discard(action()); return 0; }\n",
+        "cannot discard owning Result<Text,E>");
+    ac_reject(st, c1, env, tflag, stdlib, work, "discard-plain.zcr",
+        "use std.result\nfn main() i64 { discard(42); return 0; }\n",
+        "discard requires a non-owning standard Result");
+
+    // Checked arithmetic boundaries without a Python oracle.
+    let arith = alloc(1024);
+    tst_path(arith, work, "checked-arithmetic.zcr");
+    if (ac_checked_source(arith, env) != 0) {
+        ac_fixture(st, c1, as, env, tflag, stdlib, work, arith,
+                   "--module-source=lib/checked_int.zcr", "checked-arithmetic", 0, 0, 0, 0);
+    } else {
+        tst_bad(st, "cannot write checked arithmetic fixture");
+    }
+
+    // Zero-copy argv view behavior.
+    let argv_src = alloc(4096);
+    var ap = 0;
+    ap = tst_append(argv_src, ap, "use std.args\nuse std.io\n");
+    ap = tst_append(argv_src, ap, "fn find(needle: scoped readonly u8[]) i64 {\n");
+    ap = tst_append(argv_src, ap, "    let text: readonly u8[] = \"A\\xe8\\xaf\\x8d\\xf0\\x9f\\x98\\x80Z\";\n");
+    ap = tst_append(argv_src, ap, "    for (var i = 0; i + len(needle) <= len(text); i = i + 1) {\n");
+    ap = tst_append(argv_src, ap, "        var k = 0;\n");
+    ap = tst_append(argv_src, ap, "        while (k < len(needle) && text[i + k] == needle[k]) { k = k + 1; }\n");
+    ap = tst_append(argv_src, ap, "        if (k == len(needle)) { return i; }\n");
+    ap = tst_append(argv_src, ap, "    }\n    return -1;\n}\n");
+    ap = tst_append(argv_src, ap, "fn echo(bytes: scoped readonly u8[]) i64 { return io::write_all(io::STDOUT, bytes); }\n");
+    ap = tst_append(argv_src, ap, "fn main() i64 {\n");
+    ap = tst_append(argv_src, ap, "    if (args::count() < 2) { return 3; }\n");
+    ap = tst_append(argv_src, ap, "    if (echo(argv_view(1)) < 0) { return 4; }\n");
+    ap = tst_append(argv_src, ap, "    return find(argv_view(1)) + 43;\n}\n");
+    put8(argv_src + ap, 0);
+    let argv_path = alloc(1024);
+    tst_path(argv_path, work, "argv-view.zcr");
+    if (tst_write_str(argv_path, argv_src, env) != 0) {
+        tst_bad(st, "cannot write argv-view fixture");
+    } else {
+        var mode = 1;
+        while (mode >= 0) {
+            let bin = alloc(1024);
+            var bp = tst_path(bin, work, "argv-view");
+            if (mode == 0) { bp = tst_append(bin, bp, "-opt"); }
+            else { bp = tst_append(bin, bp, "-noopt"); }
+            put8(bin + bp, 0);
+            if (ac_build(c1, as, env, tflag, stdlib, argv_path, bin, 0, mode) == 0) {
+                let arg_empty = alloc(8); tst_cat(arg_empty, "", "");
+                let arg_word = alloc(64); tst_cat(arg_word, "A", "\xe8\xaf\x8d\xf0\x9f\x98\x80");
+                let arg_missing = alloc(64); tst_cat(arg_missing, "missing", "");
+                ac_check_output(st, env, bin, arg_empty, 0, 43, "", "argv empty");
+                ac_check_output(st, env, bin, arg_word, 0, 47,
+                                "\xe8\xaf\x8d\xf0\x9f\x98\x80", "argv unicode");
+                ac_check_output(st, env, bin, arg_missing, 0, 42, "missing", "argv missing");
+                ac_check_output(st, env, bin, 0, 0, 3, "", "argv omitted");
+            } else {
+                tst_bad(st, "argv-view fixture build");
+            }
+            mode = mode - 1;
+        }
+    }
+
+    // Public CLI usage and option-conflict contracts.
+    let cli = alloc(4200);
+    var cp = tst_append(cli, 0, root);
+    cp = tst_append(cli, cp, "/bin/zincar");
+    put8(cli + cp, 0);
+    let cli_av = alloc(8 * 8);
+    put64(cli_av + 0, cli);
+    put64(cli_av + 8, "--help");
+    put64(cli_av + 16, 0);
+    let cb = alloc(OUT_CAP);
+    var cr = tst_capture_all_in(cli_av, work, env, cb, OUT_CAP - 1);
+    if (tst_code(cr) == 0 && tst_len(cr) > 0 &&
+        (get8(cb) == 85 || get8(cb) == 117) && tst_find(cb, tst_len(cr), "sage:") >= 0) {
+        tst_ok(st, "public CLI --help");
+    } else {
+        tst_bad(st, "public CLI --help");
+    }
+    put64(cli_av + 8, "--unknown");
+    cr = tst_capture_all_in(cli_av, work, env, cb, OUT_CAP - 1);
+    if (tst_code(cr) == 2 && tst_len(cr) > 0 && tst_find(cb, tst_len(cr), "sage:") >= 0) {
+        tst_ok(st, "public CLI unknown option");
+    } else {
+        tst_bad(st, "public CLI unknown option");
+    }
+    put64(cli_av + 8, "build");
+    put64(cli_av + 16, "missing.zcr");
+    put64(cli_av + 24, "--safe");
+    put64(cli_av + 32, "--raw");
+    put64(cli_av + 40, 0);
+    cr = tst_capture_all_in(cli_av, work, env, cb, OUT_CAP - 1);
+    if (tst_code(cr) == 2 && tst_find(cb, tst_len(cr), "--safe and --raw are mutually exclusive") >= 0) {
+        tst_ok(st, "public CLI rejects combined safety modes");
+    } else {
+        tst_bad(st, "public CLI rejects combined safety modes");
+    }
+    let build_probe = alloc(1024);
+    tst_path(build_probe, work, ".build");
+    if (sys_access(build_probe, 0) == 0) {
+        tst_bad(st, "public CLI usage checks created .build");
+    } else {
+        tst_ok(st, "public CLI usage checks leave no .build");
+    }
+
+    // Representative former Python ownership/safety rejection diagnostics.
+    ac_reject(st, c1, env, tflag, stdlib, work, "ro-write.zcr",
+        "fn main() i64 { let a:[2]u8=[]; a[1]=42; return 0; }\n", "cannot write to read-only");
+    ac_reject(st, c1, env, tflag, stdlib, work, "ro-upgrade.zcr",
+        "fn main() i64 { let a:[2]u8=[]; let r:u8[]=a; return 0; }\n", "cannot initialize writable view");
+    ac_reject(st, c1, env, tflag, stdlib, work, "array-copy.zcr",
+        "fn main() i64 { var a:[2]u8=[]; let b=a; return 0; }\n", "fixed array");
+    ac_reject(st, c1, env, tflag, stdlib, work, "array-param.zcr",
+        "fn f(a:[2]u8) i64 { return 0; } fn main() i64 { return 0; }\n", "cannot take fixed array");
+    ac_reject(st, c1, env, tflag, stdlib, work, "defer-nested.zcr",
+        "fn clean(x:i64) i64 { return x; }\nfn main() i64 { if (1) { defer clean(1); } return 0; }\n",
+        "direct statement");
+    ac_reject(st, c1, env, tflag, stdlib, work, "propagation-numeric.zcr",
+        "use std.option\nfn f() option::Option<i64> { let x = 1?; return option::Option<i64>.Some(4); }\nfn main() i64 { return 0; }\n",
+        "use match for other types");
+
+    // Ownership, fixed-array and provenance rejection matrix.
+    ac_reject(st, c1, env, tflag, stdlib, work, "ro-view-write.zcr",
+        "fn main() i64 { var a:[2]u8=[]; var r:readonly u8[]=a; r[0]=42; return 0; }\n",
+        "cannot write to read-only");
+    ac_reject(st, c1, env, tflag, stdlib, work, "ro-ptr.zcr",
+        "unsafe fn main() i64 { let a:[2]u8=[]; let p=ptr(a); return 0; }\n",
+        "cannot extract a writable pointer");
+    ac_reject(st, c1, env, tflag, stdlib, work, "array-rebind.zcr",
+        "fn main() i64 { var a:[2]u8=[]; var b:[2]u8=[]; a=b; return 0; }\n",
+        "fixed array ownership");
+    ac_reject(st, c1, env, tflag, stdlib, work, "loop-pointer-escape.zcr",
+        "fn leak() *u8 { var x:*u8=0; var y:*u8=0; var i=0; while (i<2) { y=x; unsafe { x=alloc(8); } i=i+1; } return y; } fn main() i64 { return 0; }\n",
+        "own alloc");
+    ac_reject(st, c1, env, tflag, stdlib, work, "loop-global-escape.zcr",
+        "var g=0; fn leak() { var x=0; var i=0; while (i<2) { g=x; unsafe { x=alloc(8); } i=i+1; } } fn main() i64 { leak(); return g; }\n",
+        "storing an address from this function");
+    ac_reject(st, c1, env, tflag, stdlib, work, "array-str-escape.zcr",
+        "fn leak() str { var a:[1]str=[\"ok\"]; unsafe { var b:[4]u8=[]; a[0]=ptr(b); } return a[0]; } fn main() i64 { return 0; }\n",
+        "own alloc");
+    ac_reject(st, c1, env, tflag, stdlib, work, "field-i64-escape.zcr",
+        "struct S { n:i64 } fn leak() i64 { var p:*S=0; var x=0; unsafe { p=alloc(sizeof(S)); var b:[4]u8=[]; p.n=ptr(b); x=p.n; } return x; } fn main() i64 { return 0; }\n",
+        "own alloc");
+    ac_reject(st, c1, env, tflag, stdlib, work, "let-range-upgrade.zcr",
+        "fn main() i64 { let a:[2]u8=[]; let r:u8[]=a[0..1]; return 0; }\n",
+        "cannot initialize writable view");
+    ac_reject(st, c1, env, tflag, stdlib, work, "ro-range-upgrade.zcr",
+        "fn main() i64 { var a:[2]u8=[]; let ro:readonly u8[]=a; let r:u8[]=ro[0..2]; return 0; }\n",
+        "cannot initialize writable view");
+    ac_reject(st, c1, env, tflag, stdlib, work, "old-view-mut.zcr",
+        "fn main() i64 { var a:[2]u8=[]; let r=view_mut(a); return 0; }\n",
+        "Undefined function view_mut");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owner-escape.zcr",
+        "fn f() u8[] { var a:[2]u8=[]; return a; } fn main() i64 { return 0; }\n",
+        "returning a value that points");
+    ac_reject(st, c1, env, tflag, stdlib, work, "array-return.zcr",
+        "fn make() [2]u8 { var a:[2]u8=[]; return a; } fn main() i64 { return 0; }\n",
+        "cannot return fixed array ownership");
+    ac_reject(st, c1, env, tflag, stdlib, work, "nonzero-not-view.zcr",
+        "fn main() i64 { let v:u8[]=1; return len(v); }\n",
+        "cannot initialize writable view");
+    ac_reject(st, c1, env, tflag, stdlib, work, "alloc-not-unsafe.zcr",
+        "fn main() i64 { let a:u8[]=alloc(2); return 0; }\n",
+        "requires an unsafe context");
+    ac_reject(st, c1, env, tflag, stdlib, work, "entry-view-param.zcr",
+        "fn main(a: readonly u8[]) { return 0; }\n", "main cannot take a view");
+    ac_reject(st, c1, env, tflag, stdlib, work, "entry-view-return.zcr",
+        "fn main() readonly u8[] { return 0; }\n", "main cannot return a view");
+    ac_reject(st, c1, env, tflag, stdlib, work, "view-cannot-prove.zcr",
+        "fn take(a:readonly u8[]) readonly u8[] { var v=a; return v; } fn main() { return 0; }\n",
+        "cannot prove");
+
+    // Owned bytes, Text, byte values and File owner rules.
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-alias.zcr",
+        "fn main() i64 { let b = owned_bytes(); let value = b; return 0; }\n",
+        "may only be named directly");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-double-release.zcr",
+        "fn main() i64 { let b = owned_bytes(); bytes_release(b); bytes_release(b); return 0; }\n",
+        "after release");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-if-owner.zcr",
+        "fn main() i64 { if (1) { let c = owned_bytes(); } return 0; }\n",
+        "direct safe function");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-let-release.zcr",
+        "fn main() i64 { let b = owned_bytes(); let x = bytes_release(b); return 0; }\n",
+        "must be a direct statement");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-negative.zcr",
+        "fn main() i64 { let c = owned_bytes(-1); return 0; }\n",
+        "nonnegative integer literal");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-expr.zcr",
+        "fn main() i64 { let c = 1 + owned_bytes(); return 0; }\n",
+        "let name = owned_bytes");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-borrow-missing.zcr",
+        "fn f(x: mut owned_bytes) i64 { return 0; } fn main() i64 { let b = owned_bytes(); f(b); return 0; }\n",
+        "requires a mutable borrow argument");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-borrow-twice.zcr",
+        "fn f(x: mut owned_bytes, y: mut owned_bytes) i64 { return 0; } fn main() i64 { let b = owned_bytes(); f(mut b, mut b); return 0; }\n",
+        "mutably borrowed");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-release-borrowed.zcr",
+        "fn f(x: mut owned_bytes) i64 { bytes_release(x); return 0; } fn main() i64 { let b = owned_bytes(); f(mut b); return 0; }\n",
+        "borrowed byte buffer cannot be released");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-after-release.zcr",
+        "fn f(x: mut owned_bytes) i64 { return 0; } fn main() i64 { let b = owned_bytes(); bytes_release(b); f(mut b); return 0; }\n",
+        "owned bytes cannot be used after release");
+    ac_reject(st, c1, env, tflag, stdlib, work, "owned-unsafe-helper.zcr",
+        "unsafe fn f(x: mut owned_bytes) i64 { return 0; } fn main() i64 { let b = owned_bytes(); f(mut b); return 0; }\n",
+        "ordinary safe non-entry Zincar function");
+    ac_reject(st, c1, env, tflag, stdlib, work, "text-bytes-write.zcr",
+        "fn main() i64 { let t = text(); return bytes_write(t, 0, 255); }\n",
+        "expected a named local owned byte buffer");
+    ac_reject(st, c1, env, tflag, stdlib, work, "text-escape.zcr",
+        "fn main() i64 { let t = text(); let leaked: readonly u8[] = text_view(t); return len(leaked); }\n",
+        "must not escape");
+    ac_reject(st, c1, env, tflag, stdlib, work, "text-ro-append.zcr",
+        "fn f(t: Text) i64 { return text_append(t, \"x\"); } fn main() i64 { return 0; }\n",
+        "cannot modify a read-only Text parameter");
+    ac_reject(st, c1, env, tflag, stdlib, work, "text-copy.zcr",
+        "fn f(t: Text) i64 { let copy = t; return 0; } fn main() i64 { return 0; }\n",
+        "Text may only be named directly");
+    ac_reject(st, c1, env, tflag, stdlib, work, "text-generic.zcr",
+        "fn f<T>(t: Text, other: T) i64 { return 0; } fn main() i64 { return 0; }\n",
+        "Text parameters require an ordinary safe non-entry function");
+    ac_reject(st, c1, env, tflag, stdlib, work, "byte-snapshot-write.zcr",
+        "fn main() i64 { let a=byte_value(); let s=byte_snapshot(a); return bytes_write(s, 0, 2); }\n",
+        "cannot modify a read-only byte snapshot");
+    ac_reject(st, c1, env, tflag, stdlib, work, "byte-escape.zcr",
+        "fn main() i64 { let a=byte_value(); let escaped: readonly u8[]=bytes_view(a); return len(escaped); }\n",
+        "must not escape");
+    ac_reject(st, c1, env, tflag, stdlib, work, "byte-copy.zcr",
+        "fn main() i64 { let a=byte_value(); var copy=a; return 0; }\n",
+        "may only be named directly");
+    ac_reject(st, c1, env, tflag, stdlib, work, "byte-narrow-owner.zcr",
+        "fn main() i64 { let a=byte_value(); return bytes_narrow(a, 0, 0); }\n",
+        "expected a named ByteSnapshot owner");
+    ac_reject(st, c1, env, tflag, stdlib, work, "file-truncate-write.zcr",
+        "use std.io\nfn main() i64 { let f = file_open_read(\"a\"); var b:[1]u8=[]; return file_write(f, b); }\n",
+        "requires a writable file");
+    ac_reject(st, c1, env, tflag, stdlib, work, "file-append-read.zcr",
+        "use std.io\nfn main() i64 { let f = file_open_append(\"a\", 384); var b:[1]u8=[]; return file_read(f, b); }\n",
+        "requires a readable file");
+    ac_reject(st, c1, env, tflag, stdlib, work, "file-copy-alias.zcr",
+        "use std.io\nfn main() i64 { let f = file_open_truncate(\"a\", 384); let alias = f; return 0; }\n",
+        "cannot be copied");
+    ac_reject(st, c1, env, tflag, stdlib, work, "file-after-close.zcr",
+        "use std.io\nfn main() i64 { let f = file_open_append(\"a\", 384); let c = file_close_checked(f); return file_write(f, \"x\"); }\n",
+        "after close");
+    ac_reject(st, c1, env, tflag, stdlib, work, "file-close-let.zcr",
+        "use std.io\nfn main() i64 { let f = file_open_append(\"a\", 384); return file_close_checked(f); }\n",
+        "let status");
+    ac_reject(st, c1, env, tflag, stdlib, work, "file-mode-expr.zcr",
+        "use std.io\nfn main() i64 { let f = file_open_truncate(\"a\", \"bad\"); return 0; }\n",
+        "mode must be integer");
+    ac_reject(st, c1, env, tflag, stdlib, work, "file-pass-owned.zcr",
+        "use std.io\nfn pull(f: mut File(read)) i64 { return file_status(f); } fn main() i64 { let f = file_open_read(\"input\"); return pull(f); }\n",
+        "requires mut owner");
+    ac_reject(st, c1, env, tflag, stdlib, work, "file-access-mismatch.zcr",
+        "use std.io\nfn push(f: mut File(write)) i64 { return file_status(f); } fn main() i64 { let f = file_open_read(\"input\"); return push(mut f); }\n",
+        "access mode mismatch");
+
+    // Raw handle authority and scoped-view boundaries.
+    ac_reject(st, c1, env, tflag, stdlib, work, "raw-sys-close.zcr",
+        "fn main() i64 { return sys_close(-1); }\n", "requires an unsafe context");
+    ac_reject(st, c1, env, tflag, stdlib, work, "raw-io-close.zcr",
+        "use std.io\nfn main() i64 { return io::close(-1); }\n", "requires an unsafe context");
+    ac_reject(st, c1, env, tflag, stdlib, work, "raw-lock-close.zcr",
+        "use std.lock\nfn main() i64 { return lock::close(-1); }\n", "requires an unsafe context");
+    ac_reject(st, c1, env, tflag, stdlib, work, "argv-direct.zcr",
+        "fn main() i64 { let a = argv_view(0); return len(a); }\n", "direct scoped");
+    ac_reject(st, c1, env, tflag, stdlib, work, "argv-nonscoped.zcr",
+        "fn f(b: readonly u8[]) i64 { return len(b); } fn main() i64 { return f(argv_view(0)); }\n",
+        "scoped byte view");
+    ac_reject(st, c1, env, tflag, stdlib, work, "str-direct.zcr",
+        "fn main() i64 { let b = str_view(\"x\"); return len(b); }\n", "direct scoped");
+    ac_reject(st, c1, env, tflag, stdlib, work, "str-escape.zcr",
+        "fn escape(b: scoped readonly u8[]) readonly u8[] { return b; } fn main() i64 { escape(str_view(\"x\")); return 0; }\n",
+        "returning a value that points");
+    ac_reject(st, c1, env, tflag, stdlib, work, "str-mutate.zcr",
+        "fn mutate(b: scoped readonly u8[]) i64 { b[0]=1; return 0; } fn main() i64 { return mutate(str_view(\"x\")); }\n",
+        "read-only");
+
+    return tst_summary(st, "acceptance");
+}

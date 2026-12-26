@@ -379,7 +379,7 @@ fn gd_string_report(st, t, sz, lim) i64 {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: global.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: global.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -524,38 +524,7 @@ fn main(hp, sp) i64 {
         tst_bad(st, "safe / raw IR differ");
     }
 
-    // Reuses the Global/Load/Store of the IR; the frozen interpreter runs the same
-    // IR directly.
-    gd_path(p_aux, scratch, "g", ".ir");
-    put64(av + 0, z1);
-    put64(av + 8, "experiments/global_var.zcr");
-    put64(av + 16, "--emit=ir");
-    put64(av + 24, p_tflag);
-    put64(av + 32, 0);
-    let q3 = tst_capture(av, env, b_s, 65535);
-    if (tst_code(q3) != 0) {
-        tst_bad(st, "experiments/global_var.zcr failed to compile");
-    } else {
-        tst_write_n(p_aux, b_s, tst_len(q3), env);
-        put64(av + 0, python);
-        put64(av + 8, "-m");
-        put64(av + 16, "ir.interp");
-        put64(av + 24, p_aux);
-        put64(av + 32, 0);
-        let q4 = tst_capture_all(av, penv, b_out, 65535);
-        let n4 = tst_len(q4);
-        if (tst_code(q4) == 0) {
-            if (tst_find(b_out, n4, "counter=5 total=45") >= 0) {
-                tst_ok(st, "ir/interp.py IR output for global variables is consistent");
-            } else {
-                gd_bad_detail(st, "Interpreter output is incorrect: ", b_out, tst_first_line(b_out, n4));
-            }
-        } else {
-            gd_bad_detail(st, "Interpreter failed: ", b_out, tst_first_line(b_out, n4));
-        }
-    }
-
-    // The native artifact prints the same content.
+    // Reuses the Global/Load/Store of the IR; the native artifact prints the expected content.
     let nsrc = tst_read("experiments/global_var.zcr", b_src, 8191);
     if (nsrc < 0) {
         tst_bad(st, "cannot read experiments/global_var.zcr");

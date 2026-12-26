@@ -5,14 +5,13 @@ on:
   pull_request:
     paths:
       - .github/workflows/linux-aarch64-cross-pilot.yml
-      - tests/linux_aarch64_cross.py
-      - tests/jit_linux.py
-      - tools/jit_linux.py
+      - tools/jit_linux_host.c
+      - tools/jit-status.sh
+      - tools/write-linux-jit-manifest.sh
+      - tools/install-linux-aarch64.sh
       - tests/fixtures/linux-aarch64-cross.zcr
       - compiler/as.zcr
       - compiler/as_arm64.zcr
-      - tests/asm.zcr
-      - tests/fixtures/linux-aarch64-elf-growth.s
 
 permissions:
   contents: read
@@ -20,25 +19,27 @@ permissions:
 jobs:
   cross:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Cross-build from source on Linux x86-64
-        run: python3 -I -B tests/linux_aarch64_cross.py package "$RUNNER_TEMP/zincar-arm64"
-      - name: Assemble the large AArch64 ELF fixture
         shell: bash
         run: |
-          probe="$RUNNER_TEMP/zincar-aarch64-growth"
-          ./bin/zincar build tests/asm.zcr --raw --stack=compiler -o "$probe"
-          "$probe" --aarch64-growth-only "$PWD/.build/zincar-as" "$RUNNER_TEMP/zincar-arm64"
+          set -euo pipefail
+          sh tools/bootstrap.sh --install
+          mkdir -p "$RUNNER_TEMP/zincar-arm64"
+          ./bin/zincar build tests/fixtures/linux-aarch64-cross.zcr \
+            --target=linux-aarch64 -o "$RUNNER_TEMP/zincar-arm64/linux-aarch64-cross"
+          test -s "$RUNNER_TEMP/zincar-arm64/linux-aarch64-cross"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-aarch64-pilot
           path: ${{ runner.temp }}/zincar-arm64
           if-no-files-found: error
           retention-days: 1
+
   execute:
     needs: cross
     runs-on: ubuntu-24.04-arm
@@ -52,49 +53,26 @@ jobs:
           name: linux-aarch64-pilot
           path: ${{ runner.temp }}/zincar-arm64
       - name: Execute the transferred binaries on native Linux AArch64
-        run: |
-          test "$(uname -m)" = aarch64
-          python3 -I -B tests/linux_aarch64_cross.py execute "$RUNNER_TEMP/zincar-arm64"
-      - name: Rebuild and execute the large ELF on native AArch64
         shell: bash
         run: |
+          set -euo pipefail
           test "$(uname -m)" = aarch64
-          cd "$RUNNER_TEMP/zincar-arm64"
-          ./zincar-as large-aarch64.s --target=linux-aarch64 > rebuilt-large-aarch64.elf
-          cmp large-aarch64.elf rebuilt-large-aarch64.elf
-          chmod +x rebuilt-large-aarch64.elf
-          status=0
-          ./rebuilt-large-aarch64.elf || status=$?
+          exe="$RUNNER_TEMP/zincar-arm64/linux-aarch64-cross"
+          input="$RUNNER_TEMP/input.bin"
+          printf 'in\nok' > "$input"
+          set +e
+          output=$(printf 'pipe\n' | "$exe" "--a" "" "$input" 2>"$RUNNER_TEMP/err.txt")
+          status=$?
+          set -e
           test "$status" = 42
+          test "$(cat "$RUNNER_TEMP/err.txt")" = stderr
+          test "$output" = "$(printf 'in\nok--apipe')"
       - name: Install fingerprinted cross package on native Linux AArch64
         shell: bash
         run: |
-          probe="$(mktemp "$RUNNER_TEMP/zincar-uninstalled-arm.XXXXXX")"
-          printf 'fn main() i64 { return 42; }\n' > "$probe"
-          set +e
-          result="$(./bin/zincar run "$probe" 2>&1)"
-          status=$?
-          set -e
-          test "$status" = 1
-          [[ "$result" == *"tools are missing"* && "$result" == *"--install-cross"* ]]
-          test ! -e .build
-          python3 -I -B tools/jit_linux.py --install-cross "$RUNNER_TEMP/zincar-arm64"
-      - name: Verify ARM64 JIT, argv/signals and filesystem write denial
-        shell: bash
-        run: |
-          probe="$(mktemp -d "$RUNNER_TEMP/zincar-nowrite-arm.XXXXXX")"
-          if (cd "$probe" && python3 -I -B "$GITHUB_WORKSPACE/tests/jit_linux.py" --write-denied /usr/bin/true); then
-            echo "Kernel Landlock write denial verified"
-          else
-            status=$?
-            if [[ "$status" != 77 ]]; then
-              echo "::error::Landlock write-denial probe failed (exit $status)"
-              exit "$status"
-            fi
-            if ! command -v bwrap >/dev/null; then
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends bubblewrap
-            fi
-            echo "Landlock unavailable; installed-JIT test must prove bubblewrap write denial"
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
           fi
-          python3 -I -B tests/jit_linux.py --installed-root "$PWD"
+          sh tools/install-linux-aarch64.sh --install-cross "$RUNNER_TEMP/zincar-arm64"

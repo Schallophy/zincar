@@ -74,8 +74,8 @@ normal build rather than reusing the previous output.
 
 When the installed standalone native driver is dispatched by `bin/zincar`, a
 `build` writes only the requested executable and rebuilds each time (no `.mkexe`
-sidecar). Set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the Python launcher and its
-incremental POSIX build cache described below.
+sidecar). Set `ZINCAR_NO_NATIVE_DISPATCH=1` to bypass the installed driver and
+force the source launcher and its incremental POSIX build cache described below.
 
 Avoid editing during a build if you need the executable to represent one
 consistent source revision. The compiler records the paths and contents of

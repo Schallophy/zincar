@@ -1,14 +1,14 @@
 # Native release prerequisites
 
 This is a design and packaging note, not a signed installer. The
-[source install](quickstart.md) and Python launcher remain the installer and
+[source install](quickstart.md) and source checkout launcher remain the installer and
 recovery fallback and make no changes to the user's PATH.
 
 | Platform | Standalone single-binary driver | Source install / recovery |
 | --- | --- | --- |
-| Linux x86-64 | **Available.** One native executable handles `build`, `check` and single-file `run` from the live C-ABI compiler/assembler core, embedded standard-library table and `tools/native_driver_host.c`. No runtime checkout, Python, Clang or helper files. The source installer builds and publishes it when Clang is found; `bin/zincar` validates and dispatches to it by default, falling back to the Python/source launcher when it is absent, stale or unsupported. | `tools/bootstrap.py --install`; `bin/zincar` remains the Python developer launcher, recovery entry and dispatcher. |
-| macOS arm64 | **Available.** Same single executable proof with system libSystem and in-memory `MAP_JIT` execution for `run`. The source installer publishes it and `bin/zincar` dispatches with the same fallback rules. | `tools/bootstrap.py --install`; Clang is needed at build/install time only. |
-| Windows x64 | **Available as a packaged standalone candidate.** One native PE (`tools/native_driver_host_windows.c` plus `tools/native_driver_windows_cabi.zcr` / `_core.zcr`) handles `build`, `check` and in-memory PE `run` with a Win32 runtime bridge and embedded stdlib. No runtime Python, Clang, checkout, helper files or temporary executable. | `python tools/bootstrap.py --install` and `bin/zincar.cmd`; native Python, Clang/lld and the Windows SDK are needed for source installation. `sh tools/package-native.sh build` packages the standalone binary for Git Bash users. |
+| Linux x86-64 | **Available.** One native executable handles `build`, `check` and single-file `run` from the live C-ABI compiler/assembler core, embedded standard-library table and `tools/native_driver_host.c`. No runtime checkout, Python, Clang or helper files. The source installer builds and publishes it when Clang is found; `bin/zincar` validates and dispatches to it by default, falling back to the native source launcher when it is absent, stale or unsupported. | `sh tools/bootstrap.sh --install`; `bin/zincar` remains the developer launcher, recovery entry and dispatcher during migration. |
+| macOS arm64 | **Available.** Same single executable proof with system libSystem and in-memory `MAP_JIT` execution for `run`. The source installer publishes it and `bin/zincar` dispatches with the same fallback rules. | `sh tools/bootstrap.sh --install`; Clang is needed at build/install time only. |
+| Windows x64 | **Available as a packaged standalone candidate.** One native PE (`tools/native_driver_host_windows.c` plus `tools/native_driver_windows_cabi.zcr` / `_core.zcr`) handles `build`, `check` and in-memory PE `run` with a Win32 runtime bridge and embedded stdlib. No runtime Python, Clang, checkout, helper files or temporary executable. | `pwsh -File tools/bootstrap.ps1 -Install` and `bin/zincar.cmd`; Python is not required. PowerShell 7, Clang/lld and the Windows SDK are needed for source installation. `sh tools/package-native.sh build` packages the standalone binary for Git Bash users. |
 | Intel macOS | **Not yet available.** Source installation and the installed Intel JIT runner remain supported, but there is no hosted x86-64 Mach-O C ABI (`spec/c-abi.md`). See [remaining gaps](#intel-macos-and-linux-aarch64-gaps). | Supported source/JIT path; Rosetta is a local smoke test, not an acceptance gate. |
 | Linux AArch64 | **Not yet available.** Cross-built compiler/assembler/JIT packages and the installed JIT path remain supported; source bootstrap, hosted C ABI and standalone host packaging are not implemented. | Cross-installed tool pair (`docs/linux-aarch64-cross.md`). |
 
@@ -23,10 +23,10 @@ table from the current checkout with a small platform host. Clang is required
 checkout dependency. The C host rejects unsupported build targets with a clear
 compile-time error.
 
-On Linux x86-64 and Apple Silicon macOS, `python3 tools/bootstrap.py --install`
+On Linux x86-64 and Apple Silicon macOS, `sh tools/bootstrap.sh --install`
 builds and publishes the standalone driver automatically when Clang is found on
 `PATH`. Without Clang the source installation still succeeds and prints a skip
-notice; `bin/zincar` then uses the installed Python/source JIT path. The
+notice; `bin/zincar` then uses the installed source JIT path. The
 installer publishes:
 
 ```text
@@ -41,7 +41,7 @@ source/tool input compiled into the driver, and the SHA-256 and size of
 binary hash (plus the checkout source hash) on every invocation and never
 builds, repairs or writes these files at execution time. Valid installations
 dispatch `run`, `build` and `check` to the standalone binary; absence, a stale
-source version, or an unsupported host/option falls back to the Python/source
+source version, or an unsupported host/option falls back to the source
 launcher, whose installed JIT manifest and tool hashes remain independently
 checked. A corrupt native manifest or binary fails closed with the reinstall
 command. Set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the source launcher.
@@ -51,7 +51,7 @@ also records provenance and checksums (see
 [release packaging](#release-packaging-versioning-checksums-and-verification)):
 
 ```sh
-python3 tools/bootstrap.py --install          # Windows: python tools/bootstrap.py --install
+sh tools/bootstrap.sh --install            # Windows (PowerShell): pwsh -File tools/bootstrap.ps1 -Install
 sh tools/package-native.sh build              # writes dist/zincar-native-<version>-<target>/
 sh tools/package-native.sh verify dist/zincar-native-<version>-<target>
 ```
@@ -79,11 +79,16 @@ Installation publishes only the verified standalone executable into the
 chosen directory, refuses to replace a different file, and does not change
 PATH or system files.
 
-On Windows, use Git Bash with PowerShell 7 available. The native bootstrap
+On Windows, use PowerShell 7. The native `pwsh -File tools/bootstrap.ps1 -Install`
+entry discovers Clang, lld-link and the standard Visual Studio/Windows Kits
+include and library directories when they are not already on PATH or in the
+environment; missing prerequisites name the component to install or repair,
+and the JIT runner is compiled and published without Python. The native bootstrap
 rebuilds and checks the compiler and assembler in an isolated directory,
-then the existing packaging stage links the driver using Clang. This mode
-rejects an unverified GCC fallback before starting the cold build. It requires
-no prior Zincar, Python, historical source anchors or installed tool cache.
+then links the standalone driver with Clang and lld-link rather than relying
+on a one-step compiler-driver temporary file. This mode rejects an unverified
+GCC fallback before starting the cold build. It requires no prior Zincar,
+Python, historical source anchors or installed tool cache.
 The package includes `BOOTSTRAP_SOURCE_SHA256SUMS` and records the full
 source-manifest, compiler and assembler SHA-256 fingerprints. These are
 reproducibility and integrity records, not a signature or proof of upstream
@@ -95,8 +100,13 @@ hosts.
 
 On Windows run the shell commands from Git Bash; `package-native.sh` uses the
 installed generation under `.build/windows-x86_64/` or explicit
-`ZINCAR_C1`/`ZINCAR_AS` overrides, and Clang/lld from PATH or
-`%ProgramFiles%\LLVM\bin`. The packaged layout is:
+`ZINCAR_C1`/`ZINCAR_AS` overrides, and discovers Clang/lld (and the Visual
+Studio/Windows Kits include and library paths) from PATH, standard LLVM
+locations, MSYS2, or `%ProgramFiles%`/`%ProgramFiles(x86)%`. Custom installs
+can set `CLANG`, `LLD_LINK`, `PWSH`, `INCLUDE`, `LIB`, `VSINSTALLDIR`/`VCINSTALLDIR`/
+`VCToolsInstallDir` or `WindowsSdkDir`/`UniversalCRTSdkDir`. Failed Windows
+compile/link steps name the tool and include/library expectation. The packaged
+layout is:
 
 ```text
 zincar-native-<version>-<target>/
@@ -109,7 +119,7 @@ zincar-native-<version>-<target>/
 The equivalent manual steps from the checkout root are below. On Linux x86-64:
 
 ```sh
-python3 tools/bootstrap.py --install
+sh tools/bootstrap.sh --install
 ./bin/zincar emit-c-abi tools/native_driver_cabi.zcr --raw --target=linux-x86_64 \
     --module-source tools/native_driver_core.zcr \
     --module-source compiler/stack_model.zcr \
@@ -133,7 +143,7 @@ object name.
 
 On Windows x64, the C host links a COFF C-ABI object built with the internal
 host-runtime bridge instead of the POSIX forked core. The installed
-`zincar1.exe` emits it directly (the Python launcher does not expose the
+`zincar1.exe` emits it directly (the public source launcher does not expose the
 internal `--c-host-runtime` switch):
 
 ```sh
@@ -195,14 +205,14 @@ filesystem standard sources. `build` and `check` still accept
 and rejects an explicit source set, matching the installed JIT contract.
 Single-file `run` also accepts the explicit opt-in `--cache` mode described in
 the [installed JIT contract](jit-run.md#opt-in-repeat-run-cache). Measured
-Linux x86-64 single-file run costs for this driver, the Python launcher,
+Linux x86-64 single-file run costs for this driver, the source launcher,
 Node.js and Bun are in the [single-file JIT benchmark](../bench/jit.md).
 
-`bin/zincar` remains the Python/source launcher, recovery entry and
+`bin/zincar` remains the source launcher, recovery entry and
 dispatcher. On Linux/macOS it execs a valid installed driver for supported
 `run`, `build` and `check` commands, otherwise it keeps the installed JIT or
 source-build behavior; the dispatched `build`/`check` commands write only the
-requested output (no `.mkexe` sidecar cache), while the Python source path
+requested output (no `.mkexe` sidecar cache), while the source path
 keeps its incremental build cache. The source bootstrap, frozen anchors,
 `seed/`, `cc/` and `asm0/` remain unchanged as the cold-recovery path. The
 native binary and the packaging directory are the single-file release
@@ -356,35 +366,18 @@ only memfd mappings with no writable-executable page. On packaged targets,
 it uses the first of two fresh, independent builds of the
 packaging directory, checks its exact layout/manifest/checksum list and
 runs `package-native.sh verify` in a clean environment to prove byte-identical
-reproducibility. `tests/jit_linux.py` additionally runs the copied binary
-under kernel filesystem write denial (Landlock or bubblewrap), checks
-argv/binary stdio, crash and Ctrl-C behavior, and snapshots the
-working/install/bin directories and TMPDIR to prove no cache or temp files
-appear.
+reproducibility.
+On Windows x64, `pwsh -NoProfile -File tools/bootstrap.ps1 -Install` and
+`sh tools/package-native.sh build --from-source` build and verify the packaged
+standalone driver with Clang/lld and the Windows SDK. The native driver handles
+embedded standard modules, explicit module sources, argv quoting, binary stdio,
+option diagnostics and crash/exit mapping without a runtime Python, Clang or
+checkout dependency.
 
-On Windows x64, `tests/windows_install.py` (through `tests/jit_windows.py`)
-builds and verifies the packaged standalone driver with the installed
-generation and Clang/lld, checks the manifest/checksums and layout, copies
-only `zincar.exe` into a clean directory, and runs in-memory and AOT
-acceptance with a PATH containing only that directory (plus the Windows
-system root): embedded `std.io`/`std.math`/`std.f64_parse`/`std.transcend`/
-`std.time`, f-strings, explicit module sources, failed-build output
-preservation, exact argv/unicode quoting, binary stdin/stdout, separate
-stderr, exit codes, crash signal/exit mapping, option diagnostics, default
-`app.exe` output, and snapshots of the working/temporary/clean-bin/package
-directories proving no cache or temporary files. The Windows PE runner maps
-code RX with data/globals separate and read-only headers/relocations; it does
-not use an emulator or Wine.
-
-The Python source installer, frozen anchors and full strict suite remain the
-developer and recovery path; CI runs the native proof on Linux x86-64 and macOS
-arm64, the packaged driver proof on Windows x64, and the installed JIT proof on
-all supported source hosts. The Linux installed-JIT acceptance additionally
-checks default `bin/zincar` dispatch with the source JIT tools hidden,
-manifest validation/fallback, and the opt-in run cache (hit/miss,
-source/include and flag changes, corruption recovery, concurrent writers and
-the no-write default). Packaging candidates remain unsigned unless a separate
-release process signs them.
+The native source installer, checkout smoke checks and full strict suite form the
+developer and recovery path; CI runs the native proof on Linux x86-64, macOS arm64
+and macOS x86-64, and the Windows checkout smoke checks on Windows x64. Packaging
+candidates remain unsigned unless a separate release process signs them.
 
 ## Intel macOS and Linux AArch64 gaps
 
