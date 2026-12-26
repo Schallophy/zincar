@@ -355,7 +355,8 @@ package_windows_link() {
         set -- "$@" "/libpath:$(package_win_path "$pwl_dir")"
     done
     IFS=$pwl_ifs
-    if ! "$lld_link" /entry:wmainCRTStartup /subsystem:console /Brepro \
+    if ! MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+        "$lld_link" /entry:wmainCRTStartup /subsystem:console /Brepro \
         /defaultlib:libcmt /defaultlib:oldnames "/out:$pwl_output" "$@"; then
         fail "Windows link failed with lld-link ($lld_link); check the MSVC/Windows SDK library paths in LIB"
     fi
