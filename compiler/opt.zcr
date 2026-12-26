@@ -3,7 +3,7 @@
 // 13-instruction IR,adds no instruction,and knows no target (spec/optimizer.md §2.2,§4).
 // Per function it iterates whole-function known-bits,intra-block constant/copy propagation,
 // algebraic/folding rules (constant,identity,mul-to-shift,comparison-negation,mask-chain),
-// bounded local CSE,dead Const/Copy removal and cross-block copy folding. Bases and branch
+// versioned local CSE,dead Const/Copy removal and cross-block copy folding. Bases and branch
 // conditions only ever become tN/pN so `ir/interp.py` still parses the output.
 // Tables are fixed-size indexed by tN (< TMP_MAX); over-cap names are skipped,never errored.
 // Epoch stamps invalidate table entries at block boundaries without clearing the arrays.
@@ -429,7 +429,7 @@ fn opt_dce(f,c,ep){
 // from here instead of keeping them as live locals — the register-allocation self-build spill
 // budget is sensitive to live-variable growth in opt_module/opt_copy_fold, as
 // the earlier mask-context packing showed.
-const CC_BYTES=72;
+const CC_BYTES=88;
 fn opt_dcnt(cc,n){
   if(n<0||n>=OPT_CAP){return 0;}
   let dc=get64(cc+8);
@@ -542,33 +542,97 @@ fn opt_kill_at(f,t,d){
  }
  return 0;
 }
-fn opt_dead_scan(f,x,d){
- let k=ik(x);var y=i_next(x);var n=0;
- while(y!=0&&n<24){
-  let ky=ik(y);
-  if(ky==6||ky==7||ky==8||ky==10){
-   if((k==1||k==2)&&opt_reads(y,d)==0){
-    if(ky==10){return 1;}
-    if(ky==7&&opt_kill_at(f,i_f1(y),d)!=0){return 1;}
-    if(ky==8&&opt_kill_at(f,i_f1(y),d)!=0&&opt_kill_at(f,i_imm(y),d)!=0){return 1;}
-   }
-   return 0;
+// Reverse block walk: the next event for a temporary is either a read or
+// an overwrite (or no event before the control boundary). Overwritten
+// pure definitions can be deleted at any distance, without rescanning
+// each following instruction or stopping at the old 24-instruction limit.
+const DEAD_BYTES=32;// reusable instruction-pointer buffer, capacity, next-event table, block epoch
+fn opt_dead_prepare(s,f){
+ var count=0;var x=fn_head(f);
+ while(x!=0){count=count+1;x=i_next(x);}
+ if(count==0){return 0;}
+ if(count>get64(s+8)){
+  var cap=get64(s+8);if(cap<1){cap=1;}
+  while(cap<count){
+   if(cap>9223372036854775807/16){return 0;}
+   cap=cap*2;
   }
-  if(opt_reads(y,d)!=0){return 0;}
-  if(i_isdef(y)!=0&&i_dst(y)==d){return 1;}
-  y=i_next(y);n=n+1;
+  let p=sys_mem_alloc(cap*8);
+  if(p<=0){return 0;}
+  if(get64(s)!=0){fn_meta_free(get64(s),get64(s+8)*8);}
+  put64(s,p);put64(s+8,cap);
+ }
+ let nodes=get64(s);var n=0;x=fn_head(f);
+ while(x!=0){put64(nodes+n*8,x);n=n+1;x=i_next(x);}
+ return count;
+}
+fn opt_dead_get(s,d){
+ if(d<0||d>=OPT_CAP){return 0;}
+ let p=get64(s+16)+d*16;
+ if(get64(p+8)!=get64(s+24)){return 0;}
+ return get64(p);
+}
+fn opt_dead_set(s,d,kind){
+ if(d>=0&&d<OPT_CAP){
+  let p=get64(s+16)+d*16;
+  put64(p,kind);put64(p+8,get64(s+24));
  }
  return 0;
 }
-fn opt_dead_defs(f){
- var prev=0;var x=fn_head(f);var killed=0;
- while(x!=0){
-  let nx=i_next(x);let k=ik(x);
-  if(k==1||k==2||(k==3&&i_f1(x)!=4&&i_f1(x)!=5&&i_f1(x)!=IR_U64_UDIV&&i_f1(x)!=IR_U64_UREM)){
-   let d=i_dst(x);
-   if(d>=0&&d<OPT_CAP&&opt_dead_scan(f,x,d)!=0){opt_unlink(f,prev,x,nx);killed=killed+1;x=nx;continue;}
+fn opt_dead_read(s,x,slot){
+ if(vtag(x+32,slot)==1){opt_dead_set(s,vnum(x+32,slot),1);}
+ return 0;
+}
+fn opt_dead_reads(s,x){
+ let k=ik(x);
+ if(k==2||k==4||k==8||(k==10&&i_dst(x)!=0-1)){opt_dead_read(s,x,0);}
+ else if(k==3||k==5){opt_dead_read(s,x,0);opt_dead_read(s,x,1);}
+ else if(k==9||k==13){
+  let ap=i_argp(x);var j=0;
+  while(j<i_nargs(x)){
+   if(get64(ap+j*16)==1){opt_dead_set(s,get64(ap+j*16+8),1);}
+   j=j+1;
   }
-  prev=x;x=nx;
+ }
+ return 0;
+}
+fn opt_dead_candidate(f,s,x,boundary){
+ let k=ik(x);
+ if(k!=1&&k!=2&&(k!=3||i_f1(x)==4||i_f1(x)==5||i_f1(x)==IR_U64_UDIV||i_f1(x)==IR_U64_UREM)){return 0;}
+ let d=i_dst(x);
+ if(d<0||d>=OPT_CAP){return 0;}
+ let event=opt_dead_get(s,d);
+ if(event==2){return 1;}
+ if(event==1||k==3||boundary==0){return 0;}
+ let ky=ik(boundary);
+ if(ky==10){return 1;}
+ if(ky==7&&opt_kill_at(f,i_f1(boundary),d)!=0){return 1;}
+ if(ky==8&&opt_kill_at(f,i_f1(boundary),d)!=0&&opt_kill_at(f,i_imm(boundary),d)!=0){return 1;}
+ return 0;
+}
+fn opt_dead_defs(f,s){
+ var i=opt_dead_prepare(s,f);var killed=0;
+ let nodes=get64(s);
+ var boundary=0;
+ put64(s+24,get64(s+24)+1);
+ while(i>0){
+  i=i-1;let x=get64(nodes+i*8);
+  let k=ik(x);
+  if(k==6||k==7||k==8||k==10){
+   put64(s+24,get64(s+24)+1);
+   boundary=x;
+  }else if(opt_dead_candidate(f,s,x,boundary)!=0){
+   var prev=0;if(i>0){prev=get64(nodes+(i-1)*8);}
+   opt_unlink(f,prev,x,i_next(x));
+   // Dead instructions contribute neither a read nor a write. Earlier
+   // candidates see the same proven overwrite/control boundary.
+   killed=killed+1;
+   continue;
+  }
+  // Forward read-before-write ordering: for backwards analysis write the
+  // def event first, then overwrite it with any same-instruction read.
+  if(i_isdef(x)!=0){opt_dead_set(s,i_dst(x),2);}
+  opt_dead_reads(s,x);
  }
  return killed;
 }
@@ -1107,31 +1171,93 @@ fn opt_same(y,x){
  return ik(y)==3&&i_f1(y)==i_f1(x)&&vtag(y+32,0)==vtag(x+32,0)&&
   vnum(y+32,0)==vnum(x+32,0)&&vtag(y+32,1)==vtag(x+32,1)&&vnum(y+32,1)==vnum(x+32,1);
 }
-fn opt_redef(y,x,od){
- var z=i_next(y);
- while(z!=0&&z!=x){
-  if(i_isdef(z)!=0){
-   let d=i_dst(z);
-   if(d==od||opt_read_slot(x,0,d)!=0||opt_read_slot(x,1,d)!=0){return 1;}
-  }
-  z=i_next(z);
+// One hash entry per expression shape, remembering its exact operand and
+// result definition versions. An intervening definition invalidates the
+// entry in O(1); control boundaries invalidate the entire table by epoch.
+// The table is sized from the actual eligible instructions and reused across
+// functions. There is no 32-instruction history window or backwards scan.
+const CSE_ROW=40;
+const CSE_BYTES=32;// table, capacity, block epoch, definition versions
+fn opt_cse_eligible(x){
+ if(ik(x)!=3||i_f1(x)<1||i_f1(x)>16||i_f1(x)==4||i_f1(x)==5){return 0;}
+ let d=i_dst(x);
+ if(d<0||d>=OPT_CAP||opt_read_slot(x,0,d)!=0||opt_read_slot(x,1,d)!=0){return 0;}
+ var j=0;
+ while(j<2){
+  if(vtag(x+32,j)==1&&(vnum(x+32,j)<0||vnum(x+32,j)>=OPT_CAP)){return 0;}
+  j=j+1;
+ }
+ return 1;
+}
+fn opt_cse_capacity(s,f){
+ var n=0;var x=fn_head(f);
+ while(x!=0){if(opt_cse_eligible(x)!=0){n=n+1;}x=i_next(x);}
+ if(n==0){return 0;}
+ var cap=get64(s+8);if(cap<2){cap=2;}
+ while(cap/2<n){
+  if(cap>9223372036854775807/(CSE_ROW*2)){return 0;}
+  cap=cap*2;
+ }
+ if(cap!=get64(s+8)){
+  let p=sys_mem_alloc(cap*CSE_ROW);
+  if(p<=0){return 0;}
+  zcr_memset(p,0,cap*CSE_ROW);
+  if(get64(s)!=0){fn_meta_free(get64(s),get64(s+8)*CSE_ROW);}
+  put64(s,p);put64(s+8,cap);
+ }
+ return 1;
+}
+fn opt_cse_row(s,x){
+ let map=get64(s);let cap=get64(s+8);let epoch=get64(s+16);
+ let h=(i_f1(x)*31+vtag(x+32,0))*1099511628211;
+ let a=vnum(x+32,0);let b=vnum(x+32,1);
+ var k=(h^(a*16777619)^(b*1099511628211)^(vtag(x+32,1)*131))&(cap-1);
+ while(1){
+  let p=map+k*CSE_ROW;
+  if(get64(p+32)!=epoch||opt_same(get64(p),x)!=0){return p;}
+  k=(k+1)&(cap-1);
  }
  return 0;
 }
-fn opt_cse(f){
- let hist=alloc(32*8);var pos=0;var cnt=0;var x=fn_head(f);
+fn opt_cse_ver(s,x,j){
+ if(vtag(x+32,j)!=1){return 0;}
+ return opt_ver_get(get64(s+24),vnum(x+32,j),get64(s+16));
+}
+fn opt_cse_one(s,x){
+ let p=opt_cse_row(s,x);
+ let e=get64(s+16);let vt=get64(s+24);
+ let va=opt_cse_ver(s,x,0);let vb=opt_cse_ver(s,x,1);
+ if(get64(p+32)==e){
+  let d=i_dst(get64(p));
+  if(get64(p+8)==va&&get64(p+16)==vb&&
+      get64(p+24)==opt_ver_get(vt,d,e)){
+   opt_to_copy(x,1,d);
+   return 0;
+  }
+ }
+ put64(p,x);put64(p+8,va);put64(p+16,vb);
+ // The ordinary definition-version bump follows this operation. Its
+ // resulting version is exactly the one we want to retain in the cache.
+ put64(p+24,opt_ver_get(vt,i_dst(x),e)+1);put64(p+32,e);
+ return 0;
+}
+fn opt_cse(f,s){
+ if(opt_cse_capacity(s,f)==0){return 0;}
+ put64(s+16,get64(s+16)+1);
+ let vt=get64(s+24);
+ var x=fn_head(f);
  while(x!=0){
-  if(ik(x)==6||ik(x)==7||ik(x)==8||ik(x)==10){pos=0;cnt=0;}
-  else if(ik(x)==3&&i_f1(x)>=1&&i_f1(x)<=16&&i_f1(x)!=4&&i_f1(x)!=5){
-   var hit=0-1;var t=1;
-   while(t<=cnt&&hit<0){
-    let y=get64(hist+(((pos-t)&31)*8));
-    if(opt_same(y,x)!=0&&opt_read_slot(x,0,i_dst(y))==0&&
-     opt_read_slot(x,1,i_dst(y))==0&&opt_redef(y,x,i_dst(y))==0){hit=i_dst(y);}
-    t=t+1;
+  let k=ik(x);
+  if(k==6||k==7||k==8||k==10){put64(s+16,get64(s+16)+1);}
+  else{
+   if(opt_cse_eligible(x)!=0){opt_cse_one(s,x);}
+   if(i_isdef(x)!=0){
+    let d=i_dst(x);
+    if(d>=0&&d<OPT_CAP){
+     let e=get64(s+16);
+     put64(vt+d*16,opt_ver_get(vt,d,e)+1);put64(vt+d*16+8,e);
+    }
    }
-   if(hit>=0){opt_to_copy(x,1,hit);}
-   else{put64(hist+((pos&31)*8),x);pos=pos+1;if(cnt<32){cnt=cnt+1;}}
   }
   x=i_next(x);
  }
@@ -2126,7 +2252,11 @@ fn oad_m(ac,x,e){
  let t=vnum(x+32,0);
  if(t<0||t>=OPT_CAP||get64(ac+AD_AE+t*8)!=e||get64(ac+AD_AT+t*8)==0){return 0;}
  let rt=get64(ac+AD_AT+t*8);let rn=get64(ac+AD_AN+t*8);let off=get64(ac+AD_AO+t*8);let im=i_imm(x);
- if(im<0-1073741824||im>1073741824||off<0-1073741824||off>1073741824){return 0;}
+ // Only representability of the final signed displacement matters. Reject
+ // addition overflow with the actual word range, not half-range limits on
+ // the two summands (large opposite offsets may cancel exactly).
+ if((off>0&&im>9223372036854775807-off)||
+    (off<0&&im<(0-9223372036854775807-1)-off)){return 0;}
  let ni=im+off;if(ni<0-2147483648||ni>2147483647||(rt==1&&rn==t&&ni==im)){return 0;}
  vset(x+32,0,rt,rn);put64(x+24,ni);put64(ac+16,get64(ac+16)+1);return 1;
 }
@@ -2173,6 +2303,22 @@ fn oad(f,ac){
  }
  return get64(ac+16);
 }
+fn opt_extra_init(cc){
+ let p=fn_meta_alloc(CSE_BYTES+DEAD_BYTES+OPT_CAP*32);
+ zcr_memset(p,0,CSE_BYTES+DEAD_BYTES+OPT_CAP*32);
+ put64(p+24,p+CSE_BYTES+DEAD_BYTES);
+ let ds=p+CSE_BYTES;
+ put64(ds+16,p+CSE_BYTES+DEAD_BYTES+OPT_CAP*16);
+ put64(cc+72,p);put64(cc+80,ds);
+ return 0;
+}
+fn opt_extra_free(cc){
+ let cs=get64(cc+72);let ds=get64(cc+80);
+ if(get64(cs)!=0){fn_meta_free(get64(cs),get64(cs+8)*CSE_ROW);}
+ if(get64(ds)!=0){fn_meta_free(get64(ds),get64(ds+8)*8);}
+ fn_meta_free(cs,CSE_BYTES+DEAD_BYTES+OPT_CAP*32);
+ return 0;
+}
 fn opt_module(h,do_inline){
  let t=alloc(OPT_VAL_BYTES);
  let c=alloc(OPT_CNT_BYTES);
@@ -2194,6 +2340,7 @@ fn opt_module(h,do_inline){
  put64(cc+40,alloc(AD_BYTES));oad_i(get64(cc+40));
  put64(cc+48,alloc(OPT_CAP*16));put64(cc+56,0);
  put64(cc+64,do_inline);
+ opt_extra_init(cc);
   // All tables are invalidated by epoch; initial values are 0 and epochs start at 1, so 0 never matches.
  var i=0;
  while(i<OPT_CAP){
@@ -2216,7 +2363,7 @@ fn opt_module(h,do_inline){
   while(more!=0){
  opt_bool(f);
  opt_mask(f);
- opt_cse(f);
+ opt_cse(f,get64(cc+72));
    opt_join(f,mc);// whole-function possible-one fixed point
    opt_sext(f,mc);
    put64(cc+24,get64(cc+24)+1);
@@ -2230,7 +2377,7 @@ fn opt_module(h,do_inline){
     killed=opt_dce(f,c,get64(cc+24));
    }
    if(opt_copy_fold(f,cc)==0){
-    if(opt_dead_defs(f)!=0){
+    if(opt_dead_defs(f,get64(cc+80))!=0){
      put64(cc+24,get64(cc+24)+1);
      opt_count(f,c,get64(cc+24));
     }else if(opt_chain(f)!=0){
@@ -2256,5 +2403,6 @@ fn opt_module(h,do_inline){
   f=get64(f);
  }
  opt_ipa(h,cc);
+ opt_extra_free(cc);
  return 0;
 }

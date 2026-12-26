@@ -44,6 +44,11 @@ reverse-use work queue if more propagation is necessary. A transfer only
 adds possible-one bits, so the queue reaches the complete fixed point without
 a round cutoff. Version-checked copy aliases follow earlier definitions to
 their actual root, rather than stopping after a fixed chain length.
+Local CSE tracks operand and result definition versions in a block-local
+hash table sized to eligible instructions. Reverse block analysis removes
+overwritten pure definitions at any distance without an instruction-window
+cutoff. The signed address displacement is checked for arithmetic overflow
+and actual encoding range rather than imposing half-range limits.
 
 LICM runs until no invariant move remains. Each move crosses a loop header
 toward the preheader; hoisting a large immediate consumes an original

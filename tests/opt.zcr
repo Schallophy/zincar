@@ -704,5 +704,40 @@ fn main(hp, sp) i64 {
         jm=jm+1;
     }
 
+    var hm=0;
+    while(hm<2){
+        var hp=tst_append(casbuf,0,"fn f(a,b,p) i64 { ");
+        if(hm==0){hp=tst_append(casbuf,hp,"let x=a+b;\n");}else{hp=tst_append(casbuf,hp,"var n=a+b;\n");}
+        var hi=0;
+        while(hi<40){
+            hp=tst_append(casbuf,hp,"put64(p+");
+            hp=tst_append_dec(casbuf,hp,(hi+1)*8);
+            hp=tst_append(casbuf,hp,",a*");
+            hp=tst_append_dec(casbuf,hp,hi+3);
+            if(hm==0){hp=tst_append(casbuf,hp,"+b");}
+            hp=tst_append(casbuf,hp,");\n");
+            hi=hi+1;
+        }
+        if(hm==0){
+            hp=tst_append(casbuf,hp,"let y=a+b; return x+y; }\nfn main() i64 { let p=alloc(336); put64(p,20); put64(p+8,1); return f(get64(p),get64(p+8),p); }\n");
+        }else{
+            hp=tst_append(casbuf,hp,"n=b-a; if get64(p)!=0 { return n; } return n+1; }\nfn main() i64 { let p=alloc(336); put64(p,1); return f(get64(p),43,p); }\n");
+        }
+        if(tst_write_n(src,casbuf,hp,env)!=0){tst_bad(st,"cannot write long optimization history");return tst_summary(st,"opt");}
+        r=opt_ir(z1,src,tflag,env,"--no-inline","",1,ir,OPT_IR_CAP-1);
+        n=tst_len(r);
+        bn=opt_fn_body(ir,n,"f",body,65535);
+        if(hm==0){
+            opt_check(st,"CSE reaches expressions over 32 eligible operations apart",
+                tst_code(r)==0&&bn>0&&opt_count(body,bn,"p0 + p1")==1);
+        }else{
+            opt_check(st,"dead definitions are removed across over 24 intervening instructions",
+                tst_code(r)==0&&bn>0&&opt_count(body,bn,"p0 + 43")==0&&opt_count(body,bn,"43 - p0")==1);
+        }
+        opt_rc(st,"long optimization history retains runtime result",
+            opt_run(z1,zas,src,tflag,env,"--no-inline","",1,cas,bin,casbuf,binbuf,OPT_IR_CAP-1),42);
+        hm=hm+1;
+    }
+
     return tst_summary(st, "opt");
 }
