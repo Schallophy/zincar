@@ -1,20 +1,20 @@
-// inline.zcr — bounded leaf/CFG inlining.
+// inline.zcr — cost-directed leaf/CFG inlining.
 // Position: after cc_front, before intra-block constant propagation and dead-code elimination. It copies the 13 existing IR
 // instructions and adds no new shape (spec/optimizer.md §6, inlining).
 // The default pass inlines single-block leaves (no Label/Jump/Branch/Call/Syscall/Alloca,
-// one trailing Ret,<=INLINE_MAX_INST). The native extended pass also accepts bounded CFG
+// one trailing Ret). The native extended pass also accepts CFG
 // callees with loops,multiple returns and calls (no Alloca/Syscall/recursion),using fresh
-// labels,one exit label for every Ret,and loop/call-weighted costs. Caller and module
-// budgets keep growth bounded (TMP_MAX / VAL_MAX / IR_TEXT_MAX).
+// labels,one exit label for every Ret,and loop/call-weighted costs. Each caller
+// has independent size-based growth credit; no arbitrary module-wide quota
+// makes early functions consume the opportunities in later functions.
 // Arguments map pN directly to the call's argument value; callee tN shift to a fresh range.
 include "ir.zcr";
-const INLINE_MAX_INST=24;// per-callee cap for the single-block path
-const IL_CFG_MAX=384;// per-callee cap for native CFG/loop inlining
-const INLINE_BUDGET=160;// max instructions added per caller
-const IL_NAT_CALL=1024;// native CFG/loop budget per caller
-const INLINE_MODULE_BUDGET=2048;// max instructions added per module
-const IL_NAT_TOTAL=8192;
-const INLINE_VAL_MAX=8192;// same value as backend's VAL_MAX
+include "fnmeta.zcr";
+// Relative cost units: eliminating a normal leaf call is cheaper than
+// cloning a full native CFG with branches, loop headers and nested calls.
+// These credits guide profitability, not representability of an input.
+const IL_LEAF_CREDIT=24;
+const IL_NATIVE_CREDIT=32;
 fn il_alloc(h){
   let x=halloc(h,120);
   var i=0;
@@ -102,18 +102,16 @@ fn il_tmp_max(f){
   }
   return m;
 }
-fn il_find(h,name){
-  var f=fns(h);
-  while(f!=0){
-    // fn_name / i_f1 are string record pointers, so compare sdata;
-    // record-head comparison false-hits on equal-length, same-low-byte strings.
-    if(zcr_strcmp(sdata(fn_name(f)),sdata(name))==0){
-      return f;
-    }
-    f=get64(f);
-  }
-  return 0;
+// State: function index, slots, reusable label index, label slots, label epoch,
+// reusable generated-label cache and its capacity.
+// IR's interned name identity is shared by the call graph and symbol table.
+fn il_fn_slot(s,name){
+ let table=get64(s);let mask=get64(s+8)-1;
+ var k=((name>>4)^(name>>13))&mask;
+ while(get64(table+k*24)!=0&&get64(table+k*24)!=name){k=(k+1)&mask;}
+ return table+k*24;
 }
+fn il_find(s,name){return get64(il_fn_slot(s,name)+8);}
 fn il_inlinable(f,cap){
   if(zcr_strcmp(sdata(fn_name(f)),"main")==0){
     return 0;
@@ -144,14 +142,13 @@ fn il_inlinable(f,cap){
   if(saw_ret==0){
     return 0;
   }
-  return 1;
+  return n+1;
 }
 // ---------------------------------------------------------------- multi-block inlining
 //
 // Small leaf functions with branches are common (alignment dispatch, bounds checks).
 // The single-block path above cannot move them; the CFG path below clones labels and
 // redirects every Ret through one exit label, preserving the single-block fast path.
-const IL_MAX_LABELS=128;
 fn il_has_label(f,name){
   var x=fn_head(f);
   while(x!=0){
@@ -160,12 +157,52 @@ fn il_has_label(f,name){
   }
   return 0;
 }
+// Only pre-existing IL-prefixed labels can collide with the increasing fresh
+// sequence. Most callers have no such labels, so no per-clone body scan.
+fn il_has_original_labels(f){
+ var x=fn_head(f);
+ while(x!=0){
+  if(ik(x)==6){
+   let name=i_f1(x);
+   if(slen(name)>=2&&get8(sdata(name))==73&&get8(sdata(name)+1)==76){return 1;}
+  }
+  x=i_next(x);
+ }
+ return 0;
+}
+fn il_cache_grow(s,seq){
+ let oldcap=get64(s+48);
+ if(seq<oldcap){return 1;}
+ var cap=2;
+ if(oldcap>0){cap=oldcap;}
+ while(seq>=cap){
+  if(cap>9223372036854775807/16){return 0;}
+  cap=cap*2;
+ }
+ let table=sys_mem_alloc(cap*8);
+ if(table<=0){return 0;}
+ zcr_memset(table,0,cap*8);
+ if(oldcap>0){
+  zcr_memcpy(table,get64(s+40),oldcap*8);
+  fn_meta_free(get64(s+40),oldcap*8);
+ }
+ put64(s+40,table);put64(s+48,cap);
+ return 1;
+}
 // Build a fresh label string "IL<seq>" that is not already used by the caller.
-fn il_fresh_label(h,f,st){
+fn il_fresh_label(h,f,st,s){
   var seq=get64(st);
   let buf=alloc(64);
   let tmp=alloc(24);
   while(1){
+    let cached=il_cache_grow(s,seq);
+    if(cached!=0){
+      let nm=get64(get64(s+40)+seq*8);
+      if(nm!=0){
+        if(get64(st+8)==0||il_has_label(f,nm)==0){put64(st,seq+1);return nm;}
+        seq=seq+1;continue;
+      }
+    }
     put8(buf,73);
     put8(buf+1,76);
     var n=2;
@@ -187,7 +224,8 @@ fn il_fresh_label(h,f,st){
       }
     }
     let nm=str_new(h,buf,n);
-    if(il_has_label(f,nm)==0){
+    if(cached!=0){put64(get64(s+40)+seq*8,nm);}
+    if(get64(st+8)==0||il_has_label(f,nm)==0){
       put64(st,seq+1);
       return nm;
     }
@@ -195,23 +233,29 @@ fn il_fresh_label(h,f,st){
   }
   return 0;
 }
-// Map a callee label pointer to its renamed copy in the caller (0 if absent).
-fn il_map_label(ol,nl,n,old){
-  var i=0;
-  while(i<n){
-    if(get64(ol+i*8)==old){return get64(nl+i*8);}
-    i=i+1;
-  }
-  return 0;
+// The label index is sized by the callee's actual label count and reused
+// across call sites. Epochs separate validation of successive callees.
+fn il_label_slot(s,name){
+ let table=get64(s+16);let mask=get64(s+24)-1;let ep=get64(s+32);
+ var k=((name>>4)^(name>>13))&mask;
+ while(get64(table+k*24+16)==ep&&get64(table+k*24)!=name){k=(k+1)&mask;}
+ return table+k*24;
 }
-fn il_seen_label(seen,n,name){
-  var i=0;
-  while(i<n){
-    if(get64(seen+i*8)==name){return 1;}
-    i=i+1;
-  }
-  return 0;
+fn il_labels(s,n){
+ if(n<0||n>9223372036854775807/96){return 0;}
+ let cap=fn_slot_count(n);
+ if(cap>get64(s+24)){
+  let table=sys_mem_alloc(cap*24);
+  if(table<=0){return 0;}
+  if(get64(s+16)>0){fn_meta_free(get64(s+16),get64(s+24)*24);}
+  zcr_memset(table,0,cap*24);
+  put64(s+16,table);put64(s+24,cap);put64(s+32,0);
+ }
+ put64(s+32,get64(s+32)+1);
+ return 1;
 }
+fn il_seen_label(s,name){return get64(il_label_slot(s,name)+16)==get64(s+32);}
+fn il_map_label(s,name){return get64(il_label_slot(s,name)+8);}
 fn il_calls(f,name){
  var x=fn_head(f);
  while(x!=0){
@@ -221,9 +265,8 @@ fn il_calls(f,name){
  }
  return 0;
 }
-fn il_inlinable_cfg(f,cap,extended){
+fn il_inlinable_cfg(f,cap,extended,s){
  if(zcr_strcmp(sdata(fn_name(f)),"main")==0){return 0;}
- let seen=alloc(IL_MAX_LABELS*8);
  var x=fn_head(f);
  var n=0;
  var nret=0;
@@ -235,19 +278,9 @@ fn il_inlinable_cfg(f,cap,extended){
   if(k==10){
    nret=nret+1;
   }else if(k==6){
-   if(il_seen_label(seen,nlab,i_f1(x))!=0){return 0;}
-   if(nlab>=IL_MAX_LABELS){return 0;}
-   put64(seen+nlab*8,i_f1(x));
    nlab=nlab+1;
    n=n+1;
-  }else if(k==7){
- n=n+1;
- if(il_seen_label(seen,nlab,i_f1(x))!=0){if(extended==0){return 0;}n=n+4;}
-  }else if(k==8){
- n=n+1;
- if(il_seen_label(seen,nlab,i_f1(x))!=0){if(extended==0){return 0;}n=n+4;}
- if(il_seen_label(seen,nlab,i_imm(x))!=0){if(extended==0){return 0;}n=n+4;}
-  }else if(k==1||k==2||k==3||k==4||k==5||k==12){
+  }else if(k==7||k==8||k==1||k==2||k==3||k==4||k==5||k==12){
    n=n+1;
  }else if(k==9){n=n+9;}else{
    return 0;
@@ -255,63 +288,64 @@ fn il_inlinable_cfg(f,cap,extended){
   if(n>cap){return 0;}
   x=i_next(x);
  }
- if(nret==0||ik(fn_tail(f))!=10){return 0;}
+ if(nret==0||ik(fn_tail(f))!=10||n+2*nret+1>cap){return 0;}
+ if(il_labels(s,nlab)==0){return 0;}
  x=fn_head(f);
  while(x!=0){
   let k=ik(x);
-  if((k==7||k==8)&&il_seen_label(seen,nlab,i_f1(x))==0){return 0;}
-  if(k==8&&il_seen_label(seen,nlab,i_imm(x))==0){return 0;}
+  if(k==6){
+   if(il_seen_label(s,i_f1(x))!=0){return 0;}
+   let p=il_label_slot(s,i_f1(x));
+   put64(p,i_f1(x));put64(p+8,0);put64(p+16,get64(s+32));
+  }
+  if((k==7||k==8)&&il_seen_label(s,i_f1(x))!=0){if(extended==0){return 0;}n=n+4;}
+  if(k==8&&il_seen_label(s,i_imm(x))!=0){if(extended==0){return 0;}n=n+4;}
+  if(n+2*nret+1>cap){return 0;}
+  x=i_next(x);
+ }
+ x=fn_head(f);
+ while(x!=0){
+  let k=ik(x);
+  if((k==7||k==8)&&il_seen_label(s,i_f1(x))==0){return 0;}
+  if(k==8&&il_seen_label(s,i_imm(x))==0){return 0;}
   x=i_next(x);
  }
  return n+2*nret+1;
 }
-// Prepare renamed labels for a multi-block inline: maps[0..] holds callee label
-// pointers, maps[IL_MAX_LABELS*8..] their fresh copies, then nlab and exit label.
-const IL_MAP_NLAB=IL_MAX_LABELS*16;
-const IL_MAP_EXIT=IL_MAX_LABELS*16+8;
-const IL_MAP_BYTES=IL_MAX_LABELS*16+16;
-fn il_cfg_prep(h,f,callee,maps,lstate){
-  var nlab=0;
+// Validation above has already inserted all original callee labels.
+// Associate each with its fresh non-colliding caller label.
+fn il_cfg_prep(h,f,callee,s,lstate){
   var y=fn_head(callee);
   while(y!=0){
     if(ik(y)==6){
-      put64(maps+nlab*8,i_f1(y));
-      put64(maps+IL_MAX_LABELS*8+nlab*8,il_fresh_label(h,f,lstate));
-      nlab=nlab+1;
+      put64(il_label_slot(s,i_f1(y))+8,il_fresh_label(h,f,lstate,s));
     }
     y=i_next(y);
   }
-  put64(maps+IL_MAP_NLAB,nlab);
-  put64(maps+IL_MAP_EXIT,il_fresh_label(h,f,lstate));
-  return 0;
+  return il_fresh_label(h,f,lstate,s);
 }
 // Clone one callee instruction into the caller, redirecting labels and returns.
-fn il_cfg_one(h,y,x,maps,base,ap){
+fn il_cfg_one(h,y,s,base,ap){
   let k=ik(y);
   if(k==8){
     let z=il_clone(h,y,base,ap);
-    let nlab=get64(maps+IL_MAP_NLAB);
-    put64(z+16,il_map_label(maps,maps+IL_MAX_LABELS*8,nlab,i_f1(y)));
-    put64(z+24,il_map_label(maps,maps+IL_MAX_LABELS*8,nlab,i_imm(y)));
+    put64(z+16,il_map_label(s,i_f1(y)));
+    put64(z+24,il_map_label(s,i_imm(y)));
     return z;
   }
   if(k==6||k==7){
     let z=il_clone(h,y,base,ap);
-    let nlab=get64(maps+IL_MAP_NLAB);
-    put64(z+16,il_map_label(maps,maps+IL_MAX_LABELS*8,nlab,i_f1(y)));
+    put64(z+16,il_map_label(s,i_f1(y)));
     return z;
   }
   return il_clone(h,y,base,ap);
 }
 // Clone a multi-block callee at call site x. Returns the first cloned instruction.
 // The call's continuation is still i_next(x); the argument array is i_argp(x).
-fn il_inline_cfg(h,f,x,base,lstate){
+fn il_inline_cfg(h,f,x,callee,base,lstate,s){
   let after=i_next(x);
   let ap=i_argp(x);
-  let callee=il_find(h,i_f1(x));
-  let maps=alloc(IL_MAP_BYTES);
-  il_cfg_prep(h,f,callee,maps,lstate);
-  let exitl=get64(maps+IL_MAP_EXIT);
+  let exitl=il_cfg_prep(h,f,callee,s,lstate);
   var first=0;
   var last=0;
   var y=fn_head(callee);
@@ -329,7 +363,7 @@ fn il_inline_cfg(h,f,x,base,lstate){
       if(first==0){first=z;}else{put64(last+104,z);}
       last=z;
     }else{
-      let z=il_cfg_one(h,y,x,maps,base,ap);
+      let z=il_cfg_one(h,y,s,base,ap);
       if(first==0){first=z;}else{put64(last+104,z);}
       last=z;
     }
@@ -365,15 +399,6 @@ fn il_simple_clone(h,x,callee,base,ap,after){
   if(last!=0){put64(last+104,after);}
   return first;
 }
-fn il_count_inst(callee){
-  var cnt=0;
-  var y=fn_head(callee);
-  while(y!=0){
-    if(ik(y)!=10){cnt=cnt+1;}
-    y=i_next(y);
-  }
-  return cnt;
-}
 fn il_splice(f,prev,x,first,last,after){
   var splice=first;
   if(splice==0){splice=after;}
@@ -391,13 +416,53 @@ fn il_splice(f,prev,x,first,last,after){
   }
   return 0;
 }
-// Returns the number of instructions this function added.
-fn inline_func(h,f,limit,cap,extended){
- var budget=limit;
+// A caller has a proportional growth budget: half its original body size
+// (including call argument transport), plus the credit for two call sequences
+// and the best amortized removal credit among its direct callees. Ordinary
+// register arguments are covered by the call credit; wide calls also save
+// additional stack argument transport.
+// Cost charges cloned loop back-edges and nested calls more heavily. A site
+// gains credit for the call/argument transport it eliminates, immediate
+// arguments that can specialize the body, and a share of the callee's removal
+// credit based on its incoming calls. This is a cost heuristic, not a fixed
+// per-callee or per-module limit.
+fn il_caller_budget(f,credit,s){
+ var n=0;var x=fn_head(f);
+ var removal=0;
+ while(x!=0){
+  n=n+1;
+  if(ik(x)==9){
+   let na=i_nargs(x);
+   if(na>6){n=n+2*(na-6);}
+   let p=il_fn_slot(s,i_f1(x));
+   if(get64(p)!=0){
+    let share=credit/(get64(p+16)+1);
+    if(share>removal){removal=share;}
+   }
+  }
+  x=i_next(x);
+ }
+ return n/2+2*credit+removal;
+}
+fn il_site_credit(x,credit,s){
+ let na=i_nargs(x);let ap=i_argp(x);
+ let shares=get64(il_fn_slot(s,i_f1(x))+16);
+ // A body already shared by many sites is less likely to be profitable to
+ // duplicate. A single-site callee can often disappear after inlining.
+ var cap=credit+2*na+credit/(shares+1);
+ var j=0;
+ while(j<na){
+  if(get64(ap+j*16)==0){cap=cap+2;}
+  j=j+1;
+ }
+ return cap;
+}
+fn inline_func(h,f,credit,extended,s){
+ var budget=il_caller_budget(f,credit,s);
  var next_temp=il_tmp_max(f)+1;
- let lstate=alloc(8);
+ let lstate=alloc(16);
  put64(lstate,0);
- var added=0;
+ put64(lstate+8,il_has_original_labels(f));
  var prev=0;
  var x=fn_head(f);
  while(x!=0){
@@ -407,27 +472,29 @@ fn inline_func(h,f,limit,cap,extended){
    x=after;
    continue;
   }
-  let callee=il_find(h,i_f1(x));
+  let callee=il_find(s,i_f1(x));
   if(callee==0||callee==f||i_nargs(x)!=fn_np(callee)){
    prev=x;
    x=after;
    continue;
   }
- if(extended!=0&&(get64(callee+40)!=0||il_calls(callee,fn_name(callee))!=0||
-   il_calls(callee,fn_name(f))!=0)){
+ if(extended!=0&&get64(callee+40)!=0){
  prev=x;x=after;continue;
  }
+  var cap=il_site_credit(x,credit,s);
+  if(cap>budget+1){cap=budget+1;}
   let simple=il_inlinable(callee,cap);
-  var cost=0;
-  if(simple!=0){cost=il_count_inst(callee)+1;}
- else{cost=il_inlinable_cfg(callee,cap,extended);}
-  if(cost==0||cost>budget){
+  var cost=simple;
+  if(simple==0){cost=il_inlinable_cfg(callee,cap,extended,s);}
+  if(cost==0||cost>cap){
    prev=x;
    x=after;
    continue;
   }
+  if(extended!=0&&(il_calls(callee,fn_name(callee))!=0||
+    il_calls(callee,fn_name(f))!=0)){prev=x;x=after;continue;}
   let cmax=il_tmp_max(callee);
-  if(next_temp+cmax>=INLINE_VAL_MAX||next_temp+cmax>=TMP_MAX){
+  if(next_temp+cmax>=TMP_MAX){
    prev=x;
    x=after;
    continue;
@@ -437,7 +504,7 @@ fn inline_func(h,f,limit,cap,extended){
   if(simple!=0){
    first=il_simple_clone(h,x,callee,next_temp,ap,after);
   }else{
-   first=il_inline_cfg(h,f,x,next_temp,lstate);
+   first=il_inline_cfg(h,f,x,callee,next_temp,lstate,s);
   }
   var last=0;
   if(first!=0){
@@ -448,37 +515,57 @@ fn inline_func(h,f,limit,cap,extended){
   if(first!=0){
    prev=last;
   }
-  budget=budget-cost;
-  added=added+cost;
+  // The original call itself disappears, so charge only net growth.
+  budget=budget-(cost-1);
   next_temp=next_temp+cmax+1;
   x=after;
  }
- return added;
+ return 0;
 }
-// Inline leaf callees up to `cap` instructions; inline_module uses the general
-// optimization cap, while the LLVM backend asks for a smaller cap to expose
-// only tiny wrappers for width inference without disturbing larger helpers.
-fn inline_module_cap(h,cap){
-  var total=0;
-  var f=fns(h);
-  while(f!=0&&total<INLINE_MODULE_BUDGET){
-    var budget=INLINE_MODULE_BUDGET-total;
-    if(budget>INLINE_BUDGET){budget=INLINE_BUDGET;}
-  total=total+inline_func(h,f,budget,cap,0);
-    f=get64(f);
-  }
-  return 0;
-}
-fn inline_module(h){
-  return inline_module_cap(h,INLINE_MAX_INST);
-}
-fn il_mod_ext(h){
- var total=0;var f=fns(h);
- while(f!=0&&total<IL_NAT_TOTAL){
-  var budget=IL_NAT_TOTAL-total;
-  if(budget>IL_NAT_CALL){budget=IL_NAT_CALL;}
-  total=total+inline_func(h,f,budget,IL_CFG_MAX,1);
+fn il_module(h,credit,extended){
+ let n=ir_fn_count(h);
+ if(n<=0||n>9223372036854775807/128){return 0;}
+ let slots=fn_slot_count(n);
+ let table=sys_mem_alloc(slots*24);
+ if(table<=0){return 0;}
+ zcr_memset(table,0,slots*24);
+ let s=alloc(56);
+ zcr_memset(s,0,56);
+ put64(s,table);put64(s+8,slots);
+ var f=fns(h);
+ while(f!=0){
+  let name=fn_name(f);let p=il_fn_slot(s,name);
+  put64(p,name);put64(p+8,f);
   f=get64(f);
  }
+ f=fns(h);
+ while(f!=0){
+  var x=fn_head(f);
+  while(x!=0){
+   if(ik(x)==9){
+    let p=il_fn_slot(s,i_f1(x));
+    if(get64(p)!=0){put64(p+16,get64(p+16)+1);}
+   }
+   x=i_next(x);
+  }
+  f=get64(f);
+ }
+ f=fns(h);
+ while(f!=0){
+  inline_func(h,f,credit,extended,s);
+  f=get64(f);
+ }
+ if(get64(s+16)>0){fn_meta_free(get64(s+16),get64(s+24)*24);}
+ if(get64(s+40)>0){fn_meta_free(get64(s+40),get64(s+48)*8);}
+ fn_meta_free(table,slots*24);
  return 0;
+}
+// The LLVM width-inference path can request a smaller per-call credit to
+// expose cheap wrappers without duplicating larger helpers.
+fn inline_module_cap(h,cap){return il_module(h,cap,0);}
+fn inline_module(h){
+  return il_module(h,IL_LEAF_CREDIT,0);
+}
+fn il_mod_ext(h){
+ return il_module(h,IL_NATIVE_CREDIT,1);
 }
