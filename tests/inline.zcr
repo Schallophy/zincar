@@ -1,10 +1,10 @@
-// inline.zcr — inlining of leaf and bounded CFG functions.
+// inline.zcr — cost-directed inlining of leaf and CFG functions.
 //
 // Replaces tests/inline.sh. Pins down:
 //   1. --opt really moves the leaf call into the caller;
 //   2. --opt --no-inline keeps the call (an A/B switch);
 //   3. recursive functions are not inlined; small loop-bearing helpers are
-//      inlined by the native pass, while over-cap helpers stay calls;
+//      inlined by the native pass, while expensive cloned bodies stay calls;
 //   4. break/continue/multiple-return loops, non-leaf callees with mapped
 //      call arguments, and fresh labels at repeated call sites stay correct;
 //   5. the behaviour is the same before and after inlining (stdout/exit code).
@@ -64,6 +64,17 @@ fn il_bad_rc(st, desc, rc) {
     tst_putn(rc);
     tst_out("\n");
     return 0;
+}
+
+fn il_count(p, n, needle) i64 {
+    let m = zcr_strlen(needle);
+    var i = 0;
+    var c = 0;
+    while (i + m <= n) {
+        if (zcr_strncmp(p+i, needle, m) == 0) { c += 1; i += m; }
+        else { i += 1; }
+    }
+    return c;
 }
 
 fn main(hp, sp) i64 {
@@ -321,7 +332,7 @@ fn main(hp, sp) i64 {
         il_bad_rc(st, "non-leaf inline (expected 42)", rc);
     }
 
-    // A loop-bearing helper larger than the per-callee cap stays a call, but
+    // A loop-bearing helper whose cloning costs far more than the call stays a call, but
     // its behavior is unchanged.
     let big = alloc(16384);
     var q = tst_append(big, 0, "fn bigloop(n: i64) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n");
@@ -342,9 +353,9 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "inline");
     }
     if (tst_find(ir, tst_len(r), "call bigloop") >= 0) {
-        tst_ok(st, "loop helper over the per-callee cap is not inlined");
+        tst_ok(st, "expensive loop helper is not inlined");
     } else {
-        tst_bad(st, "over-cap loop helper was inlined (budget ignored)");
+        tst_bad(st, "expensive loop helper was inlined (growth cost ignored)");
     }
     rc = il_run(z1, zas, loop, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
     if (rc == 42) {
@@ -352,6 +363,72 @@ fn main(hp, sp) i64 {
     } else {
         il_bad_rc(st, "over-cap loop (expected 42)", rc);
     }
+
+    tst_out("[Large module] Independent caller opportunities\n");
+    let many = alloc(262144);
+    q = tst_append(many, 0, "fn twist(x:i64,y:i64)i64 {var k=x*y; k=(k+3)^x; k=(k*3)^y;return k&255;}\n");
+    bi = 1;
+    while (bi <= 1500) {
+        q = tst_append(many, q, "fn chain");
+        q = tst_append_dec(many, q, bi);
+        q = tst_append(many, q, "(x:i64)i64 {return twist(x,");
+        q = tst_append_dec(many, q, bi);
+        q = tst_append(many, q, ");}\n");
+        bi += 1;
+    }
+    q = tst_append(many, q, "fn main(hp,sp)i64 {let n=get64(sp);var r=0;\n");
+    bi = 1;
+    while (bi <= 1500) {
+        q = tst_append(many, q, "r=r+chain");
+        q = tst_append_dec(many, q, bi);
+        q = tst_append(many, q, "(n);\n");
+        bi += 1;
+    }
+    q = tst_append(many, q, "return r&127;}\n");
+    if (tst_write_n(loop, many, q, env) != 0) { tst_bad(st, "cannot write large module fixture"); return tst_summary(st, "inline"); }
+    r = il_ir(z1, loop, tflag, env, "--opt", "--no-inline", 2, ir, IR_CAP - 1);
+    let original_calls = il_count(ir, tst_len(r), "call twist");
+    r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
+    if (tst_code(r) == 0 && original_calls == 1500 && il_count(ir, tst_len(r), "call twist") == 0) {
+        tst_ok(st, "all 1500 non-affine leaf opportunities inline without a module quota");
+    } else { tst_bad(st, "large module inlining stopped early"); }
+    rc = il_run(z1, zas, loop, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (rc == 72) { tst_ok(st, "large module runtime (expected 72)"); }
+    else { il_bad_rc(st, "large module runtime (expected 72)", rc); }
+
+    tst_out("[Large label map] More than 128 actual callee labels\n");
+    q = tst_append(many, 0, "fn biglabels(");
+    bi = 0;
+    while (bi < 400) {
+        if (bi > 0) { q = tst_append(many, q, ","); }
+        q = tst_append(many, q, "a");
+        q = tst_append_dec(many, q, bi);
+        q = tst_append(many, q, ":i64");
+        bi += 1;
+    }
+    q = tst_append(many, q, ")i64 {var r=0;\n");
+    bi = 0;
+    while (bi < 45) {
+        q = tst_append(many, q, "if a0>1 {r=r+1;} else {r=r+2;}\n");
+        bi += 1;
+    }
+    q = tst_append(many, q, "return r;}\nfn main(hp,sp)i64 {let n=get64(sp);return biglabels(");
+    bi = 0;
+    while (bi < 400) {
+        if (bi > 0) { q = tst_append(many, q, ","); }
+        q = tst_append(many, q, "n");
+        bi += 1;
+    }
+    q = tst_append(many, q, ");}\n");
+    if (tst_write_n(loop, many, q, env) != 0) { tst_bad(st, "cannot write large inline label fixture"); return tst_summary(st, "inline"); }
+    r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
+    if (tst_code(r) == 0 && il_count(ir, tst_len(r), "call biglabels") == 0 &&
+        il_count(ir, tst_len(r), "\nIL") >= 129) {
+        tst_ok(st, "large profitable call clones more than 128 fresh labels");
+    } else { tst_bad(st, "large inline label map failed"); }
+    rc = il_run(z1, zas, loop, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (rc == 90) { tst_ok(st, "large inline label map runtime (expected 90)"); }
+    else { il_bad_rc(st, "large inline label map runtime (expected 90)", rc); }
 
     tst_rm(leaf);
     tst_rm(samelen);
