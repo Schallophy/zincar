@@ -77,17 +77,26 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
-          exe="$RUNNER_TEMP/zincar-arm64/linux-aarch64-cross"
           input="$RUNNER_TEMP/input.bin"
-          chmod +x "$exe"
           printf 'in\nok' > "$input"
-          set +e
-          output=$(printf 'pipe\n' | "$exe" "--a" "" "$input" 2>"$RUNNER_TEMP/err.txt")
-          status=$?
-          set -e
-          test "$status" = 42
-          test "$(cat "$RUNNER_TEMP/err.txt")" = stderr
-          test "$output" = "$(printf 'in\nok--apipe')"
+          printf 'in\nok--apipe\n' > "$RUNNER_TEMP/expected-out.txt"
+          printf 'stderr\n' > "$RUNNER_TEMP/expected-err.txt"
+          for name in plain opt; do
+            exe="$RUNNER_TEMP/zincar-arm64/$name"
+            chmod +x "$exe"
+            set +e
+            printf 'pipe\n' | "$exe" "--a" "" "$input" >"$RUNNER_TEMP/out.txt" 2>"$RUNNER_TEMP/err.txt"
+            status=$?
+            set -e
+            if [ "$status" != 42 ]; then
+              echo "$name status=$status"
+              od -An -tx1 "$RUNNER_TEMP/out.txt"
+              od -An -tx1 "$RUNNER_TEMP/err.txt"
+              exit 1
+            fi
+            cmp "$RUNNER_TEMP/out.txt" "$RUNNER_TEMP/expected-out.txt"
+            cmp "$RUNNER_TEMP/err.txt" "$RUNNER_TEMP/expected-err.txt"
+          done
       - name: Install fingerprinted cross package on native Linux AArch64
         shell: bash
         run: |

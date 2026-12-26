@@ -22,7 +22,13 @@ section_sha() {
     awk -v section="$1" '
         $0 == "[" section "]" { inside = 1; next }
         inside && /^\[/ { exit }
-        inside && /^sha256 = "/ { gsub(/[^0-9a-f]/, ""); print; exit }
+        inside && /^sha256 = "/ {
+            value = $0
+            sub(/^sha256 = "/, "", value)
+            sub(/".*$/, "", value)
+            print value
+            exit
+        }
     ' "$LOCK"
 }
 grep -Fq 'url = "https://github.com/Cyan4973/xxHash"' "$LOCK"

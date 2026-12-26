@@ -61,15 +61,21 @@ jobs:
       - name: Execute ARM64 images
         shell: pwsh
         run: |
+          $sample = [string][char]0x6D4B + [char]0x8BD5
           foreach ($name in 'plain', 'opt') {
             $exe = Join-Path $PWD "aot/$name.exe"
             $out = Join-Path $env:RUNNER_TEMP "$name-out.txt"
             $append = Join-Path $env:RUNNER_TEMP "$name-append.txt"
-            $sample = [string][char]0x6D4B + [char]0x8BD5
+            $stdoutFile = Join-Path $env:RUNNER_TEMP "$name-stdout.txt"
+            $stderrFile = Join-Path $env:RUNNER_TEMP "$name-stderr.txt"
+            $wantAppend = ''
             foreach ($pass in 1..2) {
-              & $exe "" $sample $out $append
+              & $exe "" $sample $out $append > $stdoutFile 2> $stderrFile
               if ($LASTEXITCODE -ne 42) { throw "$name exited $LASTEXITCODE" }
+              if ([IO.File]::ReadAllText($stdoutFile) -ne 'firstsecond') { throw "$name stdout mismatch" }
+              if ([IO.File]::ReadAllText($stderrFile) -ne 'arm64 ready') { throw "$name stderr mismatch" }
               if ([IO.File]::ReadAllText($out) -ne 'firstsecond') { throw "$name output mismatch" }
-              if ([IO.File]::ReadAllText($append) -ne ('append' * $pass)) { throw "$name append mismatch" }
+              $wantAppend += 'append'
+              if ([IO.File]::ReadAllText($append) -ne $wantAppend) { throw "$name append mismatch" }
             }
           }

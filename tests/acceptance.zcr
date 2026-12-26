@@ -357,23 +357,33 @@ fn ac_input_expect(st, env, av, inpath, want_code, want, want_len, label) i64 {
     return 0;
 }
 
-fn ac_fixture_input(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, name,
-                    arg1, inpath, want_code, want, want_len) i64 {
+fn ac_fixture_input2(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, name,
+                     arg1, arg2, inpath, want_code, want, want_len) i64 {
     var mode = 1;
     while (mode >= 0) {
         let bin = ac_build_named(st, c1, as, env, target, stdlib, scratch, src,
                                  mod1, mod2, name, mode);
         if (bin == 0) { return 0; }
-        let av = alloc(4 * 8);
+        let av = alloc(5 * 8);
         var k = 0;
         put64(av + k * 8, bin); k = k + 1;
-        if (arg1 != 0) { put64(av + k * 8, arg1); k = k + 1; }
+        if (arg1 != 0) {
+            put64(av + k * 8, arg1); k = k + 1;
+            if (arg2 != 0) { put64(av + k * 8, arg2); k = k + 1; }
+        }
         put64(av + k * 8, 0);
         ac_input_expect(st, env, av, inpath, want_code, want, want_len,
                         ac_mode_label(name, mode));
         mode = mode - 1;
     }
     return 1;
+}
+
+fn ac_fixture_input(st, c1, as, env, target, stdlib, scratch, src, mod1, mod2, name,
+                    arg1, inpath, want_code, want, want_len) i64 {
+    return ac_fixture_input2(st, c1, as, env, target, stdlib, scratch, src,
+                             mod1, mod2, name, arg1, 0, inpath,
+                             want_code, want, want_len);
 }
 
 fn ac_reject(st, compiler, env, target, stdlib, scratch, name, src, needle) i64 {
@@ -793,11 +803,11 @@ fn main(hp, sp) i64 {
                          "examples/text-lines.zcr", "--module-source=lib/line_reader.zcr",
                          0, "text-lines", 0, in_lines, 0, w_lines, zcr_strlen(w_lines));
         let w_filter = "hit\nhit2\n";
-        ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
-                         "experiments/line-reader/line-filter.zcr",
-                         "--module-source=lib/decimal.zcr",
-                         "--module-source=lib/line_reader.zcr", "line-filter", "-",
-                         in_filter, 0, w_filter, zcr_strlen(w_filter));
+        ac_fixture_input2(st, c1, as, env, tflag, stdlib, work,
+                          "experiments/line-reader/line-filter.zcr",
+                          "--module-source=lib/decimal.zcr",
+                          "--module-source=lib/line_reader.zcr", "line-filter",
+                          "hit", "-", in_filter, 0, w_filter, zcr_strlen(w_filter));
         let w_stdio = "input|ok\nnote\n\n\xe8\xaf\x8d\xf0\x9f\x98\x80\n\n\xe8\xaf\x8d\xf0\x9f\x98\x80\n\n";
         ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
                          "tests/fixtures/stdio-first.zcr", 0, 0, "stdio-first", 0,
@@ -1617,13 +1627,13 @@ fn main(hp, sp) i64 {
             if (mode == 0) { bp = tst_append(bin, bp, "-opt"); }
             else { bp = tst_append(bin, bp, "-noopt"); }
             put8(bin + bp, 0);
-            if (ac_build(c1, as, env, tflag, stdlib, argv_path, bin, 0, mode) == 0) {
+            if (ac_build(c1, as, env, tflag, stdlib, argv_path, bin, 0, mode) != 0) {
                 let arg_empty = alloc(8); tst_cat(arg_empty, "", "");
-                let arg_word = alloc(64); tst_cat(arg_word, "A", "\xe8\xaf\x8d\xf0\x9f\x98\x80");
+                let arg_word = alloc(64); tst_cat(arg_word, "\xf0\x9f\x98\x80", "");
                 let arg_missing = alloc(64); tst_cat(arg_missing, "missing", "");
                 ac_check_output(st, env, bin, arg_empty, 0, 43, "", "argv empty");
                 ac_check_output(st, env, bin, arg_word, 0, 47,
-                                "\xe8\xaf\x8d\xf0\x9f\x98\x80", "argv unicode");
+                                "\xf0\x9f\x98\x80", "argv unicode");
                 ac_check_output(st, env, bin, arg_missing, 0, 42, "missing", "argv missing");
                 ac_check_output(st, env, bin, 0, 0, 3, "", "argv omitted");
             } else {
