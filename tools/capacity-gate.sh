@@ -395,24 +395,40 @@ if [ "$TARGET" = linux-x86_64 ]; then
 fi
 printf 'Capacity fixture: %s distinct IR labels crossed the old limit and assembled; native execution returned 42\n' "$label_count"
 
-# Include depth limits.
-depth=512
-awk -v d="$depth" 'BEGIN { for (i = 0; i < d - 1; i++) printf "include \"n%d.zcr\";\n", i + 1 }' > "$W/n0.zcr"
-i=0
-while [ "$i" -lt $((depth - 1)) ]; do
-    printf 'include "n%d.zcr";\n' $((i + 1)) > "$W/n$i.zcr"
-    i=$((i + 1))
+# Source include growth: historic boundary, one beyond it, and a larger tree
+# whose pinned path names cross the former 64 KiB pool.
+awk 'BEGIN {
+    print "n0.zcr";
+    pad = ""; for (j = 0; j < 80; j++) pad = pad "p";
+    for (i = 1; i < 1024; i++) printf "n%04d-%s.zcr\n", i, pad;
+}' > "$W/include-names"
+awk -v dir="$W" 'BEGIN {
+    n = 0;
+    while ((getline name < (dir "/include-names")) > 0) names[++n] = name;
+    for (i = 1; i <= n; i++) {
+        file = dir "/" names[i];
+        if (i < n) printf "include \"%s\";\n", names[i + 1] > file;
+        else printf "fn main() i64 { return 42; }\n" > file;
+        close(file);
+    }
+}'
+i=511
+while :; do
+    leaf=$(sed -n "$((i + 1))p" "$W/include-names")
+    printf 'fn main() i64 { return 42; }\n' > "$W/$leaf"
+    run_fixture "$W/n0.zcr" "$TARGET" "include-$((i + 1))"
+    if [ "$i" = 1023 ]; then break; fi
+    next=$(sed -n "$((i + 2))p" "$W/include-names")
+    printf 'include "%s";\n' "$next" > "$W/$leaf"
+    if [ "$i" = 511 ]; then i=512; else i=1023; fi
 done
-printf 'fn main() i64 { return 42; }\n' > "$W/n$((depth - 1)).zcr"
-run_fixture "$W/n0.zcr" "$TARGET" include-depth
-printf 'include "n%d.zcr";\n' "$depth" > "$W/n$((depth - 1)).zcr"
-printf 'fn main() i64 { return 42; }\n' > "$W/n$depth.zcr"
+printf 'include "n0.zcr";\n' > "$W/$leaf"
 gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$COMPILER" "$W/n0.zcr" "$FLAG"
-[ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F 'too many included files' "$GATE_WORK_UNUSED.err" >/dev/null ||
-    gate_fail "deep include capacity failed without normal diagnostic"
-printf 'Capacity fixture: 512 active source files succeeded, 513 rejected cleanly\n'
+[ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F 'circular include' "$GATE_WORK_UNUSED.err" >/dev/null ||
+    gate_fail "deep include cycle failed without normal diagnostic"
+printf 'Source growth: 512, 513, and 1024 active files executed; deep cycle rejected\n'
 
-# Decoded string pool boundary.
+# Former decoded string pool boundary and growth beyond it.
 string_budget=$((256 * 1024))
 {
     printf 'fn main() i64 { let a: str = "'
@@ -420,20 +436,28 @@ string_budget=$((256 * 1024))
     printf '"; let b: str = "'
     printf '"; return 42; }'
 } > "$W/decoded.zcr"
-compile_ok "$W/decoded.zcr" "$TARGET" "$W/decoded.out" "$TMPG/err" --capacity-usage
+run_fixture "$W/decoded.zcr" "$TARGET" decoded-budget
 for extra in b '\x62'; do
     {
         printf 'fn main() i64 { let a: str = "'
         awk -v n="$string_budget" 'BEGIN { for (i = 0; i < n; i++) printf "a" }'
         printf '"; let b: str = "'
         printf '%s' "$extra"
-        printf '"; return 42; }'
-    } > "$W/decoded-over.zcr"
-    gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$COMPILER" "$W/decoded-over.zcr" "$FLAG"
-    [ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F 'Decoded string byte pool exhausted' "$GATE_WORK_UNUSED.err" >/dev/null ||
-        gate_fail "decoded string overflow did not diagnose"
+        printf '"; if (len(a) != 262144 || b != "b") { return 1; } return 42; }'
+    } > "$W/decoded-grow.zcr"
+    run_fixture "$W/decoded-grow.zcr" "$TARGET" "decoded-grow-$extra"
 done
-printf 'Capacity fixture: exact decoded string budget accepted, next plain/escaped byte rejected\n'
+{
+    printf 'fn main() i64 { let a: str = "'
+    awk -v n="$string_budget" 'BEGIN { for (i = 0; i < n; i++) printf "a" }'
+    printf '"; let b: str = "'
+    printf '\\x0G'
+    printf '"; if (len(a) != 262144 || b != "b") { return 1; } return 42; }'
+} > "$W/decoded-invalid.zcr"
+gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$COMPILER" "$W/decoded-invalid.zcr" "$FLAG"
+[ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F 'hexadecimal digits' "$GATE_WORK_UNUSED.err" >/dev/null ||
+    gate_fail "invalid decoded escape did not diagnose"
+printf 'Source growth: former decoded string budget and next plain/escaped byte executed\n'
 
 # Source-size boundary and receipt.
 make_padded() {

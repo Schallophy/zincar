@@ -414,6 +414,42 @@ fn main(hp, sp) i64 {
         }
     }
 
+    // Both module LICM invocations used to stop after 256 moves. All 599
+    // invariant scaling operations must leave the loop, not just the first
+    // 512. Keep the operand runtime-dependent to prevent constant folding.
+    var lp=tst_append(casbuf,0,"fn f(a:i64,n:i64) i64 { var s=0; var i=0; while i<n {\n");
+    var li=1;
+    while(li<=600){
+        lp=tst_append(casbuf,lp,"s=s+a*");
+        lp=tst_append_dec(casbuf,lp,li);
+        lp=tst_append(casbuf,lp,";\n");
+        li=li+1;
+    }
+    lp=tst_append(casbuf,lp,"i=i+1; } return s; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=1; return f(p[0],1) & 127; }\n");
+    if(tst_write_n(src,casbuf,lp,env)!=0){tst_bad(st,"cannot write large LICM fixture");return tst_summary(st,"licm");}
+    put64(av, z1);put64(av+8, src);put64(av+16,"--opt");
+    put64(av+24,"--no-inline");put64(av+32,"--emit=ir");put64(av+40,tflag);put64(av+48,0);
+    r=tst_capture(av,env,ir_opt,IR_CAP-1);
+    let large_n=tst_len(r);
+    let large_head=in_function(ir_opt,large_n,"\nL1:");
+    let large_end=in_function(ir_opt,large_n,"\nL3:");
+    if(tst_code(r)==0&&large_head>=0&&large_end>large_head&&
+        tst_find_from(ir_opt,large_head,large_end,"p0 * ")<0&&
+        tst_find_from(ir_opt,large_head,large_end,"p0 << ")<0&&
+        in_function(ir_opt,large_n,"p0 * 600")>=0&&in_function(ir_opt,large_n,"p0 * 600")<large_head){
+        tst_ok(st,"all invariant scaling operations move before the loop beyond 512 moves");
+    }else{tst_bad(st,"large loop retained invariant arithmetic");}
+    put64(av+32,tflag);put64(av+40,0);
+    r=tst_capture(av,env,casbuf,IR_CAP-1);
+    if(tst_code(r)!=0||tst_write_n(cas,casbuf,tst_len(r),env)!=0){
+        tst_bad(st,"large LICM fixture compile failed");
+    }else{
+        r=tst_capture(aav,env,binbuf,IR_CAP-1);
+        if(tst_code(r)!=0||tst_write_n(bin,binbuf,tst_len(r),env)!=0||tst_chmod_x(bin)!=0||
+            tst_run_quiet(rav,env)!=76){tst_bad(st,"large LICM fixture runtime result");}
+        else{tst_ok(st,"large LICM fixture retains the runtime result");}
+    }
+
     tst_rm(src);
     tst_rm(cas);
     tst_rm(bin);

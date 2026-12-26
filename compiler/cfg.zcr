@@ -12,14 +12,11 @@
 //   * single-predecessor block merging (remove `jmp L; L:` for jumps only);
 //   * identical branch-arm hoisting (see cfg_fold_branch_arms).
 //
-// Bounds: all tables are fixed-size. A function outside the block/instruction budget is
-// left untouched (the optimizer must never make a compilable program fail).
+// Scratch storage is sized from the largest actual input function, not a fixed
+// block, temporary or arm-size budget. Every structural edit either removes an
+// instruction/edge, redirects to a final target, or lays an arm out once.
 include "ir.zcr";
-const CFG_MAX_BLOCKS=2048;
 const CFG_BLOCK_BYTES=96;
-const CFG_HASH_SLOTS=4096;
-const CFG_MAP_MAX=256;
-const CFG_ROUNDS=96;
 // Block record (96 bytes):
 //   +0  first instruction
 //   +8  terminator (Jump/Branch/Ret)
@@ -37,6 +34,10 @@ const CFG_ROUNDS=96;
 //   +0 def, +8 val, +16 hash, +24 blocks, +32 stack
 //   +40 nb, +48 ep, +56 hep, +64 map, +72 tmp
 //   +80 tmp2, +88 mapn, +96 vis, +104 vstamp
+//   +112 hash slots, +120 block capacity, +128 temp count,
+//   +136 map epoch, +144 dependency heads, +152 dependency edges,
+//   +160 queue (one entry per discovered constant), +168 edge count,
+//   +176 instruction order index, +184 order slots
 fn cfg_init_tables(s){
   let def=get64(s+0);
   let val=get64(s+8);
@@ -49,13 +50,13 @@ fn cfg_init_tables(s){
   put64(s+88,0);
   // Validity is tracked by an epoch that starts at 1; pre-set every entry's epoch to 0.
   var i=0;
-  while(i<TMP_MAX){
+  while(i<get64(s+128)){
     put64(def+i*32+16,0);
     put64(val+i*24+16,0);
     i=i+1;
   }
   i=0;
-  while(i<CFG_HASH_SLOTS){
+  while(i<get64(s+112)){
     put64(hsh+i*24+16,0);
     i=i+1;
   }
@@ -63,13 +64,28 @@ fn cfg_init_tables(s){
 }
 fn cfg_blocks(s){return get64(s+24);}
 fn cfg_block(s,i){return get64(s+24)+i*CFG_BLOCK_BYTES;}
+// IR records may have been cloned or moved: pointer order is not instruction
+// order. Index their current positions at build time for same-block
+// availability checks, avoiding scans from block start for each use.
+fn cfg_order_slot(s,x){
+ let base=get64(s+176);let mask=get64(s+184)-1;let ep=get64(s+56);
+ var k=((x>>4)^(x>>17))&mask;
+ while(get64(base+k*24+16)==ep&&get64(base+k*24)!=x){k=(k+1)&mask;}
+ return base+k*24;
+}
+fn cfg_order_add(s,x,position){
+ let p=cfg_order_slot(s,x);
+ put64(p,x);put64(p+8,position);put64(p+16,get64(s+56));
+ return 0;
+}
 // ---------------------------------------------------------------- label hash
 fn cfg_label_add(s,key,bi){
   let base=get64(s+16);
   let ep=get64(s+56);
-  var h=((key>>4)^(key>>17))&(CFG_HASH_SLOTS-1);
+  let slots=get64(s+112);
+  var h=((key>>4)^(key>>17))&(slots-1);
   var probes=0;
-  while(probes<CFG_HASH_SLOTS){
+  while(probes<slots){
     let p=base+h*24;
     if(get64(p+16)!=ep){
       put64(p,key);
@@ -78,7 +94,7 @@ fn cfg_label_add(s,key,bi){
       return 1;
     }
     if(get64(p)==key){return 0;}// Duplicate label: preserve original IR.
-    h=(h+1)&(CFG_HASH_SLOTS-1);
+    h=(h+1)&(slots-1);
     probes=probes+1;
   }
   return 0;
@@ -86,13 +102,14 @@ fn cfg_label_add(s,key,bi){
 fn cfg_label_find(s,key){
   let base=get64(s+16);
   let ep=get64(s+56);
-  var h=((key>>4)^(key>>17))&(CFG_HASH_SLOTS-1);
+  let slots=get64(s+112);
+  var h=((key>>4)^(key>>17))&(slots-1);
   var probes=0;
-  while(probes<CFG_HASH_SLOTS){
+  while(probes<slots){
     let p=base+h*24;
     if(get64(p+16)!=ep){return 0-1;}
     if(get64(p)==key){return get64(p+8);}
-    h=(h+1)&(CFG_HASH_SLOTS-1);
+    h=(h+1)&(slots-1);
     probes=probes+1;
   }
   return 0-1;
@@ -118,9 +135,12 @@ fn cfg_build(f,s){
   var nb=0;
   var cur=0;
   var newblk=1;
+  var pos=0;
   var x=fn_head(f);
   if(x==0){return 0;}
   while(x!=0){
+    cfg_order_add(s,x,pos);
+    pos=pos+1;
     let k=ik(x);
     var start=0;
     if(newblk!=0){
@@ -133,7 +153,7 @@ fn cfg_build(f,s){
       if(ik(get64(cb+8))!=6){start=1;}
     }
     if(start!=0){
-      if(nb>=CFG_MAX_BLOCKS){return 0;}
+      if(nb>=get64(s+120)){return 0;}
       cur=nb;
       nb=nb+1;
       let b=blocks+cur*CFG_BLOCK_BYTES;
@@ -147,6 +167,7 @@ fn cfg_build(f,s){
       put64(b+56,0-1);
       put64(b+64,0);
       put64(b+72,0);
+      put64(b+88,0);
       if(k==6){
         put64(b+16,x);
         if(cfg_label_add(s,i_f1(x),cur)==0){return 0;}
@@ -206,7 +227,7 @@ fn cfg_def_rec(s,num,ep){
   return p;
 }
 fn cfg_def_count(s,num,ep){
-  if(num<0||num>=TMP_MAX){return 0;}
+  if(num<0||num>=get64(s+128)){return 0;}
   let p=get64(s+0)+num*32;
   if(get64(p+16)!=ep){return 0;}
   return get64(p+8);
@@ -221,7 +242,7 @@ fn cfg_val_rec(s,num,ep){
   return p;
 }
 fn cfg_val_get(s,num,ep,out){
-  if(num<0||num>=TMP_MAX){return 0;}
+  if(num<0||num>=get64(s+128)){return 0;}
   let p=get64(s+8)+num*24;
   if(get64(p+16)!=ep||get64(p)!=1){return 0;}
   put64(out,get64(p+8));
@@ -254,16 +275,10 @@ fn cfg_val_usable(s,num,ep,usebi,use,out){
 }
 fn cfg_def_before(s,bi,dinst,use){
   if(dinst==0||dinst==use){return 0;}
-  let b=cfg_block(s,bi);
-  let last=get64(b+8);
-  var x=get64(b+0);
-  while(x!=0){
-    if(x==dinst){return 1;}
-    if(x==use){return 0;}
-    if(x==last){break;}
-    x=i_next(x);
-  }
-  return 0;
+  let d=cfg_order_slot(s,dinst);
+  let u=cfg_order_slot(s,use);
+  let ep=get64(s+56);
+  return get64(d+16)==ep&&get64(u+16)==ep&&get64(d+8)<get64(u+8);
 }
 // True when block d dominates block u (every entry->u path goes through d).
 fn cfg_dom_blocks(s,d,u){
@@ -346,9 +361,51 @@ fn cfg_eval_op(op,a,b,out){
   }
   return 0;
 }
-// Count definitions and evaluate single-definition constants across the whole function.
+// Evaluate a unique definition once all its operands are known. A discovery
+// changes unknown -> known exactly once; never propagate a partial result when
+// a constant is not available at this particular use (dominance/order).
+fn cfg_try_const(s,ep,x,bi){
+  let out=s+72;
+  let a=s+80;
+  let k=ik(x);
+  let d=i_dst(x);
+  if(d<0||d>=get64(s+128)||(k!=1&&k!=2&&k!=3)||
+    cfg_def_count(s,d,ep)!=1||cfg_val_get(s,d,ep,out)!=0){return 0;}
+  if(k==1){return cfg_val_set(s,d,ep,i_imm(x));}
+  if(k==2){
+    if(cfg_eval_operand(s,ep,x,0,out,bi)==0){return 0;}
+    return cfg_val_set(s,d,ep,get64(out));
+  }
+  if(cfg_eval_operand(s,ep,x,0,a,bi)==0||
+    cfg_eval_operand(s,ep,x,1,out,bi)==0){return 0;}
+  if(cfg_eval_op(i_f1(x),get64(a),get64(out),out)==0){return 0;}
+  return cfg_val_set(s,d,ep,get64(out));
+}
+// A dependency edge from a temp to the destination of a candidate definition.
+// The edges are bounded by two operand slots per input instruction. Head rows
+// use epochs so we need not clear the whole table for each function.
+fn cfg_dep_add(s,ep,x,slot,d){
+  if(vtag(x+32,slot)!=1){return 0;}
+  let n=vnum(x+32,slot);
+  if(n<0||n>=get64(s+128)||cfg_def_count(s,n,ep)!=1){return 0;}
+  let row=get64(s+144)+n*16;
+  if(get64(row+8)!=ep){put64(row,0);put64(row+8,ep);}
+  let e=get64(s+168);
+  let p=get64(s+152)+e*16;
+  put64(p,get64(row));
+  put64(p+8,d);
+  put64(row,p);
+  put64(s+168,e+1);
+  return 0;
+}
+// Count definitions and evaluate single-definition constants with a dependency
+// worklist. Each queue item denotes a newly-known temp; each use edge is
+// visited once. This replaces a fixed number of full-function scans.
 fn cfg_analyze(f,s,ep){
   let nb=get64(s+40);
+  let cap=get64(s+128);
+  let queue=get64(s+160);
+  put64(s+168,0);
   var bi=0;
   while(bi<nb){
     let b=cfg_block(s,bi);
@@ -357,7 +414,7 @@ fn cfg_analyze(f,s,ep){
     while(x!=0){
       if(i_isdef(x)!=0){
         let d=i_dst(x);
-        if(d>=0&&d<TMP_MAX){
+        if(d>=0&&d<cap){
           let p=cfg_def_rec(s,d,ep);
           if(get64(p+8)==0){
             put64(p,x);
@@ -371,50 +428,44 @@ fn cfg_analyze(f,s,ep){
     }
     bi=bi+1;
   }
-  let out=s+72;
-  let a=s+80;
-  var rounds=0;
-  var changed=1;
-  while(changed!=0&&rounds<32){
-    changed=0;
-    rounds=rounds+1;
-    bi=0;
-    while(bi<nb){
-      let b=cfg_block(s,bi);
-      let last=get64(b+8);
-      var x=get64(b+0);
-      while(x!=0){
-        let k=ik(x);
-        let d=i_dst(x);
-        if(d>=0&&d<TMP_MAX&&(k==1||k==2||k==3)&&
-          cfg_def_count(s,d,ep)==1){
-          var got=0;
-          var v=0;
-          if(k==1){
-            v=i_imm(x);
-            got=1;
-          }else if(k==2){
-            if(cfg_eval_operand(s,ep,x,0,out,bi)!=0){
-              v=get64(out);
-              got=1;
-            }
-          }else{
-            if(cfg_eval_operand(s,ep,x,0,a,bi)!=0&&
-              cfg_eval_operand(s,ep,x,1,out,bi)!=0){
-              if(cfg_eval_op(i_f1(x),get64(a),get64(out),out)!=0){
-                v=get64(out);
-                got=1;
-              }
-            }
-          }
-          if(got!=0&&cfg_val_get(s,d,ep,out)==0){
-            if(cfg_val_set(s,d,ep,v)!=0){changed=1;}
-          }
+  var tail=0;
+  bi=0;
+  while(bi<nb){
+    let b=cfg_block(s,bi);
+    let last=get64(b+8);
+    var x=get64(b+0);
+    while(x!=0){
+      let k=ik(x);
+      let d=i_dst(x);
+      if(d>=0&&d<cap&&(k==1||k==2||k==3)&&cfg_def_count(s,d,ep)==1){
+        if(cfg_try_const(s,ep,x,bi)!=0){
+          put64(queue+tail*8,d);
+          tail=tail+1;
+        }else{
+          if(k==2||k==3){cfg_dep_add(s,ep,x,0,d);}
+          if(k==3){cfg_dep_add(s,ep,x,1,d);}
         }
-        if(x==last){break;}
-        x=i_next(x);
       }
-      bi=bi+1;
+      if(x==last){break;}
+      x=i_next(x);
+    }
+    bi=bi+1;
+  }
+  var head=0;
+  while(head<tail){
+    let n=get64(queue+head*8);
+    head=head+1;
+    let row=get64(s+144)+n*16;
+    if(get64(row+8)!=ep){continue;}
+    var p=get64(row);
+    while(p!=0){
+      let d=get64(p+8);
+      let rec=get64(s)+d*32;
+      if(cfg_try_const(s,ep,get64(rec),get64(rec+24))!=0){
+        put64(queue+tail*8,d);
+        tail=tail+1;
+      }
+      p=get64(p);
     }
   }
   return 0;
@@ -484,7 +535,7 @@ fn cfg_const_rewrite(f,s,ep){
         }
       }else if(k==2||k==3){
         let d=i_dst(x);
-        if(d>=0&&d<TMP_MAX&&cfg_def_count(s,d,ep)==1&&
+        if(d>=0&&d<get64(s+128)&&cfg_def_count(s,d,ep)==1&&
           cfg_val_usable(s,d,ep,bi,x,out)!=0){
           cfg_to_const(x,get64(out));
           changed=1;
@@ -584,75 +635,71 @@ fn cfg_drop_unreachable(f,s){
   }
   return changed;
 }
-// Resolve an empty block (a lone Label that falls through, or Labels followed by an
-// unconditional Jump) to the canonical label of the block control ultimately reaches.
-// Returns 0 when the chain cycles or never reaches a labeled block.
-fn cfg_tramp_label(s,bi){
+// A trampoline is either a label-only fallthrough or labels + jump. Resolve
+// the functional graph once using an explicit path and three states:
+// unvisited, active, completed. A cycle has no final target; both it and
+// paths feeding it are left alone. The result is a canonical label pointer.
+fn cfg_is_tramp(b){
+  let last=get64(b+8);
+  let k=ik(last);
+  if(k!=7&&k!=6){return 0;}
+  var x=get64(b+0);
+  while(x!=last){
+    if(ik(x)!=6){return 0;}
+    x=i_next(x);
+  }
+  return 1;
+}
+fn cfg_resolve_targets(s){
   let nb=get64(s+40);
-  var cur=bi;
-  var steps=0;
-  while(steps<=nb){
-    let cb=cfg_block(s,cur);
-    let start=get64(cb+0);
-    let last=get64(cb+8);
-    let k=ik(last);
-    var pure=0;
-    if(k==7||k==6){
-      pure=1;
-      var cx=start;
-      while(cx!=last){
-        if(ik(cx)!=6){pure=0;break;}
-        cx=i_next(cx);
-      }
+  let path=get64(s+32);
+  var bi=0;
+  while(bi<nb){
+    var cur=bi;
+    var depth=0;
+    var target=0;
+    while(cur>=0){
+      let b=cfg_block(s,cur);
+      let state=get64(b+88);
+      if(state==2){target=get64(b+64);break;}
+      if(state==1){break;}
+      put64(b+88,1);
+      put64(path+depth*8,cur);
+      depth=depth+1;
+      if(cfg_is_tramp(b)==0){target=cfg_canon_label(s,cur);break;}
+      cur=get64(b+48);
     }
-    if(pure==0){return cfg_canon_label(s,cur);}
-    let nxt=get64(cb+48);
-    if(nxt<0||nxt==cur){return 0;}
-    cur=nxt;
-    steps=steps+1;
+    while(depth>0){
+      depth=depth-1;
+      let b=cfg_block(s,get64(path+depth*8));
+      put64(b+64,target);
+      put64(b+88,2);
+    }
+    bi=bi+1;
   }
   return 0;
 }
-fn cfg_redirect_target(f,s,bi){
-  let target=cfg_tramp_label(s,bi);
-  if(target==0){return 0;}
-  if(target==cfg_canon_label(s,bi)){return 0;}
+fn cfg_redirect_one(s,x,offset){
+  let bi=cfg_label_find(s,get64(x+offset));
+  if(bi<0){return 0;}
+  let target=get64(cfg_block(s,bi)+64);
+  if(target==0||target==cfg_canon_label(s,bi)){return 0;}
+  put64(x+offset,target);
+  return 1;
+}
+// All redirected edges reach their final non-trampoline target, so a single
+// pass can safely apply every result without rebuilding the graph per edge.
+fn cfg_redirect_targets(f,s){
+  cfg_resolve_targets(s);
   var changed=0;
   var x=fn_head(f);
   while(x!=0){
     let k=ik(x);
-    if(k==7){
-      let to=cfg_label_find(s,i_f1(x));
-      if(to==bi){
-        put64(x+16,target);
-        changed=1;
-      }
-    }else if(k==8){
-      if(cfg_label_find(s,i_f1(x))==bi){
-        put64(x+16,target);
-        changed=1;
-      }
-      if(cfg_label_find(s,i_imm(x))==bi){
-        put64(x+24,target);
-        changed=1;
-      }
-    }
+    if(k==7||k==8){changed=changed|cfg_redirect_one(s,x,16);}
+    if(k==8){changed=changed|cfg_redirect_one(s,x,24);}
     x=i_next(x);
   }
   return changed;
-}
-fn cfg_unlink(f,y){
-  var p=0;
-  var x=fn_head(f);
-  while(x!=0&&x!=y){
-    p=x;
-    x=i_next(x);
-  }
-  if(x==0){return 0;}
-  let nx=i_next(y);
-  if(p==0){put64(f+24,nx);}else{put64(p+104,nx);}
-  if(fn_tail(f)==y){put64(f+32,p);}
-  return 1;
 }
 // Remove Label instructions that no explicit Jump/Branch targets. Labels have no
 // runtime effect; deleting an unreferenced one merges its fallthrough into the
@@ -680,23 +727,37 @@ fn cfg_drop_unused_labels(f,s){
     }
     i=i+1;
   }
+  // No explicit edge targets any label of an unmarked block. Removing all
+  // such leading labels in one linked-list pass preserves fallthrough and
+  // avoids a graph rebuild for each redundant label.
   i=0;
+  var prev=0;
+  var changed=0;
   while(i<nb){
     let b=cfg_block(s,i);
-    if(get64(b+72)==0&&get64(b+0)!=0&&ik(get64(b+0))==6){
-      cfg_unlink(f,get64(b+0));
-      return 1;
+    let term=get64(b+8);
+    let after=i_next(term);
+    var x=get64(b+0);
+    if(get64(b+72)==0&&ik(x)==6){
+      while(x!=after&&ik(x)==6){x=i_next(x);}
+      if(prev==0){put64(f+24,x);}else{put64(prev+104,x);}
+      changed=1;
     }
+    if(x!=after){prev=term;}
+    else if(fn_tail(f)==term){put64(f+32,prev);}
     i=i+1;
   }
-  return 0;
+  return changed;
 }
 // Merge a block targeted by exactly one unconditional Jump into its predecessor.
 fn cfg_merge_single(f,s){
   let nb=get64(s+40);
+  put64(cfg_block(s,0)+72,0);
+  var changed=0;
   var i=1;
   while(i<nb){
     let b=cfg_block(s,i);
+    put64(b+72,0);
     if(get64(b+24)==1&&get64(b+0)!=0&&ik(get64(b+0))==6){
       let pidx=get64(b+32);
       if(pidx>=0&&pidx!=i){
@@ -704,21 +765,41 @@ fn cfg_merge_single(f,s){
         let pt=get64(pb+8);
         if(ik(pt)==7&&get64(pb+48)==i&&
           i_next(pt)==get64(b+0)){
-          // Remove the predecessor jump and every leading label of the merged block.
-          cfg_unlink(f,pt);
-          var x=get64(b+0);
-          while(x!=0&&ik(x)==6){
-            let nx=i_next(x);
-            cfg_unlink(f,x);
-            x=nx;
-          }
-          return 1;
+          put64(b+72,1);
+          changed=1;
         }
       }
     }
     i=i+1;
   }
-  return 0;
+  if(changed==0){return 0;}
+  // The original graph proves each selected adjacent pair independent of
+  // later merges. A chain of selected pairs is also safe. Skip each incoming
+  // label and outgoing jump in a single pass, using original end pointers.
+  i=0;
+  var prev=0;
+  while(i<nb){
+    let b=cfg_block(s,i);
+    let term=get64(b+8);
+    let after=i_next(term);
+    var x=get64(b+0);
+    if(get64(b+72)!=0){
+      while(x!=after&&ik(x)==6){x=i_next(x);}
+    }
+    var end=after;
+    if(i+1<nb&&get64(cfg_block(s,i+1)+72)!=0){end=term;}
+    // A label-only block can be entirely removed; do not step into the
+    // next block. Here end is either after or an outgoing jump (not a label).
+    while(x!=end&&x!=after){
+      if(prev==0){put64(f+24,x);}else{put64(prev+104,x);}
+      prev=x;
+      x=i_next(x);
+    }
+    i=i+1;
+  }
+  if(prev==0){put64(f+24,0);}else{put64(prev+104,0);}
+  put64(f+32,prev);
+  return 1;
 }
 // ---------------------------------------------------------------- identical branch arms
 // First instruction of a block after its leading labels.
@@ -727,8 +808,24 @@ fn cfg_block_body(s,bi){
   while(x!=0&&ik(x)==6){x=i_next(x);}
   return x;
 }
+// The map is indexed by temporary id and stores the paired name, direction,
+// and current arm-match epoch. This also makes membership checks independent
+// of arm length.
+fn cfg_map_dir(s,map,num){
+  if(num<0||num>=get64(s+128)){return 0;}
+  let p=map+num*24;
+  if(get64(p+16)!=get64(s+136)){return 0;}
+  return get64(p+8);
+}
+fn cfg_map_put(s,map,num,other,dir){
+  let p=map+num*24;
+  put64(p,other);
+  put64(p+8,dir);
+  put64(p+16,get64(s+136));
+  return 0;
+}
 // Match one operand slot of two arm instructions modulo temporary renaming.
-fn cfg_arm_operand(xt,slot,xf,map,nmap){
+fn cfg_arm_operand(xt,slot,xf,map,s){
   let tt=vtag(xt+32,slot);
   let tf=vtag(xf+32,slot);
   if(tt!=tf){return 0;}
@@ -738,20 +835,9 @@ fn cfg_arm_operand(xt,slot,xf,map,nmap){
     if(vt==vf){return 1;}
     return 0;
   }
-  var j=0;
-  while(j<nmap){
-    if(get64(map+j*16)==vt){
-      if(get64(map+j*16+8)==vf){return 1;}
-      return 0;
-    }
-    j=j+1;
-  }
+  if(cfg_map_dir(s,map,vt)==1){return get64(map+vt*24)==vf;}
   // vt is not a renamed arm local; vf must not be one either.
-  j=0;
-  while(j<nmap){
-    if(get64(map+j*16+8)==vf){return 0;}
-    j=j+1;
-  }
+  if(cfg_map_dir(s,map,vf)==2){return 0;}
   if(vt==vf){return 1;}
   return 0;
 }
@@ -765,35 +851,30 @@ fn cfg_arm_inst_same(xt,xf,map,s){
   if(kt==1){
     if(i_imm(xt)!=i_imm(xf)){return 0;}
   }else if(kt==2){
-    if(cfg_arm_operand(xt,0,xf,map,get64(s+88))==0){return 0;}
+    if(cfg_arm_operand(xt,0,xf,map,s)==0){return 0;}
   }else if(kt==3){
     if(i_f1(xt)!=i_f1(xf)){return 0;}
     if(i_f1(xt)<1||i_f1(xt)>16||i_f1(xt)==4||i_f1(xt)==5){return 0;}
-    if(cfg_arm_operand(xt,0,xf,map,get64(s+88))==0){return 0;}
-    if(cfg_arm_operand(xt,1,xf,map,get64(s+88))==0){return 0;}
+    if(cfg_arm_operand(xt,0,xf,map,s)==0){return 0;}
+    if(cfg_arm_operand(xt,1,xf,map,s)==0){return 0;}
   }else if(kt==12){
     if(i_f1(xt)!=i_f1(xf)){return 0;}
   }
   let dt=i_dst(xt);
   let df=i_dst(xf);
-  if(dt<0||df<0||dt>=TMP_MAX||df>=TMP_MAX){return 0;}
+  if(dt<0||df<0||dt>=get64(s+128)||df>=get64(s+128)){return 0;}
   let nmap=get64(s+88);
-  var j=0;
-  while(j<nmap){
-    if(get64(map+j*16)==dt||get64(map+j*16+8)==df||
-      get64(map+j*16)==df||get64(map+j*16+8)==dt){return 0;}
-    j=j+1;
-  }
+  if(cfg_map_dir(s,map,dt)!=0||cfg_map_dir(s,map,df)!=0){return 0;}
   if(dt!=df){
-    if(nmap>=CFG_MAP_MAX){return 0;}
-    put64(map+nmap*16,dt);
-    put64(map+nmap*16+8,df);
+    cfg_map_put(s,map,dt,df,1);
+    cfg_map_put(s,map,df,dt,2);
     put64(s+88,nmap+1);
   }
   return 1;
 }
 fn cfg_arm_match(tstart,tterm,fstart,fterm,map,s){
   put64(s+88,0);
+  put64(s+136,get64(s+136)+1);
   var a=tstart;
   var b=fstart;
   while(a!=tterm&&b!=fterm){
@@ -808,7 +889,7 @@ fn cfg_arm_match(tstart,tterm,fstart,fterm,map,s){
   return 1;
 }
 // Whether instruction x reads any temporary named by one of the mapped arm locals.
-fn cfg_inst_uses_mapped(x,map,nmap){
+fn cfg_inst_uses_mapped(x,map,s){
   let k=ik(x);
   var nslots=0;
   if(k==2){nslots=1;}
@@ -817,17 +898,13 @@ fn cfg_inst_uses_mapped(x,map,nmap){
   else if(k==5){nslots=2;}
   else if(k==8){nslots=1;}
   else if(k==10&&i_dst(x)!=0-1){nslots=1;}
-  var s=0;
-  while(s<nslots){
-    if(vtag(x+32,s)==1){
-      let n=vnum(x+32,s);
-      var j=0;
-      while(j<nmap){
-        if(get64(map+j*16)==n||get64(map+j*16+8)==n){return 1;}
-        j=j+1;
-      }
+  var slot=0;
+  while(slot<nslots){
+    if(vtag(x+32,slot)==1){
+      let n=vnum(x+32,slot);
+      if(cfg_map_dir(s,map,n)!=0){return 1;}
     }
-    s=s+1;
+    slot=slot+1;
   }
   if(k==9||k==13){
     let ap=i_argp(x);
@@ -835,11 +912,7 @@ fn cfg_inst_uses_mapped(x,map,nmap){
     while(j<i_nargs(x)){
       if(get64(ap+j*16)==1){
         let n=get64(ap+j*16+8);
-        var q=0;
-        while(q<nmap){
-          if(get64(map+q*16)==n||get64(map+q*16+8)==n){return 1;}
-          q=q+1;
-        }
+        if(cfg_map_dir(s,map,n)!=0){return 1;}
       }
       j=j+1;
     }
@@ -859,7 +932,7 @@ fn cfg_arm_locals_dead(f,s,tbi,fbi,map,nmap){
     if(x==ts){skip=1;}
     else if(x==fs){skip=2;}
     if(skip==0){
-      if(cfg_inst_uses_mapped(x,map,nmap)!=0){return 0;}
+      if(cfg_inst_uses_mapped(x,map,s)!=0){return 0;}
     }
     if(skip==1&&x==tt){skip=0;}
     else if(skip==2&&x==ft){skip=0;}
@@ -881,6 +954,7 @@ fn cfg_fold_branch_arms(f,s){
   let nb=get64(s+40);
   let map=get64(s+64);
   var i=0;
+  var changed=0;
   while(i<nb){
     let b=cfg_block(s,i);
     let term=get64(b+8);
@@ -928,7 +1002,10 @@ fn cfg_fold_branch_arms(f,s){
                     }
                   }
                   cfg_to_jump(term,joinlab);
-                  return 1;
+                  // Pure arms cannot themselves end in another branch, and
+                  // each has this branch as its unique predecessor. Thus
+                  // independent matches from the same graph cannot overlap.
+                  changed=1;
                 }
               }
             }
@@ -938,10 +1015,10 @@ fn cfg_fold_branch_arms(f,s){
     }
     i=i+1;
   }
-  return 0;
+  return changed;
 }
 fn cfg_swap_arms(f,s){
- let nb=get64(s+40);var i=0;
+ let nb=get64(s+40);var i=0;var changed=0;
  while(i+3<nb){
   let b=cfg_block(s,i);let term=get64(b+8);
   if(ik(term)==8){
@@ -959,7 +1036,10 @@ fn cfg_swap_arms(f,s){
        put64(fj+104,tj);
        put64(tj+104,tf);
        put64(x+104,get64(cfg_block(s,fi+1)+0));
-       return 1;
+       // Only disjoint original windows are processed before rebuilding.
+       changed=1;
+       i=i+3;
+       continue;
       }
      }
     }
@@ -967,13 +1047,11 @@ fn cfg_swap_arms(f,s){
   }
   i=i+1;
  }
- return 0;
+ return changed;
 }
 // ---------------------------------------------------------------- per function
 fn cfg_fix_function(f,s){
-  var rounds=0;
-  while(rounds<CFG_ROUNDS){
-    rounds=rounds+1;
+  while(1){
     if(cfg_build(f,s)==0){return 0;}
     let ep=get64(s+48)+1;
     put64(s+48,ep);
@@ -983,16 +1061,7 @@ fn cfg_fix_function(f,s){
     cfg_reach(s);
     changed=cfg_drop_unreachable(f,s);
     if(changed!=0){continue;}
-    let nb=get64(s+40);
-    var i=0;
-    while(i<nb){
-      if(cfg_redirect_target(f,s,i)!=0){
-        changed=1;
-        break;
-      }
-      i=i+1;
-    }
-    if(changed!=0){continue;}
+    if(cfg_redirect_targets(f,s)!=0){continue;}
     if(cfg_drop_unused_labels(f,s)!=0){continue;}
     if(cfg_fold_branch_arms(f,s)!=0){continue;}
     if(cfg_swap_arms(f,s)!=0){continue;}
@@ -1001,21 +1070,82 @@ fn cfg_fix_function(f,s){
   }
   return 0;
 }
+// The size of an input function bounds both its future block count (none of
+// the transformations below adds instructions) and its dependency edges.
+fn cfg_count_input(f,sz){
+  var ni=0;
+  var nl=0;
+  var mx=0;
+  var x=fn_head(f);
+  while(x!=0){
+    ni=ni+1;
+    let k=ik(x);
+    if(k==6){nl=nl+1;}
+    if(i_isdef(x)!=0&&i_dst(x)>mx){mx=i_dst(x);}
+    var j=0;
+    while(j<3){
+      if(vtag(x+32,j)==1&&vnum(x+32,j)>mx){mx=vnum(x+32,j);}
+      j=j+1;
+    }
+    if(k==9||k==13){
+      let ap=i_argp(x);
+      j=0;
+      while(j<i_nargs(x)){
+        if(get64(ap+j*16)==1&&get64(ap+j*16+8)>mx){mx=get64(ap+j*16+8);}
+        j=j+1;
+      }
+    }
+    x=i_next(x);
+  }
+  if(ni>get64(sz)){put64(sz,ni);}
+  if(nl>get64(sz+8)){put64(sz+8,nl);}
+  if(mx>get64(sz+16)){put64(sz+16,mx);}
+  return 0;
+}
 fn cfg_module(h){
-  // All storage is allocated in this frame, which outlives every per-function call.
-  let s=alloc(128);
-  put64(s+0,alloc((TMP_MAX*32)));
-  put64(s+8,alloc((TMP_MAX*24)));
-  put64(s+16,alloc((CFG_HASH_SLOTS*24)));
-  put64(s+24,alloc(CFG_MAX_BLOCKS*CFG_BLOCK_BYTES));
-  put64(s+32,alloc((CFG_MAX_BLOCKS*8)));
-  put64(s+64,alloc((CFG_MAP_MAX*16)));
-  put64(s+96,alloc((CFG_MAX_BLOCKS*8)));
-  cfg_init_tables(s);
+  // Reuse one function-local scratch region, sized from the peak actual
+  // workload. All counts are checked before sizing; genuine allocation
+  // failure leaves the original IR intact rather than truncating the pass.
+  let sz=alloc(24);
+  zcr_memset(sz,0,24);
   var f=fns(h);
+  while(f!=0){cfg_count_input(f,sz);f=get64(f);}
+  let ni=get64(sz);
+  let nl=get64(sz+8);
+  let maxid=get64(sz+16);
+  // Account for the aggregate byte multipliers below without signed overflow.
+  if(ni<=0||ni>9223372036854775807/512||
+    nl>9223372036854775807/512||maxid>=9223372036854775807/512){return 0;}
+  let nt=maxid+1;
+  let hs=fn_slot_count(nl);
+  let os=fn_slot_count(ni);
+  let bytes=(CFG_BLOCK_BYTES+48)*ni+104*nt+hs*24+os*24;
+  let storage=sys_mem_alloc(bytes);
+  if(storage<=0){return 0;}
+  let s=alloc(192);
+  zcr_memset(s,0,192);
+  var p=storage;
+  put64(s,p);p=p+32*nt;
+  put64(s+8,p);p=p+24*nt;
+  put64(s+16,p);p=p+24*hs;
+  put64(s+24,p);p=p+CFG_BLOCK_BYTES*ni;
+  put64(s+32,p);p=p+8*ni;
+  put64(s+64,p);zcr_memset(p,0,24*nt);p=p+24*nt;
+  put64(s+96,p);zcr_memset(p,0,8*ni);p=p+8*ni;
+  put64(s+112,hs);
+  put64(s+120,ni);
+  put64(s+128,nt);
+  put64(s+144,p);zcr_memset(p,0,16*nt);p=p+16*nt;
+  put64(s+152,p);p=p+32*ni;
+  put64(s+160,p);p=p+8*nt;
+  put64(s+176,p);zcr_memset(p,0,24*os);
+  put64(s+184,os);
+  cfg_init_tables(s);
+  f=fns(h);
   while(f!=0){
     cfg_fix_function(f,s);
     f=get64(f);
   }
+  if(sys_mem_free(storage,bytes)!=0){fail(h,"could not free CFG scratch");}
   return 0;
 }

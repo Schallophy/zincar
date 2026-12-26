@@ -144,7 +144,7 @@ fn il_inlinable(f,cap){
   if(saw_ret==0){
     return 0;
   }
-  return 1;
+  return n+1;
 }
 // ---------------------------------------------------------------- multi-block inlining
 //
@@ -305,10 +305,9 @@ fn il_cfg_one(h,y,x,maps,base,ap){
 }
 // Clone a multi-block callee at call site x. Returns the first cloned instruction.
 // The call's continuation is still i_next(x); the argument array is i_argp(x).
-fn il_inline_cfg(h,f,x,base,lstate){
+fn il_inline_cfg(h,f,x,callee,base,lstate){
   let after=i_next(x);
   let ap=i_argp(x);
-  let callee=il_find(h,i_f1(x));
   let maps=alloc(IL_MAP_BYTES);
   il_cfg_prep(h,f,callee,maps,lstate);
   let exitl=get64(maps+IL_MAP_EXIT);
@@ -365,15 +364,6 @@ fn il_simple_clone(h,x,callee,base,ap,after){
   if(last!=0){put64(last+104,after);}
   return first;
 }
-fn il_count_inst(callee){
-  var cnt=0;
-  var y=fn_head(callee);
-  while(y!=0){
-    if(ik(y)!=10){cnt=cnt+1;}
-    y=i_next(y);
-  }
-  return cnt;
-}
 fn il_splice(f,prev,x,first,last,after){
   var splice=first;
   if(splice==0){splice=after;}
@@ -419,7 +409,7 @@ fn inline_func(h,f,limit,cap,extended){
  }
   let simple=il_inlinable(callee,cap);
   var cost=0;
-  if(simple!=0){cost=il_count_inst(callee)+1;}
+  if(simple!=0){cost=simple;}
  else{cost=il_inlinable_cfg(callee,cap,extended);}
   if(cost==0||cost>budget){
    prev=x;
@@ -437,7 +427,7 @@ fn inline_func(h,f,limit,cap,extended){
   if(simple!=0){
    first=il_simple_clone(h,x,callee,next_temp,ap,after);
   }else{
-   first=il_inline_cfg(h,f,x,next_temp,lstate);
+   first=il_inline_cfg(h,f,x,callee,next_temp,lstate);
   }
   var last=0;
   if(first!=0){

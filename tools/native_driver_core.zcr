@@ -13,8 +13,9 @@ include "../lib/proc.zcr";
 include "../lib/source.zcr";
 
 const ND_PATH = 1024;
-const ND_ARG_MAX = 560;
-const ND_MOD_MAX = 512;
+// Compiler argv contains at most twelve driver-supplied entries plus the
+// actual number of selected module options.
+const ND_BUILTIN_ARGS = 12;
 const ND_CHUNK = 65536;
 const ND_FILE_RUN = 493;
 
@@ -375,8 +376,11 @@ fn nd_same_path(cwd, a, b) i64 {
     return 0;
 }
 
-fn nd_reserve_arg(av, argc, value) i64 {
-    if (argc >= self::ND_ARG_MAX) { return argc; }
+fn nd_reserve_arg(av, argc, value, capacity) i64 {
+    if (argc >= capacity) {
+        zcr_eprintln("zincar: internal compiler argument extent exceeded");
+        zcr_exit(1);
+    }
     put64(av + argc * 8, value);
     return argc + 1;
 }
@@ -414,37 +418,40 @@ fn nd_run(opt, cwd_arg, target, emit) i64 {
     let c_entry = get64(opt + self::ND_ST_CENTRY);
 
     // Build the compiler argv.
-    let av = self::nd_alloc(8 * self::ND_ARG_MAX);
+    if (nmods < 0 || nmods > 1152921504606846975 - self::ND_BUILTIN_ARGS) {
+        return self::nd_bad("compiler argument byte extent is not representable", 0);
+    }
+    let capacity = nmods + self::ND_BUILTIN_ARGS;
+    let av = self::nd_alloc(8 * capacity);
     var ac = 0;
-    ac = self::nd_reserve_arg(av, ac, "zincar");
-    ac = self::nd_reserve_arg(av, ac, src);
-    ac = self::nd_reserve_arg(av, ac, target);
-    ac = self::nd_reserve_arg(av, ac, cwd_arg);
+    ac = self::nd_reserve_arg(av, ac, "zincar", capacity);
+    ac = self::nd_reserve_arg(av, ac, src, capacity);
+    ac = self::nd_reserve_arg(av, ac, target, capacity);
+    ac = self::nd_reserve_arg(av, ac, cwd_arg, capacity);
     if (cmd == 1) {
-        ac = self::nd_reserve_arg(av, ac, "--emit=ir");
+        ac = self::nd_reserve_arg(av, ac, "--emit=ir", capacity);
     } else {
-        ac = self::nd_reserve_arg(av, ac, emit);
+        ac = self::nd_reserve_arg(av, ac, emit, capacity);
     }
     if (cmd == 2) {
-        ac = self::nd_reserve_arg(av, ac, "--c-abi");
-        if (c_entry != 0) { ac = self::nd_reserve_arg(av, ac, "--c-entry"); }
+        ac = self::nd_reserve_arg(av, ac, "--c-abi", capacity);
+        if (c_entry != 0) { ac = self::nd_reserve_arg(av, ac, "--c-entry", capacity); }
     }
     if (stdlib != 0) {
-        ac = self::nd_reserve_arg(av, ac, stdlib);
+        ac = self::nd_reserve_arg(av, ac, stdlib, capacity);
     } else {
-        ac = self::nd_reserve_arg(av, ac, "--embedded-std");
+        ac = self::nd_reserve_arg(av, ac, "--embedded-std", capacity);
     }
-    if (safe != 0) { ac = self::nd_reserve_arg(av, ac, "--safe"); }
-    if (flags != 0) { ac = self::nd_reserve_arg(av, ac, "--opt"); }
-    else { ac = self::nd_reserve_arg(av, ac, "--no-opt"); }
-    if (stack != 0) { ac = self::nd_reserve_arg(av, ac, stack); }
-    if (guard != 0) { ac = self::nd_reserve_arg(av, ac, "--stack-guard"); }
+    if (safe != 0) { ac = self::nd_reserve_arg(av, ac, "--safe", capacity); }
+    if (flags != 0) { ac = self::nd_reserve_arg(av, ac, "--opt", capacity); }
+    else { ac = self::nd_reserve_arg(av, ac, "--no-opt", capacity); }
+    if (stack != 0) { ac = self::nd_reserve_arg(av, ac, stack, capacity); }
+    if (guard != 0) { ac = self::nd_reserve_arg(av, ac, "--stack-guard", capacity); }
     var mi = 0;
     while (mi < nmods) {
-        ac = self::nd_reserve_arg(av, ac, get64(mods + mi * 8));
+        ac = self::nd_reserve_arg(av, ac, get64(mods + mi * 8), capacity);
         mi = mi + 1;
     }
-    if (ac >= self::ND_ARG_MAX) { return self::nd_fail("too many compiler arguments", 0); }
 
     let asmbuf = alloc(24);
     self::nd_buf_init(asmbuf);
@@ -496,7 +503,10 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
     let argc = zcr_argc(sp);
     let opt = self::nd_alloc(self::ND_ST_SIZE);
     zcr_memset(opt, 0, self::ND_ST_SIZE);
-    let mods = self::nd_alloc(8 * self::ND_MOD_MAX);
+    if (argc < 1 || argc > 1152921504606846975) {
+        return self::nd_bad("argument byte extent is not representable", 0);
+    }
+    let mods = self::nd_alloc(8 * argc);
     put64(opt + self::ND_ST_MODS, mods);
     put64(opt + self::ND_ST_SAFE, 1);
     put64(opt + self::ND_ST_OPT, 1);
@@ -561,13 +571,11 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
             ai = ai + 1;
             if (ai >= argc || get8(zcr_argv(sp, ai)) == 0) { return self::nd_usage(0, target); }
             let n = get64(opt + self::ND_ST_NMODS);
-            if (n >= self::ND_MOD_MAX) { return self::nd_bad("too many --module-source options", 0); }
             put64(mods + n * 8, self::nd_cat("--module-source=", zcr_argv(sp, ai)));
             put64(opt + self::ND_ST_NMODS, n + 1);
         } else if (zcr_strncmp(a, "--module-source=", 16) == 0) {
             if (get8(a + 16) == 0) { return self::nd_usage(0, target); }
             let n = get64(opt + self::ND_ST_NMODS);
-            if (n >= self::ND_MOD_MAX) { return self::nd_bad("too many --module-source options", 0); }
             put64(mods + n * 8, a);
             put64(opt + self::ND_ST_NMODS, n + 1);
         } else if (zcr_strncmp(a, "--stdlib-root=", 14) == 0) {

@@ -37,7 +37,8 @@
 //   +64 cap    token capacity
 //   +72 blob   bump pointer of the string byte pool
 //   +120 max    source-derived upper bound on token count including EOF
-//   +112 bend  one-past-end pointer fixed by lex() before scanning
+//   +112 bend  one-past-end pointer fixed by lex() before scanning; the
+//              mapping has n+1 bytes and holds all decoded literal data.
 //
 // ## Layout of a token record (64 bytes)
 //
@@ -498,7 +499,7 @@ fn lx_str(h, ctx) {
         // A closing quote at the exact budget remains valid. All other
         // successful iterations decode exactly one byte, including escapes.
         if (blob + blen >= get64(h + 112)) {
-            lx_fail(h, l0, c0, "Decoded string byte pool exhausted (limit 256 KiB)", 0, 0);
+            lx_fail(h, l0, c0, "decoded string exceeds source byte extent", 0, 0);
         }
         if (c != 92) {
             put8(blob + blen, c);
@@ -565,7 +566,7 @@ fn lx_str(h, ctx) {
 fn lx_fstr_put(h, b, st) {
     if (get64(h + 72) >= get64(h + 112)) {
         lx_fail(h, get64(st + 0), get64(st + 8),
-                "Decoded string byte pool exhausted (limit 256 KiB)", 0, 0);
+                "decoded string exceeds source byte extent", 0, 0);
     }
     put8(get64(h + 72), b);
     put64(h + 72, get64(h + 72) + 1);
@@ -727,6 +728,10 @@ fn lx_release(h) {
     if (sys_mem_free(get64(h + 56), get64(h + 64) * 64) != 0) {
         lx_fail(h, get64(h), get64(h + 8), "cannot release token buffer", 0, 0);
     }
+    let bytes = h_n(h) + 1;
+    if (sys_mem_free(get64(h + 112) - bytes, bytes) != 0) {
+        lx_fail(h, get64(h), get64(h + 8), "cannot release decoded string buffer", 0, 0);
+    }
 }
 
 fn lex(h) {
@@ -744,7 +749,13 @@ fn lex(h) {
     if (tokens <= 0) { lx_fail(h, 1, 1, "cannot allocate token buffer", 0, 0); }
     put64(h + 56, tokens);
     put64(h + 64, initial);
-    put64(h + 112, get64(h + 72) + BLOB_MAX);
+    // Each decoded literal byte consumes at least one distinct source byte.
+    // A single source-sized mapping keeps published token pointers stable,
+    // with no fixed literal-byte quota and no reallocations during scanning.
+    let blob = sys_mem_alloc(end);
+    if (blob <= 0) { lx_fail(h, 1, 1, "cannot allocate decoded string buffer", 0, 0); }
+    put64(h + 72, blob);
+    put64(h + 112, blob + end);
     let hx = alloc(8);        // where "0xNN"-style hex renderings land
     while (!lx_end(h)) {
         let b = lx_cur(h);

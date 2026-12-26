@@ -215,7 +215,10 @@ fn main(hp, sp) i64 {
     cfg_rc(st, "different arms behaviour (expected 12)", rc, 12);
 
     tst_out("[5/6] Empty blocks, trampolines, labels\n");
-    let s7 = "fn nop(x: i64) i64 {\n    if (x > 0) { } else { }\n    return 41;\n}\nfn main() i64 { return nop(1) + nop(-1); }\n";
+    // Keep the empty arms but make each call observable. A constant return
+    // alone would allow the whole call to disappear through IPA + DCE and hide
+    // whether the CFG pass actually simplified its empty trampoline blocks.
+    let s7 = "var seen=0;\nfn nop(x: i64) i64 {\n    if (x > 0) { } else { }\n    seen=seen+1;\n    return 41;\n}\nfn main() i64 { return nop(1) + nop(-1) + seen - 2; }\n";
     if (tst_write_str(src, s7, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "cfg"); }
     r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
     if (tst_code(r) != 0) { tst_bad(st, "empty baseline failed"); return tst_summary(st, "cfg"); }
@@ -265,6 +268,44 @@ fn main(hp, sp) i64 {
     }
     rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
     cfg_rc(st, "loop mix behaviour (expected 245)", rc, 245);
+
+    tst_out("[Large CFG] More than 2048 blocks and 96 edits\n");
+    let many = alloc(65536);
+    var q = tst_append(many, 0, "fn main(hp,sp) i64 { let n=get64(sp); var x=0;\n");
+    var j = 0;
+    while (j < 800) {
+        q = tst_append(many, q, "if n > 1 { x=x+1; } else { x=x+1; }\n");
+        j += 1;
+    }
+    q = tst_append(many, q, "return x-758; }\n");
+    if (tst_write_n(src, many, q, env) != 0) { tst_bad(st, "cannot write large CFG case"); return tst_summary(st, "cfg"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    let original = cfg_count(ir, tst_len(r), "br ");
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) == 0 && original == 800 && cfg_count(ir, tst_len(r), "br ") == 0) {
+        tst_ok(st, "all 800 repeated branch arms simplify, without a block or edit quota");
+    } else { tst_bad(st, "large CFG arm folding stopped early"); }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "large CFG runtime result (expected 42)", rc, 42);
+
+    tst_out("[Large arm map] More than 256 renamed temporaries\n");
+    q = tst_append(many, 0, "fn main(hp,sp) i64 { let n=get64(sp);var r=0;if n>1 { r=n");
+    j = 0;
+    while (j < 320) { q = tst_append(many, q, " * n"); j += 1; }
+    q = tst_append(many, q, ";} else { r=n");
+    j = 0;
+    while (j < 320) { q = tst_append(many, q, " * n"); j += 1; }
+    q = tst_append(many, q, ";} return 41+(r&1); }\n");
+    if (tst_write_n(src, many, q, env) != 0) { tst_bad(st, "cannot write large arm case"); return tst_summary(st, "cfg"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    let original_arm = cfg_count(ir, tst_len(r), "br ");
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) == 0 && original_arm == 1 && cfg_count(ir, tst_len(r), "br ") == 0 &&
+        cfg_count(ir, tst_len(r), " * ") == 320) {
+        tst_ok(st, "all 320 arm-local multiplications hoist with a complete temporary map");
+    } else { tst_bad(st, "large arm-map hoisting mismatch"); }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "large arm-map runtime result (expected 42)", rc, 42);
 
     tst_rm(src);
     tst_rm(cas);

@@ -216,8 +216,9 @@ fn main(hp, sp) i64 {
     let binbuf = alloc(OPT_IR_CAP);
 
     // A relational result is 0 or 1: its u32 truncation mask is a no-op.
+    // Load the operands at run time to keep the comparison itself observable in IR.
     tst_out("[2/17] Relational results need no truncation mask\n");
-    let s1 = "fn eqm(x: i64) u32 {\n    let c: u32 = (x == 3).trunc_u32();\n    return c;\n}\nfn main() i64 { return eqm(3) + eqm(4) * 10; }\n";
+    let s1 = "fn eqm(x: i64) u32 {\n    let c: u32 = (x == 3).trunc_u32();\n    return c;\n}\nfn main() i64 { let p: *i64 = alloc(16); p[0] = 3; p[1] = 4; return eqm(p[0]) + eqm(p[1]) * 10; }\n";
     if (tst_write_str(src, s1, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
     var r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     var n = tst_len(r);
@@ -321,10 +322,11 @@ fn main(hp, sp) i64 {
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 10);
 
     // A single-def copy of a parameter is just an alias; a multi-def one is not.
+    // Feed runtime loads and retain the helper so IPA and pure-call DCE cannot hide the copy test.
     tst_out("[9/17] Parameter copies fold, a redefined cursor keeps its copy\n");
-    let s9 = "fn usep(x: i64, y: i64) i64 {\n    let a: i64 = x;\n    let b: i64 = y;\n    return a + b;\n}\nfn curs(p: *i64) i64 {\n    var q: *i64 = p;\n    var s: i64 = 0;\n    while (s < 8) {\n        s = s + q[0];\n        q = q + 8;\n    }\n    return s;\n}\nfn main() i64 {\n    let b: *i64 = alloc(24);\n    b[0] = 1;\n    b[1] = 2;\n    b[2] = 5;\n    return usep(4, 5) + curs(b);\n}\n";
+    let s9 = "fn usep(x: i64, y: i64) i64 {\n    let a: i64 = x;\n    let b: i64 = y;\n    return a + b;\n}\nfn curs(p: *i64) i64 {\n    var q: *i64 = p;\n    var s: i64 = 0;\n    while (s < 8) {\n        s = s + q[0];\n        q = q + 8;\n    }\n    return s;\n}\nfn main() i64 {\n    let b: *i64 = alloc(40);\n    b[0] = 1;\n    b[1] = 2;\n    b[2] = 5;\n    b[3] = 4;\n    b[4] = 5;\n    return usep(b[3], b[4]) + curs(b);\n}\n";
     if (tst_write_str(src, s9, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
-    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
     bn = opt_fn_body(ir, n, "usep", body, 65535);
     opt_check(st, "the single-def parameter copies disappear",
@@ -364,8 +366,9 @@ fn main(hp, sp) i64 {
     opt_rc(st, "runtime negation result (41 on true, 7 on false)",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
+    // Runtime operands isolate mask folding from call-site constant evaluation.
     tst_out("[12/17] Adjacent mask chains fold when the outer mask is a subset\n");
-    let s13 = "fn narrow(x: i64) i64 {\n    let a: i64 = x & 4294967295;\n    let b: i64 = a & 8191;\n    return b;\n}\nfn main() i64 {\n    if (narrow(-1) == 8191 && narrow(12345) == 4153) { return 42; }\n    return 9;\n}\n";
+    let s13 = "fn narrow(x: i64) i64 {\n    let a: i64 = x & 4294967295;\n    let b: i64 = a & 8191;\n    return b;\n}\nfn main() i64 {\n    let p: *i64 = alloc(16); p[0] = -1; p[1] = 12345;\n    if (narrow(p[0]) == 8191 && narrow(p[1]) == 4153) { return 42; }\n    return 9;\n}\n";
     if (tst_write_str(src, s13, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
     r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
@@ -389,11 +392,54 @@ fn main(hp, sp) i64 {
     opt_rc(st, "runtime CSE result (24 and 304)",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
+    tst_out("Adjacent integer affine chains compose without crossing observable boundaries\n");
+    let affine_text = alloc(32768);
+    var affine_len = tst_append(affine_text, 0, "fn plus(x:i64)i64 { var y=x; y=y+13; y=7+y; y=y-3; y=3-y; y=4-y; return y; }\nfn reversed(x:i64)i64 { return 17 - (x+4-9); }\nfn wrap(x:i64)i64 { return (x+9223372036854775807)+2; }\nfn hold(x:i64)i64 { let a=x+4; let b=a+9; return a*100+b; }\nfn split(x:i64, choice:i64)i64 { var y=x+3; if choice!=0 { y=y+4; } return y+5; }\nfn u8wrap(x:u8) u8 {var v=x;v+=250;v+=8;return v;}\nfn i8wrap(x:i8) i8 {var v=x;v+=127;v+=2;return v;}\nfn cancel(x:i64) i64 {return (x+3)-3;}\nfn main() i64 {\n    var input: [1]i64 = [];\n    let seed = input[0];\n    let min: i64 = (0 - 9223372036854775807 - 1) + seed;\n    let max: i64 = 9223372036854775807 + seed;\n    if (plus(seed+1)!=19 || plus(seed-7)!=11) { return 1; }\n    if (reversed(seed+5)!=17 || reversed(seed-1)!=23) { return 2; }\n    if (wrap(max)!=0 || wrap(min)!=1 || wrap(seed-1)!=(0 - 9223372036854775807 - 1)) { return 3; }\n    if (hold(seed+2)!=615 || hold(seed-6)!=-193) { return 4; }\n    if (split(seed+5,seed)!=13 || split(seed+5,seed+1)!=17 || split(seed-1,seed)!=7) { return 5; }\n    if (u8wrap((seed+254).trunc_u8())!=0 || u8wrap((seed+255).trunc_u8())!=1 || i8wrap((seed+127).trunc_i8())!=0 || i8wrap((seed-128).trunc_i8())!=1) { return 6; }\n    if (cancel(seed+3)!=3 || cancel(min)!=(0 - 9223372036854775807 - 1)) { return 7; }\n    if (long_chain(seed)!=500500 || long_chain(seed+7)!=500507) { return 8; }\n    return 42;\n}\nfn long_chain(x: i64) i64 { var a=x;\n");
+    // Generate a long nonconstant chain rather than depending on a short
+    // constant-only fixture; a pairwise pass should collapse it in one walk.
+    var affine_i = 1;
+    while (affine_i <= 1000) {
+        affine_len = tst_append(affine_text, affine_len, "a=a+");
+        affine_len = tst_append_dec(affine_text, affine_len, affine_i);
+        affine_len = tst_append(affine_text, affine_len, ";\n");
+        affine_i = affine_i + 1;
+    }
+    affine_len = tst_append(affine_text, affine_len, "return a;\n}\n");
+    if (tst_write_n(src, affine_text, affine_len, env) != 0) { tst_bad(st, "cannot write affine case"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--safe", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "long_chain", body, 65535);
+    opt_check(st, "1000 adjacent constant additions become one dynamic addition",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, " + ") == 1 && opt_count(body, bn, "+ 500500") == 1);
+    bn = opt_fn_body(ir, n, "plus", body, 65535);
+    opt_check(st, "mixed commutative and reversed add/sub chains compose",
+              bn > 0 && opt_count(body, bn, " + ") == 1 && opt_count(body, bn, "+ 18") == 1 && opt_count(body, bn, " - ") == 0);
+    bn = opt_fn_body(ir, n, "reversed", body, 65535);
+    opt_check(st, "a negative affine coefficient remains a subtraction",
+              bn > 0 && opt_count(body, bn, "22 - p0") == 1 && opt_count(body, bn, " + ") == 0);
+    bn = opt_fn_body(ir, n, "wrap", body, 65535);
+    opt_check(st, "constant composition wraps at the word width",
+              bn > 0 && opt_count(body, bn, "+ -9223372036854775807") == 1);
+    bn = opt_fn_body(ir, n, "hold", body, 65535);
+    opt_check(st, "a separately read intermediate is retained",
+              bn > 0 && opt_count(body, bn, "+ 4") == 1 && opt_count(body, bn, "+ 9") == 1);
+    bn = opt_fn_body(ir, n, "split", body, 65535);
+    opt_check(st, "conditional updates keep their separate branch values",
+              bn > 0 && opt_count(body, bn, "+ 3") == 1 && opt_count(body, bn, "+ 4") == 1 && opt_count(body, bn, "+ 5") == 1);
+    bn = opt_fn_body(ir, n, "u8wrap", body, 65535);
+    opt_check(st, "an intermediate narrow truncation remains intact",
+              bn > 0 && opt_count(body, bn, "& 255") >= 2 && opt_count(body, bn, "+ 250") == 1 && opt_count(body, bn, "+ 8") == 1);
+    opt_rc(st, "affine chains preserve checked-mode wrapping and branch semantics",
+           opt_run(z1, zas, src, tflag, env, "--safe", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+    opt_rc(st, "unoptimized affine reference returns the same result",
+           opt_run(z1, zas, src, tflag, env, "--safe", "--no-opt", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
     tst_out("[14/17] Multi-constant IPA, REX byte stores, and counted copy-loop unrolling\n");
     let s15 = "fn rec(a: i64, b: i64, c: i64, d: i64) i64 {\n    return a * 1000 + b * 100 + c * 10 + d;\n}\nfn put4(p: *u8, v: i64) i64 {\n    p[0] = (v % 256).trunc_u8();\n    p[1] = ((v / 256) % 256).trunc_u8();\n    p[2] = ((v / 65536) % 256).trunc_u8();\n    p[3] = ((v / 16777216) % 256).trunc_u8();\n    return 0;\n}\nfn copyf(dest: *u8, src: *u8, n: i64) i64 {\n    var d: *u8 = dest;\n    var s: *u8 = src;\n    var c: u32 = n.trunc_u32();\n    while (1) {\n        let old0: *u8 = d;\n        d = old0 + 1;\n        let ptr1: *u8 = old0;\n        let old2: *u8 = s;\n        s = old2 + 1;\n        ptr1[0] = old2[0];\n        var next3: u32 = (c - 1).trunc_u32();\n        c = next3;\n        if (!(next3 != 0)) { break; }\n    }\n    return 0;\n}\nfn main() i64 {\n    if (rec(1, 2, 3, 4) != 1234) { return 1; }\n    let p: *u8 = alloc(64);\n    let vv: *i64 = alloc(8);\n    vv[0] = 17744;\n    put4(p, vv[0]);\n    if (p[0] != 80 || p[1] != 69 || p[2] != 0 || p[3] != 0) { return 2; }\n    let b: *u8 = alloc(32);\n    var i: i64 = 0;\n    while (i < 32) { b[i] = (i + 1).trunc_u8(); i = i + 1; }\n    copyf(b + 2, b, 5);\n    if (b[0] != 1 || b[1] != 2 || b[2] != 1 || b[3] != 2 || b[4] != 1 || b[5] != 2 || b[6] != 1) { return 3; }\n    var n: i64 = 1;\n    while (n <= 8) {\n        i = 0;\n        while (i < 32) { b[i] = (i + 11).trunc_u8(); i = i + 1; }\n        copyf(b + 16, b, n);\n        i = 0;\n        while (i < n) { if (b[16 + i] != ((i + 11) & 255).trunc_u8()) { return 4; } i = i + 1; }\n        n = n + 1;\n    }\n    return 42;\n}\n";
     if (tst_write_str(src, s15, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
-    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
+    // Keep the now-unused helper for this isolated IPA shape assertion.
     bn = opt_fn_body(ir, n, "rec", body, 65535);
     opt_check(st, "constant IPA arguments fold the specialized body",
               bn > 0 && opt_count(body, bn, "ret 1234") == 1);
@@ -481,6 +527,217 @@ fn main(hp, sp) i64 {
     if (tst_write_str(src, s19, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
     opt_rc(st, "power-of-two division and remainder match truncating semantics",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    tst_out("[Affine calls] Proved dynamic scalar leaves replace calls without cloning\n");
+    let leaf_text = alloc(131072);
+    var leaf_len = tst_append(leaf_text, 0, "var touched: i64 = 0;\nfn flip(x:i64) i64 {return 17-x;}\nfn double(x:i64) i64 {return x+x;}\nfn divide(x:i64) i64 {return 100/x;}\nfn branch(x:i64) i64 {if x>0 {return x+3;} return x-3;}\nfn touch(x:i64) i64 {touched=x;return x;}\nfn width(x:u8) u8 {var y=x; y+=250; y+=8; return y;}\nfn copyid(x:i64) i64 {return x;}\n");
+    var leaf_i = 1;
+    while (leaf_i <= 1000) {
+        leaf_len = tst_append(leaf_text, leaf_len, "fn leaf_");
+        leaf_len = tst_append_dec(leaf_text, leaf_len, leaf_i);
+        leaf_len = tst_append(leaf_text, leaf_len, "(x:i64)i64 {return x+");
+        leaf_len = tst_append_dec(leaf_text, leaf_len, leaf_i);
+        leaf_len = tst_append(leaf_text, leaf_len, ";}\n");
+        leaf_i = leaf_i + 1;
+    }
+    leaf_len = tst_append(leaf_text, leaf_len, "fn main() i64 {\n var input: [1]i64 = [];\n let seed=input[0];\n var x=seed;\n");
+    leaf_i = 1;
+    while (leaf_i <= 1000) {
+        leaf_len = tst_append(leaf_text, leaf_len, "x=leaf_");
+        leaf_len = tst_append_dec(leaf_text, leaf_len, leaf_i);
+        leaf_len = tst_append(leaf_text, leaf_len, "(x);\n");
+        leaf_i = leaf_i + 1;
+    }
+    leaf_len = tst_append(leaf_text, leaf_len, "x=flip(x);\n x=flip(x);\n x=copyid(x);\n if (x!=seed+500500 || x!=500500) {return 1;}\n if (double(seed+2)!=4 || divide(seed+4)!=25) {return 2;}\n if (branch(seed+1)!=4 || branch(seed-1)!=-4) {return 3;}\n if (touch(x)!=x || touched!=x) {return 4;}\n if (width((seed+254).trunc_u8())!=0) {return 5;}\n return 42;\n}\n");
+    if (tst_write_n(src, leaf_text, leaf_len, env) != 0) { tst_bad(st, "cannot write affine leaf case"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--safe", "--opt", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "1000 dynamic affine calls disappear beyond the inlining budget",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "call leaf_") == 0 && opt_count(body, bn, "+ 500500") >= 1);
+    opt_check(st, "a negative coefficient and an identity leaf compose with dynamic values",
+              bn > 0 && opt_count(body, bn, "call flip") == 0 && opt_count(body, bn, "call copyid") == 0);
+    opt_check(st, "non-affine, potentially trapping, branching, effectful, and narrow leaves retain their calls",
+              bn > 0 && opt_count(body, bn, "call double") == 1 && opt_count(body, bn, "call divide") == 1 &&
+              opt_count(body, bn, "call branch") == 2 && opt_count(body, bn, "call touch") == 1 && opt_count(body, bn, "call width") == 1);
+    opt_rc(st, "dynamic affine summaries preserve all arithmetic and observable effects",
+           opt_run(z1, zas, src, tflag, env, "--safe", "--opt", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+    opt_rc(st, "unoptimized dynamic affine calls agree at runtime",
+           opt_run(z1, zas, src, tflag, env, "--safe", "--no-opt", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+    r = opt_ir(z1, src, tflag, env, "--safe", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    opt_check(st, "no-inline retains dynamic calls for inspection",
+              tst_code(r) == 0 && opt_count(ir, n, "call leaf_") == 1000);
+
+    // Keep the calls for IR assertions, independently of pure-call DCE.
+    tst_out("[IPA] Fixed-point call graph, open inputs, and observable effects\n");
+    let ipa_chain = "fn leaf(x: i64) i64 { return x + 1; }\nfn mid(x: i64) i64 { return leaf(x) + 14; }\nfn top(x: i64) i64 { return mid(x) + 17; }\nfn main() i64 { return top(10); }\nfn sentinel() i64 { return 7; }\n";
+    if (tst_write_str(src, ipa_chain, env) != 0) { tst_bad(st, "cannot write IPA chain"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "constant argument and return facts traverse multiple call edges",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "call top(10)") == 1 &&
+              opt_count(body, bn, "ret 42") == 1);
+    opt_rc(st, "constant chain agrees at run time",
+           opt_run(z1, zas, src, tflag, env, "--no-inline", "--no-dce", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_wide = "fn wide(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64) i64 { return a+b+c+d+e+f+g; }\nfn main() i64 { return wide(1,2,3,4,5,6,21); }\nfn sentinel() i64 { return 7; }\n";
+    if (tst_write_str(src, ipa_wide, env) != 0) { tst_bad(st, "cannot write wide IPA call"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "wide", body, 65535);
+    opt_check(st, "all seven parameter facts reach the callee",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "ret 42") == 1);
+    opt_rc(st, "seven-parameter call agrees at run time",
+           opt_run(z1, zas, src, tflag, env, "--no-inline", "--no-dce", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    // More than 2048 functions must still participate. A chain of wrappers
+    // exercises reverse call edges without making a single giant basic block.
+    var ip = tst_append(casbuf, 0, "fn p0(x:i64) i64 { return x + 1; }\n");
+    var ii = 1;
+    while (ii < 2050) {
+        ip = tst_append(casbuf, ip, "fn p");
+        ip = tst_append_dec(casbuf, ip, ii);
+        ip = tst_append(casbuf, ip, "(x:i64) i64 { return p");
+        ip = tst_append_dec(casbuf, ip, ii - 1);
+        ip = tst_append(casbuf, ip, "(x) + 1; }\n");
+        ii = ii + 1;
+    }
+    ip = tst_append(casbuf, ip, "fn main() i64 { return p2049(-2008); }\nfn sentinel() i64 { return 7; }\n");
+    if (tst_write_n(src, casbuf, ip, env) != 0) { tst_bad(st, "cannot write large IPA graph"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "constant return propagation crosses the old module limit",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "ret 42") == 1);
+    opt_rc(st, "large graph agrees at run time",
+           opt_run(z1, zas, src, tflag, env, "--no-inline", "--no-dce", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_mixed = "fn add(x:i64) i64 { return x+1; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=12; return add(8)+add(19)+add(p[0]); }\nfn sentinel() i64 { return 7; }\n";
+    if (tst_write_str(src, ipa_mixed, env) != 0) { tst_bad(st, "cannot write mixed IPA calls"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "add", body, 65535);
+    opt_check(st, "conflicting constants and runtime inputs keep the parameter dynamic",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "p0 + 1") == 1);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "constant leaf call results fold without specializing dynamic callers",
+              bn > 0 && opt_count(body, bn, "\n  call add(8)") == 1 &&
+              opt_count(body, bn, "\n  call add(19)") == 1 &&
+              opt_count(body, bn, " = call add(") == 1);
+    opt_rc(st, "mixed calls agree at run time",
+           opt_run(z1, zas, src, tflag, env, "--no-inline", "--no-dce", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_effect = "fn effect(p:*i64) i64 { p[0]=35; return 7; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=0; let n=effect(p); return p[0]+n; }\nfn sentinel() i64 { return 7; }\n";
+    if (tst_write_str(src, ipa_effect, env) != 0) { tst_bad(st, "cannot write effectful IPA call"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "a known return does not remove the effectful call",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "call effect(") == 1 &&
+              opt_count(body, bn, " + 7") == 1);
+    opt_rc(st, "effectful call still writes its result",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_cycle = "fn rec(n:i64) i64 { if n==0 { return 2; } return rec(n-1)+2; }\nfn loop(n:i64) i64 { var j=0; var a=0; while j<n { a=a+j; j=j+1; } return a; }\nfn main() i64 { return rec(5)+loop(8)+2; }\n";
+    if (tst_write_str(src, ipa_cycle, env) != 0) { tst_bad(st, "cannot write recursive IPA case"); return tst_summary(st, "opt"); }
+    opt_rc(st, "recursive and loop-carried results stay dynamic",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_trap = "fn checked(i:i64) i64 { var a:[1]i64=[]; a[i]=5; return 42; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=2; return checked(p[0]); }\n";
+    if (tst_write_str(src, ipa_trap, env) != 0) { tst_bad(st, "cannot write trapping IPA call"); return tst_summary(st, "opt"); }
+    opt_rc(st, "a known return does not elide the bounds trap",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 1);
+
+    let ipa_cabi = "export \"C\" fn exposed(x:i64) i64 { return x+1; }\nexport \"C\" fn entry() i64 { return exposed(41); }\n";
+    if (tst_write_str(src, ipa_cabi, env) != 0) { tst_bad(st, "cannot write hosted IPA case"); return tst_summary(st, "opt"); }
+    let cav = alloc(8 * 8);
+    put64(cav, z1); put64(cav + 8, src); put64(cav + 16, "--target=linux-x86_64");
+    put64(cav + 24, "--c-abi"); put64(cav + 32, "--no-inline");
+    put64(cav + 40, "--backend=llvm"); put64(cav + 48, "--emit=llvm"); put64(cav + 56, 0);
+    r = tst_capture(cav, env, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    opt_check(st, "hosted callers prevent closed-world parameter specialization",
+              tst_code(r) == 0 && opt_count(ir, n, "add i64 %") == 1 &&
+              opt_count(ir, n, "ret i64 42") == 0);
+
+    // Reverse-ordered loop-carried copies need more than 64 forward scans.
+    // The load must reach the first variable even when it contributes unknown
+    // high bits. In the narrowed case the only surviving mask is at the load.
+    var jm=0;
+    while(jm<2){
+        var jp=tst_append(casbuf,0,"fn maskchain(n:i64,p:*i64) i64 {\n");
+        var ji=0;
+        while(ji<80){
+            jp=tst_append(casbuf,jp,"var a");
+            jp=tst_append_dec(casbuf,jp,ji);
+            jp=tst_append(casbuf,jp,"=0;\n");
+            ji=ji+1;
+        }
+        jp=tst_append(casbuf,jp,"var j=0; while j<n {\n");
+        ji=0;
+        while(ji<79){
+            jp=tst_append(casbuf,jp,"a");
+            jp=tst_append_dec(casbuf,jp,ji);
+            jp=tst_append(casbuf,jp,"=a");
+            jp=tst_append_dec(casbuf,jp,ji+1);
+            jp=tst_append(casbuf,jp,";\n");
+            ji=ji+1;
+        }
+        jp=tst_append(casbuf,jp,"a79=p[0]");
+        if(jm==0){jp=tst_append(casbuf,jp," & 255");}
+        jp=tst_append(casbuf,jp,"; j=j+1; } return a0 & 255; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=298; return maskchain(80,p); }\n");
+        if(tst_write_n(src,casbuf,jp,env)!=0){tst_bad(st,"cannot write long bit-join chain");return tst_summary(st,"opt");}
+        r=opt_ir(z1,src,tflag,env,"--no-inline","",1,ir,OPT_IR_CAP-1);
+        n=tst_len(r);
+        bn=opt_fn_body(ir,n,"maskchain",body,65535);
+        if(jm==0){
+            opt_check(st,"known bits converge across 80 reverse dependencies",
+                tst_code(r)==0&&bn>0&&opt_count(body,bn," & 255")==1&&opt_count(body,bn,"ret t0")==1);
+        }else{
+            opt_check(st,"unknown bits propagate across the entire reverse dependency chain",
+                tst_code(r)==0&&bn>0&&opt_count(body,bn," & 255")==1&&opt_count(body,bn,"ret t0")==0);
+        }
+        opt_rc(st,"long bit-join chain retains runtime result",
+            opt_run(z1,zas,src,tflag,env,"--no-inline","",1,cas,bin,casbuf,binbuf,OPT_IR_CAP-1),42);
+        jm=jm+1;
+    }
+
+    var hm=0;
+    while(hm<2){
+        var hp=tst_append(casbuf,0,"fn f(a,b,p) i64 { ");
+        if(hm==0){hp=tst_append(casbuf,hp,"let x=a+b;\n");}else{hp=tst_append(casbuf,hp,"var n=a+b;\n");}
+        var hi=0;
+        while(hi<40){
+            hp=tst_append(casbuf,hp,"put64(p+");
+            hp=tst_append_dec(casbuf,hp,(hi+1)*8);
+            hp=tst_append(casbuf,hp,",a*");
+            hp=tst_append_dec(casbuf,hp,hi+3);
+            if(hm==0){hp=tst_append(casbuf,hp,"+b");}
+            hp=tst_append(casbuf,hp,");\n");
+            hi=hi+1;
+        }
+        if(hm==0){
+            hp=tst_append(casbuf,hp,"let y=a+b; return x+y; }\nfn main() i64 { let p=alloc(336); put64(p,20); put64(p+8,1); return f(get64(p),get64(p+8),p); }\n");
+        }else{
+            hp=tst_append(casbuf,hp,"n=b-a; if get64(p)!=0 { return n; } return n+1; }\nfn main() i64 { let p=alloc(336); put64(p,1); return f(get64(p),43,p); }\n");
+        }
+        if(tst_write_n(src,casbuf,hp,env)!=0){tst_bad(st,"cannot write long optimization history");return tst_summary(st,"opt");}
+        r=opt_ir(z1,src,tflag,env,"--no-inline","",1,ir,OPT_IR_CAP-1);
+        n=tst_len(r);
+        bn=opt_fn_body(ir,n,"f",body,65535);
+        if(hm==0){
+            opt_check(st,"CSE reaches expressions over 32 eligible operations apart",
+                tst_code(r)==0&&bn>0&&opt_count(body,bn,"p0 + p1")==1);
+        }else{
+            opt_check(st,"dead definitions are removed across over 24 intervening instructions",
+                tst_code(r)==0&&bn>0&&opt_count(body,bn,"p0 + 43")==0&&opt_count(body,bn,"43 - p0")==1);
+        }
+        opt_rc(st,"long optimization history retains runtime result",
+            opt_run(z1,zas,src,tflag,env,"--no-inline","",1,cas,bin,casbuf,binbuf,OPT_IR_CAP-1),42);
+        hm=hm+1;
+    }
 
     return tst_summary(st, "opt");
 }

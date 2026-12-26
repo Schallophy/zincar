@@ -5,7 +5,8 @@
 // Call edges. Pins down: --opt removes unreachable functions, --no-dce keeps
 // them, callees left after inlining are collected too, globals and strings
 // referenced only by dead code go with it, and dead temps inside a function are
-// deleted without touching the loop back edge.
+// deleted without touching the loop back edge. Unused calls are removed only
+// when the entire call graph proves them terminating and effect-free.
 
 include "lib/suite.zcr";
 
@@ -91,7 +92,10 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "dce");
     }
 
-    let deadsrc = "fn dead() i64 { return 99; }\nfn helper() i64 { return dead() + 1; }\nfn ab() i64 { return 98; }\nfn bA() i64 { return 7; }\nfn live() i64 { return bA(); }\nfn main() i64 { return live(); }\n";
+    // Read the actual process argument count through the raw test entry ABI.
+    // Unlike a literal argument, this leaves the live call chain observable to
+    // reachability independently of interprocedural constant propagation.
+    let deadsrc = "fn dead() i64 { return 99; }\nfn helper() i64 { return dead() + 1; }\nfn ab(x:i64) i64 { return x + 98; }\nfn bA(x:i64) i64 { return x + 6; }\nfn live(x:i64) i64 { return bA(x); }\nfn main(hp,sp) i64 { return live(get64(sp)); }\n";
     let datasrc = "var deadg = 7;\nfn dead() i64 { let s: readonly u8[] = \"deadstr\"; return deadg + len(s); }\nvar liveg = 3;\nfn live() i64 { return liveg; }\nfn main() i64 { return live(); }\n";
     let tmpsrc = "fn f(a: i64) i64 {\n    let x = a * 9;\n    let y = x + 1;\n    let z = 7;\n    return a + 1;\n}\nfn main() i64 {\n    let v: *i64 = alloc(8);\n    v[0] = 41;\n    return f(v[0]);\n}\n";
     let loopsrc = "fn sum(n: i64) i64 {\n    var i = 0;\n    var s = 0;\n    while (i < n) {\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { return sum(10); }\n";
@@ -271,6 +275,105 @@ fn main(hp, sp) i64 {
         tst_ok(st, "Keep trap-capable udiv/urem definitions; delete unused pure ushr");
     } else {
         tst_bad(st, "DCE changed unsigned u64 operation liveness");
+    }
+
+    // Exercise both unused return values and void calls, a forward CFG with
+    // direct callees, and a chain deeper than the old eight-round dead-temp
+    // cleanup. Keep an unknown-divisor operation, memory read/write, direct
+    // recursion and a loop, even when their call results are unused.
+    let callsrc = "var seen = 0;\nfn leaf(a:i64) i64 { return a + 1; }\nfn branch(a:i64) i64 { if a < 0 { return leaf(a); } return leaf(a) + 2; }\nfn no_value(a:i64) { let discarded = a ^ 19; }\nfn display(a:i64) i64 { seen = a; return a; }\nfn effect(a:i64) i64 { return display(a); }\nfn quotient(a:i64,b:i64) i64 { return a / b; }\nfn read_value(p:*i64) i64 { return p[0]; }\nfn recursive(a:i64) i64 { if a < 1 { return 0; } return recursive(a-1); }\nfn loop(a:i64) i64 { var i=0; while i<a { i=i+1; } return i; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=7; let x=branch(p[0]); let a1=leaf(x); let a2=leaf(a1); let a3=leaf(a2); let a4=leaf(a3); let a5=leaf(a4); let a6=leaf(a5); let a7=leaf(a6); let a8=leaf(a7); let a9=leaf(a8); let a10=leaf(a9); no_value(p[0]); let a=effect(p[0]); let b=quotient(17,p[0]); let c=recursive(p[0]); let d=loop(p[0]); let r=read_value(p); return seen; }\n";
+    if (tst_write_str(tmp, callsrc, env) != 0) {
+        tst_bad(st, "cannot write call DCE fixture");
+        return tst_summary(st, "dce");
+    }
+    put64(av + 0, z1);
+    put64(av + 8, tmp);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
+    let nc = dc_run(st, av, env, ir1, IR_CAP - 1, "call DCE compile failed");
+    if (nc < 0) { return tst_summary(st, "dce"); }
+    if (dc_has(ir1,nc,"fn leaf(")==0 && dc_has(ir1,nc,"fn branch(")==0 &&
+        dc_has(ir1,nc,"fn no_value(")==0 && tst_find(ir1,nc,"call leaf(")<0 &&
+        tst_find(ir1,nc,"call branch(")<0 && tst_find(ir1,nc,"call no_value(")<0) {
+        tst_ok(st, "Remove unused pure calls through an unbounded dead chain and prune their callees");
+    } else {
+        tst_bad(st, "DCE retained terminating pure calls or their unreachable callees");
+    }
+    if (tst_find(ir1,nc,"call effect(")>=0 && tst_find(ir1,nc,"call display(")>=0 &&
+        tst_find(ir1,nc,"call quotient(")>=0 && tst_find(ir1,nc,"call read_value(")>=0 &&
+        tst_find(ir1,nc,"call recursive(")>=0 && tst_find(ir1,nc,"call loop(")>=0) {
+        tst_ok(st, "Retain effectful calls, trapping reads/divisions, recursion and loops");
+    } else {
+        tst_bad(st, "DCE removed a potentially observable call");
+    }
+    put64(av + 32, "--no-dce");
+    put64(av + 40, "--emit=ir");
+    put64(av + 48, tflag);
+    put64(av + 56, 0);
+    let ndc = dc_run(st, av, env, ir2, IR_CAP - 1, "call DCE disable failed");
+    if (ndc < 0) { return tst_summary(st, "dce"); }
+    if (tst_find(ir2,ndc,"call leaf(")>=0 && tst_find(ir2,ndc,"call branch(")>=0 &&
+        tst_find(ir2,ndc,"call no_value(")>=0) {
+        tst_ok(st, "--no-dce retains the unused calls");
+    } else {
+        tst_bad(st, "--no-dce unexpectedly dropped an unused call");
+    }
+    put64(av + 32, tflag);
+    put64(av + 40, 0);
+    let nca = dc_run(st, av, env, prod, 65535, "native call DCE emit failed");
+    if (nca < 0) { return tst_summary(st, "dce"); }
+    if (tst_write_n(cas, prod, nca, env) != 0) {
+        tst_bad(st, "cannot write call DCE assembly");
+        return tst_summary(st, "dce");
+    }
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let ncb = dc_run(st, aav, env, prod, 65535, "native call DCE assemble failed");
+    if (ncb < 0) { return tst_summary(st, "dce"); }
+    if (tst_write_n(bin, prod, ncb, env) != 0 || tst_chmod_x(bin) != 0) {
+        tst_bad(st, "cannot write call DCE executable");
+        return tst_summary(st, "dce");
+    }
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    if (tst_run_quiet(rav, env)==7) {
+        tst_ok(st, "Native call DCE preserves the effectful write");
+    } else {
+        tst_bad(st, "Native call DCE changed the effectful write");
+    }
+
+    // A checked read fails before producing a return value. Its dead result
+    // cannot justify removing the call (including after parameter propagation).
+    if (tst_write_str(tmp, "fn checked_read(i:i64) i64 { let a:[2]i64=[4,9]; return a[i]; }\nfn main() i64 { let unused=checked_read(3); return 0; }\n", env) != 0) {
+        tst_bad(st, "cannot write checked-call trap fixture");
+        return tst_summary(st, "dce");
+    }
+    put64(av + 16, "--safe");
+    put64(av + 24, "--opt");
+    put64(av + 32, "--no-inline");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
+    let ncta = dc_run(st, av, env, prod, 65535, "checked-call native emit failed");
+    if (ncta < 0) { return tst_summary(st, "dce"); }
+    if (tst_write_n(cas, prod, ncta, env) != 0) {
+        tst_bad(st, "cannot write checked-call assembly");
+        return tst_summary(st, "dce");
+    }
+    let nctb = dc_run(st, aav, env, prod, 65535, "checked-call assemble failed");
+    if (nctb < 0) { return tst_summary(st, "dce"); }
+    if (tst_write_n(bin, prod, nctb, env) != 0 || tst_chmod_x(bin) != 0) {
+        tst_bad(st, "cannot write checked-call executable");
+        return tst_summary(st, "dce");
+    }
+    if (tst_run_quiet(rav, env)==1) {
+        tst_ok(st, "Retain bounds-check failure in a call with unused result");
+    } else {
+        tst_bad(st, "Call DCE suppressed a bounds-check failure");
     }
 
     // Loop back edge: s = s + i must survive; use counts cannot rely on order.
