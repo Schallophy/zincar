@@ -6,7 +6,7 @@
     -o /tmp/jsonl-active
 printf '%s\n' '{"id":1,"nested":{"active":false}}' '{"id":2,"active":null}' | /tmp/jsonl-active
 /tmp/jsonl-active --max-line-bytes 1048576 input.jsonl
-python3 -I -B tests/jsonl_active.py /tmp/jsonl-active
+./bin/zincar test acceptance
 ```
 
 The filter requires one JSON object per physical line. With no file or
@@ -39,12 +39,8 @@ I/O error can interrupt any write, so this is not a guarantee of atomic
 output on I/O failure. The reader reports allocation or I/O errors rather
 than skipping an input record.
 
-The local regression covers byte-exact output, physical line counts,
-escaped duplicates, >256 KiB objects, malformed long records, real pipes
-with split CRLF, file and stdin parity, exact and exceeded limits, and on POSIX intentionally
-unusable descriptors. For an
-end-to-end native measurement that redirects all input/output and checks
-every output byte, pass `--bench --mib 8 --runs 7` to the test runner. With a
-similarly compiled fixed-capacity reference, pass `--reference /path/to/reference`
-for paired runs. Timings include parsing, validation, field selection and
-stdout writes, not just line scanning.
+The native acceptance suite covers byte-exact output, physical line counts,
+escaped duplicates, large objects, malformed records, file and stdin parity,
+and exact and exceeded limits; see `tests/acceptance.zcr`. The historical
+standalone benchmark harness has been retired with the native acceptance
+corpus.

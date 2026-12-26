@@ -1,6 +1,6 @@
 > **2026-12-13 follow-up**: the §3.1 include path bug is fixed (`compiler/loader.zcr`:
 > when the base is empty, `..` is kept and resolved against the real parent directory, instead of being
-> silently clamped to the cwd); the regression is at `tests/loader.sh` §6/6. The original record as found is kept below.
+> silently clamped to the cwd); the regression is at `tests/loader.zcr`. The original record as found is kept below.
 
 # zjq experiment report: writing a real CLI in zincar
 
@@ -14,7 +14,7 @@ compiler sources were left untouched.
   `.a[0].b` path queries. The zincar implementation is 887 lines, the C99 reference 838 lines.
 - **Differential comparison**: `run_compare.zcr` gets byte-for-byte agreement on all 259 cases (stdout,
   stderr, exit code). Plus a differential fuzz test of **13,800 runs per side** with no differences; the
-  20 valid corpus files are also checked against Python `json` as an independent oracle, and all 40 semantic checks pass.
+  20 valid corpus files were also checked against an independent semantic oracle at the time, and all 40 semantic checks pass.
 - **One confirmed toolchain bug**: include resolves relative paths against both "how the source file path is
   assembled" and "the current directory", so the same file behaves differently across directories and path
   spellings, even succeeding silently. See §3.1. The compiler was not modified; only a minimal reproduction is left behind.
@@ -87,14 +87,9 @@ Result:
 zjq compare: 259 cases, 259 passed, 0 failed
 ```
 
-Additional verification:
-
-```sh
-python3 probes/fuzz_diff.py /tmp/zjq /tmp/zjq_ref 1000 21
-# fuzz ok: 1000 docs, 3000 runs each side
-python3 probes/oracle_check.py /tmp/zjq
-# oracle: 40 checks passed, 0 failed
-```
+Additional differential fuzz and semantic-oracle scripts used during the
+original experiment were retired with the old toolchain. The native
+`run_compare.zcr` differential comparison remains reproducible.
 
 `--opt` also ran the full 259 cases and 3,000 fuzz iterations, with behavior identical to the C build.
 
@@ -107,8 +102,6 @@ python3 probes/oracle_check.py /tmp/zjq
 | `corpus/valid/*.json` | 20 valid corpus files |
 | `corpus/invalid/*.json` | 22 invalid / out-of-subset corpus files |
 | `run_compare.zcr` | compiles both sides + byte-for-byte differential comparison on 259 cases |
-| `probes/fuzz_diff.py` | random differential fuzz test |
-| `probes/oracle_check.py` | independent semantic oracle using Python `json` |
 | `probes/*.zcr`, `probes/incbug/` | minimal reproductions for §2/§3 |
 
 ## 2. Problems at the language level
@@ -348,8 +341,8 @@ is not clamped at the repo root and really climbs to `670b6a/`, so it fails.
 - The diagnostic only prints the rewritten `lib.zcr:1`, with no sign that `../` was dropped, so debugging is expensive.
 - Desired behavior: include resolution should depend only on the real directory of "the file that includes it";
   a path past the root should resolve against the real parent directory or fail explicitly, never be silently
-  clamped and reinterpreted against the cwd. Spec §3.12 has no "clamp" clause, and the loader's comment admits
-  this is a difference from Python `Path.resolve()` — but a difference must not change the portability of one source.
+  clamped and reinterpreted against the cwd. Spec §3.12 has no "clamp" clause, and the loader's comment admitted
+  this was a historical host path-normalization difference — but such a difference must not change the portability of one source.
 
 ### 3.2 Documentation bug: the argv ABI was never written into the spec
 

@@ -65,8 +65,7 @@ return later. Waiting does not wake a suspended machine.
 
 Linux uses CLOCK_MONOTONIC and macOS uses mach_absolute_time, which exclude
 system sleep. Windows QPC includes system sleep. Windows can still return
-late after resume because the outstanding OS wait can finish later. The IR
-interpreter uses the host Python monotonic clock and blocking sleep. See the
+late after resume because the outstanding OS wait can finish later. See the
 [Linux clock documentation](https://man7.org/linux/man-pages/man2/clock_nanosleep.2.html),
 [Darwin Mach time header](https://github.com/apple/darwin-xnu/blob/main/osfmk/mach/mach_time.h),
 and [Windows QPC documentation](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps).
@@ -104,7 +103,6 @@ substitute it for `now()`/`Instant` in timeout handling.
 | Linux x86-64 native/LLVM; Linux arm64 native | `clock_gettime(CLOCK_REALTIME)` |
 | macOS arm64 and Intel native/LLVM | Darwin `ntp_gettime` 64-bit time sample |
 | Windows x64 native | `GetSystemTimePreciseAsFileTime` |
-| IR interpreter | Python `time.time_ns()` |
 
 Darwin's [NTP interface](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/timex.h)
 returns a [full-width calendar sample](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_ntptime.c) without the raw

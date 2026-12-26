@@ -4,7 +4,7 @@
 
 - Do not add new Python scripts, tests, build tools, generators, or dependencies. Do not take shortcuts by writing ad hoc Python for repository work that can be done in Zincar or with the existing native tools.
 - Prefer Zincar for new scripts, fixtures, and maintenance tools. If Zincar cannot express the task cleanly, identify the missing language or standard-library capability and address it in a focused change. Do not silently fall back to Python. A standard shell or an existing native tool can orchestrate bootstrap steps before a Zincar executable exists; do not build a second implementation around it.
-- Existing Python bootstrapping, CI, and independent reference tests may be run to verify the baseline during migration. This is not permission to extend the Python production path or add new Python tests. Replace one entry point at a time, verify its behavior, and then remove the replaced production dependency. Keep independently useful oracles and existing verification until an equivalent replacement passes.
+- The historical Python bootstrapping, CI, compiler and reference-test chain has been removed. Keep the tree Python-free: do not reintroduce Python entry points, tests or tooling; extend the native shell/PowerShell/C/Zincar paths instead.
 
 ## Keep the language and tools in sync
 

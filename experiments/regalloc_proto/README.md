@@ -16,26 +16,18 @@ dataflow analysis it needs is liveness, not reaching definitions. On the three t
 
 | file | purpose |
 |---|---|
-| `irparse.py` | read-only IR text parser: function → instruction → operands. No validation, no printing. |
-| `regalloc.py` | CFG, liveness (iterate to a fixed point), natural loops, name linear scan; plus approach (a)'s per-def vreg + reaching definitions + union-find implementation, for comparison. |
-| `estimate.py` | runs both allocations over the 8 cases, counts intervals/spills/peaks and estimates emission cost; with `--asm` it reads `ldur/stur` and instruction counts for the hot loops from the real `.s` for calibration. |
-| `breakdown.py` | classifies hot-loop stack accesses by "is the value confined to a single basic block", answering "how much can in-block promotion get". |
-| `emit_demo.py` | turns one function's allocation result into an "emission plan" table (illustrative, not assemblable). |
-| `check.py` | analysis-layer self-check: CFG edges, uninitialized reads, name/vreg decision consistency, determinism. |
-| `reproduce.zcr` | one-command rerun: bootstrap artifacts → 8 `.ir`/`.s` → two reports → `walk` emission plan. |
+| `reproduce.zcr` | rebuilds the 8 benchmark `.ir`/`.s` files in one step. |
+| `RESULTS.md` | recorded results from the prototype analysis. |
+
+The historical analysis scripts were retired with the old toolchain. Their
+measurements remain in `RESULTS.md` and `spec/regalloc.md` as historical
+evidence; the live allocator is `compiler/regalloc.zcr`.
 
 ## Reproduce
 
 ```sh
 sh tools/bootstrap.sh
 bin/zincar run experiments/regalloc_proto/reproduce.zcr --raw -- "$PATH"
-
-# self-check (8 bench + the compiler's own IR, if you have already generated zincar.ir)
-python3.12 experiments/regalloc_proto/check.py /tmp/regalloc-ir 8
-
-# allocation/emission detail for a single function
-python3.12 experiments/regalloc_proto/emit_demo.py /tmp/regalloc-ir/list.ir walk L1 \
-    --regs 8 --pool caller
 ```
 
 `reproduce.zcr` only writes `/tmp/regalloc-ir` and `/tmp/regalloc-asm` (overridable with argv[2] / argv[3]), and drops no artifacts into the repo.
@@ -43,7 +35,7 @@ python3.12 experiments/regalloc_proto/emit_demo.py /tmp/regalloc-ir/list.ir walk
 ## How to read the numbers
 
 * The **real `.s`** column counts `ldur/stur` / all instructions by block label in the output of
-  `zincar1 --target=macos-aarch64`; it agrees with the 19/36/15 in `experiments/bench/DISASM.md`.
+  `zincar1 --target=macos-aarch64`; it records the 19/36/15 hot-loop stack-access counts from the original analysis.
 * The **baseline model** is the slot model of "one load per operand, one store per result", and it **does not**
   simulate the current backend's x0 cache or "single use is not written back". So the model's baseline stack access count is 5%–25% higher than the real
   `.s`; this only affects the denominator of the "reduction", not the post-allocation approximation.

@@ -215,9 +215,9 @@ engine. For this source-launcher path the installed checkout, source-JIT host
 and helper tools and source/manifest metadata remain part of the distribution. The standalone
 native single-binary driver on Linux x86-64 removes that runtime dependency for
 `build`, `check` and `run`; see
-[native distribution prerequisites](native-distribution-plan.md). Measured
-single-file run costs for the installed launcher, standalone driver, Node.js and
-Bun on Linux x86-64 are in the [single-file JIT benchmark](../bench/jit.md).
+[native distribution prerequisites](native-distribution-plan.md). The
+historical launcher benchmark has been retired; current JIT behavior
+and release checks are documented in this guide and exercised by native CI.
 
 The Linux host must permit executable `memfd` and descriptor execution.
 When policy prohibits these, the launcher reports the error and suggests

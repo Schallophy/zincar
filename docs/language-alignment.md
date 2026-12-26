@@ -43,11 +43,9 @@ launchers, manifests and test harnesses pass the matching source lists.
 
 The legacy quoted `import` spelling has been retired from the live loader,
 parser, lexer and toolchain. It now fails with a compile-time diagnostic
-pointing to `use` and `include`. Frozen sources under `bootstrap/`, `seed/`,
-`cc/`, `asm0/` and `seed0/` remain byte-for-byte unchanged; only older frozen
-anchors still contain the quoted form, and each is compiled by its predecessor
-anchor rather than by the live compiler. Keep new source on the canonical
-forms.
+pointing to `use` and `include`. The frozen `seed/` snapshot and native
+restricted seeds under `bootstrap/native/` remain fixed reference inputs; only
+new live sources need to use the canonical forms.
 
 The frozen predecessor still requires a semicolon after a return statement,
 even at the end of a line where the live compiler permits omission. Keep

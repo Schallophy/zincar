@@ -31,9 +31,9 @@ The header does exactly what marking each relevant function unsafe would do.
 It does not disable parsing, name resolution, or structural validation. It
 does enable the ordinary raw-operation escapes inside the marked functions;
 it does not turn those functions into checked implementations. A checked
-caller still needs an unsafe calling context. The native tests in
-`tests/local_module_use.py` verify these boundaries and unrelated-source
-isolation.
+caller still needs an unsafe calling context. The native compiler suites
+(`tests/safe.zcr`, `tests/fstring.zcr`) and the translator compiler-sync probe
+verify these boundaries and unrelated-source isolation.
 
 ## The two orthogonal notions
 
@@ -116,7 +116,7 @@ transition avoids breaking the self-bootstrap/compiler tests:
 
 1. **Stage 0 (current, shipped).** `unsafe module` implies `unsafe fn` for every
    function. The translator emits `unsafe module` and relies on implicit raw
-   bodies. `tests/local_module_use.py` and the translator compiler-sync probe pin
+   bodies. The native compiler suites and the translator compiler-sync probe pin
    the behavior, including that callers still need `unsafe`.
 2. **Stage 1 (proposed, opt-in).** Add `safe fn` / `pub safe fn` to the grammar
    and checker. Inside `unsafe module`, plain functions keep the implicit

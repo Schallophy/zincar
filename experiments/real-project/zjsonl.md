@@ -29,7 +29,7 @@ top-level type is counted; no tree or line survives the next iteration.
 The CLI contains no unsafe block. The parser and buffered reader reuse
 bounded, caller- or frame-owned storage regardless of total stream size.
 
-`python3 -I -B tests/jsonl_stats.py --llvm` runs the Python correctness
-oracle against checked, optimized, and LLVM builds. It checks refill and
-line-cap boundaries, malformed Unicode and numbers, no final newline,
-and a real stdin read error.
+`./bin/zincar test acceptance` covers the checked and optimized native cases,
+including refill and line-cap boundaries, malformed Unicode and numbers, no
+final newline, and a real stdin read error. The historical standalone
+oracle has been retired with the old toolchain.

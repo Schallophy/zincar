@@ -110,7 +110,7 @@ fn main():
 Together, these rules guarantee that `parse → print` **equals the original byte for byte**.
 Only when this holds can the `--emit=ir` diff, snapshot tests, and hand-written cases be trusted.
 
-`python3 ir/printer.py <file>` is exactly what guards this invariant.
+`compiler/irprint.zcr` (built as `zincar-ir`) guards this invariant.
 
 ## 5. Semantics
 
@@ -157,22 +157,20 @@ that transformation is standard, purely local, and does not require changing the
 
 ## 7. How to use it
 
+The historical standalone printer and interpreter have been retired. The native
+IR printer validates and re-prints the canonical text format byte for byte:
+
 ```sh
-# execute (main's argument comes from the command line)
-python3 ir/interp.py examples/fib.ir 10        # → 55
-python3 ir/interp.py examples/sum.ir 100       # → 4950
-python3 ir/interp.py examples/hello.ir         # → hello, zincar
-
-# check whether the text format is canonical (lossless round trip)
-python3 ir/printer.py examples/fib.ir
-
-# print the normalized IR
-python3 ir/printer.py examples/fib.ir --print
+./bin/zincar build compiler/irprint.zcr -o .build/zincar-ir
+./.build/zincar-ir examples/fib10.ir
 ```
 
-The interpreter **actually executes**, it does not simulate: `syscall write` calls `os.write`,
-`syscall open` really opens a file. That is what makes "the interpreter can run it" meaningful —
-it is the same IR implemented on another path, not a toy.
+Native compilation consumes IR directly through the compiler and backends; see
+`tests/backend.zcr`, `tests/asm.zcr` and `tests/macho.zcr` for executable
+coverage of the checked-in `.ir` examples.
+
+The IR interpreter formerly executed syscalls directly against the host; that
+historical oracle is no longer part of the tree.
 
 The seven files in `examples/`:
 

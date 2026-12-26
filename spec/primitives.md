@@ -10,9 +10,8 @@
 
 ## Why these four
 
-Historically `bin/zincar` was Python because a Zincar program could not yet do
-what the driver does every run; the POSIX entry is now a shell/native-tool
-launcher, while these are the host primitives that launcher and driver need:
+The POSIX entry is a shell/native-tool launcher, and these are the host
+primitives that launcher and driver need:
 
 | Need | Linux | macOS | What the driver uses it for |
 |---|---|---|---|
@@ -56,10 +55,10 @@ The current model is **one IR syscall instruction = one kernel syscall with the 
    (mode 4 vs 24, size 96 vs 48, mtime 48 vs 88). The IR has to promise a *normalized* record
    (mode / size / mtime sec / mtime nsec) and the backend has to copy the target fields out.
 
-The raw-syscall model also has a second cost: the frozen Python compiler (`cc/back/*.py`) emits
-a bare `syscall` for every `sys_*` name. A normalized primitive cannot be expressed there without
-teaching the frozen side the per-target layout too, which is exactly the duplication the project
-removed by freezing it.
+The raw-syscall model also has a second cost: each backend emits a bare
+`syscall` for every `sys_*` name. A normalized primitive cannot be expressed
+there without teaching each target backend the per-target layout, which would
+duplicate the platform knowledge the project keeps at the backend boundary.
 
 ## Vocabulary check
 
@@ -79,13 +78,12 @@ only for programs that call `getcwd`.
 ## The choice
 
 **A. Raw syscall plus backend composite.** Keep the IR name = syscall model, let each backend
-emit the sequence, and update both the Zincar *and* Python tables. Cheap in the IR, expensive in
-the frozen side and in the "one name = one syscall" invariant.
+emit the sequence, and update the per-target tables. Cheap in the IR, expensive in the
+"one name = one syscall" invariant.
 
 **B. A primitive instruction in the IR.** Add an IR kind (e.g. `prim stat`) with normalized
-semantics, implemented by the reference interpreter and lowered per target by the backends. The
-Python frontend never emits it, so the frozen compiler stays out of the loop. The whitelist test
-then separates *raw syscalls* (closed set, unchanged) from *primitives* (typed, normalized).
+semantics, lowered per target by the backends. The whitelist test then separates *raw syscalls*
+(closed set, unchanged) from *primitives* (typed, normalized).
 This is the design the project's own rule points at: platform differences belong in the
 backend/syscall layer, and the language layer must not expose a target-shaped struct.
 
@@ -93,19 +91,18 @@ backend/syscall layer, and the language layer must not expose a target-shaped st
 
 1. **Done: `sys_stat(path, out32)`.** 32-byte normalized record. arm64: `stat64` into a 160-byte
    stack scratch, then `ldrh/ldur/stur`; x86-64: `stat`/`stat64`, `movzx`/`mov`. No branches and
-   no vocabulary change. Interpreter: `os.stat`, writing sec/nsec. Wrappers live in `lib/stat.zcr`
+   no vocabulary change. Wrappers live in `lib/stat.zcr`
    (`st_mode`, `st_size`, `st_mtime`, `st_nsec`, `is_dir`, `is_file`); `tests/stat.zcr` runs a
    regular file, a directory, a missing path and the `--safe` facade.
    The route landed as **a normalized name in the closed table**, not as a new IR instruction:
    the IR already carries a name and the whitelist test owns the set, so one name + per-target
-   copy is less surface than a new kind. The **frozen Python backend (`cc/back`) does not
-   implement the normalization**; it is not a referee for `stat` (the interpreter is). Its number
-   tables stay out of the whitelist check on purpose.
+   copy is less surface than a new kind. Restricted seed stages do not implement this
+   normalization; their number tables stay out of the whitelist check on purpose.
 2. **Done: `sys_getcwd(buf, size)`.** Linux is the kernel call; macOS 26 removed `__getcwd`, so the
    lowering is `open(".")` + `fcntl(F_GETPATH)` + `close` on both mac targets. No new assembler
    vocabulary was needed: `cmp` + `cset` + `cbnz` (arm64) and `cmp` + `jl`/`je` (x86) express the
    checks, and both assemblers already had those. The buffer rule is uniform — at least 1024 bytes
-   (`PATH_MAX`) and not null — so Linux, macOS and the interpreter agree; `lib/cwd.zcr` wraps the
+   (`PATH_MAX`) and not null — so Linux and macOS agree; `lib/cwd.zcr` wraps the
    raw call and returns the path length, `tests/cwd.zcr` covers the raw call, the facade and a
    `--safe` caller.
 3. **Done: directory listing.** `getdirentries64` / `getdents64` are rewritten in place into the

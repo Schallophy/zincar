@@ -103,14 +103,13 @@ by this reader or assumed available; do not “temporarily” expose a naked vie
 
 ## Acceptance matrix
 
-`verify_bench.py` builds the fixed compatibility probe via the public
-`zincar build --safe --opt` command. Independent Python framing describes
-expected bytes, not the reader's internal buffers. It checks binary/NUL
-input, no synthesized EOF record, split CRLF at 8 KiB, exact fixed boundary
-with CRLF, bare CR at EOF, a 96 KiB record, failure without a partial record,
-and a real asynchronous pipe that must emit before EOF/remaining input.
-Digest mode verifies bytes at both ends of each record, count and ending
-without performing a write per record.
+The historical standalone benchmark and framing harnesses have been retired
+with the old toolchain. `tests/acceptance.zcr` builds and runs the
+native line-reader fixtures in checked unoptimized and optimized modes,
+covering binary/NUL input, no synthesized EOF record, split CRLF, exact fixed
+boundaries, bare CR at EOF, long records, failure without a partial record,
+and a real asynchronous pipe that emits before EOF. The recorded expectations
+below remain the reference for the growing-reader probes.
 
 Pass the growing-reader probe executable via `--candidate`.
 It must support `--frames`, `--digest`, plus `--frames-limit` (8192-byte
@@ -150,17 +149,16 @@ cp experiments/growing-line-reader/fixed-probe.zcr "$build/stock.zcr"
     --module-source "$build/line_reader.zcr" -o "$build/stock"
 ./bin/zincar build experiments/growing-line-reader/growing-probe.zcr --safe --opt \
     --module-source lib/line_reader.zcr -o "$build/growing"
-python3 -I -B experiments/growing-line-reader/verify_bench.py --stock "$build/stock" --candidate "$build/growing" --repeats 13 --mib 48
 ```
 
-The internal timer starts after initialization and optional pre-reserve and
-page touch. Both readers use stdin and the same constant-size digest per
-line, not a full copy to another output buffer. The harness checks the
-digest on each run and reverses mode order on alternate repetitions. It
-reports setup separately and compares first-maximum latency with and
-without pre-reserve. These times are not full-output throughput.
-`tests/growing_line_reader.py` verifies zero allocations in the measured
-pre-reserved loop by observing actual mem_alloc calls in the same emitted IR.
+The original standalone benchmark driver has been retired; the measurements below
+are historical. The internal timer started after initialization and optional
+pre-reserve and page touch. Both readers used stdin and the same constant-size
+digest per line, not a full copy to another output buffer. The harness checked
+the digest on each run, reversed mode order on alternate repetitions, reported
+setup separately and compared first-maximum latency with and without
+pre-reserve. These times are not full-output throughput. IR allocation tracing
+recorded one pre-reserve and no loop allocations in the pre-reserved case.
 
 Apple Silicon macOS, native `--safe --opt`, 13 runs per mode and 48 MiB
 per workload. Loop medians and observed ranges (same checked digest):

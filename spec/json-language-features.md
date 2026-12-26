@@ -8,7 +8,7 @@
 >
 > The two have **byte-identical runtime statistics**; fixed-size arrays and indexing replaced the handshake's `get8(buf+i)` with
 > `buf[i]`, so the IR is no longer identical (which is exactly what the sugar is for). The type-annotation guarantee that "annotations do not change the IR"
-> is still pinned by the typed-fib case in `tests/front.sh`.
+> is still pinned by the typed-fib case in `tests/front.zcr`.
 
 ## 0. Why this program
 
@@ -92,7 +92,7 @@ In **dependency order**, not alphabetical. Each item is the precondition for the
 1. **Change the spec first** (`spec/v0.md` records one edition change), then change the code.
 2. **Syntax ladder**: implement the new feature in `compiler/` with the old syntax → bootstrap one generation → confirm
    `seed1` can compile it → only then use the new syntax in `compiler/`.
-3. **Every tier goes through**: golden expected output + `ir/interp.py` behavior comparison + A/B against the previous
+3. **Every tier goes through**: native execution against expected output + A/B against the previous
    `zincar1` + `sh tools/bootstrap.sh` three-generation hashes.
 4. **Acceptance criterion**: rewrite `experiments/json.zcr` with the new syntax, and its output on the same sample batch must be
    **byte-identical** to `experiments/json_v0.zcr` (type annotations already make the IR identical too);

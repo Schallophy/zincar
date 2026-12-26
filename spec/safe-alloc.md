@@ -33,7 +33,7 @@ Not C (value-semantics Vec/Map): v0 has no struct by value and no generics; the 
 | The backend computes all the allocas once on entry; `rsp` is constant inside the function; the same alloca in a loop reuses the same address | `calc_extra` (374) and the comment (371) in `compiler/backend.zcr` |
 | Contents are uninitialized; they die when the function returns; there is no `free` | `spec/v0.md §3.9`; `ir/README.md` (124) |
 | A slice is two i64s, `(ptr,len)`; indexing/ranges are checked at runtime; elements are only 1/8 bytes; there is no view of struct elements | `spec/v0.md §3.18` |
-| `--safe` forbids alloc/get*/put*/ptr/sys_*/`*T` indexing/member access/integer→pointer/calling an unsafe fn | `spec/v0.md §3.21`; `tests/safe.sh` |
+| `--safe` forbids alloc/get*/put*/ptr/sys_*/`*T` indexing/member access/integer→pointer/calling an unsafe fn | `spec/v0.md §3.21`; `tests/safe.zcr` |
 | `--safe` **does not check the types of call arguments**: `fn take(p: *u8)` can be called as `take(5)` | measured in this round, see §7.4 |
 | The syscall whitelist is a closed set: read/write/open/close/exit; there is no mmap/brk | `spec/v0.md §3.11` |
 | There are no global variables; the `.data` section lives in the same R+X segment and cannot serve as a writable heap | `spec/v0.md §4`; `asm0/README.md` |
@@ -58,8 +58,8 @@ and aliasing. The value of `--safe` is cancelled out by "every allocation is uns
 
 **Implementation cost**:
 
-- IR: `Alloca` is an immediate (`ir/model.py` 158); a dynamic length either adds a 14th instruction
-  `AllocaDyn`, or changes to the heap; the interpreter is frozen, and two implementations would diverge.
+- IR: `Alloca` is an immediate; a dynamic length either adds a 14th instruction
+  `AllocaDyn` or changes to the heap, requiring new IR semantics and native contract coverage.
 - Backend: `rsp` is fixed for the whole frame, and every value slot is `rsp + offset`. A dynamic stack has to save/restore `rsp`,
   and the addressing of arguments, return slots and sret all has to be recomputed; one variant each for x86-64/arm64.
 - Heap: the whitelist has only five syscalls, no mmap/brk; there are no global variables / writable static area,
@@ -89,7 +89,7 @@ no `alloc`, no `*T`, no pointer arithmetic.
 
 - spec: just new library API documentation; the language semantics do not change.
 - IR/backend: **zero changes**. Everything used already exists: `get64/put64`, slices, ranges, function calls.
-- Interpreter: **zero changes** (the same source runs in the interpreter too, because it only uses existing instructions).
+- IR: **zero changes** (the same source uses only existing instructions).
 - Frontend: **zero changes**; the `--safe` check does not need to move either.
 - Code: `lib/region.zcr` is about 100 lines, `lib/vec.zcr` about 110 lines.
 
@@ -111,8 +111,8 @@ then decide whether it is worth touching the compiler for lifetimes/typed alloca
 
 - Needs struct by value (v0 explicitly does not do this), array fields (not done), generics (none),
   and dynamic memory (same as A).
-- IR/ABI must be able to pass/return aggregates of variable size; both the backend and the interpreter have to change; the Python reference implementation
-  is frozen, so the two implementations cannot be differentially compared.
+- IR/ABI must be able to pass/return aggregates of variable size; both backends
+  and the IR have to change, so this requires explicit native contract coverage.
 - A Map also needs hashing, iteration order and a growth policy — all new semantics.
 
 **Performance**: the rules for copying/moving by value are undecided, so doing it first would only yield "a pointer that looks like a Vec".
@@ -348,8 +348,8 @@ that does not use Vec does not pay for Vec's code. Repeated allocation in a long
 
 **Not doing for now:**
 
-- Runtime `alloc(n)` + `free`: IR/backend/interpreter/ABI all move, and there are no syscalls for a heap.
-- A frontend `region(cap)` builtin / a new `region` type: wait until the Python reference implementation's strategy is settled.
+- Runtime `alloc(n)` + `free`: IR/backend/ABI all move, and there are no syscalls for a heap.
+- A frontend `region(cap)` builtin / a new `region` type: wait until the live compiler's strategy is settled.
 - Value-semantics Vec/Map: needs struct by value + generics + dynamic memory, which is a different tier.
 
 **Two choices for the next step (by zjq's real pain point):**

@@ -4,7 +4,7 @@
 > targets (macos-aarch64, macos-x86_64, linux-x86_64) have a writable data section.
 > The assembler **splits the section only when the input contains a `.gN` global symbol**;
 > artifacts without global variables stay byte-for-byte identical to the old layout, so the
-> self-hosting chain needs no rebaseline. Evidence: `tests/global.sh`, `experiments/global_var.zcr`,
+> self-hosting chain needs no rebaseline. Evidence: `tests/global.zcr`, `experiments/global_var.zcr`,
 > section 5 of this document. This document keeps the route comparison and the implementation details; "what had to be solved before merging" is updated to the actual results.
 
 ## 0. Conclusion
@@ -14,14 +14,14 @@
 - Top-level `var g = 0;` is readable, writable, visible across functions and honors its static
   initializer on all three targets; under `--safe` it needs no `unsafe` at all.
 - The compiler-side cost came out lower than expected: **not one line of the IR or of the two backends changed**.
-  Reusing the existing `global` / `load` / `store` instructions means the frozen `ir/interp.py` can also run
-  the very same IR (section 5.3).
+  Reusing the existing `global` / `load` / `store` instructions means no new IR instruction or semantics are needed
+  (section 5.3).
 - The object format is the only big change: arm64 Mach-O gains `__DATA`, x86-64 Mach-O gains `__DATA`,
   ELF gains a second `PT_LOAD`; `codeLimit` covers the data and symbol addresses are recomputed with page alignment.
 - **No rebaseline**: the assembler scans the input first and only splits the section when it sees a `.gN`
   data label; the compiler sources and every program without global variables still take the old layout,
-  byte for byte. The three-generation self-hosting hashes therefore stay equal, and neither
-  `seed/as*.zcr` nor `asm0/` has to change.
+  byte for byte. The three-generation self-hosting hashes therefore stay equal, and the frozen
+  `seed/` snapshot does not change.
 
 ## 1. Today's constraints
 
@@ -33,7 +33,7 @@
 | Mach-O only has `__PAGEZERO`/`__TEXT`/`__LINKEDIT` | `compiler/as.zcr`, `compiler/as_arm64.zcr` | Writable data requires a new section |
 | arm64 artifacts are PIE (dyld + `LC_MAIN`), ad-hoc signed | `as_arm64.zcr:ARM_FLAGS`, `arm_sig` | Fixed absolute addresses break under slide; the signature must cover the data |
 | The syscalls are a closed set of five | `spec/v0.md §3.11` | No `mmap`/`mprotect` trick to conjure up a writable page |
-| The Python side is frozen and only compiles `seed/` | `ARCHITECTURE.md §2 Trust Anchor` | New syntax only travels the syntax ladder; but a change in the assembler's **output format** hits the baselines |
+| `seed/` is a frozen restricted snapshot; the live compiler owns new syntax | `ARCHITECTURE.md §2 Trust Anchor` | New syntax travels through the live compiler; a change in the assembler's **output format** is pinned by the native format suites |
 
 ## 2. Three routes
 
@@ -71,8 +71,8 @@ access compiles to `[base+offset]`. No section change, no file format change, no
 
 - The IR has to express "read/write a global slot". The existing `Global` carries only a symbol name, and the
   backend still needs the slot offset; the clean way is to add `gaddr/gload/gstore`, which touches `ir.zcr`,
-  both backends, the IR printer and **the frozen `ir/interp.py`** — without updating the interpreter we lose
-  "a second implementation of the same IR" as referee.
+  both backends and the IR printer, and requires new native contract coverage because no separate IR interpreter
+  remains as a referee.
 - The reserved register is a **global ABI convention**: generated code, `rt/` and any hand-written assembly in
   the future must not touch it; the register allocator has to exclude it from its pool (today arm64 happens to
   use only `x19..x27`, so `x28` is free by accident, not by design).
@@ -96,7 +96,7 @@ Conclusion: C is "A's packaging plus worse address semantics", so it is out.
 ### Why A
 
 1. **The IR is the waist, the object format is not.** Reusing `Global` + `load/store` leaves the IR
-   text, the IR interpreter and both backends untouched. B's new instructions cut straight into the waist.
+   text and both backends untouched. B's new instructions cut straight into the waist.
 2. **The assembler is target-specific anyway.** Section tables, page sizes and signatures live only in
    `as*.zcr`; changing them does not pollute the frontend/IR.
 3. **C does not save any of A's work.**
@@ -155,7 +155,7 @@ var step = 3;
 
 Implementation size: 5 files on the frontend side (parser/codegen/limits plus the syntax/semantics in
 spec/v0), two assemblers (conditional section tables for arm64 and x86/ELF), zero IR/backend changes;
-plus `experiments/global_var.zcr`, `tests/global.sh` and this document.
+plus `experiments/global_var.zcr`, `tests/global.zcr` and this document.
 
 ## 5. Verification
 
@@ -166,14 +166,13 @@ sh tools/bootstrap.sh
 # the three sha256 values are equal (the old layout is byte-for-byte unchanged without globals)
 bin/zincar run experiments/global_var.zcr --raw
 # counter=5 total=45
-./tests/global.sh
-# 22 pass, 0 fail (three targets, IR parity, safe, static initializer/type/duplicate-name rejection)
+./bin/zincar test global
 ```
 
-`tests/global.sh` assembles with the current `zincar-as` (not `seed-as`), so it really goes through the writable
+`tests/global.zcr` assembles with the current `zincar-as` (not `seed-as`), so it really goes through the writable
 section; it covers: three targets (x86-64 runs under Rosetta, ELF is structurally checked on macOS),
-cross-function read/write, loop accumulation, zero initializers, local shadowing, `--safe`, the IR interpreter,
-and rejection of non-constant initializers, non-8-byte widths, non-scalar assignments and duplicate names.
+cross-function read/write, loop accumulation, zero initializers, local shadowing, `--safe`, and rejection of
+non-constant initializers, non-8-byte widths, non-scalar assignments and duplicate names.
 
 ### 5.2 Artifact structure
 
@@ -185,16 +184,11 @@ __DATA   vmaddr 0x100004000  initprot 3
 __LINKEDIT ...
 ```
 
-### 5.3 The frozen interpreter runs the very same IR
+### 5.3 The IR stays unchanged
 
-Because the IR did not change, `ir/interp.py` (not one line modified) produces the same output for the
-IR of global variables as the machine code does:
-
-```sh
-B=.build/bootstrap/macos-aarch64
-$B/zincar1 experiments/global_var.zcr --target=macos-aarch64 --emit=ir > /tmp/g.ir
-python3.12 -m ir.interp /tmp/g.ir     # counter=5 total=45
-```
+Because the IR did not change, `--emit=ir` for global variables uses the same `Global` / `Load` / `Store`
+instructions as before. `compiler/irprint.zcr` round-trips the text, and `tests/global.zcr` checks behavior
+across the supported targets.
 
 This is the strongest piece of evidence for route A: global variables need no second set of IR semantics.
 
@@ -205,14 +199,14 @@ This is the strongest piece of evidence for route A: global variables need no se
 With global variables a `__DATA` section is added (`ncmds 5→6`, `sizeofcmds 416→488`,
 `MACHO_HDR 448→520`), `LC_UNIXTHREAD`/`LC_CODE_SIGNATURE` shift by 72 bytes and
 `codeLimit` covers the data page. The data start is `DBASE = BASE + pagealign(hdr + text_len)`.
-The basic case of `tests/global.sh` exits 13 under Rosetta; without global variables the old
+The basic case of `tests/global.zcr` exits 13 under Rosetta; without global variables the old
 single-section layout is still used.
 
 ### 6.2 ELF (resolved)
 
 With global variables the header grows from 120 to 176 bytes and there are two `PT_LOAD`s: code `R|X`
 and data `R|W`, both aligned to 4 KiB pages; `e_entry = BASE + hdr`, the data vaddr/offset follow along.
-`tests/global.sh` parses the ELF program headers on macOS for structural checks (macOS cannot execute
+`tests/global.zcr` parses the ELF program headers on macOS for structural checks (macOS cannot execute
 a Linux ELF); without global variables it is still a single section, byte for byte unchanged.
 
 ### 6.3 Self-hosting/baselines (resolved, no rebaseline)
@@ -222,9 +216,8 @@ the second and third generations (built by the new `zincar-as`). The final imple
 
 - The assembler scans the input for `.gN:` labels; without them it takes the old layout entirely;
 - The compiler itself and the existing test programs have no global variables, so the three sha256 values stay equal;
-- Neither `seed/as*.zcr` nor `asm0/arm64asm.py` nor `asm0/zincaras.py` has to change;
-- The "byte-for-byte identical to the Python assembler" check in `tests/arm64.sh` keeps passing; on the ELF side the
-  same byte-for-byte comparison was done with `asm0/zincaras.py` for `.cas` files without global variables.
+- Neither `seed/as*.zcr` nor the historical `asm0/` samples has to change;
+- The byte-for-byte no-global layouts remain pinned by `tests/arm64.zcr`, `tests/asm.zcr` and `tests/zincaras.zcr`.
 
 The cost is one extra prescan and two layout branches in the assembler; the benefit is no edition-level
 rebaseline and completely untouched old artifacts.
@@ -252,7 +245,7 @@ With global variables the assembler's data layout is:
   data bytes into `p_filesz` (0 when all zero) and `p_memsz` covers the whole range.
   The arm64 artifact for `var g = 0` goes 33,012→16,596 B, x86-64 8,372→4,244 B, ELF 8,192→4,096 B.
 What has been done is **classification by symbol name, without touching the IR**: the assembler puts `.strN` into
-rodata and `.gN` into data/BSS; code generation, the IR text and the frozen interpreter never learn read-only vs.
+rodata and `.gN` into data/BSS; code generation and the IR text never learn read-only vs.
 writable. Scalar globals occupy their natural width (1/2/4/8) bytes and the end of the data section is aligned to an
 8-byte maximum; the layout of array/struct types is still open,
 and the rest of the data section keeps its old shape.
@@ -278,26 +271,25 @@ the spec has to pick a model (not shared / locked / atomic) — you cannot silen
 
 ### 6.8 Golden files: AST line numbers and the hash of the expanded source (handled)
 
-The golden of `tests/parse.sh` is an AST dump of the compiler sources, and **it carries line numbers**;
-changing `limits.zcr`/`parser.zcr`/`codegen.zcr` shifts the `limits` section and every line number
-after it. The "scale" section of `tests/codegen.sh` stores the sha256 of the **expanded source**.
-
-At merge time the `lex` / `parse` / `codegen` / `loader` golden files were updated following the existing process,
-and the diff was reviewed: only a new AST kind, new constants and shifted line numbers, no structural change.
+Parser and frontend contract checks cover the compiler sources, and changing
+`limits.zcr`/`parser.zcr`/`codegen.zcr` shifts source line numbers. At merge
+time the affected `tests/parse.zcr`, `tests/codegen.zcr` and `tests/loader.zcr`
+expectations were reviewed and updated: only a new AST kind, new constants and
+shifted line numbers, no structural change.
 
 ## 7. Merge recommendations (done)
 
 1. **The direction is A**, without introducing a reserved register.
 2. **Merge the frontend + arm64 + x86-64 Mach-O + ELF together**; the assembler splits sections
    conditionally on the `.gN` label, old artifacts keep their bytes, and no seed rebaseline is needed.
-3. `tests/global.sh` is wired into `test.sh`; the platform guard became "run it where it can run,
+3. `tests/global.zcr` is wired into the native test runner; the platform guard became "run it where it can run,
    structurally check ELF on macOS".
 4. **rodata/`__BSS` are done**: arm64 strings go into the read-only text, zero-valued globals use BSS;
    ELF data writes only the real bytes, all-zero means `p_filesz=0`; on x86-64 Mach-O / ELF the strings
    also go into the read-only text when global variables exist.
 5. **Extend the types further** (arrays/structs/slices, runtime initialization),
-   comparing against `ir/interp.py` at every step — as long as the existing IR instructions are reused,
-   that referee stays free.
+   validating the generated IR structurally and through both backends at every step — as long as the
+   existing IR instructions are reused, no new IR semantics are required.
 6. Top-level `var` has landed in `spec/v0.md §3.22`; the initialization order / concurrency model is still
    "not done", to be decided when it is really needed.
 
@@ -305,15 +297,8 @@ and the diff was reviewed: only a new AST kind, new constants and shifted line n
 
 ```sh
 sh tools/bootstrap.sh     # the three sha256 values are equal
-B=.build/bootstrap/macos-aarch64
-$B/zincar1 experiments/global_var.zcr --target=macos-aarch64 > /tmp/g.s
-$B/zincar-as /tmp/g.s --target=macos-aarch64 > /tmp/g && chmod +x /tmp/g
-/tmp/g                                  # counter=5 total=45
-
-$B/zincar1 experiments/global_var.zcr --target=macos-aarch64 --emit=ir > /tmp/g.ir
-python3.12 -m ir.interp /tmp/g.ir       # the same IR, the same output
-
-./tests/global.sh                       # 22 pass, 0 fail
+bin/zincar run experiments/global_var.zcr --raw   # counter=5 total=45
+./bin/zincar test global
 ```
 
 (x86-64 Mach-O runs under Rosetta; linux-x86_64 only parses the ELF header on macOS.)

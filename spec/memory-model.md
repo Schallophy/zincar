@@ -35,7 +35,7 @@ out-of-bounds indexing on `[N]T` has gone from UB to a defined failure. The comp
 | **Out-of-bounds read/write** | `experiments/json.zcr:154`'s `st.buf[i]` has no local range check on entry to the function and relies on the caller; `:77` only checks `pos >= n`, not `pos < 0`; these are `*T`/hand-passed lengths, and `spec/v0.md §3.15` still says `*T` is unchecked; the comment at `examples/wc.zcr:55-56` admits it itself ("no upper bound check, `count_lines` reads past the allocated region"); `rt/zcr.zcr:10-15`'s `zcr_strlen` ends by finding a 0, with no length | reads/writes through adjacent stack variables or bytes past the arena, silently corrupting other data (`[N]T` indexing is checked; these are all `*T`) |
 | **Dangling pointer** | `spec/v0.md §3.9`: alloc dies with the function return. `experiments/json.zcr:372` must put the arena in `main`'s frame so that `new_node` (`:93-104`) can `return` nodes to `parse_*`; if the arena were `alloc`'d in `new_node`'s own frame, the returned `*Node` would dangle immediately. `compiler/ir.zcr:118-128` uses a caller-held `h` + `halloc` instead of `alloc`, precisely to survive across frames | reading/writing with an old frame address, corrupting the stack of later frames; no check or diagnostic |
 | **Null pointer use** | `experiments/json.zcr:102` `p.c = 0` / `:208 if (last == 0)` / `:316 while (ch != 0)` all rely on hand-written null checks; `:329 let v = k.c; stat(v,…)` is safe only because of the **unwritten** invariant that "object keys always have a value". `0` is null and `0 - 1` is an error sentinel, but writing `node.c.tag` after `node.c = 0` is a dereference of address 0 | SIGSEGV, or reading memory near address 0 |
-| **Uninitialized alloc** | both `spec/v0.md §3.9` and `ir/README.md:124` say "contents uninitialized"; `ir/interp.py:273-284`'s `alloca` only moves sp, it does not clear; so `experiments/json.zcr:382-389` sets `stats.* = 0` field by field, and `experiments/json_v0.zcr:366` needs `zcr_memset(acc, 0, ACC_BYTES)` | reads an arbitrary i64 (possibly an address/length left by another stack frame); using it as a pointer breaks |
+| **Uninitialized alloc** | both `spec/v0.md §3.9` and `ir/README.md` say "contents uninitialized"; lowering `alloca` only moves the frame pointer and does not clear; so `experiments/json.zcr` sets `stats.* = 0` field by field, and `experiments/json_v0.zcr` needs `zcr_memset(acc, 0, ACC_BYTES)` | reads an arbitrary i64 (possibly an address/length left by another stack frame); using it as a pointer breaks |
 | **Aliasing / type confusion** | in `experiments/json.zcr`, `node.a` under different tags is at once an integer (`:179`), a string start (`:137`), and a child/key pointer (`:209`/`:261`); `node.b` is at once the string length (`:138`) and the array/object count (`:214`/`:267`). `st.bp` is an i64, yet is reinterpreted as `*Node` (`:94`) — the same arena has two aliases, an "integer cursor" and a "node pointer" | writing with the wrong interpretation silently corrupts the tree; the compiler does not distinguish `i64` from `*Node` |
 
 ## 3. The bootstrap constraint → there must be an explicit `unsafe` / raw boundary
@@ -53,7 +53,7 @@ So the goal is not "everything checked", but **user code safe and the raw bounda
 - **unsafe region**: the raw block from `alloc`, the `i64 → *T` reinterpretation, pointer arithmetic, arena bump,
   and `rt/` and `compiler/` as a whole. Marked with `unsafe { … }` / `unsafe fn`, **greppable**,
   and review looks only at these lines (landed in 2026-12: `--safe` + the `unsafe` syntax, see
-  `spec/v0.md §3.21` and `tests/safe.sh`).
+  `spec/v0.md §3.21` and `tests/safe.zcr`).
 - The boundary should be explainable in one sentence: **"safe code cannot contain `alloc`, the `*T`/integer
   conversions, or raw pointer arithmetic; those three appear only in unsafe."** `json_safe.zcr` has already collapsed these three kinds into
   10 sites (section 6), showing the boundary is controllable in size.
@@ -86,7 +86,7 @@ What has to change, in order:
   slices add slice values (two temporaries) and the length-carrying `chk_load` / `chk_store`.
 - **backend**: checked pointers only need the failure block (`sys_exit(1)` + diagnostic, existing capability); slices add
   `(ptr,len)` two-register/two-slot passing and a few new encodings.
-- **The frozen Python side does not move**: the syntax ladder runs only in `compiler/`, matching the 2026-12 freeze.
+- **The frozen `seed/` snapshot does not move**: new syntax lands only in `compiler/`; the snapshot remains a restricted historical reference.
 
 ## 5. Explicitly not done
 
@@ -125,9 +125,9 @@ described in section 3:
 | `json_samples/escapes.json` | `objects=1 arrays=0 strings=13 ints=3 true=0 false=0 null=0 depth=1 sum=-987654363` | 0 |
 | `json_samples/deep.json` | `objects=4 arrays=11 strings=4 ints=5 true=1 false=1 depth=6 sum=-9` | 0 |
 
-- **Byte-identical** to `experiments/json.zcr` on 4 samples; also independently recomputed with Python `json`
-  the same counts (keys counted as strings too, root depth = 1), and all 4 samples agree — showing "both
-  sides wrong together" is not the risk here.
+- **Byte-identical** to `experiments/json.zcr` on 4 samples; the counts were also independently recomputed
+  with an external JSON decoder (keys counted as strings too, root depth = 1), and all 4 samples agree —
+  showing "both sides wrong together" is not the risk here.
 - Illegal input (unclosed string/object, trailing garbage, `1.5`, bad literal `tru`, missing value, empty input)
   both programs **exit non-zero** (both 1).
 - `./bin/zincar run tools/capcheck.zcr --raw -- compiler/*.zcr` passes (no change to `compiler/`).
@@ -150,12 +150,12 @@ described in section 3:
 **Checked pointer and array indexing implemented (2026-12):** codegen lowers `p[i]` /
 `p[i] = v` on `[N]T` (static N known) automatically to `if (i < 0 || i >= N) trap` — writing
 `<file>:<line>: index out of bounds` to stderr and exiting with 1, adding no IR instruction (comparison + `br` + failure block).
-The index expression is evaluated once; `*T` explicitly gets no check inserted. The regression net is `tests/front.sh [3b2]`
+The index expression is evaluated once; `*T` explicitly gets no check inserted. The regression net is `tests/front.zcr [3b2]`
 (out-of-bounds read/write, negative index, in-bounds, `*T` no trap), plus the 4 samples and 7 kinds of illegal input in section 6 of this file.
 **Gap 1 is closed for `[N]T` and still open for `*T`/hand-passed lengths.**
 
 **Advanced in 2026-12:** slices/ranges/`ptr`/slice fields/slice returns are implemented; `--safe` has implemented the
-unsafe boundary (`tests/safe.sh`); `json_safe.zcr` has switched to `readonly u8[]` and slice fields.
+unsafe boundary (`tests/safe.zcr`); `json_safe.zcr` has switched to `readonly u8[]` and slice fields.
 **Advanced in 2026-12:** a safe function cannot have `*T` / `[N]T` parameters (the call site can no longer disguise an
 integer as a pointer); the region/arena library prototype (`lib/region.zcr`, `lib/vec.zcr`)
 lets safe code cut blocks by runtime length, with the backing `alloc` appearing only once in the caller's frame.

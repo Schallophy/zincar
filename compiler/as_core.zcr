@@ -1,9 +1,9 @@
 // as.zcr — the assembler's second implementation (x86-64 machine code → ELF64 executable)
 //
-// The counterpart of asm0/zincaras.py. The judging criterion is the same as in every other layer: for the same
-// .cas file, the two ELFs must be **byte-for-byte identical**. Not "both run", but the very same bytes.
+// The Zincar x86-64/ELF/Mach-O/PE assembler. The judging criterion is the same as in every other layer: for the same
+// .cas file, the output must be **byte-for-byte identical** to the reference fixtures. Not "both run", but the very same bytes.
 //
-// ## The one deliberate difference from the Python version: the output goes to stdout
+// ## Output goes to stdout
 //
 // sys_open takes only two arguments and has no O_CREAT, so it cannot create new files. Extending the
 // syscall allowlist just so that "the assembler can write -o" would mean bending the language to the tool's
@@ -11,12 +11,12 @@
 //
 //     zincar-as unit.cas > unit && chmod +x unit
 //
-// The cost: no summary can be printed on stdout. The Python version's "unit: 149924 bytes ..." line
+// The cost: no summary can be printed on stdout; a "unit: 149924 bytes ..." line
 // would pollute the ELF here — so it is not printed. Use ls if you want the number.
 //
 // ## Why all three passes re-parse the source
 //
-// The Python version first splits the statements into a Stmt list and then walks it three times. The zincar version has no growable container,
+// An alternative splits the statements into a Stmt list and then walks it three times. The zincar version has no growable container,
 // so 34163 statements × 48 bytes = 1.6 MB would fit, but walking the same list three times is not much cheaper than
 // re-parsing three times — parsing is only a linear scan. What is saved is the "Stmt struct" layer of
 // abstraction, and the two layout conventions it brings with it.
@@ -154,7 +154,7 @@ fn OP_W(g, k)    { return get64(get64(g + 72) + k * 32 + 16); }
 fn OP_DISP(g, k) { return get64(get64(g + 72) + k * 32 + 24); }
 
 // ---------------------------------------------------------------------------
-// Diagnostics. The same sentence pattern as asm0/zincaras.py: zincaras: line N: <explanation>
+// Diagnostics. The sentence pattern is zincaras: line N: <explanation>
 // ---------------------------------------------------------------------------
 
 fn a_fail(line, msg) {
@@ -166,7 +166,7 @@ fn a_fail(line, msg) {
     return 0;
 }
 
-// `zincaras: line N: <mnemonic><explanation>` — the same sentence pattern as the Python version.
+// `zincaras: line N: <mnemonic><explanation>` — the diagnostic sentence pattern.
 fn a_fail2(line, mp, mn, msg) {
     zcr_eprint("zincaras: line ");
     zcr_eputn(line);
@@ -916,7 +916,7 @@ fn put32(p, v) {
 // ---------------------------------------------------------------------------
 // PE32+ bookkeeping (windows-x86_64)
 //
-// The Python implementation (asm0/pe.py) is the reference layout: the same .cas must produce the
+// The PE32+ fixtures define the reference layout: the same .cas must produce the
 // same bytes. Everything here is that layout expressed with zincar's i64 arithmetic.
 // ---------------------------------------------------------------------------
 
@@ -1341,8 +1341,8 @@ fn mov(g, mp, mn, absolute) {
         }
         //         A symbol reference always uses the 64-bit encoding (movabs); only a literal picks a short encoding by size.
         //         The reason is in the comment on slot + 16 in op(): once the length depends on the value of a symbol, the premise
-        //         of the two scans is gone. The zincar side must do the same as asm0/zincaras.py, otherwise the two
-        //         ELFs differ by 3 bytes (tests/asm.sh goes red).
+        //         of the two scans is gone. Every path must use the same encoding, otherwise the
+        //         ELFs differ by 3 bytes (tests/asm.zcr goes red).
         let is_lit = OP_W(g, 1);
         if (absolute == 0 && is_lit != 0 && v >= 0 - 2147483648 && v <= 2147483647) {
             rex(g, 1, 0, 0, (n / 8) % 2);
@@ -1353,7 +1353,7 @@ fn mov(g, mp, mn, absolute) {
         }
         if (get64(g + 104) != 1 && (get64(g + 144) == 3) && is_lit == 0) {
             // REX.W + B8+rd, then the 8-byte value. The value is the label address, so a relocated
-            // image must record it as IMAGE_REL_BASED_DIR64 (asm0/pe.py does the same).
+            // image must record it as IMAGE_REL_BASED_DIR64 (same as the other PE targets).
             pe_abs_add(g, get64(g + 120) + 2);
         }
         rex(g, 1, 0, 0, (n / 8) % 2);
@@ -1991,7 +1991,7 @@ fn unescape(g, p, n) {
     while (i < n) {
         let c = get8(p + i);
         if (c != 92) {
-            //             Raw bytes are copied verbatim. The Python version "decodes into str and re-encodes as UTF-8",
+            //             Raw bytes are copied verbatim. A str round-trip would "decode into str and re-encode as UTF-8",
             //             which is the identity for valid UTF-8 and crashes on invalid byte sequences; this does not.
             b8(g, c);
             i = i + 1;
@@ -2826,8 +2826,8 @@ fn build_macho(g) {
 // ---------------------------------------------------------------------------
 // PE32+: import table, relocations and the file itself
 //
-// The layout is not invented here: asm0/pe.py is the reference implementation, and the same .cas
-// must produce the same bytes from both assemblers (tests/windows.zcr compares them).
+// The layout is not invented here: the PE32+ fixtures define the reference layout, and the same .cas
+// must produce the same bytes from native and reference fixtures (tests/windows.zcr compares them).
 // ---------------------------------------------------------------------------
 
 // FF 15 calls through an IAT slot relative to the end of the six-byte instruction.
@@ -3334,7 +3334,7 @@ fn assembler_driver_main(h, sp, internal_pipe) {
             } else if (zcr_strcmp(t + 9, "windows-x86_64") == 0) {
                 put64(g + 144, 3);
             } else {
-                //                 Byte-for-byte identical to asm0/zincaras.py (tests/asm.sh compares byte by byte).
+                //                 Byte-for-byte identical to the reference assembler layout (tests/asm.zcr compares byte by byte).
                 zcr_eprint("zincaras: unknown --target=");
                 zcr_eprint(t + 9);
                 zcr_eprintln(" (optional linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64)");

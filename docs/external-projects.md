@@ -95,8 +95,8 @@ publish-stage write failure can remove the prior output, and concurrent
 builds to the same output path are not serialized; build distinct outputs or
 stop overlapping writers. The `-o -` form writes the image to stdout without
 creating any file. `bin/zincar` also builds its internal cached Zincar tools
-through pipes instead of pid-suffixed `.cas` files; the initial Python seed
-bootstrap still uses its existing `.build` staging paths. The legacy LLVM
+through pipes instead of pid-suffixed `.cas` files; the native source
+bootstrap uses its own staging paths. The LLVM
 backend still invokes external Clang (which creates its own private temporary
 files), and `run --native --backend=llvm` stages a private executable directory
 for signal and concurrency isolation; the Windows `bin/zincar.cmd` fallback

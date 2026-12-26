@@ -67,11 +67,9 @@ Matches are written with LF, including a final unterminated match.
 
 The original audit sources are available in commit `a05e25bd0dc2d258d0ca1aa1b856ca424a561b71`. Both examples now initialize a reader instead of clearing a two-word cursor themselves. The filter consumes the normalized payload directly and writes LF. The JSONL `--frame-only` path uses the reported ending to preserve LF/CRLF and adds LF to a final unterminated record. A bare CR at EOF is now preserved by the filter. Both examples count the capacity in payload bytes, which lets an exact-fit CRLF line through. The existing `lib/lines.zcr` helper retains its original byte and capacity behavior for its other callers.
 
-From the repository root on POSIX, use the baseline commit to regenerate the original CLI pair, then compare with the migrated pair.
+From the repository root on POSIX, use the baseline commit to regenerate the original CLI pair and compare it with the current pair. The historical standalone acceptance and benchmark harnesses have been retired; the native `tests/acceptance.zcr` suite covers the current line-filter and JSONL frame contracts.
 
 ```sh
-python3 -I -B tests/core_acceptance.py
-
 b=$(mktemp -d)
 mkdir -p "$b/before" "$b/after" experiments/line-reader-baseline
 for tool in line-filter jsonl-transform; do
@@ -82,7 +80,6 @@ for tool in line-filter jsonl-transform; do
     ./bin/zincar build "experiments/line-reader/$tool.zcr" --safe --opt \
         --module-source lib/decimal.zcr --module-source lib/line_reader.zcr -o "$b/after/$tool"
 done
-python3 -I -B experiments/line-reader/bench.py "$b/before" "$b/after"
 ```
 
 The native regression runs in default and optimized checked modes on all supported native CI jobs. It checks a pipe that must emit its first line before receiving more data, split CRLF, empty lines, exact fit, a 96 KiB payload, both kinds of final record, overflow recovery, read failure during overflow drain, and retry after rejected aliases with both prefetched lines intact. It also checks the real filter and frame-mode outputs.
@@ -100,10 +97,7 @@ Apple A18 Pro, macOS ARM64, native `--safe --opt`. Median of five runs per binar
 
 ### Short-record rerun with overlap validation
 
-The original migration measurements above are historical. To isolate the new
-overlap check, build both tools with native `--safe --opt` at
-`327f80f9b64f5b9d3b20f86c6a804a638bd68698` and at the current revision, then run
-`python3 -I -B experiments/line-reader/bench.py PREVIOUS_BIN_DIR CURRENT_BIN_DIR --short-only`.
-On the same host and 64 MiB workload, the line filter measured
-33.0 → 32.0 MiB/s (−2.9%) and frame mode measured 24.6 → 26.9 MiB/s (+9.4%).
-These are end-to-end measurements for this run.
+The original migration measurements above are historical, and the
+benchmark harness has been retired. On the same host and 64 MiB workload, the
+line filter measured 33.0 → 32.0 MiB/s (−2.9%) and frame mode measured
+24.6 → 26.9 MiB/s (+9.4%). These are end-to-end measurements for that run.

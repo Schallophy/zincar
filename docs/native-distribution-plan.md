@@ -204,17 +204,18 @@ filesystem standard sources. `build` and `check` still accept
 `--module-source`; single-file `run` uses ordinary relative `include` files
 and rejects an explicit source set, matching the installed JIT contract.
 Single-file `run` also accepts the explicit opt-in `--cache` mode described in
-the [installed JIT contract](jit-run.md#opt-in-repeat-run-cache). Measured
-Linux x86-64 single-file run costs for this driver, the source launcher,
-Node.js and Bun are in the [single-file JIT benchmark](../bench/jit.md).
+the [installed JIT contract](jit-run.md#opt-in-repeat-run-cache). The historical
+launcher benchmark has been retired; current JIT behavior and release
+checks are documented in [jit-run.md](jit-run.md) and exercised by native CI.
 
 `bin/zincar` remains the source launcher, recovery entry and
 dispatcher. On Linux/macOS it execs a valid installed driver for supported
 `run`, `build` and `check` commands, otherwise it keeps the installed JIT or
 source-build behavior; the dispatched `build`/`check` commands write only the
 requested output (no `.mkexe` sidecar cache), while the source path
-keeps its incremental build cache. The source bootstrap, frozen anchors,
-`seed/`, `cc/` and `asm0/` remain unchanged as the cold-recovery path. The
+keeps its incremental build cache. The source bootstrap, the frozen `seed/`
+restricted snapshot and the native roots under `bootstrap/native/` remain
+unchanged as the cold-recovery path. The
 native binary and the packaging directory are the single-file release
 candidate path, not a replacement installer. Keep the source installer
 available when an unsigned candidate is insufficient for your environment.

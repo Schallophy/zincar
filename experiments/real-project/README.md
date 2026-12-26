@@ -13,9 +13,7 @@ implementation that behaves identically. The goal is to stress the language and 
 printf '{"a":[1,{"b":"x"}]}' | /tmp/zjq
 printf '{"a":[1,{"b":"x"}]}' | /tmp/zjq -c -q '.a[1].b'
 
-# fast integration smoke: module import, two working directories, stdin and a Unicode filename
-python3 tests/zjq_smoke.py
-
+# native acceptance covers the module import, working-directory, stdin and Unicode filename cases
 # differential comparison: compile both sides, run 259 cases, compare stdout/stderr/exit codes byte by byte
 # run from the repository root; the driver enters experiments/real-project itself
 bin/zincar run experiments/real-project/run_compare.zcr --raw -- "$PATH"            # full
@@ -86,7 +84,7 @@ and empty keys are not addressable yet — that is the boundary of this query sy
 | `corpus/invalid` | 22 invalid corpus files (syntax errors, invalid escapes, control characters, too deep, out of subset) |
 | `run_compare.zcr` | compiles both sides + byte-for-byte differential comparison on 259 cases |
 | `FINDINGS.md` | language / toolchain observations, minimal reproductions, performance data |
-| `probes/` | the minimal reproductions and differential fuzz script referenced by FINDINGS |
+| `probes/` | the minimal reproductions referenced by FINDINGS |
 
 `run_compare.zcr` also generates the 262144 / 262145-byte boundary inputs at run time; those two files
 are not written into corpus.
@@ -96,7 +94,7 @@ are not written into corpus.
 ```sh
 ./bin/zincar build experiments/real-project/zscan.zcr --safe -o /tmp/zscan
 /tmp/zscan 'example text' PATH_TO_DIRECTORY
-python3 -I -B tests/zscan_smoke.py
+./bin/zincar test acceptance
 ```
 
 Windows x64 uses `bin\zincar.cmd build experiments/real-project/zscan.zcr

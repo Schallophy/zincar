@@ -25,12 +25,3 @@ normal declared platform trust boundary.
 Source adapters are transitional, not extensions to the public language.
 The normal installation path remains separate until equivalent distribution
 and recovery are verified.
-
-For the migration only, run `sh tests/compare_legacy_pair.sh` (Git Bash on
-Windows) to compare both independently cold-built current tools byte for
-byte. The historical verifier retains its existing capacity, stack, frame,
-guard and native behavior checks. Its Python requirement belongs only to
-this comparison oracle, not to the native source bootstrap. The optional
-`compare_legacy` input to the native source bootstrap workflow runs this
-comparison on all four hosts; ordinary PRs do not run the extra comparison.
-Remove this oracle once its historical source path is retired.

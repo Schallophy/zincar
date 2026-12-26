@@ -65,13 +65,12 @@ snapshot semantics need separate value-semantics work.
 
 ## Run
 
-From the checkout with a compiler built from that checkout:
+From the checkout with the native toolchain installed:
 
 ```sh
-python3 -I -B experiments/record-field-borrow/check.py --compiler .build/zincar1
+./bin/zincar test acceptance
 ```
 
-Pass the actual executable path, e.g. `.build/zincar1.aarch64` on Apple
-Silicon or the installed `zincar1.exe` on Windows. Target mode runs the
-new cases in checked IR, with and without optimization; baseline mode is
-for reproducing the original rejection with an older compiler.
+`tests/acceptance.zcr` builds `tests/fixtures/borrow-fields.zcr` in checked
+unoptimized and optimized modes. The historical standalone checker used
+during the original experiment has been retired.

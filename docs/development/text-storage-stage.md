@@ -22,15 +22,19 @@ storage only and expects its caller to have validated incoming UTF-8.
 
 ## Validation
 
-Run `python3 -I -B tests/text_storage.py` with a source-built Linux x86-64
-compiler and assembler. The fixture passes a raw UTF-8 line to a producer,
-prepares it once, retains a snapshot for a consumer, and detaches before
-reusing the producer buffer. It checks embedded NUL/multibyte bytes, unique
-prepared transfer, independent content, and OOM before both preparation and
-detachment. Native and IR both execute in plain and optimized modes. The IR
-host verifies allocation sizes, exact frees, zero allocations at retain and
-swap, and no leaked mappings. A separate fixture covers the unchanged public
-swap on the true legacy Text/bytes path.
+The native acceptance suite builds `tests/fixtures/text-storage.zcr` and
+`tests/fixtures/text-prepared-local.zcr` in checked unoptimized and optimized
+modes through `tests/acceptance.zcr`:
+
+```sh
+./bin/zincar test acceptance
+```
+
+The fixtures exercise raw/prepared transition, unique prepared transfer,
+independent content, local copies, snapshot retention, early cleanup, and
+mapping-size boundaries. The separately compiled staging module remains the
+test of the general raw/prepared transition algorithm, not a linked runtime
+helper.
 
 At capacity 4096, raw requests 4096 and prepared requests 4112 bytes (two pages
 on a 4096-byte-page system). Capacities 4095, 4096, 4097 and 16384 are exercised.
@@ -62,11 +66,7 @@ or a received owner remains unsupported, as do nested/mutable/annotated
 copy bindings, a mutable Text loan, and general value semantics for
 fields, generic containers, and FFI.
 
-Linux runtime validation: `python3 -I -B tests/text_prepared_local.py`. This
-runs public `zincar build` and binaries, plain and optimized, plus traced IR
-for the same cases. It checks first allocation and within-capacity detach
-(with deterministic injected OOM), unique reuse, reverse owner cleanup,
-ordinary helper loans, direct and fallible snapshot transfer, early `?`/defer
-cleanup, and 4096 vs 4112-byte exact
-mapping requests. The separately compiled staging module remains the test of
-the general raw/prepared transition algorithm, not a linked runtime helper.
+The local-copy, snapshot-transfer and prepared-storage fixture is executed by
+`tests/acceptance.zcr` in both checked build modes; the separate raw/prepared
+staging module remains the general transition algorithm test, not a linked
+runtime helper.

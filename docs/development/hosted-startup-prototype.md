@@ -26,11 +26,8 @@ of a mutable foreign runtime environment: foreign code must not change the
 table or its strings while this API or inheritance path is in use. Behavior
 after setenv, unsetenv or a special embedding CRT is not specified.
 
-Run the actual linked application smoke with
-`python3 -I -B tests/hosted_startup.py .build/test/zincar1` on a supported
-host. The test compiles linked fixtures in ordinary and optimized mode and
-spawns a fresh image with the original environment using an explicit
-absolute executable path; it does not invoke a shell.
+The native compiler checks the same entry-emission contract in its C-ABI and
+source-contract suites; the historical standalone smoke has been retired.
 
 This prototype uses the public `emit-c-abi --c-entry` option on native Linux
 x86-64 and macOS arm64. Windows, macOS Intel, ARM Linux, LLVM-hosted and

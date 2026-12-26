@@ -324,7 +324,7 @@ select_package_windows_environment() {
 
 package_windows_clang() {
     # Compile with explicit system include paths. MSYS2's Cygwin-linked Clang
-    # does not consistently inherit INCLUDE from Git Bash, while native Python
+    # does not consistently inherit INCLUDE from Git Bash, while Windows-native
     # or cmd-launched tools do.
     pwc_source=$1
     pwc_output=$2

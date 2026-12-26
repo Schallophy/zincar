@@ -38,7 +38,7 @@ on Linux/macOS and `pwsh -NoProfile -File tools/bootstrap.ps1 -Cold` on Windows.
 | `*.zcr` | Contract suites for lexer, parser, lowering, optimizer, backends, runtime, libraries, target formats and diagnostics |
 | `fixtures/` | Deterministic source, IR, assembly, binary and C-ABI fixtures used by the suites |
 
-The `acceptance.zcr` suite replaces the former Python acceptance corpus. It builds and
+The `acceptance.zcr` suite is the native acceptance corpus. It builds and
 runs maintained fixtures in checked optimized and unoptimized modes, covers stdin,
 file, append, lock, zscan/zjq/zcat, time, encoding and SHA-256 contracts, and compiles
 inline ownership, safety and diagnostics rejection matrices.

@@ -1,6 +1,6 @@
 # Installed Windows x64 single-file run
 
-From the Zincar source directory on Windows x64, with Python and a native
+From the Zincar source directory on Windows x64, with a native
 Clang/lld toolchain (found on PATH, in standard LLVM locations, or in MSYS2)
 plus the Windows SDK (from Visual Studio Build Tools or a Developer Command
 Prompt), install the checkout tools:

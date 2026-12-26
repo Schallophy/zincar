@@ -76,8 +76,8 @@ Exit status:
 
 ## Frozen paths
 
-The formatter never formats the frozen bootstrap inputs: `seed/`, `seed0/`,
-`cc/`, `asm0/`, `bootstrap/**` and `bootstrap.lock`.
+The formatter never formats the frozen inputs: `seed/`, `seed0/`, `cc/`,
+`asm0/`, `bootstrap/**`, and a legacy `bootstrap.lock` if present.
 
 - An explicit path inside a frozen tree (or `bootstrap.lock`) is refused with
   exit 2.

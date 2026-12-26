@@ -3,18 +3,18 @@ use stack_model;
 //
 //   .zcr ──loader──▶ expanded source ──front──▶ IR ──backend──▶ .cas (stdout)
 //
-// The division of labour matches cc/main.py one to one, with a single difference:
+// The pipeline is loader -> frontend -> IR -> backend, with one output convention:
 // **the product goes to stdout, not to a file**. Why not `-o filename`: creating a file
 // needs open(O_CREAT) plus a mode, and zincar's sys_open takes only two arguments (no
 // mode); widening the syscall whitelist just to write a file would bind "the language spec"
 // to "how the compiler outputs", and redirection can do this job anyway:
 //
-//   ./zincar1 cc/main.zcr > zincar2.cas
+//   ./zincar1 compiler/main.zcr > zincar2.cas
 //
-// The assembly step is still asm0 (the self-hosted assembler arrived at a later stage),
+// The assembly step is a separate native tool,
 // so one command becoming two is honest, not a concession:
 //
-//   ./zincar1 cc/main.zcr > zincar2.cas && python3 asm0/zincaras.py zincar2.cas -o zincar2
+//   ./zincar1 compiler/main.zcr > zincar2.cas && zincar-as zincar2.cas -o zincar2
 //
 // `--emit=ir` is kept because it lets "was it the parsing or the backend?" always be cut with
 // a single slash — the first four layers survive on that slash.
@@ -88,7 +88,7 @@ fn compiler_main(h,sp){
     if(zcr_strcmp(first,"--win-cache-check")==0){return wc_driver(sp,0);}
     if(zcr_strcmp(first,"--win-cache-seal")==0){return wc_driver(sp,1);}
   }
-  // Options may appear anywhere; the first non-option is the filename (same as cc/main.py).
+  // Options may appear anywhere; the first non-option is the filename (same as the driver contract).
   var i=1;
   var file=0;
   // Source-only driver options use spare header slots until the loader runs.

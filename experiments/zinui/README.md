@@ -68,7 +68,7 @@ footprint / 86.6-91.6 MB max RSS across runs.
 | `tests/zinui_editing.zcr` | shared editing/polish companion suite registered as `zinui_editing` (164 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor, image nodes/software sampling/GPU image encoding and batch splitting and GPU compatibility; no golden files). |
 | `tests/zinui_gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `zinui_gpu` (136 structural/behavioral items, including the persistent texture-cache table and group marker batches; no golden files). |
 | `tests/zinui_metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `zinui_metal` (85 items: MSL source invariants including the image and group shaders, key/event mapping, Command shortcut/cursor policy, pipeline selection, frame planning, scissor intersection; no GPU or golden files). |
-| `../../tests/fixtures/c-abi/zinui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, RGBA8 image uploads/bindings, offscreen group framebuffers/blends, deletes, draws and callback bridge without a GPU. |
+| `../../tests/fixtures/c-abi/zinui_gl_stub.c` | Test-only fake GLFW/OpenGL host for validating emitted shaders, pipeline calls, RGBA8 image uploads/bindings, offscreen group framebuffers/blends, deletes, draws and callback bridge without a GPU. |
 
 All modules are local (`use zinui_core` etc.) and must be listed explicitly when
 building:
@@ -101,8 +101,8 @@ To render the shared 640x360 control gallery headlessly through the software bac
 
 Run the suite with `./bin/zincar test zinui` (or `./bin/zincar test docs`, etc.
 for other suites). The suite is compiled by the runner's raw `zincar1` for the
-legacy `tests/lib/suite.zcr` reporter; `smoke.zcr` is built with `--safe` by
-`tests/core_acceptance.py` and proves the checked-safe path.
+legacy `tests/lib/suite.zcr` reporter; `smoke.zcr` is the checked-safe native
+smoke fixture for the portable core.
 
 ## Memory model and arena layout
 
@@ -736,10 +736,10 @@ so each compiled suite remains within the runner's capture budget; the runner
    keyboard nudges with Shift, Home/End and bounds, draw-list fill/thumb
    geometry and rendered pixels.
 
-`experiments/zinui/smoke.zcr` is the checked-safe, silent native acceptance
-fixture (exit status 42) wired into `tests/core_acceptance.py`; it exercises
-the original core/software/GPU scene plus the scroll/text-input/toggle/slider
-widget slice, including GPU encoding of the widget draw list.
+`experiments/zinui/smoke.zcr` is the checked-safe, silent native smoke fixture
+(exit status 42); it exercises the original core/software/GPU scene plus the
+scroll/text-input/toggle/slider widget slice, including GPU encoding of the
+widget draw list.
 
 `tests/zinui_editing.zcr` is the companion shared editing/polish suite (164
 items, deterministic, no golden snapshots):
@@ -815,8 +815,6 @@ Run the suites with:
 ./bin/zincar test zinui_editing --strict --trust  # 164 editing/polish/a11y/image items
 ./bin/zincar test zinui_gpu --strict --trust      # 110 GPU encoder items
 ./bin/zincar test zinui_metal --strict --trust    # 85 Metal planning/shader/policy items
-python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
-                                                # and host-stub-executes the GL app
 sh experiments/zinui/run_gl_linux.sh              # optional real GL check under
                                                 # display/xvfb-run; SKIP if unavailable
 experiments/zinui/run_metal_macos.sh              # macOS arm64: Metal self-test + smoke
@@ -1185,17 +1183,20 @@ For the LLVM backend, emit a library translation unit (no `--c-entry`), compile
 with `clang -O2 -c`, and link it with a tiny C host that forwards `main` to
 `int32_t hosted_entry(void)` plus the shim and GL libraries.
 
-**What is actually executed:** `tests/c_abi_linux.py` emits the app for native
-(`--c-entry`) and LLVM, checks required symbols and absence of direct
-`glShaderSource` in Zincar, assembles/compiles objects, and links/runs both
-against `tests/fixtures/c-abi/zinui_gl_stub.c`. The stub records shader sources
+**What was actually executed:** The historical standalone C-ABI harness
+(retired with the old toolchain) emitted the app for native (`--c-entry`)
+and LLVM, checked required symbols and absence of direct `glShaderSource` in
+Zincar, assembled/compiled objects, and linked/ran both against
+`tests/fixtures/c-abi/zinui_gl_stub.c`. The native `tests/zinui*.zcr` suites
+exercise the headless core, widgets, editing, GPU encoder and Metal plan. The
+stub records shader sources
 (including `fs_image` and `fs_group`), program links,
 `glVertexAttribDivisor` instancing setup, atlas upload, RGBA8 image texture
 upload/binding/deletion, offscreen group targets (framebuffer generation, bind,
 color attachment, completeness check, transparent clear, both blend functions
 and deletion), VBO allocation/instance uploads, scissor and draw calls and
-injects cursor/button/key/char/scroll/resize/close callback events. This
-fake-host path needs no GLFW/OpenGL development packages and stays in CI.
+injects cursor/button/key/char/scroll/resize/close callback events for local
+validation. This fake-host path needs no GLFW/OpenGL development packages.
 
 `sh experiments/zinui/run_gl_linux.sh` is the optional real Linux path. It builds
 with `--safe --opt`, runs `ZINUI_VALIDATE=1` and then the bounded 3-frame

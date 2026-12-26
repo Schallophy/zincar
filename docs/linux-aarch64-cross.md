@@ -28,14 +28,21 @@ mapping, normalized stat and cwd. Other OS primitives (such as
 `getdents`, locks or clocks) return compiler diagnostics rather than
 encoding a syscall for the wrong OS.
 
-The standalone acceptance builds with the latest Zincar code, packages
-the fixtures and compiler/assembler/mkexe, then runs and exercises those
-exact artifacts on real Linux AArch64. Cross output inspection alone is
-not the native acceptance:
+The standalone acceptance builds the fixture and compiler/assembler/mkexe
+package with the latest Zincar code, writes the JIT manifest, then executes and
+installs those exact artifacts on real Linux AArch64. Cross output inspection
+alone is not the native acceptance. The canonical recipe is the native
+`linux-aarch64-cross-pilot.yml` workflow:
 
 ```sh
-# Supported build host, directory must not exist:
-python3 -I -B tests/linux_aarch64_cross.py package ./arm64-artifacts
-# On a 64-bit Linux AArch64 host with the same source checkout:
-python3 -I -B tests/linux_aarch64_cross.py execute ./arm64-artifacts
+# On the Linux x86-64 build host
+sh tools/bootstrap.sh --install
+./bin/zincar build tests/fixtures/linux-aarch64-cross.zcr \
+  --target=linux-aarch64 --safe --opt -o "$package/opt"
+# Build zincar1, zincar-as, mkexe for linux-aarch64, then write the manifest:
+sh tools/write-linux-jit-manifest.sh "$PWD" "$package" linux-aarch64
 ```
+
+Transfer the package to a native Linux AArch64 host, run `opt` and `plain`
+with the fixture arguments, then install it with
+`sh tools/install-linux-aarch64.sh --install-cross "$package"`.

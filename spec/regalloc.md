@@ -7,7 +7,7 @@
 > [`optimizer.md`](optimizer.md).
 > Date: 2026-12-12 (leaf-function and non-leaf allocation landed on 2026-12-13)
 > Upstream: the register-allocation stage of `spec/optimizer.md` §3 (backend stack-slot promotion, arm64 first).
-> Prototype: `experiments/regalloc_proto/` (Python, reads `.ir` only, not on the product path).
+> Prototype: `experiments/regalloc_proto/` (historical analysis prototype, reads `.ir` only, not on the product path).
 > Evidence: the `--emit=ir` output of the 8 benches plus the compiler itself (`compiler/main.zcr`),
 > its IR: 568 functions and 9030 values in total.
 >
@@ -154,7 +154,7 @@ so the next iteration read an overwritten value. The **instruction-level** live 
 Fix: `ra_scan` changes to **use before def** (the actual arguments of a `Call` also come before the dst).
 The `--opt` probe returns to `spill=4`, matching `--no-regalloc`; the full `--opt` compiler
 produces byte-identical matrix output to the default compiler, and the three-generation self-host converges. The regression lives in
-`tests/regalloc.sh [4b/6]`: the same `ra_probe` is compiled with `--opt` / `--no-regalloc`
+`tests/regalloc.zcr [4b/6]`: the same `ra_probe` is compiled with `--opt` / `--no-regalloc`
 separately, and the spill of matrix.mul is required to be the same.
 
 This bug also explains why it only showed up before when "the compiler compiled itself": ordinary user loops
@@ -196,7 +196,7 @@ L2:
 All of `matrix.mul`'s redefinitions are loop-carried: `t0` (i), `t3` (j), `t6` (k),
 and `t7` (s).
 
-Statistics (prototype `estimate.py`):
+Statistics from the historical prototype analysis:
 
 | Function | definitions | distinct `tN` | redefined `tN` | blocks / joins |
 |---|---:|---:|---|---|
@@ -233,7 +233,7 @@ The trouble of not being SSA only appears in the "per-def vreg" approach.
 
 ### 1.3 Numbers: intra-block promotion is not enough
 
-`breakdown.py` classifies the stack accesses of the hot loop by "whether the value is defined/used in only one basic block":
+The prototype analysis classified the stack accesses of the hot loop by "whether the value is defined/used in only one basic block":
 
 | case | hot region | stack accesses (model) | within the block | across blocks | within-block share |
 |---|---|---:|---:|---:|---:|
@@ -258,7 +258,7 @@ Approach: give every instruction's dst a unique vreg (`t5#17`), bind every use t
 using reach-defs; before linear scanning, merge the "definitions that meet at the same use" with union-find
 (no phi insertion, no extra copies).
 
-The prototype is implemented (the `vreg` mode of `regalloc.py`). Result:
+The prototype implemented that mode. Result:
 
 * **On the 8 benches, every operand's "register/stack-slot" decision matches the name allocation exactly**;
 * Among the compiler's own 397 functions, only 3 (`ir_lex`, `ld_norm`, `opt_func`)
@@ -272,7 +272,7 @@ union-find. In zincar that means "the reach-def set at every point" or an equiva
 one layer more than liveness. The gain: it cannot be measured on the target IR.
 
 Correctness risk: if one use is bound wrongly, the allocator binds a value of an old definition to a new register;
-this kind of error does not change the IR, only the assembly, and `ir/interp.py` cannot catch it. It must be pinned down by
+this kind of error does not change the IR, only the assembly, so IR-level checks cannot catch it. It must be pinned down by
 the `--no-regalloc` A/B and the full test suite.
 
 ### 2.2 (b) Full SSA
@@ -284,9 +284,9 @@ Cost: the dominator tree, phi insertion, renaming, critical edges, the copy inse
 in zincar (no hash table, fixed-size arrays) a whole set of data structures and capacity guardrails must be added. The gain:
 the target functions each have only 2–7 joins, and after SSA-ification leaving SSA still requires inserting copies here,
 while the name allocation has **zero copies** at these points. The correctness risk is highest (phi argument order, critical edges,
-a single mistake in copy merging is a silent wrong value). There is no direct conflict with the frozen `ir/interp.py`
+a single mistake in copy merging is a silent wrong value). There is no direct conflict with the text IR
 (because the IR text is unchanged), but there is no usable oracle either -- phi exists only in memory,
-so the interpreter cannot see it.
+so IR-level checks cannot see it.
 
 ### 2.3 Conclusion
 
@@ -297,7 +297,7 @@ so the interpreter cannot see it.
 | Copies at the joins | needed (or forced to share a home after merging) | phi + leaving-SSA copies | 0 |
 | Correctness risk | medium (binding) | high | low (conservative liveness) |
 | Relation to the text IR | renamed internally, not printed | phi internally, not printed | no renaming |
-| Relation to the interpreter | IR unchanged, no oracle | IR unchanged, no oracle | IR unchanged, no oracle |
+| Relation to IR-level checks | IR unchanged, no oracle | IR unchanged, no oracle | IR unchanged, no oracle |
 
 **Recommend (a), but implemented as the degenerate "one vreg per name" form.** If some future
 pass makes the repeated definitions of a `tN` no longer land on back edges/joins (for example after inlining blows up the temporaries),
@@ -315,7 +315,7 @@ the data of that time decides whether to introduce per-def splitting; introducin
 * Every definition of a name writes the same home, and every use reads the same home.
 * Spill: `home = -1`, and the existing slot path continues to be used (`am_ld_slot` / `am_st_slot`).
 * **IR is unchanged**: no `tN` renumbering, no Copy insertion, no instruction-order change.
-  So `--emit=ir` and the interpreter are unaffected.
+  So `--emit=ir` output is unaffected.
 
 ### 3.2 CFG
 
@@ -366,7 +366,7 @@ The function body is a linear list of instructions:
 * The tie-break rule for spill victims is fixed in writing;
 * The allocation result can be compared byte for byte with a text dump (`slot → reg|-1`).
 
-The prototype `check.py` verified on 568 functions: the CFG edges are legal, every use has a reach definition
+The historical prototype self-check verified on 568 functions: the CFG edges are legal, every use has a reach definition
 (i.e. there is no uninitialized read), and repeated analysis decisions for the same input are identical entry by entry.
 
 ---
@@ -442,7 +442,7 @@ The implementation uses callee-saved `x19..x27` (9 of them) and does not use `x2
 * Only values whose ranges cross a `Call`/`Syscall` live in callee-saved registers; values that do not cross a call live
   in caller-saved ones, saving the save/restore. A call site does not spill (the callee saves and restores the caller's values).
 * syscall: `svc` only guarantees the caller-saved ones; `x19..x27` are preserved by the kernel (Apple ABI).
-  `tests/regalloc.sh` covers this assumption with a non-leaf function that crosses a syscall.
+  `tests/regalloc.zcr` covers this assumption with a non-leaf function that crosses a syscall.
 * Return: the callee-saved registers are restored before the `Ret`, then the existing `mov sp,x29` →
   `ldp x29,x30` → `ret`.
 
@@ -505,7 +505,7 @@ The optimizer must not make a program that could be compiled unable to compile:
 | `compiler/backend_arm64.zcr` | `am_func`: when `--opt`, `ra_eligible` and a successful `ra_plan` all hold, it goes through `am_inst_rg`; otherwise the old `am_inst`. `am_rname(k)` maps 0..7 to the 8 register names. |
 | `compiler/backend.zcr` | only the shared `collect_slots`/`kfind` (already there); no target logic is added. |
 | `compiler/main.zcr` | parses `--no-regalloc`; `if (do_opt) { put64(h + 144, 1); }` (`h+136` is the target, `h+120` the mapping), `put64(h + 152, do_regalloc)`. The backend reads it with `get64(g)`. |
-| `tests/` | adds `tests/regalloc.sh` (see §6.3) and does not change the existing goldens. |
+| `tests/` | adds `tests/regalloc.zcr` (see §6.3) and does not change existing expectations. |
 
 The analysis part is target-independent; the emission part was written for arm64 first. Non-leaf allocation has since wired non-leaf functions into
 the arm64 emitter, and the x86-64 SysV backend now shares the planner.
@@ -516,8 +516,8 @@ the arm64 emitter, and the x86-64 SysV backend now shares the planner.
 
 ```sh
 sh tools/bootstrap.sh           # the three-generation sha256 is still 670eb727910c29ca…
-./test.sh                                     # all green
-# the goldens of tests/codegen.sh / asm.sh / driver.sh are unchanged (the scripts compare them themselves)
+./bin/zincar test --trust                     # all green
+# the structural expectations of tests/codegen.zcr / asm.zcr / driver.zcr are unchanged
 ```
 
 **B. The new path behaves the same**
@@ -546,8 +546,8 @@ bin/zincar run experiments/bench/run.zcr --raw -- --rounds=15   # the stdout/exi
 
 **C. Static effect (hard gate)**
 
-Count the `ldur/stur` of the three hot loops with the counting method of `experiments/bench/disasm.py` (or
-  the `--asm` column of `regalloc_proto/estimate.py`):
+Count the `ldur/stur` of the three hot loops from the generated assembly (using the
+  historical disassembly counts recorded during the prototype analysis):
 
 ```
 list  walk:L1   19 → ≤2
@@ -584,12 +584,10 @@ this path changed; this is a deliberate rebaseline, not a bug).
 
 **F. Self-check of the analysis layer**
 
-```sh
-python3.12 experiments/regalloc_proto/check.py /tmp/regalloc-ir 8
-```
-
-The prototype has passed: 9 IR files (8 benches + `zincar.ir`), 568 functions and 9030 values;
-no uninitialized read, and the name/vreg decisions match exactly on the 8 benches.
+The historical prototype self-check passed on 9 IR files (8 benches + `zincar.ir`),
+568 functions and 9030 values; no uninitialized read, and the name/vreg decisions
+matched exactly on the 8 benches. Current behavior is pinned by
+`./bin/zincar test regalloc`.
 
 ### 6.4 If C/D does not meet the target
 
@@ -677,7 +675,7 @@ This shows that 10 callee-saved registers are enough for self-hosting. Non-leaf 
 
 ### 8.1 The backend regalloc has no IR-level oracle
 
-`ir/interp.py` only knows IR; register allocation happens after IR, so the interpreter cannot see the home.
+IR-level checks only know IR; register allocation happens after IR, so they cannot see the home.
 So correctness can only rest on:
 
 * The old `zincar1` compiling the same input, A/B on stdout/exit code;
@@ -688,13 +686,14 @@ So correctness can only rest on:
 * The three-generation hash only proves determinism, not correctness (`ARCHITECTURE.md` Trust Anchor).
 
 Leaf-function allocation minimized the ABI risk with "leaf functions + caller-saved + no calls";
-after non-leaf allocation extended it to Call/Syscall/callee-saved, `tests/regalloc.sh` uses non-leaf,
+after non-leaf allocation extended it to Call/Syscall/callee-saved, `tests/regalloc.zcr` uses non-leaf,
 early-returning, call-chain and syscall-crossing functions to pin the save/restore. **The emitter itself** (direct operands,
 the spill path, parameter landing) is still a hand-written-machine-code-level risk and must be A/B tested case by case.
 
-### 8.2 The boundary of the interpreter oracle (IR passes and the backend separated)
+### 8.2 The boundary of the IR oracle (IR passes and the backend separated)
 
-* The IR passes (intra-block simplification, inlining, constant folding, LICM, address induction) have an oracle: the optimized IR is fed straight to `ir/interp.py`;
+* The IR passes (intra-block simplification, inlining, constant folding, LICM, address induction) have a structural
+  oracle: optimized IR round-trips through `compiler/irprint.zcr` and the benchmark suites compare native behavior;
 * Register allocation **does not**. Do not assume allocation is correct because "the IR regression passes".
   It is recommended to fix `--no-regalloc` as the backend debug switch and keep a
   dump format of `regalloc_proto` (slot→reg) for diffing.
@@ -709,8 +708,8 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
   `--opt` assembly checks to the tests (generated golden snapshots were later retired), and
   **do not** silently bless an allocation bug.
 * Every order inside the allocator is written as a total-order key; do not rely on any container iteration order
-  (zincar has no hash table, so it just misses this pit; the Python prototype must not use `set` iteration
-  order to make decisions either).
+  (zincar has no hash table, so it just misses this pit; the historical prototype could not rely on
+  unordered iteration to make decisions either).
 
 ### 8.4 The assembler
 
@@ -751,21 +750,19 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 
 | File | Role |
 |---|---|
-| `irparse.py` | read-only IR parsing |
-| `regalloc.py` | CFG, liveness, linear scanning; the name mode plus the per-def vreg/reach-defs mode |
-| `estimate.py` | ranges/spills/peaks/emission cost for the 8 cases; `--asm` calibrates against the real `.s` |
-| `breakdown.py` | classifies the hot-loop stack accesses by within-block/across-block |
-| `emit_demo.py` | the emission plan table of a single function |
-| `check.py` | CFG/reach-defs/determinism self-check (568 functions) |
-| `reproduce.zcr` | rebuilds `.ir`/`.s` in one step and runs the two reports |
+| `reproduce.zcr` | rebuilds `.ir`/`.s` in one step |
+| `RESULTS.md` | recorded results from the historical prototype analysis |
+
+The historical analysis scripts were retired with the old toolchain;
+their measurements remain in `RESULTS.md` and this document.
 
 ```sh
 sh tools/bootstrap.sh
 bin/zincar run experiments/regalloc_proto/reproduce.zcr --raw -- "$PATH"
 ```
 
-The prototype **is not** the backend: `emit_demo.py` only prints the emission plan and does not produce an assemblable `.s`;
-the cost model of `estimate.py` explicitly does not include the x0 cache / single-use omission of the current backend,
+The prototype **is not** the backend: its emission-plan demo only printed a plan and did not produce an assemblable `.s`;
+its cost model explicitly did not include the x0 cache / single-use omission of the current backend,
 so the baseline stack-access count is 5%–25% higher than the real `.s`. The hard gate of acceptance C uses the **real `.s`**
 count, not the model.
 
@@ -777,13 +774,13 @@ count, not the model.
    a spill at the call site?~~ **Decided (non-leaf allocation)**: 9 callee-saved registers `x19..x27`,
    zero moves at the call site; save/restore uses `stur/ldur`, and the assembler is unchanged.
 2. ~~The final spelling of `--no-regalloc` and its test ownership~~ **Decided**: `--no-regalloc`,
-   a standalone script `tests/regalloc.sh`, not mixed into the default goldens.
+   a standalone native suite `tests/regalloc.zcr`, not mixed into the default structural expectations.
 3. ~~Whether the leaf-function increment is worth releasing on its own~~ **Landed (leaf-function and non-leaf allocation)**: the leaf functions cover
    3/8 of the target hot loops (list +59% / strscan +38% / matrix +28%); across all functions
    it also takes arith −32.7% / branch −14.9% / calls −19.4%, with a partial miss on bits/fib.
 4. The final rule of the spill heuristic: today "latest end first + parameter protection";
    if there is a spill with 9 callee-saved registers, re-evaluate "weighting by execution frequency/loop depth",
-   but that needs real loop-nesting information (which `breakdown.py`'s natural loops already have).
+   but that needs real loop-nesting information (which the historical prototype's natural-loop analysis already had).
 5. Whether to compress the frame: the slots of the register homes still stay in the frame (the numbering is not compressed),
    which is simple but wastes stack; compression would change every slot offset, so it is left until allocation has stabilized.
 6. The pool and the call-site spill strategy of x86-64; shared analysis, separate emission.

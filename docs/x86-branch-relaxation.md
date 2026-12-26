@@ -35,7 +35,7 @@ median wall time, not a performance guarantee.
 Both compiler images emitted identical assembly for the same test program. The
 additional layout work makes this a size option, not a faster default build.
 
-`python3 -I -B tests/branch_relax.py /path/to/zincar-as` checks all three image
-formats, displacement boundaries in both directions, cascading shrinks,
+`./bin/zincar test asm` and the native `asm`/`zincaras` suites check the three
+image formats, displacement boundaries in both directions, cascading shrinks,
 numeric and cross-section jumps, final data and relocation addresses, stack
 metadata and native process execution on an x86-64 host.

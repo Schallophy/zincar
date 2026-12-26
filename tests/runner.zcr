@@ -281,7 +281,7 @@ fn runner_finish(code, scratch, env, keep) i64 {
 // Context block: keeps start() to three arguments.
 // +0 nbuf +8 abuf +16 kinds +24 scratch +32 logs +40 outs +48 sdirs +56 tools
 // +64 pids +72 pkind +80 pidx +88 z1 +96 zas +104 tflag +112 target +120 path
-// +128 python +136 update +144 env +152 prepared_build_only +160 status
+// +128 reserved +136 update +144 env +152 prepared_build_only +160 status
 // Run argv with stdout/stderr appended to logp. The file must already exist (an empty
 // file is enough); sys_open here only opens it for writing. Returns the child pid.
 fn spawn_logged(argv, env, logp) i64 {
@@ -322,7 +322,7 @@ fn start(ctx, i, slots) i64 {
     let tflag = get64(ctx + 104);
     let target = get64(ctx + 112);
     let path = get64(ctx + 120);
-    let python = get64(ctx + 128);
+    let reserved = get64(ctx + 128);
     let update = get64(ctx + 136);
     let env = get64(ctx + 144);
     let prepared_build_only = get64(ctx + 152);
@@ -383,7 +383,7 @@ fn start(ctx, i, slots) i64 {
         put64(eav + 16, sd);
         put64(eav + 24, target);
         put64(eav + 32, path);
-        put64(eav + 40, python);
+        put64(eav + 40, reserved);
         put64(eav + 48, 0);
         var a = 0;
         while (get8(arg + a) != 0) { a = a + 1; }
@@ -403,7 +403,7 @@ fn start(ctx, i, slots) i64 {
             put64(bav + 32, sd);
             put64(bav + 40, target);
             put64(bav + 48, path);
-            put64(bav + 56, python);
+            put64(bav + 56, reserved);
             put64(bav + 64, 0);
             if (prepared_build_only != 0) {
                 put64(bav + 64, "prepared-only");
@@ -457,7 +457,7 @@ fn main(hp, sp) i64 {
     let toolsdir = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
-    let python = zcr_argv(sp, 5);
+    let reserved = zcr_argv(sp, 5);
     var jobs = parse_i64(zcr_argv(sp, 6));
     if (jobs < 1) { jobs = 1; }
 
@@ -751,7 +751,7 @@ fn main(hp, sp) i64 {
             put64(bav + 16, target);
             put64(bav + 24, tz1);
             put64(bav + 32, tzas);
-            put64(bav + 40, python);
+            put64(bav + 40, reserved);
             put64(bav + 48, 0);
             boot_pid = spawn_logged(bav, env, boot_log);
             if (boot_pid < 0) {
@@ -794,7 +794,7 @@ fn main(hp, sp) i64 {
     put64(ctx + 104, tflag);
     put64(ctx + 112, target);
     put64(ctx + 120, path);
-    put64(ctx + 128, python);
+    put64(ctx + 128, reserved);
     put64(ctx + 136, update);
     put64(ctx + 144, env);
     put64(ctx + 152, prepared_build_only);

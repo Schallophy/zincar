@@ -383,10 +383,9 @@ argument registers. There is no SEH unwind metadata or general C FFI.
   returns `-EIO`. Those two imports are emitted only when the module uses `monotonic_ns`.
   `open_append` uses `CreateFileW(OPEN_ALWAYS)` with `FILE_APPEND_DATA` (read/write/delete
   sharing, non-inheritable handle), so every `WriteFile` on the handle appends at the current
-  end without `SetFilePointer`; the existing `CreateFileW` import covers it. The IR interpreter
-  uses the same `CreateFileW` access/creation modes and wraps the handle with
-  `msvcrt.open_osfhandle` in binary mode without CRT `_O_APPEND`, preserving binary bytes and
-  the existing fd close lifecycle; Win32 failures map to negative errno values.
+  end without `SetFilePointer`; the existing `CreateFileW` import covers it. The native
+  Windows implementation preserves binary bytes and the existing fd close lifecycle;
+  Win32 failures map to negative errno values.
   Handles 0/1/2 refer to the standard streams; closing those is a no-op.
   Other file descriptors are native HANDLEs. I/O is byte-oriented, with
   no automatic newline or console code-page conversion.
@@ -403,8 +402,8 @@ argument registers. There is no SEH unwind metadata or general C FFI.
   not prevent Windows from resolving reparse points in intermediate components.
   Ordinary file opens always keep their normal following behavior; referencing
   directory operations no longer changes File reads. Native enumeration uses
-  `FileIdBothDirectoryInfo` on the same handle. Directory enumeration in the
-  Windows IR interpreter is explicitly unavailable (`-38`), not emulated by
+  `FileIdBothDirectoryInfo` on the same handle. Unsupported targets report
+  directory enumeration explicitly unavailable (`-38`), not emulated by
   reopening a path.
 - A 4 KiB page per active directory holds a cursor and OS records until
   `close`. Reads emit only complete packed UTF-8 entries; `-22` if no entry
@@ -428,11 +427,11 @@ argument registers. There is no SEH unwind metadata or general C FFI.
 Doing it the other way round (writing the file format first, thinking about the syscalls later) yields artifacts
 that `file` recognizes and that crash on the first run, and it is impossible to see which layer the crash is in.
 
-The criteria of this page are split in two: `tests/target.sh` guards the target abstraction (the default and the
+The criteria of this page are split in two: `tests/target.zcr` guards the target abstraction (the default and the
 explicit value give the same artifact, an unknown target is rejected the same way, the IR is target-independent);
-`tests/macho.sh` guards the packaging (both sides byte-for-byte identical, `file` recognizes it, `lief` field by field).
+`tests/macho.zcr` guards the packaging (both sides byte-for-byte identical, `file` recognizes it, field by field).
 
-### 5.1 Why a green `tests/macho.sh` does not mean "it runs on a Mac"
+### 5.1 Why a green `tests/macho.zcr` does not mean "it runs on a Mac"
 
 The Linux kernel does not understand Mach-O, so this suite **cannot execute the artifacts**. What it can pin down is:
 
@@ -444,7 +443,7 @@ The Linux kernel does not understand Mach-O, so this suite **cannot execute the 
 | The default artifact has not changed by a single byte | how the stack and mmap behave on a real kernel |
 
 The last mile has to be verified on a Mac (see [`MAC.md`](../MAC.md)): `file` confirms the
-format, `./prog; echo $?` is compared against the interpreter.
+format, `./prog; echo $?` is compared against the expected result.
 
 ### Compiler source paths on Windows
 
