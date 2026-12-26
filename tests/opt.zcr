@@ -482,5 +482,93 @@ fn main(hp, sp) i64 {
     opt_rc(st, "power-of-two division and remainder match truncating semantics",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
+    // Keep the calls for IR assertions, independently of pure-call DCE.
+    tst_out("[IPA] Fixed-point call graph, open inputs, and observable effects\n");
+    let ipa_chain = "fn leaf(x: i64) i64 { return x + 1; }\nfn mid(x: i64) i64 { return leaf(x) + 14; }\nfn top(x: i64) i64 { return mid(x) + 17; }\nfn main() i64 { return top(10); }\nfn sentinel() i64 { return 7; }\n";
+    if (tst_write_str(src, ipa_chain, env) != 0) { tst_bad(st, "cannot write IPA chain"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "constant argument and return facts traverse multiple call edges",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "call top(10)") == 1 &&
+              opt_count(body, bn, "ret 42") == 1);
+    opt_rc(st, "constant chain agrees at run time",
+           opt_run(z1, zas, src, tflag, env, "--no-inline", "--no-dce", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_wide = "fn wide(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64) i64 { return a+b+c+d+e+f+g; }\nfn main() i64 { return wide(1,2,3,4,5,6,21); }\nfn sentinel() i64 { return 7; }\n";
+    if (tst_write_str(src, ipa_wide, env) != 0) { tst_bad(st, "cannot write wide IPA call"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "wide", body, 65535);
+    opt_check(st, "all seven parameter facts reach the callee",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "ret 42") == 1);
+    opt_rc(st, "seven-parameter call agrees at run time",
+           opt_run(z1, zas, src, tflag, env, "--no-inline", "--no-dce", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    // More than 2048 functions must still participate. A chain of wrappers
+    // exercises reverse call edges without making a single giant basic block.
+    var ip = tst_append(casbuf, 0, "fn p0(x:i64) i64 { return x + 1; }\n");
+    var ii = 1;
+    while (ii < 2050) {
+        ip = tst_append(casbuf, ip, "fn p");
+        ip = tst_append_dec(casbuf, ip, ii);
+        ip = tst_append(casbuf, ip, "(x:i64) i64 { return p");
+        ip = tst_append_dec(casbuf, ip, ii - 1);
+        ip = tst_append(casbuf, ip, "(x) + 1; }\n");
+        ii = ii + 1;
+    }
+    ip = tst_append(casbuf, ip, "fn main() i64 { return p2049(-2008); }\nfn sentinel() i64 { return 7; }\n");
+    if (tst_write_n(src, casbuf, ip, env) != 0) { tst_bad(st, "cannot write large IPA graph"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "constant return propagation crosses the old module limit",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "ret 42") == 1);
+    opt_rc(st, "large graph agrees at run time",
+           opt_run(z1, zas, src, tflag, env, "--no-inline", "--no-dce", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_mixed = "fn add(x:i64) i64 { return x+1; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=12; return add(8)+add(19)+add(p[0]); }\nfn sentinel() i64 { return 7; }\n";
+    if (tst_write_str(src, ipa_mixed, env) != 0) { tst_bad(st, "cannot write mixed IPA calls"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "add", body, 65535);
+    opt_check(st, "conflicting constants and runtime inputs keep the parameter dynamic",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "p0 + 1") == 1);
+    opt_rc(st, "mixed calls agree at run time",
+           opt_run(z1, zas, src, tflag, env, "--no-inline", "--no-dce", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_effect = "fn effect(p:*i64) i64 { p[0]=35; return 7; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=0; let n=effect(p); return p[0]+n; }\nfn sentinel() i64 { return 7; }\n";
+    if (tst_write_str(src, ipa_effect, env) != 0) { tst_bad(st, "cannot write effectful IPA call"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "a known return does not remove the effectful call",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "call effect(") == 1 &&
+              opt_count(body, bn, " + 7") == 1);
+    opt_rc(st, "effectful call still writes its result",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_cycle = "fn rec(n:i64) i64 { if n==0 { return 2; } return rec(n-1)+2; }\nfn loop(n:i64) i64 { var j=0; var a=0; while j<n { a=a+j; j=j+1; } return a; }\nfn main() i64 { return rec(5)+loop(8)+2; }\n";
+    if (tst_write_str(src, ipa_cycle, env) != 0) { tst_bad(st, "cannot write recursive IPA case"); return tst_summary(st, "opt"); }
+    opt_rc(st, "recursive and loop-carried results stay dynamic",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    let ipa_trap = "fn checked(i:i64) i64 { var a:[1]i64=[]; a[i]=5; return 42; }\nfn main() i64 { let p:*i64=alloc(8); p[0]=2; return checked(p[0]); }\n";
+    if (tst_write_str(src, ipa_trap, env) != 0) { tst_bad(st, "cannot write trapping IPA call"); return tst_summary(st, "opt"); }
+    opt_rc(st, "a known return does not elide the bounds trap",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 1);
+
+    let ipa_cabi = "export \"C\" fn exposed(x:i64) i64 { return x+1; }\nexport \"C\" fn entry() i64 { return exposed(41); }\n";
+    if (tst_write_str(src, ipa_cabi, env) != 0) { tst_bad(st, "cannot write hosted IPA case"); return tst_summary(st, "opt"); }
+    let cav = alloc(8 * 8);
+    put64(cav, z1); put64(cav + 8, src); put64(cav + 16, "--target=linux-x86_64");
+    put64(cav + 24, "--c-abi"); put64(cav + 32, "--no-inline");
+    put64(cav + 40, "--backend=llvm"); put64(cav + 48, "--emit=llvm"); put64(cav + 56, 0);
+    r = tst_capture(cav, env, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    opt_check(st, "hosted callers prevent closed-world parameter specialization",
+              tst_code(r) == 0 && opt_count(ir, n, "add i64 %") == 1 &&
+              opt_count(ir, n, "ret i64 42") == 0);
+
     return tst_summary(st, "opt");
 }

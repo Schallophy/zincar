@@ -8,6 +8,7 @@
 // Tables are fixed-size indexed by tN (< TMP_MAX); over-cap names are skipped,never errored.
 // Epoch stamps invalidate table entries at block boundaries without clearing the arrays.
 include "ir.zcr";
+include "fnmeta.zcr";
 // Value table: [tag, num, epoch], 24 bytes per entry; only constants are recorded (tag is always 0).
 // Count table: [count, epoch], 16 bytes per entry; the epoch switches per "counting round",
 // which saves clearing the whole table for every function.
@@ -1226,8 +1227,14 @@ fn opt_mul_norm(f,cc){
   }
   return 0;
 }
-const OPT_IPA_P=6;
-const OPT_IPA_MAX=2048;
+// Interprocedural constant propagation. Solve over the entire direct-call graph
+// before changing any instructions. Facts have a monotone three-state lattice:
+// 0 = not yet observed, 1 = one constant, 2 = dynamic/conflicting. A pending
+// value is not a proof: seed unresolved facts as dynamic and drain once more
+// before using any result. No call graph cloning or recursive evaluation.
+const IPA_ROW_BYTES = 48;
+const IPA_EDGE_BYTES = 16;
+const IPA_STATE_BYTES = 80;
 fn opt_ipa_sub(y,j,t){
  var s=0;
  while(s<3){if(vtag(y+32,s)==2&&vnum(y+32,s)==j){vset(y+32,s,1,t);}s=s+1;}
@@ -1236,77 +1243,269 @@ fn opt_ipa_sub(y,j,t){
 fn opt_ipa_max(ff){
  var mx=0-1;var x=fn_head(ff);
  while(x!=0){
-  if(ik(x)!=10&&i_dst(x)>mx){mx=i_dst(x);}
+  if(i_isdef(x)&&i_dst(x)>mx){mx=i_dst(x);}
   var s=0;while(s<3){if(vtag(x+32,s)==1&&vnum(x+32,s)>mx){mx=vnum(x+32,s);}s=s+1;}
   if(ik(x)==9||ik(x)==13){let ap=i_argp(x);var q=0;while(q<i_nargs(x)){if(get64(ap+q*16)==1&&get64(ap+q*16+8)>mx){mx=get64(ap+q*16+8);}q=q+1;}}
   x=i_next(x);
  }
  return mx;
 }
-fn opt_ipa_calls(f,fr,ht,st,cv,hs){
- var x=fn_head(f);
- while(x!=0){
-  if(ik(x)==9){
-   let nm=i_f1(x);var k=((nm>>4)^(nm>>13))&(hs-1);var idx=0-1;
-   while(get64(ht+k*16)!=0){if(get64(ht+k*16)==nm){idx=get64(ht+k*16+8)-1;break;}k=(k+1)&(hs-1);}
-   if(idx>=0){
-    let cf=get64(fr+idx*8);
-    if(fn_np(cf)==i_nargs(x)&&fn_np(cf)<=OPT_IPA_P){
-     let ap=i_argp(x);var j=0;
-     while(j<i_nargs(x)){
-      let p=idx*OPT_IPA_P+j;
-      if(get64(ap+j*16)==0){let v=get64(ap+j*16+8);if(get8(st+p)==0){put8(st+p,1);put64(cv+p*8,v);}else if(get8(st+p)==1&&get64(cv+p*8)!=v){put8(st+p,2);}}else{put8(st+p,2);}
-      j=j+1;
-     }
-    }
-   }
-  }
-  x=i_next(x);
+// Map canonical IR name records to rows; identity is the same lookup used by
+// fn_find. Row: function, parameter facts, return fact, reverse edges, queued.
+fn ipa_lookup(s,name){
+ let table=get64(s);let cap=get64(s+16);
+ var k=((name>>4)^(name>>13))&(cap-1);
+ while(get64(table+k*16)!=0){
+  if(get64(table+k*16)==name){return get64(table+k*16+8);}
+  k=(k+1)&(cap-1);
  }
  return 0;
 }
-fn opt_ipa_apply(h,ff,st,cv,i,np){
- var any=0;var j=0;
- while(j<np){if(get8(st+i*OPT_IPA_P+j)==1){any=1;}j=j+1;}
- if(any==0){return 0;}
- var mx=opt_ipa_max(ff);
- if(mx+np>=TMP_MAX){return 0;}
- var old=fn_head(ff);j=0;
+fn ipa_insert(s,name,row){
+ let table=get64(s);let cap=get64(s+16);
+ var k=((name>>4)^(name>>13))&(cap-1);
+ while(get64(table+k*16)!=0){k=(k+1)&(cap-1);}
+ put64(table+k*16,name);put64(table+k*16+8,row);
+}
+fn ipa_join(p,tag,value){
+ let old=get64(p);
+ if(tag==0||old==2){return 0;}
+ if(old==0){put64(p,tag);put64(p+8,value);return 1;}
+ if(tag==2||get64(p+8)!=value){put64(p,2);return 1;}
+ return 0;
+}
+// At most one entry per function is queued at any time.
+fn ipa_enqueue(s,row){
+ if(get64(row+40)!=0){return 0;}
+ let tail=get64(s+48);let n=get64(s+24);
+ put64(get64(s+32)+tail*8,row);
+ put64(s+48,(tail+1)%n);put64(s+56,get64(s+56)+1);put64(row+40,1);
+ return 0;
+}
+fn ipa_dequeue(s){
+ let head=get64(s+40);let n=get64(s+24);
+ let row=get64(get64(s+32)+head*8);
+ put64(s+40,(head+1)%n);put64(s+56,get64(s+56)-1);put64(row+40,0);
+ return row;
+}
+fn ipa_arg(s,row,j,tag,value){
+ if(ipa_join(get64(row+8)+j*16,tag,value)){ipa_enqueue(s,row);}
+ return 0;
+}
+fn ipa_ret(s,row,tag,value){
+ if(ipa_join(row+16,tag,value)){
+  var e=get64(row+32);
+  while(e!=0){ipa_enqueue(s,get64(e));e=get64(e+8);}
+ }
+ return 0;
+}
+// Non-SSA temporaries only carry facts inside the block where they were
+// defined. Parameter facts are immutable across blocks. A read with no local
+// definition is dynamic, not pending.
+fn ipa_value(s,row,tag,num,out){
+ if(tag==0){put64(out,num);return 1;}
+ if(tag==2){
+  let p=get64(row+8)+num*16;put64(out,get64(p+8));return get64(p);
+ }
+ let p=get64(s+64)+num*24;
+ if(get64(p+16)!=get64(s+72)){put64(out,0);return 2;}
+ put64(out,get64(p+8));return get64(p);
+}
+fn ipa_slot(s,row,x,j,out){
+ return ipa_value(s,row,vtag(x+32,j),vnum(x+32,j),out);
+}
+fn ipa_define(s,num,tag,value){
+ let p=get64(s+64)+num*24;
+ put64(p,tag);put64(p+8,value);put64(p+16,get64(s+72));
+}
+fn ipa_new_block(s){put64(s+72,get64(s+72)+1);}
+fn ipa_write_slot(s,row,x,j,out){
+ if(ipa_slot(s,row,x,j,out)==1){vset(x+32,j,0,get64(out));}
+}
+fn ipa_binary(s,row,x,a,b,apply){
+ let ta=ipa_slot(s,row,x,0,a);let tb=ipa_slot(s,row,x,1,b);
+ if(apply){
+  if(ta==1){vset(x+32,0,0,get64(a));}
+  if(tb==1){vset(x+32,1,0,get64(b));}
+ }
+ if(ta==2||tb==2){return 2;}
+ if(ta==0||tb==0){return 0;}
+ // Share the conservative integer evaluator with the CFG pass. In particular
+ // division, out-of-range shifts and target-dependent floats stay dynamic.
+ if(cfg_eval_op(i_f1(x),get64(a),get64(b),a)){return 1;}
+ return 2;
+}
+// A known return value does not prove that the callee is pure or terminating.
+// Preserve the call, including all its arguments and possible side effects and
+// traps. Only replace its result with a constant definition after it returns.
+fn ipa_split_call(h,f,x,value){
+ let d=i_dst(x);let after=i_next(x);
+ let nd=halloc(h,120);zcr_memset(nd,0,120);
+ put64(nd,1);put64(nd+8,d);put64(nd+24,value);put64(nd+96,get64(x+96));
+ put64(nd+104,after);put64(x+104,nd);put64(x+8,0-1);
+ if(fn_tail(f)==x){put64(f+32,nd);}
+}
+fn ipa_call(h,s,row,x,a,apply){
+ var target=0;
+ if(ik(x)==9){target=ipa_lookup(s,i_f1(x));}
+ let nargs=i_nargs(x);
+ if(target!=0&&fn_np(get64(target))!=nargs){
+  // Invalid arity must not produce an optimistic summary.
+  if(apply==0){
+   var j=0;
+   while(j<fn_np(get64(target))){ipa_arg(s,target,j,2,0);j=j+1;}
+  }
+  target=0;
+ }
+ let ap=i_argp(x);
+ var j=0;
+ while(j<nargs){
+  let tag=ipa_value(s,row,get64(ap+j*16),get64(ap+j*16+8),a);
+  let value=get64(a);
+  if(apply){
+   if(tag==1){put64(ap+j*16,0);put64(ap+j*16+8,value);}
+  }else if(target!=0){ipa_arg(s,target,j,tag,value);}
+  j=j+1;
+ }
+ if(i_dst(x)>=0){
+  let d=i_dst(x);var tag=2;var value=0;
+  if(target!=0){tag=get64(target+16);value=get64(target+24);}
+  ipa_define(s,d,tag,value);
+  if(apply&&tag==1){ipa_split_call(h,get64(row),x,value);}
+ }
+}
+fn ipa_scan(h,s,row,apply){
+ let a=alloc(8);let b=alloc(8);put64(a,0);put64(b,0);
+ ipa_new_block(s);
+ var x=fn_head(get64(row));
+ while(x!=0){
+  let next=i_next(x);let k=ik(x);
+  if(k==1){ipa_define(s,i_dst(x),1,i_imm(x));}
+  else if(k==2){
+   let tag=ipa_slot(s,row,x,0,a);
+   ipa_define(s,i_dst(x),tag,get64(a));
+   if(apply&&tag==1){opt_to_const(x,get64(a));}
+  }else if(k==3){
+   let tag=ipa_binary(s,row,x,a,b,apply);
+   ipa_define(s,i_dst(x),tag,get64(a));
+   if(apply&&tag==1){opt_to_const(x,get64(a));}
+  }else if(k==9||k==13){ipa_call(h,s,row,x,a,apply);}
+  else if(k==10){
+   var tag=2;
+   if(i_dst(x)==0){tag=ipa_slot(s,row,x,0,a);}
+   if(apply){
+    if(tag==1){vset(x+32,0,0,get64(a));}
+   }else{ipa_ret(s,row,tag,get64(a));}
+   ipa_new_block(s);
+  }else if(k==5){if(apply){ipa_write_slot(s,row,x,1,a);}}
+  else if(k==6||k==7||k==8){ipa_new_block(s);}
+  else if(i_isdef(x)!=0){ipa_define(s,i_dst(x),2,0);}
+  x=next;
+ }
+}
+fn ipa_solve(h,s){
+ while(get64(s+56)!=0){let row=ipa_dequeue(s);ipa_scan(h,s,row,0);}
+}
+// Preserve constants in the remaining positions (e.g. a Load base or
+// Branch condition) that require a temporary rather than an immediate.
+fn ipa_param_used(f,j){
+ var y=fn_head(f);
+ while(y!=0){
+  var s=0;
+  while(s<3){if(vtag(y+32,s)==2&&vnum(y+32,s)==j){return 1;}s=s+1;}
+  if(ik(y)==9||ik(y)==13){
+   let ap=i_argp(y);var q=0;
+   while(q<i_nargs(y)){if(get64(ap+q*16)==2&&get64(ap+q*16+8)==j){return 1;}q=q+1;}
+  }
+  y=i_next(y);
+ }
+ return 0;
+}
+fn ipa_materialize(h,row){
+ let f=get64(row);let np=fn_np(f);let params=get64(row+8);
+ var j=0;var mx=0-1;var initialized=0;
  while(j<np){
-  if(get8(st+i*OPT_IPA_P+j)==1){
-   mx=mx+1;let nd=halloc(h,120);zcr_memset(nd,0,120);
-   put64(nd,1);put64(nd+8,mx);put64(nd+24,get64(cv+(i*OPT_IPA_P+j)*8));
+  if(get64(params+j*16)==1&&ipa_param_used(f,j)!=0){
+   if(!initialized){mx=opt_ipa_max(f);initialized=1;}
+   if(mx+1>=TMP_MAX){return 0;}
+   mx=mx+1;let old=fn_head(f);let nd=halloc(h,120);zcr_memset(nd,0,120);
+   put64(nd,1);put64(nd+8,mx);put64(nd+24,get64(params+j*16+8));
    if(old!=0){put64(nd+96,get64(old+96));}
-   put64(nd+104,old);
-   if(old!=0){put64(ff+24,nd);}else{put64(ff+24,nd);put64(ff+32,nd);}
-   old=nd;
-   var y=nd;while(y!=0){opt_ipa_sub(y,j,mx);y=i_next(y);}
+   put64(nd+104,old);put64(f+24,nd);if(old==0){put64(f+32,nd);}
+   var y=old;while(y!=0){opt_ipa_sub(y,j,mx);y=i_next(y);}
   }
   j=j+1;
  }
  return 0;
 }
 fn opt_ipa(h){
- if(c_abi(h)!=0){return 0;}
- let nf=ir_fn_count(h);if(nf<=0||nf>OPT_IPA_MAX){return 0;}
- let hs=OPT_IPA_MAX*2;
- let ht=alloc(OPT_IPA_MAX*32);zcr_memset(ht,0,OPT_IPA_MAX*32);
- let fr=alloc(OPT_IPA_MAX*8);var i=0;var f=fns(h);
- while(f!=0&&i<nf){
-  put64(fr+i*8,f);let nm=fn_name(f);var k=((nm>>4)^(nm>>13))&(hs-1);
-  while(get64(ht+k*16)!=0){k=(k+1)&(hs-1);}
-  put64(ht+k*16,nm);put64(ht+k*16+8,i+1);i=i+1;f=get64(f);
+ if(c_abi(h)!=0){return 0;} // Exported functions and indirect calls have open callers.
+ let n=ir_fn_count(h);if(n<=0){return 0;}
+ // Count actual records; no arbitrary function or parameter threshold.
+ var np=0;var nc=0;var mx=0;var f=fns(h);
+ while(f!=0){
+  np=np+fn_np(f);let fm=opt_ipa_max(f);if(fm>mx){mx=fm;}
+  var x=fn_head(f);
+  while(x!=0){if(ik(x)==9){nc=nc+1;}x=i_next(x);}
+  f=get64(f);
  }
- let st=alloc(OPT_IPA_MAX*OPT_IPA_P);zcr_memset(st,0,OPT_IPA_MAX*OPT_IPA_P);
- let cv=alloc(OPT_IPA_MAX*OPT_IPA_P*8);zcr_memset(cv,0,OPT_IPA_MAX*OPT_IPA_P*8);
- f=fns(h);
- while(f!=0){opt_ipa_calls(f,fr,ht,st,cv,hs);f=get64(f);}
- i=0;
- while(i<nf){
-  let ff=get64(fr+i*8);let np=fn_np(ff);
-  if(np>0&&np<=OPT_IPA_P&&zcr_strcmp(sdata(fn_name(ff)),"main")!=0){opt_ipa_apply(h,ff,st,cv,i,np);}
+ let cap=fn_slot_count(n);
+ let map=fn_meta_alloc(cap*16);zcr_memset(map,0,cap*16);
+ let rows=fn_meta_alloc(n*IPA_ROW_BYTES);zcr_memset(rows,0,n*IPA_ROW_BYTES);
+ let params=fn_meta_alloc((np+1)*16);zcr_memset(params,0,(np+1)*16);
+ let edges=fn_meta_alloc((nc+1)*IPA_EDGE_BYTES);
+ let queue=fn_meta_alloc(n*8);
+ let temps=fn_meta_alloc((mx+1)*24);zcr_memset(temps,0,(mx+1)*24);
+ let s=alloc(IPA_STATE_BYTES);zcr_memset(s,0,IPA_STATE_BYTES);
+ put64(s,map);put64(s+8,rows);put64(s+16,cap);put64(s+24,n);put64(s+32,queue);put64(s+64,temps);
+ f=fns(h);var i=0;var p=0;
+ while(f!=0){
+  let row=rows+i*IPA_ROW_BYTES;put64(row,f);put64(row+8,params+p*16);
+  ipa_insert(s,fn_name(f),row);p=p+fn_np(f);
+  if(zcr_strcmp(sdata(fn_name(f)),"main")==0){
+   // The process entry has external arguments.
+   var j=0;while(j<fn_np(f)){ipa_arg(s,row,j,2,0);j=j+1;}
+  }
+  ipa_enqueue(s,row);i=i+1;f=get64(f);
+ }
+ i=0;var ne=0;
+ while(i<n){
+  let row=rows+i*IPA_ROW_BYTES;var x=fn_head(get64(row));
+  while(x!=0){
+   if(ik(x)==9){
+    let target=ipa_lookup(s,i_f1(x));
+    if(target!=0){
+     let e=edges+ne*IPA_EDGE_BYTES;put64(e,row);put64(e+8,get64(target+32));
+     put64(target+32,e);ne=ne+1;
+    }
+   }
+   x=i_next(x);
+  }
   i=i+1;
  }
+ ipa_solve(h,s);
+ // Pending means there is no proven returning value yet (for example an
+ // unresolved recursive component). Do not use it to justify a rewrite.
+ i=0;
+ while(i<n){
+  let row=rows+i*IPA_ROW_BYTES;let f=get64(row);var j=0;
+  while(j<fn_np(f)){
+   if(get64(get64(row+8)+j*16)==0){ipa_arg(s,row,j,2,0);}
+   j=j+1;
+  }
+  if(get64(row+16)==0){ipa_ret(s,row,2,0);}
+  i=i+1;
+ }
+ ipa_solve(h,s);
+ i=0;
+ while(i<n){
+  let row=rows+i*IPA_ROW_BYTES;
+  ipa_scan(h,s,row,1);ipa_materialize(h,row);
+  i=i+1;
+ }
+ fn_meta_free(temps,(mx+1)*24);fn_meta_free(queue,n*8);
+ fn_meta_free(edges,(nc+1)*IPA_EDGE_BYTES);fn_meta_free(params,(np+1)*16);
+ fn_meta_free(rows,n*IPA_ROW_BYTES);fn_meta_free(map,cap*16);
  return 0;
 }
 fn opt_u_inst(h,k,d,f1,im){
