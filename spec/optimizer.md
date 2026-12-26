@@ -39,11 +39,55 @@ require a single definition and exactly one read, which must mask off those
 bits. Integer checks emitted by the frontend are not replaced by a weaker
 source-level arithmetic contract.
 
+The adjacent-copy walk also composes integer add/subtract instructions with
+one constant operand into a single affine operation `±x + c`, using the IR's
+64-bit wrapping semantics. It requires an adjacent successor that either
+overwrites the intermediate destination or is its only reader. Explicit
+truncations, checks and control-flow boundaries remain separate instructions;
+the rewrite cannot cross them. A long chain collapses in one walk rather
+than requiring an optimization round for every composed pair.
+
 After local/loop passes, `cfg.zcr` applies dominance-checked constants and
 simplifies branches, unreachable blocks, trampolines and eligible joins.
 It does not speculate loads, syscalls, division, or other possibly
 observable operations. The object compiler's `--no-cfg` turns off only this
 pass for differential investigation; optimized JIT uses it as well.
+
+Dead-call elimination in `dce.zcr` proves a conservative subset of direct
+calls both effect-free and terminating before discarding an unused result or
+void call. A candidate must have only known non-trapping integer operations
+and forward control flow ending in a return; each direct callee must itself
+be proved. Loads, stores, allocation, division/remainder, floating operations,
+syscalls, unresolved/foreign calls, backward branches and recursive call
+cycles are not admitted to this proof. The analysis does not infer purity
+for hosted C ABI modules. Like inlining, removing a call can reduce resource
+use such as the final native stack reservation; the stack report describes
+the resulting program. Whole-function use counts (including loop back-edges)
+drive a deletion worklist, and another reachability walk removes callees
+or data made unreachable by the optimization.
+
+
+Interprocedural constant propagation computes monotone argument and result
+facts over the direct call graph before rewriting any instructions. Metadata
+is sized from the module's functions, parameters, and call edges, rather than
+a fixed function or arity threshold. Unknown values, conflicting callers,
+and unresolved recursive facts remain dynamic. Straight-line scalar leaves
+also have a call-site abstract evaluator: constant actual inputs can expose
+a constant result through a long call chain without copying function bodies
+or waiting for every callee's module-wide summary. A known return value does
+not prove a call is pure or terminating; the original call is still executed.
+Hosted C ABI functions have external callers and are not specialized by this
+closed-world pass.
+
+A stronger straight-line proof also summarizes single-parameter leaf results
+as `S*p0+C`, with `S` equal to -1, 0 or 1, using wrapping integer add/sub,
+copies and constants only. It rejects unproved reads, branches, loads,
+potentially trapping operations and every other effect. When inlining is
+enabled, a proved summary can replace a dynamic direct call with one scalar
+IR instruction rather than cloning a callee body. The existing reverse
+call graph and work queue visit each affected caller once to coalesce adjacent
+affine arithmetic. `--no-inline` keeps dynamic calls for diagnosis; constant
+propagation remains active independently.
 
 ## 0. Conclusion
 

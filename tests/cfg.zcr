@@ -215,7 +215,10 @@ fn main(hp, sp) i64 {
     cfg_rc(st, "different arms behaviour (expected 12)", rc, 12);
 
     tst_out("[5/6] Empty blocks, trampolines, labels\n");
-    let s7 = "fn nop(x: i64) i64 {\n    if (x > 0) { } else { }\n    return 41;\n}\nfn main() i64 { return nop(1) + nop(-1); }\n";
+    // Keep the empty arms but make each call observable. A constant return
+    // alone would allow the whole call to disappear through IPA + DCE and hide
+    // whether the CFG pass actually simplified its empty trampoline blocks.
+    let s7 = "var seen=0;\nfn nop(x: i64) i64 {\n    if (x > 0) { } else { }\n    seen=seen+1;\n    return 41;\n}\nfn main() i64 { return nop(1) + nop(-1) + seen - 2; }\n";
     if (tst_write_str(src, s7, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "cfg"); }
     r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
     if (tst_code(r) != 0) { tst_bad(st, "empty baseline failed"); return tst_summary(st, "cfg"); }
