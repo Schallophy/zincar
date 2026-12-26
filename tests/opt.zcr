@@ -321,10 +321,11 @@ fn main(hp, sp) i64 {
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 10);
 
     // A single-def copy of a parameter is just an alias; a multi-def one is not.
+    // Feed runtime loads and retain the helper so IPA and pure-call DCE cannot hide the copy test.
     tst_out("[9/17] Parameter copies fold, a redefined cursor keeps its copy\n");
-    let s9 = "fn usep(x: i64, y: i64) i64 {\n    let a: i64 = x;\n    let b: i64 = y;\n    return a + b;\n}\nfn curs(p: *i64) i64 {\n    var q: *i64 = p;\n    var s: i64 = 0;\n    while (s < 8) {\n        s = s + q[0];\n        q = q + 8;\n    }\n    return s;\n}\nfn main() i64 {\n    let b: *i64 = alloc(24);\n    b[0] = 1;\n    b[1] = 2;\n    b[2] = 5;\n    return usep(4, 5) + curs(b);\n}\n";
+    let s9 = "fn usep(x: i64, y: i64) i64 {\n    let a: i64 = x;\n    let b: i64 = y;\n    return a + b;\n}\nfn curs(p: *i64) i64 {\n    var q: *i64 = p;\n    var s: i64 = 0;\n    while (s < 8) {\n        s = s + q[0];\n        q = q + 8;\n    }\n    return s;\n}\nfn main() i64 {\n    let b: *i64 = alloc(40);\n    b[0] = 1;\n    b[1] = 2;\n    b[2] = 5;\n    b[3] = 4;\n    b[4] = 5;\n    return usep(b[3], b[4]) + curs(b);\n}\n";
     if (tst_write_str(src, s9, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
-    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
     bn = opt_fn_body(ir, n, "usep", body, 65535);
     opt_check(st, "the single-def parameter copies disappear",
@@ -434,8 +435,9 @@ fn main(hp, sp) i64 {
     tst_out("[14/17] Multi-constant IPA, REX byte stores, and counted copy-loop unrolling\n");
     let s15 = "fn rec(a: i64, b: i64, c: i64, d: i64) i64 {\n    return a * 1000 + b * 100 + c * 10 + d;\n}\nfn put4(p: *u8, v: i64) i64 {\n    p[0] = (v % 256).trunc_u8();\n    p[1] = ((v / 256) % 256).trunc_u8();\n    p[2] = ((v / 65536) % 256).trunc_u8();\n    p[3] = ((v / 16777216) % 256).trunc_u8();\n    return 0;\n}\nfn copyf(dest: *u8, src: *u8, n: i64) i64 {\n    var d: *u8 = dest;\n    var s: *u8 = src;\n    var c: u32 = n.trunc_u32();\n    while (1) {\n        let old0: *u8 = d;\n        d = old0 + 1;\n        let ptr1: *u8 = old0;\n        let old2: *u8 = s;\n        s = old2 + 1;\n        ptr1[0] = old2[0];\n        var next3: u32 = (c - 1).trunc_u32();\n        c = next3;\n        if (!(next3 != 0)) { break; }\n    }\n    return 0;\n}\nfn main() i64 {\n    if (rec(1, 2, 3, 4) != 1234) { return 1; }\n    let p: *u8 = alloc(64);\n    let vv: *i64 = alloc(8);\n    vv[0] = 17744;\n    put4(p, vv[0]);\n    if (p[0] != 80 || p[1] != 69 || p[2] != 0 || p[3] != 0) { return 2; }\n    let b: *u8 = alloc(32);\n    var i: i64 = 0;\n    while (i < 32) { b[i] = (i + 1).trunc_u8(); i = i + 1; }\n    copyf(b + 2, b, 5);\n    if (b[0] != 1 || b[1] != 2 || b[2] != 1 || b[3] != 2 || b[4] != 1 || b[5] != 2 || b[6] != 1) { return 3; }\n    var n: i64 = 1;\n    while (n <= 8) {\n        i = 0;\n        while (i < 32) { b[i] = (i + 11).trunc_u8(); i = i + 1; }\n        copyf(b + 16, b, n);\n        i = 0;\n        while (i < n) { if (b[16 + i] != ((i + 11) & 255).trunc_u8()) { return 4; } i = i + 1; }\n        n = n + 1;\n    }\n    return 42;\n}\n";
     if (tst_write_str(src, s15, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
-    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    r = opt_ir(z1, src, tflag, env, "--no-inline", "--no-dce", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
+    // Keep the now-unused helper for this isolated IPA shape assertion.
     bn = opt_fn_body(ir, n, "rec", body, 65535);
     opt_check(st, "constant IPA arguments fold the specialized body",
               bn > 0 && opt_count(body, bn, "ret 1234") == 1);
