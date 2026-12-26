@@ -1,6 +1,6 @@
 // Rebuild the .ir / .s of the 8 benches, run the two allocations and the emission plan.
 //
-//   PY=python3 tools/bootstrap.py        # once only
+//   sh tools/bootstrap.sh        # once only
 //   bin/zincar run experiments/regalloc_proto/reproduce.zcr --raw -- "$PATH"
 //
 // Optional argv: PATH [IR_OUT] [ASM_OUT] [CASES].
@@ -25,9 +25,9 @@ fn main(hp, sp) i64 {
     if (zcr_argc(sp) > 4) { cases_text = zcr_argv(sp, 4); }
 
     let z1 = alloc(512);
-    tl_cat(z1, ".build/bootstrap/macos-aarch64/zincar1", "");
+    tl_cat(z1, ".build/zincar1.aarch64", "");
     if (sys_access(z1, 0) != 0) {
-        tl_err("Missing .build/bootstrap/macos-aarch64/zincar1; run: PY=python3 tools/bootstrap.py first\n");
+        tl_err("Missing .build/zincar1.aarch64; run: sh tools/bootstrap.sh --install first\n");
         return 2;
     }
     let buf = alloc(CAP);
@@ -88,61 +88,6 @@ fn main(hp, sp) i64 {
         k = k + 1;
     }
 
-    // estimate.py/emit_demo.py are analysis tools (Python by decision), not drivers.
-    let py = alloc(64);
-    tl_cat(py, "python3", "");
-    let est = alloc(256);
-    tl_cat(est, "experiments/regalloc_proto/estimate.py", "");
-    let demo = alloc(256);
-    tl_cat(demo, "experiments/regalloc_proto/emit_demo.py", "");
-    let csv = alloc(1024);
-    var q = 0;
-    k = 0;
-    while (k < n) {
-        if (k > 0) { put8(csv + q, 44); q = q + 1; }
-        q = tl_append(csv, q, get64(cases + k * 8));
-        k = k + 1;
-    }
-    put8(csv + q, 0);
-
-    let eav = alloc(16 * 8);
-    put64(eav + 0, "/usr/bin/env");
-    put64(eav + 8, py);
-    put64(eav + 16, est);
-    put64(eav + 24, "--ir");
-    put64(eav + 32, ir_out);
-    put64(eav + 40, "--asm");
-    put64(eav + 48, asm_out);
-    put64(eav + 56, "--regs");
-    put64(eav + 64, "8");
-    put64(eav + 72, "--cases");
-    put64(eav + 80, csv);
-    put64(eav + 88, 0);
-
-    tl_out("== Full-function allocation (full-function register allocation), 8 registers\n");
-    if (tl_run(eav, env) != 0) { return 1; }
-
-    tl_out("\n== Leaf function increment (first increment basis), 8 caller-saved registers\n");
-    put64(eav + 72, "--leaf-only");
-    put64(eav + 80, "--cases");
-    put64(eav + 88, csv);
-    put64(eav + 96, 0);
-    if (tl_run(eav, env) != 0) { return 1; }
-
-    tl_out("\n== emission plan of list.walk\n");
-    let dav = alloc(16 * 8);
-    let listir = alloc(512);
-    tl_path(listir, ir_out, "list.ir");
-    put64(dav + 0, "/usr/bin/env");
-    put64(dav + 8, py);
-    put64(dav + 16, demo);
-    put64(dav + 24, listir);
-    put64(dav + 32, "walk");
-    put64(dav + 40, "L1");
-    put64(dav + 48, "--regs");
-    put64(dav + 56, "8");
-    put64(dav + 64, "--pool");
-    put64(dav + 72, "caller");
-    put64(dav + 80, 0);
-    return tl_run(dav, env);
+    tl_out("regalloc: generated IR and assembly for all selected benchmark cases\n");
+    return 0;
 }

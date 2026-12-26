@@ -3,13 +3,10 @@
 // Replaces tests/front.sh. After the freeze the Python frontend is no longer the
 // reference. The judges are:
 //   - the IR of fib/sum against the **hand-written** fib10/sum10;
-//   - the interpreter (frozen semantics oracle) vs the real program zincar compiles;
+//   - fixed semantic expectations against the real program zincar compiles;
 //   - the canonical IR form round-trips through zincar-ir;
 //   - error diagnostics and line-number mapping checked inline after normalizing
 //     the scratch path (position, category and message).
-//
-// Python appears only in ir/interp.py (the frozen oracle), driven through the
-// command line, never imported.
 //
 // argv[6] is the shard (1..4); without it every shard runs. The split exists because
 // macOS scans each new executable (~0.3s): one shard is one process, so test.sh can
@@ -619,7 +616,7 @@ fn fv_golden(st, tc, env, bufs, name, gold) i64 {
     return 0;
 }
 
-// [3/6] interpreter result vs the real program's exit code.
+// [3/6] Real program exit codes against fixed semantic expectations.
 fn fv_sem(st, tc, env, bufs, name, cas, scratch, ir) i64 {
     let bin = alloc(1024);
     fv_binpath(bin, scratch, "s", bufs);
@@ -628,28 +625,12 @@ fn fv_sem(st, tc, env, bufs, name, cas, scratch, ir) i64 {
     let d = alloc(1024);
     let eb = get64(bufs + B_EBUF);
     let stats = get64(bufs + B_STATS);
-    let r = fv_cc(tc, env, bufs, src, "--emit=ir", 0, ir);
-    if ((r >> 32) != 0) {
-        var p = tst_append(d, 0, name);
-        p = tst_append(d, p, ".zcr compilation failed");
-        put8(d + p, 0);
-        fv_bad(st, d, eb, tst_len(r));
-        return 0;
-    }
-    let av = alloc(4 * 8);
-    put64(av, get64(tc + 40));
-    put64(av + 8, "ir/interp.py");
-    put64(av + 16, ir);
-    put64(av + 24, 0);
-    let r2 = fv_cap(av, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1, eb, ER_CAP - 1, stats);
-    let want = tst_code(r2);
-    if (get64(stats) > 0) {
-        var p = tst_append(d, 0, name);
-        p = tst_append(d, p, ".ir interpretation failed");
-        put8(d + p, 0);
-        fv_bad(st, d, eb, get64(stats));
-        return 0;
-    }
+    var want = 0;
+    if (tst_eq(name, zcr_strlen(name), "fib", 3) != 0) { want = 55; }
+    if (tst_eq(name, zcr_strlen(name), "sum", 3) != 0) { want = 45; }
+    if (tst_eq(name, zcr_strlen(name), "gcd", 3) != 0) { want = 21; }
+    if (tst_eq(name, zcr_strlen(name), "logic", 5) != 0) { want = 7; }
+    if (tst_eq(name, zcr_strlen(name), "bits", 4) != 0) { want = 42; }
     let r3 = fv_cc(tc, env, bufs, src, 0, 0, cas);
     if ((r3 >> 32) != 0) {
         var p = tst_append(d, 0, name);
@@ -668,8 +649,6 @@ fn fv_sem(st, tc, env, bufs, name, cas, scratch, ir) i64 {
     }
     let got = fv_run(bin, env, 0, bufs);
     var p2 = tst_append(d, 0, name);
-    p2 = tst_append(d, p2, "  interpreter=");
-    p2 = tst_append_dec(d, p2, want);
     p2 = tst_append(d, p2, "  program=");
     p2 = tst_append_dec(d, p2, got);
     put8(d + p2, 0);
@@ -733,49 +712,11 @@ fn fv_ir_rt(st, tc, env, bufs, name, irpath, opt) i64 {
     return 0;
 }
 
-// [4b] one program: the --opt artifact round-trips and keeps the interpreter result.
+// [4b] one program: the --opt artifact round-trips.
 fn fv_opt(st, tc, env, bufs, scratch, name) i64 {
     let irp = alloc(1024);
     fv_join4(irp, scratch, name, ".opt.ir");
     fv_ir_rt(st, tc, env, bufs, name, irp, 1);
-
-    let base = alloc(1024);
-    fv_join4(base, scratch, name, ".base.ir");
-    let src = alloc(1024);
-    fv_join3(src, "examples/", name, ".zcr");
-    let eb = get64(bufs + B_EBUF);
-    let stats = get64(bufs + B_STATS);
-    let d = alloc(1024);
-    fv_cc(tc, env, bufs, src, "--emit=ir", "--no-opt", base);
-
-    let av = alloc(4 * 8);
-    put64(av, get64(tc + 40));
-    put64(av + 8, "ir/interp.py");
-    put64(av + 16, base);
-    put64(av + 24, 0);
-    let ra = fv_cap(av, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1, eb, ER_CAP - 1, stats);
-    let a = tst_code(ra);
-    put64(av + 16, irp);
-    let rb = fv_cap(av, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1, eb, ER_CAP - 1, stats);
-    let b = tst_code(rb);
-    if (a == b) {
-        var p = tst_append(d, 0, name);
-        p = tst_append(d, p, " interpreter (unoptimized=");
-        p = tst_append_dec(d, p, a);
-        p = tst_append(d, p, " / --opt=");
-        p = tst_append_dec(d, p, b);
-        p = tst_append(d, p, ") consistent");
-        put8(d + p, 0);
-        tst_ok(st, d);
-    } else {
-        var p = tst_append(d, 0, name);
-        p = tst_append(d, p, " --opt changed the semantics: unoptimized=");
-        p = tst_append_dec(d, p, a);
-        p = tst_append(d, p, ", optimized=");
-        p = tst_append_dec(d, p, b);
-        put8(d + p, 0);
-        tst_bad(st, d);
-    }
     return 0;
 }
 
@@ -887,7 +828,7 @@ fn fv_path_diag(st, tc, env, bufs, scratch, srcpath, emit, name, expect_base,
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: front.zcr <tools> <scratch> <target> <PATH> <python> [shard 1..4]\n");
+        tst_out("usage: front.zcr <tools> <scratch> <target> <PATH> <reserved> [shard 1..4]\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -997,7 +938,7 @@ fn main(hp, sp) i64 {
     // A failed merge_cases build is not fatal: fv_flush falls back to per-case compiles.
     fv_build(tc, env, bufs, "tests/lib/merge_cases.zcr", 0, p_cas, mc);
     if (toolok != 0) {
-        tst_ok(st, "frontend tooling ready (Python compiles seed only)");
+        tst_ok(st, "frontend tooling ready");
     } else {
         tst_bad(st, "zincar tool or seed build failed");
         return tst_summary(st, "front");
@@ -1043,7 +984,7 @@ fn main(hp, sp) i64 {
     }
 
     if (run1 != 0) {
-        tst_out("[3/6] semantics: interpreter result == exit code of the real program compiled by zincar\n");
+        tst_out("[3/6] semantics: real program exit codes against fixed expectations\n");
         let names = alloc(5 * 8);
         put64(names, "fib");
         put64(names + 8, "sum");

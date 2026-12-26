@@ -1,8 +1,8 @@
 // semantics.zcr — the semantic contract.
 //
 // Replaces tests/semantics.sh. The expected values are hand-written, not produced by
-// any implementation. The machine-code path goes through zincar1 / zincar-as; the
-// frozen interpreter is the second referee. Both must equal the constants.
+// any implementation. The machine-code path goes through zincar1 / zincar-as and
+// must equal those constants.
 
 include "lib/suite.zcr";
 
@@ -125,37 +125,10 @@ fn sem_run_case(st, tc, dir, label, src, want, paths, name, srcbuf, irbuf, outb,
     var ok1 = 0;
     if (rc1 == 0 && tst_eq(outb, n1, want, want_n)) { ok1 = 1; }
 
-    // Emit IR and write it out; the interpreter then runs the same program.
-    put64(av + 0, get64(tc + 0));       // zincar1
-    put64(av + 8, zcrp);
-    put64(av + 16, "--emit=ir");
-    put64(av + 24, get64(tc + 24));
-    put64(av + 32, 0);
-    r = tst_capture(av, env, irbuf, IR_CAP - 1);
-    if (tst_code(r) != 0) {
-        sem_fail(st, label, " (IR emission failed)");
-        return 0;
-    }
-    if (tst_write_n(irp, irbuf, tst_len(r), env) != 0) {
-        sem_fail(st, label, " (cannot write the IR)");
-        return 0;
-    }
-
-    // Interpreter.
-    put64(av + 0, get64(tc + 16));      // python3
-    put64(av + 8, "ir/interp.py");
-    put64(av + 16, irp);
-    put64(av + 24, 0);
-    r = tst_capture_all(av, env, out2b, OUT_CAP - 1);
-    let rc2 = tst_code(r);
-    let n2 = tst_trim_nl(out2b, tst_len(r));
-    var ok2 = 0;
-    if (rc2 == 0 && tst_eq(out2b, n2, want, want_n)) { ok2 = 1; }
-
-    if (ok1 == 1 && ok2 == 1) {
+    if (ok1 == 1) {
         sem_ok_case(st, label, want);
     } else {
-        sem_bad_case(st, label, want, outb, n1, rc1, out2b, n2, rc2);
+        sem_bad_case(st, label, want, outb, n1, rc1, out2b, 0, 0);
     }
     return 0;
 }
@@ -163,7 +136,7 @@ fn sem_run_case(st, tc, dir, label, src, want, paths, name, srcbuf, irbuf, outb,
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: semantics.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: semantics.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -200,7 +173,7 @@ fn main(hp, sp) i64 {
 
     tst_out("[1/4] Build: seed1 / seed-as -> zincar1 / zincar-as\n");
     if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
-        tst_ok(st, "Semantic test tool ready (Python only compiles the seed)");
+        tst_ok(st, "Semantic test tool ready");
     } else {
         tst_bad(st, "Tool build failed");
         return tst_summary(st, "semantics");
@@ -224,7 +197,7 @@ fn main(hp, sp) i64 {
 
     tst_out("[2/4] i64 boundary: the minimum value must be representable, and overflow must wrap around\n");
     sem_run_case(st, tc, scratch, "i64 bounds and wraparound", bounds, bounds_want, paths, name, srcbuf, irbuf, outb, out2b, env);
-    sem_run_case(st, tc, scratch, "typed integer literals: native and interpreter", typedlit, "typed ok", paths, name, srcbuf, irbuf, outb, out2b, env);
+    sem_run_case(st, tc, scratch, "typed integer literals: native output", typedlit, "typed ok", paths, name, srcbuf, irbuf, outb, out2b, env);
 
     tst_out("[3/4] Division and modulo: truncate toward zero; remainder has the same sign as the dividend\n");
     sem_run_case(st, tc, scratch, "Modulo with negative operands", modulo, modulo_want, paths, name, srcbuf, irbuf, outb, out2b, env);

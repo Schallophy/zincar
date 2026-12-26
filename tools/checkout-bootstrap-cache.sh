@@ -38,7 +38,7 @@ if [ "$mode" = record ]; then
 elif [ "$mode" = check ]; then
     sh tools/bootstrap.sh --verify-sources "$manifest"
 fi
-set -- "$manifest" bin/zincar tools/tool_policy.py tools/checkout-bootstrap-cache.sh
+set -- "$manifest" bin/zincar tools/tool-policy.sh tools/checkout-bootstrap-cache.sh
 for tool in ".build/zincar1$suffix" ".build/zincar1.base$suffix" ".build/zincar-as$suffix" \
             .build/test/zincar1 .build/test/zincar-as .build/test/zincar-be; do
     [ -s "$tool" ] && [ -x "$tool" ] && [ ! -L "$tool" ] || exit 1

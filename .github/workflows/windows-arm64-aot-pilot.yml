@@ -5,7 +5,6 @@ on:
   pull_request:
     paths:
       - '.github/workflows/windows-arm64-aot-pilot.yml'
-      - 'tests/windows_arm64_aot.py'
       - 'tests/fixtures/windows-arm64-aot.zcr'
 
 permissions:
@@ -20,18 +19,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
       - name: Require an LLVM assembler/linker on the build host
+        shell: bash
         run: |
+          set -euo pipefail
           if ! command -v clang || ! command -v lld-link; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends clang lld
           fi
           clang --version
           lld-link --version
-      - run: python -I -B tests/windows_arm64_aot.py build .build/windows-arm64-aot
+      - name: Cross-build PE images
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/bootstrap.sh --install
+          mkdir -p .build/windows-arm64-aot
+          ./bin/zincar build tests/fixtures/windows-arm64-aot.zcr \
+            --target=windows-aarch64 --safe --no-opt -o .build/windows-arm64-aot/plain.exe
+          ./bin/zincar build tests/fixtures/windows-arm64-aot.zcr \
+            --target=windows-aarch64 --safe --opt -o .build/windows-arm64-aot/opt.exe
+          test -s .build/windows-arm64-aot/plain.exe
+          test -s .build/windows-arm64-aot/opt.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows-arm64-aot
@@ -45,15 +54,29 @@ jobs:
     runs-on: windows-11-arm
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          architecture: arm64
-          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           name: windows-arm64-aot
           path: aot
-      - run: python -I -B tests/windows_arm64_aot.py native aot
+      - name: Execute ARM64 images
+        shell: pwsh
+        run: |
+          $sample = [string][char]0x6D4B + [char]0x8BD5
+          foreach ($name in 'plain', 'opt') {
+            $exe = Join-Path $PWD "aot/$name.exe"
+            $out = Join-Path $env:RUNNER_TEMP "$name-out.txt"
+            $append = Join-Path $env:RUNNER_TEMP "$name-append.txt"
+            $stdoutFile = Join-Path $env:RUNNER_TEMP "$name-stdout.txt"
+            $stderrFile = Join-Path $env:RUNNER_TEMP "$name-stderr.txt"
+            $wantAppend = ''
+            foreach ($pass in 1..2) {
+              & $exe "" $sample $out $append > $stdoutFile 2> $stderrFile
+              if ($LASTEXITCODE -ne 42) { throw "$name exited $LASTEXITCODE" }
+              if (([IO.File]::ReadAllText($stdoutFile)).Trim() -ne 'firstsecond') { throw "$name stdout mismatch" }
+              if (([IO.File]::ReadAllText($stderrFile)).Trim() -ne 'arm64 ready') { throw "$name stderr mismatch" }
+              if ([IO.File]::ReadAllText($out) -ne 'firstsecond') { throw "$name output mismatch" }
+              $wantAppend += 'append'
+              if ([IO.File]::ReadAllText($append) -ne $wantAppend) { throw "$name append mismatch" }
+            }
+          }
+          exit 0

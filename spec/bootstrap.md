@@ -6,15 +6,21 @@
 
 ## Native source bootstrap
 
-The normative native entry is `sh tools/bootstrap.sh --cold` on Linux x86-64,
-macOS arm64 and macOS x86-64, and
-`pwsh -File tools/bootstrap.ps1 -Cold` on Windows x64. It takes only the text
-sources from the current checkout into an isolated directory. It does not
-consult installed Zincar, Python, historical production anchors, a host
-compiler, a host assembler, or a cached toolchain. The initial annotated
-hex image is materialized with a small host byte loader; normal operating
-system execution and, on Darwin, system code signing remain part of the
-declared trust boundary.
+The primary developer and installation entries are Python-free:
+`sh tools/bootstrap.sh --cold` / `sh tools/bootstrap.sh --install` on Linux
+x86-64, macOS arm64 and macOS x86-64, and
+`pwsh -File tools/bootstrap.ps1 -Cold` / `pwsh -File tools/bootstrap.ps1 -Install`
+on Windows x64. Both native roots share the option surface `--cold`
+(`-Cold`), `--install` (`-Install`), `--audit` (`-Audit`),
+`--toolchain NEW_DIRECTORY` (`-Toolchain NEW_DIRECTORY`),
+`--verify-sources MANIFEST` (`-VerifySources MANIFEST`), `--manifest-only`
+(`-ManifestOnly`) and `--verbose` (`-VerboseOutput`). The checkout launcher is POSIX
+shell. They take only the text sources
+from the current checkout into an isolated directory. The native roots do
+not consult installed Zincar, Python, historical production anchors, a host
+compiler, a host assembler, or a cached toolchain. The initial annotated hex image is materialized with a small host
+byte loader; normal operating system execution and, on Darwin, system code
+signing remain part of the declared trust boundary.
 
 ```text
 annotated hex0
@@ -50,7 +56,9 @@ cold roots and compares their products; the dedicated CI also compares
 cross-generated images against native images. The fast `--cold` path
 discards verified tools. `--toolchain NEW_DIRECTORY` (Windows
 `-Toolchain NEW_DIRECTORY`) exports the verified pair without replacing
-an existing destination. The exported source inventory includes exact
+an existing destination; `--manifest-only` (`-ManifestOnly`) prints the
+exact source inventory and `--verify-sources MANIFEST` (`-VerifySources MANIFEST`)
+checks it. The exported source inventory includes exact
 staged input bytes and the two entry scripts; the dedicated CI compares
 the source inventories across native hosts. This evidence demonstrates
 reproducibility, not a proof of compiler correctness or upstream
@@ -66,19 +74,16 @@ development; it is not independent cold evidence. The explicit
 `--bootstrap=native` mode forces regeneration. Historical `self` and
 `anchor` modes are unavailable without the historical lock.
 
-The transitional installer uses the same verified native source export on
-all four hosts, then publishes the host development and JIT layout. Windows
-publishes a complete generation atomically; POSIX installation and JIT
-acceptance use the same prepared tool pair. The installer still requires
-its existing host packaging prerequisites; native cold verification does
-not require Python or a host compiler.
+The native roots share the same verified export on all hosts and publish checkout-local
+development, JIT and standalone-driver tools. Windows publishes a complete generation
+atomically; POSIX installation and JIT acceptance use the same prepared tool pair.
+The installer requires its host packaging prerequisites; native cold verification
+does not require Python or a host compiler.
 
 POSIX `bin/zincar test --strict --trust` compares an independently rebuilt
-native compiler and assembler against the current test pair, runs the
-capacity, stack, frame and guard checks and executes the existing semantic
-suites. Windows has separate native cold and installed acceptance checks.
-The frozen Python compiler, assembler and seed remain independent reference
-inputs for their existing tests, not a production compiler ladder.
+native compiler and assembler against the current test pair and executes the
+semantic suites. Windows has its own native source and installed smoke checks.
+No Python compiler, assembler, seed or test runner remains in the repository.
 
 ## Evolving the compiler
 
@@ -88,12 +93,9 @@ compiler must rebuild the unchanged live source to the same fixed point.
 Extend the shared bootstrap subset only when needed to express a live
 compiler transition. Do not accumulate frozen production versions.
 
-The protected main CI producer generates a verified native predecessor from
-the exact main revision and independently checks reconstruction and live
-policy gates before publishing. Ordinary PRs may reuse that exact-base
-predecessor to reconstruct their own current tools; bootstrap-critical
-changes or an unavailable predecessor use the cold proof instead. See
-[CI phases](../docs/ci-phases.md) and [predecessor artifacts](../docs/frozen-anchor-artifacts.md).
+Each supported native host verifies the source-only cold root, performs a clean
+checkout installation and runs the native strict suite. See the repository
+workflows and [`tests/README.md`](../tests/README.md).
 
 ### Capacity telemetry
 

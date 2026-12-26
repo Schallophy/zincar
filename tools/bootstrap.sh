@@ -6,14 +6,14 @@ export LC_ALL=C
 # verification or publication destinations.
 unset ZINCAR_NATIVE_EXPORT ZINCAR_NATIVE_INPUT_MANIFEST ZINCAR_BOOTSTRAP_A64_OUTPUT ZINCAR_BOOTSTRAP_INTEL_OUTPUT ZINCAR_BOOTSTRAP_WIN_OUTPUT
 usage() {
-    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]' >&2
+    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--install | --cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]' >&2
     exit 2
 }
 mode=${1:---cold}
 verbose=0
 case "$mode" in
-    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]'; exit 0 ;;
-    --cold|--audit|--manifest-only) if [ "$#" -gt 0 ]; then shift; fi ;;
+    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--install | --cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]'; exit 0 ;;
+    --install|--cold|--audit|--manifest-only) if [ "$#" -gt 0 ]; then shift; fi ;;
     --verify-sources)
         [ "$#" -eq 2 ] || usage
         manifest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
@@ -34,6 +34,12 @@ case "$(uname -s):$(uname -m)" in
     *) printf '%s\n' 'This host does not have a native source bootstrap.' >&2; exit 2 ;;
 esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [ "$mode" = --install ]; then
+    if [ "$verbose" = 1 ]; then
+        exec /bin/sh "$root/tools/install-posix.sh" --verbose
+    fi
+    exec /bin/sh "$root/tools/install-posix.sh"
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM

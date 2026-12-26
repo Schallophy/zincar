@@ -226,24 +226,63 @@ exit /b %errorlevel%
 set "buildtmp=%out%.%RANDOM%-%RANDOM%"
 if exist "%buildtmp%.ll" exit /b 1
 if exist "%buildtmp%.exe" exit /b 1
+if exist "%buildtmp%.obj" exit /b 1
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=llvm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %flags% %listed_flags% >"%buildtmp%.ll"
 if not "%errorlevel%"=="0" goto failed_llvm
 set "clang="
-if exist "%ProgramFiles%\LLVM\bin\clang.exe" set "clang=%ProgramFiles%\LLVM\bin\clang.exe"
+if defined CLANG set "clang=%CLANG%"
+if not defined clang if exist "%ProgramFiles%\LLVM\bin\clang.exe" set "clang=%ProgramFiles%\LLVM\bin\clang.exe"
+if not defined clang call set "winpf86=%%ProgramFiles(x86)%%"
+if not defined clang if exist "%winpf86%\LLVM\bin\clang.exe" set "clang=%winpf86%\LLVM\bin\clang.exe"
+if not defined clang if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\Programs\LLVM\bin\clang.exe" set "clang=%LOCALAPPDATA%\Programs\LLVM\bin\clang.exe"
 if not defined clang for %%C in (clang.exe) do if not "%%~$PATH:C"=="" set "clang=%%~$PATH:C"
+if not defined clang if exist "C:\msys64\usr\bin\clang.exe" set "clang=C:\msys64\usr\bin\clang.exe"
+if not defined clang if exist "C:\msys64\clang64\bin\clang.exe" set "clang=C:\msys64\clang64\bin\clang.exe"
+if not defined clang if exist "C:\msys64\mingw64\bin\clang.exe" set "clang=C:\msys64\mingw64\bin\clang.exe"
+if not defined clang if exist "C:\msys64\ucrt64\bin\clang.exe" set "clang=C:\msys64\ucrt64\bin\clang.exe"
 if defined clang goto llvm_have_clang
-echo zincar: --backend=llvm requires clang on PATH or in Program Files\LLVM\bin 1>&2
+echo zincar: --backend=llvm requires clang on PATH or in Program Files\LLVM\bin (or set CLANG) 1>&2
 goto failed_llvm
 :llvm_have_clang
-"%clang%" --target=x86_64-pc-windows-msvc -fuse-ld=lld -Wno-override-module %llvm_o% "%buildtmp%.ll" -o "%buildtmp%.exe"
-if not "%errorlevel%"=="0" goto failed_llvm
+set "lld="
+if defined LLD_LINK set "lld=%LLD_LINK%"
+if not defined lld for %%D in ("%clang%") do if exist "%%~dpDlld-link.exe" set "lld=%%~dpDlld-link.exe"
+if not defined lld for %%L in (lld-link.exe) do if not "%%~$PATH:L"=="" set "lld=%%~$PATH:L"
+if not defined lld if exist "%ProgramFiles%\LLVM\bin\lld-link.exe" set "lld=%ProgramFiles%\LLVM\bin\lld-link.exe"
+if not defined lld if exist "C:\msys64\usr\bin\lld-link.exe" set "lld=C:\msys64\usr\bin\lld-link.exe"
+if defined lld goto llvm_have_lld
+echo zincar: --backend=llvm requires lld-link.exe beside clang or on PATH (or set LLD_LINK) 1>&2
+goto failed_llvm
+:llvm_have_lld
+if not defined LIB call :llvm_setup_vsdev
+if defined vsdev if exist "%vsdev%" call "%vsdev%" -arch=x64 -host_arch=x64 >nul 2>nul
+if not defined LIB echo zincar: --backend=llvm requires the Windows SDK libraries (LIB/INCLUDE); set them explicitly or run from a Developer Command Prompt or install Visual Studio Build Tools 1>&2
+rem MSYS2 Clang rejects backslash temporary paths; pass forward-slash paths.
+for %%F in ("%buildtmp%.ll") do set "clang_ll=%%~fF"
+for %%F in ("%buildtmp%.obj") do set "clang_obj=%%~fF"
+for %%F in ("%buildtmp%.exe") do set "clang_out=%%~fF"
+set "clang_ll=%clang_ll:\=/%"
+set "clang_obj=%clang_obj:\=/%"
+set "clang_out=%clang_out:\=/%"
+"%clang%" --target=x86_64-pc-windows-msvc -Wno-override-module %llvm_o% -c "%clang_ll%" -o "%clang_obj%"
+if "%errorlevel%"=="0" goto llvm_compiled
+echo zincar: --backend=llvm Clang compilation failed with %clang% 1>&2
+goto failed_llvm
+:llvm_compiled
+"%lld%" /entry:mainCRTStartup /subsystem:console /Brepro /defaultlib:libcmt /defaultlib:oldnames "/out:%clang_out%" "%clang_obj%"
+if "%errorlevel%"=="0" goto llvm_linked
+echo zincar: --backend=llvm lld-link failed with %lld%; check LIB and the Windows SDK 1>&2
+goto failed_llvm
+:llvm_linked
 move /y "%buildtmp%.exe" "%out%" >nul
 if not "%errorlevel%"=="0" goto failed_llvm
 if exist "%buildtmp%.ll" del "%buildtmp%.ll"
+if exist "%buildtmp%.obj" del "%buildtmp%.obj"
 if exist "%buildtmp%.exe" del "%buildtmp%.exe"
 exit /b 0
 :failed_llvm
 if exist "%buildtmp%.ll" del "%buildtmp%.ll"
+if exist "%buildtmp%.obj" del "%buildtmp%.obj"
 if exist "%buildtmp%.exe" del "%buildtmp%.exe"
 exit /b 1
 :compile
@@ -297,7 +336,7 @@ if not "!id:~64!"=="" exit /b 1
 endlocal & set "generation=%id%"
 exit /b 0
 :missing
-echo Run python -I -B tools/bootstrap.py --install from the Windows checkout or use a complete kit. 1>&2
+echo Run pwsh -NoProfile -File tools\bootstrap.ps1 -Install from the Windows checkout or use a complete kit. 1>&2
 exit /b 1
 :global_help
 if not "%~2"=="" goto usage
@@ -321,3 +360,16 @@ echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--no-op
 echo        --safe / --raw  checked subset ^(default^) / raw mode; mutually exclusive
 echo        -h, --help  show this help without building
 exit /b 0
+:llvm_setup_vsdev
+set "vsdev="
+if defined VSINSTALLDIR if exist "%VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat" set "vsdev=%VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat"
+if defined vsdev goto :eof
+call set "winpf86=%%ProgramFiles(x86)%%"
+if defined winpf86 for /d %%Y in ("%winpf86%\Microsoft Visual Studio\*") do call :llvm_vsdev_year "%%~Y"
+call set "winpf=%%ProgramFiles%%"
+if not defined vsdev if defined winpf for /d %%Y in ("%winpf%\Microsoft Visual Studio\*") do call :llvm_vsdev_year "%%~Y"
+goto :eof
+:llvm_vsdev_year
+if defined vsdev goto :eof
+for %%E in (BuildTools Community Professional Enterprise Preview) do if not defined vsdev if exist "%~1\%%E\Common7\Tools\VsDevCmd.bat" set "vsdev=%~1\%%E\Common7\Tools\VsDevCmd.bat"
+goto :eof

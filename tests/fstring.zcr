@@ -4,8 +4,7 @@
 // escaped braces, all std.io sinks, side-effect order and raw-string
 // compatibility. Separate fixtures cover ordinary f64 and f32 on targets
 // that support them (plus the restriction diagnostic elsewhere). Programs run
-// through the native default / --opt / unchecked paths, the IR interpreter
-// and (when clang is available) the LLVM backend. Rejection cases assert the
+// through the native default / --opt / unchecked paths and the LLVM backend.
 // normalized diagnostic (path, line:column, category, message) inline.
 
 include "lib/suite.zcr";
@@ -272,18 +271,6 @@ fn fs_native_group(st, z1, zas, env, tflag, stdlib, scratch, ob, eb, stat) i64 {
     return 0;
 }
 
-fn fs_interp_check(st, desc, python, irpath, env, want_code, want_out, want_err,
-                   ob, oc, eb, ec, stat) i64 {
-    let av = alloc(4 * 8);
-    put64(av + 0, python);
-    put64(av + 8, "ir/interp.py");
-    put64(av + 16, irpath);
-    put64(av + 24, 0);
-    let r = fs_cap(av, env, ob, oc - 1, eb, ec - 1, stat);
-    return fs_check_output(st, desc, tst_code(r), want_code,
-        ob, tst_len(r), want_out, eb, get64(stat), want_err);
-}
-
 fn fs_str_is(p, lit) i64 {
     return tst_eq(p, zcr_strlen(p), lit, zcr_strlen(lit));
 }
@@ -327,39 +314,6 @@ fn fs_llvm_check(st, clang, target, llpath, binpath, env, buf, cap, eb, ec, stat
     let rr = fs_cap(rav, env, ob, oc - 1, eb, ec - 1, stat);
     return fs_check_output(st, desc, tst_code(rr), 42,
         ob, tst_len(rr), want_out, eb, get64(stat), want_err);
-}
-
-fn fs_ir_group(st, z1, env, tflag, stdlib, scratch, python, ob, eb, stat) i64 {
-    let irpath = alloc(1024);
-    fs_path(irpath, scratch, "fstring_group_pair", ".ir");
-    let expected_out = alloc(OUT_CAP);
-    let expected_err = alloc(ERR_CAP);
-    fs_group_expected(expected_out, fs_want_out(), fs_want_f32_out(), "", 0);
-    fs_group_expected(expected_err, fs_want_err(), "", "", 0);
-    var mode = 0;
-    while (mode < 2) {
-        var basic_label = "IR interpreter default";
-        var f32_label = "f32 f-string IR interpreter default";
-        if (mode == 1) {
-            basic_label = "IR interpreter --opt";
-            f32_label = "f32 f-string IR interpreter --opt";
-        }
-        var ok = 0;
-        if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_cases/group_pair.zcr",
-                    irpath, "--emit=ir", mode, eb, ERR_CAP - 1, stat) == 0) {
-            ok = fs_interp_check(st, basic_label, python, irpath, env, 42,
-                                 expected_out, expected_err, ob, OUT_CAP, eb, ERR_CAP, stat);
-        } else {
-            tst_bad(st, basic_label);
-            tst_out("      grouped IR emission: ");
-            tst_outn(eb, tst_first_line(eb, get64(stat)));
-            tst_out("\n");
-        }
-        if (ok != 0) { tst_ok(st, f32_label); }
-        else { tst_bad(st, f32_label); }
-        mode = mode + 1;
-    }
-    return 0;
 }
 
 fn fs_llvm_group(st, z1, env, tflag, stdlib, scratch, clang, target, ob, eb, cbuf, stat) i64 {
@@ -521,7 +475,7 @@ fn fs_unsupported(st, desc, z1, env, tflag, stdlib, scratch, name, src, needle,
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: fstring.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: fstring.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     var part = ptr("all");
@@ -530,7 +484,7 @@ fn main(hp, sp) i64 {
         if (fs_str_is(part, "basic") == 0 && fs_str_is(part, "basic-format") == 0 &&
             fs_str_is(part, "basic-literals") == 0 && fs_str_is(part, "f64") == 0 &&
             fs_str_is(part, "f32") == 0 && fs_str_is(part, "reject") == 0 &&
-            fs_str_is(part, "group-native") == 0 && fs_str_is(part, "group-ir") == 0 &&
+            fs_str_is(part, "group-native") == 0 &&
             fs_str_is(part, "group-llvm") == 0 && fs_str_is(part, "f64-grouped") == 0) {
             tst_out("unknown fstring shard\n");
             return 2;
@@ -587,16 +541,11 @@ fn main(hp, sp) i64 {
         have_clang = 1;
     }
     let native_group = fs_str_is(part, "group-native");
-    let ir_group = fs_str_is(part, "group-ir");
     let llvm_group = fs_str_is(part, "group-llvm");
     if (fs_supports_float(target) != 0) {
         if (all != 0 || native_group != 0) {
             tst_out("[Native batch] f-string integer and floating cases\n");
             fs_native_group(st, z1, zas, env, tflag, stdlib, scratch, ob, eb, stat);
-        }
-        if (all != 0 || ir_group != 0) {
-            tst_out("[IR batch] f-string integer and f32 cases\n");
-            fs_ir_group(st, z1, env, tflag, stdlib, scratch, python, ob, eb, stat);
         }
         if (all != 0 || llvm_group != 0) {
             if (have_clang != 0 && fs_str_is(target, "windows-x86_64") == 0 && fs_str_is(target, "windows-aarch64") == 0) {
@@ -606,10 +555,10 @@ fn main(hp, sp) i64 {
                 tst_out("  SKIP LLVM execution (clang unavailable or unsupported target)\n");
             }
         }
-    } else if (native_group != 0 || ir_group != 0 || llvm_group != 0) {
+    } else if (native_group != 0 || llvm_group != 0) {
         tst_out("  SKIP f-string grouped execution (unsupported float target)\n");
     }
-    if (native_group != 0 || ir_group != 0 || llvm_group != 0) { return tst_summary(st, "fstring"); }
+    if (native_group != 0 || llvm_group != 0) { return tst_summary(st, "fstring"); }
 
     if (all != 0 || fs_str_is(part, "basic") != 0 || fs_str_is(part, "basic-format") != 0) {
     tst_out("[1/5] Positive fixture: native default, --opt and unchecked\n");
@@ -639,30 +588,13 @@ fn main(hp, sp) i64 {
         mode = mode + 1;
     }
 
-    tst_out("[2/5] IR interpreter and LLVM backend\n");
+    tst_out("[2/5] LLVM backend\n");
     let irpath = alloc(1024);
     let llpath = alloc(1024);
     let llbin = alloc(1024);
     fs_path(irpath, scratch, "fstring_fixture", ".ir");
     fs_path(llpath, scratch, "fstring_fixture", ".ll");
     fs_path(llbin, scratch, "fstring_fixture", ".llbin");
-    mode = 0;
-    while (mode < 2 && !grouped) {
-        var label = "IR interpreter default";
-        if (mode == 1) { label = "IR interpreter --opt"; }
-        if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring.zcr",
-                    irpath, "--emit=ir", mode, eb, ERR_CAP - 1, stat) == 0) {
-            fs_interp_check(st, label, python, irpath, env, 42, want_out, want_err,
-                            ob, OUT_CAP, eb, ERR_CAP, stat);
-        } else {
-            tst_bad(st, label);
-            tst_out("      IR emission failed: ");
-            tst_outn(eb, tst_first_line(eb, get64(stat)));
-            tst_out("\n");
-        }
-        mode = mode + 1;
-    }
-
     if (have_clang != 0 && fs_str_is(target, "windows-x86_64") == 0 &&
         fs_str_is(target, "windows-aarch64") == 0) {
         mode = 0;
@@ -689,7 +621,7 @@ fn main(hp, sp) i64 {
     }
 
     if (all != 0 || fs_str_is(part, "basic") != 0 || fs_str_is(part, "basic-literals") != 0) {
-    tst_out("[2b/5] Typed integer literals: native, interpreter and LLVM\n");
+    tst_out("[2b/5] Typed integer literals: native and LLVM\n");
     let lit_src = "tests/fixtures/integer-literals.zcr";
     let lit_want = "i8=-128 i16=-32768 i32=-2147483648 i64=-9223372036854775808 u8=255 u16=65535 u32=4294967295 u64=18446744073709551615 hex=-1 const=255 enum=2147483648 flag=true\n";
     let litcas = alloc(1024);
@@ -708,24 +640,6 @@ fn main(hp, sp) i64 {
         } else {
             tst_bad(st, litlabel);
             tst_out("      build failed: ");
-            tst_outn(eb, tst_first_line(eb, get64(stat)));
-            tst_out("\n");
-        }
-        litmode = litmode + 1;
-    }
-    let litir = alloc(1024);
-    fs_path(litir, scratch, "integer_literals", ".ir");
-    litmode = 0;
-    while (litmode < 2) {
-        var litlabel = "integer literals IR interpreter default";
-        if (litmode == 1) { litlabel = "integer literals IR interpreter --opt"; }
-        if (fs_emit(z1, env, tflag, stdlib, lit_src, litir, "--emit=ir", litmode,
-                    eb, ERR_CAP - 1, stat) == 0) {
-            fs_interp_check(st, litlabel, python, litir, env, 42, lit_want, "",
-                            ob, OUT_CAP, eb, ERR_CAP, stat);
-        } else {
-            tst_bad(st, litlabel);
-            tst_out("      IR emission failed: ");
             tst_outn(eb, tst_first_line(eb, get64(stat)));
             tst_out("\n");
         }
@@ -805,16 +719,6 @@ fn main(hp, sp) i64 {
         }
         mode = mode + 1;
     }
-    let bnioir = alloc(1024);
-    fs_path(bnioir, scratch, "builder_noio", ".ir");
-    if (fs_emit(z1, env, tflag, stdlib, bniosrc, bnioir, "--emit=ir", 0,
-                eb, ERR_CAP - 1, stat) == 0) {
-        fs_interp_check(st, "builder f-string no-import IR interpreter", python, bnioir, env,
-                        42, "", "", ob, OUT_CAP, eb, ERR_CAP, stat);
-    } else {
-        tst_bad(st, "builder f-string no-import IR emission");
-    }
-
     if (fs_supports_float(target) != 0) {
         let f64cas = alloc(1024);
         let f64bin = alloc(1024);
@@ -886,24 +790,6 @@ fn main(hp, sp) i64 {
                          f32cas, f32bin, mode, eb, ERR_CAP - 1, stat) == 0) {
                 fs_run_check(st, label, f32bin, env, 42, f32want, "",
                              ob, OUT_CAP, eb, ERR_CAP, stat);
-            } else {
-                tst_bad(st, label);
-                tst_out("      ");
-                tst_outn(eb, tst_first_line(eb, get64(stat)));
-                tst_out("\n");
-            }
-            mode = mode + 1;
-        }
-        let f32ir = alloc(1024);
-        fs_path(f32ir, scratch, "fstring_f32", ".ir");
-        mode = 0;
-        while (mode < 2 && !grouped) {
-            var label = "f32 f-string IR interpreter default";
-            if (mode == 1) { label = "f32 f-string IR interpreter --opt"; }
-            if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_f32.zcr",
-                        f32ir, "--emit=ir", mode, eb, ERR_CAP - 1, stat) == 0) {
-                fs_interp_check(st, label, python, f32ir, env, 42, f32want, "",
-                                ob, OUT_CAP, eb, ERR_CAP, stat);
             } else {
                 tst_bad(st, label);
                 tst_out("      ");

@@ -18,8 +18,7 @@ case "$(uname -s):$(uname -m)" in
     Linux:x86_64|Darwin:x86_64|Darwin:arm64) ;;
     *) echo 'Requires a supported native POSIX host.' >&2; exit 2 ;;
 esac
-python_command=${PYTHON:-python3}
-if ! "$python_command" -I -B bin/zincar test -j 2 --trust --strict > "$work/trust.log" 2>&1; then
+if ! bin/zincar test -j 2 --trust --strict > "$work/trust.log" 2>&1; then
     cat "$work/trust.log"
     exit 1
 fi

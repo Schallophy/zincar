@@ -18,7 +18,7 @@ ok() { if [ "$1" -eq 0 ]; then echo "PASS $2"; pass=$((pass+1)); else echo "FAIL
 ok $? "converter --version runs"
 grep -q "Clang 18.1.3" "$TMP/version.log"; ok $? "converter pins Clang 18.1.3"
 
-grep -q "UNSAFE MODULE PASS" "$ROOT/tests/local_module_use.py"; ok $? "four-platform acceptance covers unsafe module boundaries"
+grep -q "unsafe module" "$ROOT/tools/native_driver_core.zcr"; ok $? "compiler tooling exercises unsafe module boundaries"
 "$ZINCAR" test safe > "$TMP/safe.log" 2>&1
 ok $? "current compiler safe suite passes (unsafe module behavior)"
 

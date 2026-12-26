@@ -515,7 +515,7 @@ the arm64 emitter, and the x86-64 SysV backend now shares the planner.
 **A. The default path is byte-identical**
 
 ```sh
-PY=python3.12 ./tools/bootstrap.py           # the three-generation sha256 is still 670eb727910c29ca…
+sh tools/bootstrap.sh           # the three-generation sha256 is still 670eb727910c29ca…
 ./test.sh                                     # all green
 # the goldens of tests/codegen.sh / asm.sh / driver.sh are unchanged (the scripts compare them themselves)
 ```
@@ -760,7 +760,7 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 | `reproduce.zcr` | rebuilds `.ir`/`.s` in one step and runs the two reports |
 
 ```sh
-PY=python3.12 ./tools/bootstrap.py
+sh tools/bootstrap.sh
 bin/zincar run experiments/regalloc_proto/reproduce.zcr --raw -- "$PATH"
 ```
 

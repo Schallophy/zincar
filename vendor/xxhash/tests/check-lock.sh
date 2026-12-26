@@ -1,60 +1,57 @@
 #!/bin/sh
-# Verify the single provenance manifest against the committed source artifacts.
+# Verify the xxHash provenance manifest against the committed source artifacts.
 set -eu
-HERE=$(cd "$(dirname "$0")" && pwd)
-exec python3 -I -B - "$HERE/.." <<'PY'
-import hashlib
-from pathlib import Path
-import re
-import sys
-import tomllib
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT=$(CDPATH= cd -- "$HERE/.." && pwd -P)
+LOCK="$ROOT/vendor.lock"
+HASH=sha256sum
+command -v sha256sum >/dev/null 2>&1 || HASH="shasum -a 256"
 
-root = Path(sys.argv[1]).resolve()
-meta = tomllib.loads((root / "vendor.lock").read_text(encoding="utf-8"))
-upstream = meta["upstream"]
-assert upstream["url"] == "https://github.com/Cyan4973/xxHash"
-assert re.fullmatch(r"[0-9a-f]{40}", upstream["commit"])
-assert upstream["license"] == "BSD-2-Clause" and upstream["license_file"] == "LICENSE"
-assert meta["conversion"]["entries"] == ["XXH32", "XXH64"]
-assert "unsafe module" in meta["zincar_compiler"]["required_language_features"]
-assert meta["zincar_compiler"]["compiler_dependency_on_clang"].startswith("none ")
+file_sha() { $HASH "$1" | cut -d ' ' -f 1 | tr -d '\r'; }
+check_hash() {
+    rel=$1 digest=$2
+    printf '%s\n' "$digest" | grep -Eq '^[0-9a-f]{64}$' || { echo "FAIL invalid digest: $rel" >&2; exit 1; }
+    [ -f "$ROOT/$rel" ] || { echo "FAIL missing: $rel" >&2; exit 1; }
+    [ "$(file_sha "$ROOT/$rel")" = "$digest" ] || { echo "FAIL hash: $rel" >&2; exit 1; }
+    echo "PASS lock hash $rel"
+}
+entry_sha() {
+    sed -n "s|^ *\"$1 sha256=\([0-9a-f][0-9a-f]*\)\",\{0,1\}$|\1|p" "$LOCK" | head -n 1
+}
+section_sha() {
+    awk -v section="$1" '
+        $0 == "[" section "]" { inside = 1; next }
+        inside && /^\[/ { exit }
+        inside && /^sha256 = "/ {
+            value = $0
+            sub(/^sha256 = "/, "", value)
+            sub(/".*$/, "", value)
+            print value
+            exit
+        }
+    ' "$LOCK"
+}
+grep -Fq 'url = "https://github.com/Cyan4973/xxHash"' "$LOCK"
+grep -Eq '^commit = "[0-9a-f]{40}"$' "$LOCK"
+grep -Fq 'license = "BSD-2-Clause"' "$LOCK" && grep -Fq 'license_file = "LICENSE"' "$LOCK"
+grep -Fq 'entries = ["XXH32", "XXH64"]' "$LOCK"
+grep -Fq 'unsafe module' "$LOCK"
+grep -Fq 'compiler_dependency_on_clang = "none ' "$LOCK"
 
-def check(relative, digest):
-    assert re.fullmatch(r"[0-9a-f]{64}", digest), relative
-    path = root / relative
-    assert path.resolve().is_relative_to(root), relative
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, relative
-    print("PASS lock hash", relative)
+check_hash LICENSE "$(entry_sha LICENSE)"
+check_hash upstream/xxhash.c "$(entry_sha xxhash.c)"
+check_hash upstream/xxhash.h "$(entry_sha xxhash.h)"
+check_hash patches/0001-upstream-provenance.patch "$(entry_sha patches/0001-upstream-provenance.patch)"
+check_hash baseline/xxhash.zcr "$(section_sha baseline)"
+check_hash src/xxhash.zcr "$(section_sha output)"
+[ "$(find "$ROOT/patches" -name '*.patch' -type f | wc -l | tr -d ' ')" = 1 ]
 
-files = {}
-for entry in upstream["files"]:
-    name, digest = entry.split(" sha256=", 1)
-    assert name not in files
-    files[name] = digest
-assert set(files) == {"LICENSE", "xxhash.c", "xxhash.h"}
-for name, digest in files.items():
-    check(name if name == "LICENSE" else f"upstream/{name}", digest)
-
-patches = set()
-for entry in meta["patches"]["files"]:
-    path, digest = entry.split(" sha256=", 1)
-    assert path.startswith("patches/") and path not in patches
-    patches.add(path)
-    check(path, digest)
-assert patches == {str(p.relative_to(root)) for p in (root / "patches").glob("*.patch")}
-for section, required in (("baseline", "baseline/xxhash.zcr"), ("output", "src/xxhash.zcr")):
-    item = meta[section]
-    assert item["file"] == required
-    check(item["file"], item["sha256"])
-
-source = (root / "src/xxhash.zcr").read_text(encoding="utf-8")
-assert "\nunsafe module xxhash;\n" in source
-assert re.search(r"^pub fn XXH32\(", source, re.MULTILINE)
-assert re.search(r"^pub fn XXH64\(", source, re.MULTILINE)
-assert "ztr_" not in source
-assert re.search(r"^pub const XXH_unaligned: u32 = 1;$", source, re.MULTILINE)
-assert "0xFFFFFFFFFFFFFFFFu64" in source or "11400714785074694791u64" in source
-assert "(-9223372036854775807 - 1)" not in source
-assert ".trunc_u32()" in source
-print("PASS lock provenance, compiler contract and generated entries")
-PY
+grep -Fq 'unsafe module xxhash;' "$ROOT/src/xxhash.zcr"
+grep -Eq '^pub fn XXH32\(' "$ROOT/src/xxhash.zcr"
+grep -Eq '^pub fn XXH64\(' "$ROOT/src/xxhash.zcr"
+! grep -Fq 'ztr_' "$ROOT/src/xxhash.zcr"
+grep -Eq '^pub const XXH_unaligned: u32 = 1;$' "$ROOT/src/xxhash.zcr"
+grep -Fq '0xFFFFFFFFFFFFFFFFu64' "$ROOT/src/xxhash.zcr" || grep -Fq '11400714785074694791u64' "$ROOT/src/xxhash.zcr"
+! grep -Fq '(-9223372036854775807 - 1)' "$ROOT/src/xxhash.zcr"
+grep -Fq '.trunc_u32()' "$ROOT/src/xxhash.zcr"
+echo "PASS lock provenance, compiler contract and generated entries"

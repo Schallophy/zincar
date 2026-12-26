@@ -1,6 +1,6 @@
 #!/bin/sh
-# Exercise the existing installed CLI/JIT/core contracts with no historical
-# production snapshots, lock, seed executable or legacy source bridge.
+# Exercise the installed CLI contracts with no historical production
+# snapshots, lock, seed executable or legacy source bridge.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 work=$(mktemp -d)
@@ -9,23 +9,20 @@ trap 'exit 1' HUP INT TERM
 mkdir "$work/source"
 (cd "$root"; git archive HEAD) | tar -x -C "$work/source" \
     --exclude='bootstrap/20*' --exclude=bootstrap.lock \
-    --exclude=seed --exclude=zincarc
+    --exclude=seed
 cd "$work/source"
-test ! -e bootstrap.lock && test ! -e seed && test ! -e zincarc
-# Independent test oracles still read this frozen capacity table; do not
-# restore any executable seed sources or historical production snapshots.
-mkdir seed
-git -C "$root" show HEAD:seed/limits.zcr > seed/limits.zcr
-test "$(find seed -type f | wc -l | tr -d ' ')" = 1
+test ! -e bootstrap.lock && test ! -e seed
 test -d bootstrap/native
 test "$(find bootstrap -maxdepth 1 -type d -name '20*' | wc -l | tr -d ' ')" = 0
-python_command=${PYTHON:-python3}
 case "$(uname -s):$(uname -m)" in
-    Linux:x86_64) "$python_command" -I -B tests/jit_linux.py ;;
-    Darwin:arm64) "$python_command" -I -B tests/jit.py --with-core ;;
-    Darwin:x86_64) "$python_command" -I -B tests/jit_macos_intel.py ;;
-    MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64)
-        ZINCAR_TEST_COFF=1 "$python_command" -I -B tests/windows_install.py ;;
+    Linux:x86_64|Darwin:arm64|Darwin:x86_64)
+        sh tools/bootstrap.sh --install
+        ./bin/zincar build examples/hello-checked.zcr -o "$work/hello"
+        "$work/hello"
+        ./bin/zincar run examples/hello.zcr > "$work/hello.out"
+        grep -F 'hello, zincar' "$work/hello.out" >/dev/null
+        ./bin/zincar test -j 2 math
+        ;;
     *) echo 'Requires a native source bootstrap host.' >&2; exit 2 ;;
 esac
-echo 'PASS: installed CLI/JIT acceptance without historical production anchors'
+echo 'PASS: installed CLI acceptance without historical production anchors'

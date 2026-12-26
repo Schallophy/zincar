@@ -76,7 +76,7 @@ python3 -I -B tests/safe_buffer.py
 
 # Full compiler/test suite and frozen-seed cold bootstrap
 ./bin/zincar test -j 4 --trust --strict
-python3 -I -B tools/bootstrap.py --cold
+sh tools/bootstrap.sh --cold
 
 # Paired Writer performance comparison
 python3 -I -B bench/std_json_writer_bench.py

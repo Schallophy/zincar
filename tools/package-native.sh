@@ -101,6 +101,267 @@ host_target() {
     esac
 }
 
+win_folder() {
+    # Resolve standard Windows known folders without relying on Git Bash's
+    # incomplete ProgramFiles environment import.
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -u -F "$1" 2>/dev/null || true
+        return 0
+    fi
+    case "$1" in
+        28) printf '%s\n' "${LOCALAPPDATA:-}" ;;
+        38) printf '%s\n' "${ProgramFiles:-}" ;;
+        42) printenv 'ProgramFiles(x86)' 2>/dev/null || true ;;
+    esac
+}
+
+package_win_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+windows_search_dirs() {
+    for wbase in "$(win_folder 38)" "$(win_folder 42)" "$(win_folder 28)/Programs"; do
+        [ -n "$wbase" ] || continue
+        for wsub in LLVM/bin PowerShell/7 PowerShell/7-preview; do
+            [ -d "$wbase/$wsub" ] && printf '%s\n' "$wbase/$wsub"
+        done
+    done
+    for wroot in \
+        /c/msys64 /c/msys32 /c/tools/msys64 /c/tools/msys32 \
+        "${MSYS2_ROOT:-}" "$HOME/scoop/apps/msys2/current"; do
+        [ -n "$wroot" ] && [ -d "$wroot" ] || continue
+        for wsub in usr/bin clang64/bin ucrt64/bin mingw64/bin mingw32/bin; do
+            [ -d "$wroot/$wsub" ] && printf '%s\n' "$wroot/$wsub"
+        done
+    done
+}
+
+find_windows_tool() {
+    fwt_name=$1
+    fwt_found=$(command -v "$fwt_name" 2>/dev/null || true)
+    if [ -n "$fwt_found" ]; then
+        printf '%s\n' "$fwt_found"
+        return 0
+    fi
+    fwt_dirs=$(windows_search_dirs)
+    old_ifs=$IFS
+    IFS='
+'
+    for fwt_dir in $fwt_dirs; do
+        if [ -x "$fwt_dir/$fwt_name" ]; then
+            printf '%s\n' "$fwt_dir/$fwt_name"
+            IFS=$old_ifs
+            return 0
+        fi
+    done
+    IFS=$old_ifs
+    return 1
+}
+
+select_package_pwsh() {
+    package_pwsh=${PWSH:-}
+    if [ -n "$package_pwsh" ]; then
+        if command -v cygpath >/dev/null 2>&1; then
+            pwsh_converted=$(cygpath -u "$package_pwsh" 2>/dev/null || true)
+            if [ -n "$pwsh_converted" ]; then package_pwsh=$pwsh_converted; fi
+        fi
+        if [ ! -x "$package_pwsh" ]; then
+            pwsh_resolved=$(command -v "$package_pwsh" 2>/dev/null || true)
+            if [ -n "$pwsh_resolved" ]; then package_pwsh=$pwsh_resolved; fi
+        fi
+        [ -x "$package_pwsh" ] || fail "PowerShell 7 executable not found: $PWSH"
+        return 0
+    fi
+    package_pwsh=$(command -v pwsh 2>/dev/null || true)
+    if [ -z "$package_pwsh" ]; then
+        for pcand in \
+            "$HOME/tools/pwsh/pwsh.exe" "$HOME/scoop/shims/pwsh.exe" \
+            "$(win_folder 38)/PowerShell/7/pwsh.exe" \
+            "$(win_folder 42)/PowerShell/7/pwsh.exe" \
+            "$(win_folder 28)/Microsoft/WindowsApps/pwsh.exe" \
+            "$(win_folder 28)/Programs/PowerShell/7/pwsh.exe"; do
+            if [ -n "$pcand" ] && [ -x "$pcand" ]; then
+                package_pwsh=$pcand
+                break
+            fi
+        done
+    fi
+    [ -n "$package_pwsh" ] ||
+        fail 'PowerShell 7 (pwsh) is required; install it or add pwsh.exe to PATH (Windows PowerShell 5.1 is not supported)'
+}
+
+select_package_lld() {
+    lld_link=${LLD_LINK:-}
+    if [ -n "$lld_link" ]; then
+        if command -v cygpath >/dev/null 2>&1; then lld_link=$(cygpath -u "$lld_link"); fi
+        if [ ! -x "$lld_link" ]; then
+            lld_resolved=$(command -v "$lld_link" 2>/dev/null || true)
+            if [ -n "$lld_resolved" ]; then lld_link=$lld_resolved; fi
+        fi
+        [ -x "$lld_link" ] || fail "lld-link executable not found: $lld_link"
+        return 0
+    fi
+    clang_parent=$(dirname "$clang")
+    if [ -x "$clang_parent/lld-link.exe" ]; then
+        lld_link="$clang_parent/lld-link.exe"
+        return 0
+    fi
+    lld_link=$(find_windows_tool lld-link.exe 2>/dev/null || true)
+    [ -n "$lld_link" ] ||
+        fail 'lld-link.exe is required; install LLVM/lld beside Clang or add it to PATH'
+}
+
+package_join_win_dirs() {
+    package_joined=
+    for package_dir do
+        [ -d "$package_dir" ] || continue
+        package_win=$(package_win_path "$package_dir")
+        if [ -z "$package_joined" ]; then
+            package_joined=$package_win
+        else
+            package_joined="$package_joined;$package_win"
+        fi
+    done
+    printf '%s\n' "$package_joined"
+}
+
+consider_package_msvc() {
+    cpmsvc=$1
+    [ -d "$cpmsvc/include" ] && [ -d "$cpmsvc/lib/x64" ] || return 0
+    cpkey=$(basename "$cpmsvc" | awk -F. '{printf "%06d%06d%06d", $1+0, $2+0, $3+0}')
+    if [ -z "$package_msvc_key" ] ||
+       awk -v a="$cpkey" -v b="$package_msvc_key" 'BEGIN { exit !(a > b) }'; then
+        package_msvc_key=$cpkey
+        package_msvc=$cpmsvc
+    fi
+}
+
+select_package_windows_environment() {
+    package_include_dirs=
+    package_lib_dirs=
+    if [ -n "${INCLUDE:-}" ] && [ -n "${LIB:-}" ]; then
+        package_include_dirs=$(printf '%s' "$INCLUDE" | tr ';' '\n' | sed '/^$/d')
+        package_lib_dirs=$(printf '%s' "$LIB" | tr ';' '\n' | sed '/^$/d')
+        return 0
+    fi
+    package_msvc=
+    package_msvc_key=
+    package_sdk_inc=
+    package_sdk_lib=
+    package_sdk_key=
+    for vbase in "$(win_folder 38)" "$(win_folder 42)"; do
+        [ -n "$vbase" ] && [ -d "$vbase/Microsoft Visual Studio" ] || continue
+        for vyear in "$vbase/Microsoft Visual Studio"/*; do
+            [ -d "$vyear" ] || continue
+            for vedit in "$vyear"/*; do
+                [ -d "$vedit/VC/Tools/MSVC" ] || continue
+                for vmsvc in "$vedit/VC/Tools/MSVC"/*; do
+                    consider_package_msvc "$vmsvc"
+                done
+            done
+        done
+    done
+    for vcbase in "${VSINSTALLDIR:-}" "${VCINSTALLDIR:-}" "${VCToolsInstallDir:-}"; do
+        [ -n "$vcbase" ] || continue
+        if command -v cygpath >/dev/null 2>&1; then
+            vcbase=$(cygpath -u "$vcbase" 2>/dev/null || true)
+        fi
+        [ -n "$vcbase" ] && [ -d "$vcbase" ] || continue
+        consider_package_msvc "$vcbase"
+        for vcroot in "$vcbase/VC/Tools/MSVC" "$vcbase/Tools/MSVC" "$vcbase"; do
+            [ -d "$vcroot" ] || continue
+            for vmsvc in "$vcroot"/*; do
+                consider_package_msvc "$vmsvc"
+            done
+        done
+    done
+    for skroot in \
+        "${WindowsSdkDir:-}" "${UniversalCRTSdkDir:-}" \
+        "$(win_folder 38)/Windows Kits/10" "$(win_folder 42)/Windows Kits/10"; do
+        [ -n "$skroot" ] || continue
+        if command -v cygpath >/dev/null 2>&1; then
+            skroot=$(cygpath -u "$skroot" 2>/dev/null || true)
+        fi
+        [ -n "$skroot" ] && [ -d "$skroot/Include" ] && [ -d "$skroot/Lib" ] || continue
+        for skinc in "$skroot/Include"/*; do
+            [ -d "$skinc/ucrt" ] && [ -d "$skinc/um" ] && [ -d "$skinc/shared" ] || continue
+            skver=$(basename "$skinc")
+            sklib="$skroot/Lib/$skver"
+            [ -d "$sklib/ucrt/x64" ] && [ -d "$sklib/um/x64" ] || continue
+            skkey=$(printf '%s' "$skver" | awk -F. '{printf "%06d%06d%06d%06d", $1+0, $2+0, $3+0, $4+0}')
+            if [ -z "$package_sdk_key" ] ||
+               awk -v a="$skkey" -v b="$package_sdk_key" 'BEGIN { exit !(a > b) }'; then
+                package_sdk_key=$skkey
+                package_sdk_inc=$skinc
+                package_sdk_lib=$sklib
+            fi
+        done
+    done
+    if [ -z "${INCLUDE:-}" ]; then
+        INCLUDE=$(package_join_win_dirs \
+            "$package_msvc/include" \
+            "$package_sdk_inc/ucrt" \
+            "$package_sdk_inc/um" \
+            "$package_sdk_inc/shared")
+        export INCLUDE
+    fi
+    if [ -z "${LIB:-}" ]; then
+        LIB=$(package_join_win_dirs \
+            "$package_msvc/lib/x64" \
+            "$package_sdk_lib/ucrt/x64" \
+            "$package_sdk_lib/um/x64")
+        export LIB
+    fi
+    [ -n "${INCLUDE:-}" ] && [ -n "${LIB:-}" ] ||
+        fail 'Windows SDK and MSVC libraries are required (INCLUDE/LIB); install Visual Studio Build Tools with the C++ workload or run from a Developer Command Prompt'
+    package_include_dirs=$(printf '%s' "$INCLUDE" | tr ';' '\n' | sed '/^$/d')
+    package_lib_dirs=$(printf '%s' "$LIB" | tr ';' '\n' | sed '/^$/d')
+}
+
+package_windows_clang() {
+    # Compile with explicit system include paths. MSYS2's Cygwin-linked Clang
+    # does not consistently inherit INCLUDE from Git Bash, while native Python
+    # or cmd-launched tools do.
+    pwc_source=$1
+    pwc_output=$2
+    shift 2
+    case "$pwc_source" in
+        *.c)
+            pwc_ifs=$IFS
+            IFS='
+'
+            for pwc_dir in $package_include_dirs; do
+                set -- "$@" -isystem "$(package_win_path "$pwc_dir")"
+            done
+            IFS=$pwc_ifs
+            ;;
+    esac
+    if ! "$clang" --target=x86_64-pc-windows-msvc "$@" -c "$pwc_source" -o "$pwc_output"; then
+        fail "Windows compilation failed with Clang ($clang) on $pwc_source; check the Windows SDK include paths"
+    fi
+}
+
+package_windows_link() {
+    pwl_output=$1
+    shift
+    pwl_ifs=$IFS
+    IFS='
+'
+    for pwl_dir in $package_lib_dirs; do
+        set -- "$@" "/libpath:$(package_win_path "$pwl_dir")"
+    done
+    IFS=$pwl_ifs
+    if ! MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+        "$lld_link" /entry:wmainCRTStartup /subsystem:console /Brepro \
+        /defaultlib:libcmt /defaultlib:oldnames "/out:$pwl_output" "$@"; then
+        fail "Windows link failed with lld-link ($lld_link); check the MSVC/Windows SDK library paths in LIB"
+    fi
+}
+
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print $1}' | tr -d '\r'
@@ -175,11 +436,24 @@ version_label() {
 
 select_package_clang() {
     clang=${CLANG:-}
+    lld_link=
     if [ -z "$clang" ]; then
         if [ "$target" = windows-x86_64 ]; then
             clang=$(command -v clang.exe 2>/dev/null || true)
-            if [ -z "$clang" ] && [ -n "${ProgramFiles:-}" ] && [ -x "$ProgramFiles/LLVM/bin/clang.exe" ]; then
-                clang="$ProgramFiles/LLVM/bin/clang.exe"
+            if [ -z "$clang" ]; then
+                for ccand in \
+                    "$(win_folder 38)/LLVM/bin/clang.exe" \
+                    "$(win_folder 42)/LLVM/bin/clang.exe" \
+                    "$(win_folder 28)/Programs/LLVM/bin/clang.exe" \
+                    "$(win_folder 38)/Git/usr/bin/clang.exe"; do
+                    if [ -n "$ccand" ] && [ -x "$ccand" ]; then
+                        clang=$ccand
+                        break
+                    fi
+                done
+            fi
+            if [ -z "$clang" ]; then
+                clang=$(find_windows_tool clang.exe 2>/dev/null || true)
             fi
         else
             clang=$(command -v clang 2>/dev/null || command -v cc 2>/dev/null || true)
@@ -189,6 +463,11 @@ select_package_clang() {
     if [ "$target" = windows-x86_64 ] && command -v cygpath >/dev/null 2>&1; then
         clang=$(cygpath -u "$clang")
     fi
+    if [ ! -x "$clang" ]; then
+        clang_resolved=$(command -v "$clang" 2>/dev/null || true)
+        if [ -n "$clang_resolved" ]; then clang=$clang_resolved; fi
+    fi
+    [ -x "$clang" ] || fail "Clang executable not found: $clang"
     toolchain=$("$clang" --version | head -n 1 | tr -d '\r')
     [ -n "$toolchain" ] || toolchain=unknown
     if [ "$from_source" -eq 1 ]; then
@@ -198,6 +477,10 @@ select_package_clang() {
             *[Cc][Ll][Aa][Nn][Gg]*) ;;
             *) fail "native source packaging requires Clang; found $toolchain" ;;
         esac
+    fi
+    if [ "$target" = windows-x86_64 ]; then
+        select_package_lld
+        select_package_windows_environment
     fi
 }
 
@@ -235,8 +518,8 @@ if [ "$mode" = build ]; then
         trap 'exit 1' HUP INT TERM
         tools_dir="$source_work/verified"
         if [ "$target" = windows-x86_64 ]; then
-            command -v pwsh >/dev/null 2>&1 || fail 'PowerShell is required for native Windows source bootstrap'
-            pwsh -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" -Toolchain "$(cygpath -m "$tools_dir")"
+            select_package_pwsh
+            "$package_pwsh" -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" -Toolchain "$(cygpath -m "$tools_dir")"
         else
             sh tools/bootstrap.sh --toolchain "$tools_dir"
         fi
@@ -269,10 +552,10 @@ if [ "$mode" = build ]; then
         fi
     fi
     if [ -z "$c1" ] || [ ! -x "$c1" ]; then
-        fail "compiler tool not found; run tools/bootstrap.py --install or set ZINCAR_C1"
+        fail "compiler tool not found; run tools/bootstrap.sh --install (POSIX) or tools/bootstrap.ps1 -Install (Windows), or set ZINCAR_C1"
     fi
     if [ -z "$asm" ] || [ ! -x "$asm" ]; then
-        fail "assembler tool not found; run tools/bootstrap.py --install or set ZINCAR_AS"
+        fail "assembler tool not found; run tools/bootstrap.sh --install (POSIX) or tools/bootstrap.ps1 -Install (Windows), or set ZINCAR_AS"
     fi
 
     if [ "$from_source" -eq 0 ]; then select_package_clang; fi
@@ -372,11 +655,20 @@ if [ "$mode" = build ]; then
             "$clang" "$stage/work/host.o" "$stage/work/driver.o" -o "$out_exe"
             ;;
         windows-x86_64)
-            "$clang" --target=x86_64-pc-windows-msvc -O2 -c "$host" -o "$stage/work/host.obj"
-            "$clang" --target=x86_64-pc-windows-msvc -c "$driver_s" -o "$stage/work/driver.obj"
-            "$clang" --target=x86_64-pc-windows-msvc -fuse-ld=lld \
-                -Xlinker -entry:wmainCRTStartup -Xlinker -Brepro \
-                "$stage/work/host.obj" "$stage/work/driver.obj" -o "$out_exe"
+            win_host=$(package_win_path "$root/$host")
+            win_driver=$(package_win_path "$driver_s")
+            win_host_obj=$(package_win_path "$stage/work/host.obj")
+            win_driver_obj=$(package_win_path "$stage/work/driver.obj")
+            win_out=$(package_win_path "$out_exe")
+            if command -v cygpath >/dev/null 2>&1; then
+                TMP=$(cygpath -w "$stage/work")
+                TEMP=$TMP
+                TMPDIR=$(cygpath -u "$stage/work")
+                export TMP TEMP TMPDIR
+            fi
+            package_windows_clang "$win_host" "$win_host_obj" -O2
+            package_windows_clang "$win_driver" "$win_driver_obj"
+            package_windows_link "$win_out" "$win_host_obj" "$win_driver_obj"
             ;;
     esac
     chmod 755 "$out_exe"

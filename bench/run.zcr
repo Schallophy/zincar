@@ -1,7 +1,7 @@
 // Performance baseline.
 //
 // The numbers do not matter — what matters is that they must not get worse unnoticed.
-// Invoke from the repository root, passing PATH so the interpreter step can find python3:
+// Invoke from the repository root:
 //
 //   bin/zincar run bench/run.zcr --raw -- "$PATH"
 
@@ -120,36 +120,29 @@ fn main(hp, sp) i64 {
     tl_putn(file_lines("bench/big.zcr"));
     tl_out("\n");
 
-    put64(av + 0, "./zincarc");
-    put64(av + 8, "bench/big.zcr");
-    put64(av + 16, "--emit=ir");
-    put64(av + 24, "-o");
-    put64(av + 32, "/tmp/bench-big.ir");
-    tl_out("  compile to IR     ");
-    tl_putn(time_ms(av, 5, env));
-    tl_out(" ms\n");
-
-    put64(av + 0, "./zincarc");
-    put64(av + 8, "bench/big.zcr");
-    put64(av + 16, "-o");
-    put64(av + 24, "/tmp/bench-big");
-    tl_out("  compile to ELF    ");
-    tl_putn(time_ms(av, 4, env));
+    put64(av + 0, "./bin/zincar");
+    put64(av + 8, "build");
+    put64(av + 16, "bench/big.zcr");
+    put64(av + 24, "--raw");
+    put64(av + 32, "-o");
+    put64(av + 40, "/tmp/bench-big");
+    put64(av + 48, 0);
+    tl_out("  compile to native ");
+    tl_putn(time_ms(av, 6, env));
     tl_out(" ms\n");
 
     tl_out("  artifacts     ");
     tl_putn(file_size("/tmp/bench-big"));
     tl_out(" B\n");
-    tl_out("  IR count       ");
-    tl_putn(file_lines("/tmp/bench-big.ir"));
-    tl_out("\n");
 
     tl_out("\nRuntime (bench/loop.zcr, ten million iterations)\n");
-    put64(av + 0, "./zincarc");
-    put64(av + 8, "bench/loop.zcr");
-    put64(av + 16, "-o");
-    put64(av + 24, "/tmp/bench-loop");
-    put64(av + 32, 0);
+    put64(av + 0, "./bin/zincar");
+    put64(av + 8, "build");
+    put64(av + 16, "bench/loop.zcr");
+    put64(av + 24, "--raw");
+    put64(av + 32, "-o");
+    put64(av + 40, "/tmp/bench-loop");
+    put64(av + 48, 0);
     tl_run_quiet(av, env);
     tl_out("  artifacts     ");
     tl_putn(file_size("/tmp/bench-loop"));
@@ -168,13 +161,5 @@ fn main(hp, sp) i64 {
     tl_putn(best);
     tl_out(" ms\n");
 
-    tl_out("\nInterpreter (another path over the same IR; being slow is expected)\n");
-    put64(av + 0, "python3");
-    put64(av + 8, "ir/interp.py");
-    put64(av + 16, "/tmp/bench-big.ir");
-    put64(av + 24, 0);
-    tl_out("  big.ir compile   ");
-    tl_putn(time_ms(av, 3, env));
-    tl_out(" ms\n");
     return 0;
 }

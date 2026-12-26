@@ -1,10 +1,9 @@
 # Zincar
 
 **Native, checked, reproducible.** Zincar is a small, self-hosting systems
-language. Its current compiler and assembler are written in Zincar and
-emit native code. Programs compiled by Zincar do not require Python to
-run. The native source bootstrap requires no Python; the historical checkout
-installer and some development tools still use it.
+language. Its compiler, assembler, bootstrap, checkout tooling and test runner
+are written in Zincar, C and POSIX shell/PowerShell. No Python runtime or
+Python tooling is required.
 
 ## Install from source
 
@@ -35,15 +34,19 @@ checkout installer also supplies contributor tools, the full development
 launcher and recovery tests on the supported hosts.
 
 Work from the root of a full source checkout, not a staged test kit.
-You need Python 3.9 or later, with no
-pip dependencies. Use native x64 Python, Clang/lld and a Windows SDK on
+You need Clang/lld and a Windows SDK on
 Windows x64; Apple Silicon's installed JIT uses Clang during installation.
+On Windows, the installer discovers PowerShell 7, Clang/lld in standard LLVM
+locations or MSYS2, and the Visual Studio/Windows Kits include and library
+directories when they are not already on PATH or in the environment. Explicit
+`PWSH`, `CLANG`, `LLD_LINK`, `INCLUDE`/`LIB`, `VSINSTALLDIR` or `WindowsSdkDir`
+overrides cover custom toolchain locations.
 See the [platform notes](spec/platform.md) for specific targets and limits.
 
 **Linux x86-64 and macOS:**
 
 ```sh
-python3 tools/bootstrap.py --install
+sh tools/bootstrap.sh --install
 ./bin/zincar build examples/hello-checked.zcr -o hello
 ./hello
 ```
@@ -51,14 +54,15 @@ python3 tools/bootstrap.py --install
 **Windows x64 (PowerShell):**
 
 ```powershell
-python tools/bootstrap.py --install
+pwsh -NoProfile -File tools\bootstrap.ps1 -Install
 .\bin\zincar.cmd build examples/hello-checked.zcr -o hello.exe
 .\hello.exe
 ```
 
-This checkout installation installs matching tools under `.build/`, not a
-system command or a PATH entry. It is separate from the standalone installer
-above.
+This Windows checkout installation is Python-free: PowerShell stages and
+verifies the native tools, builds the JIT runner with Clang/lld-link, and
+publishes matching tools under `.build/`, not a system command or a PATH
+entry. It is separate from the standalone installer above.
 
 ## Build a program or run a script
 
@@ -77,8 +81,21 @@ above.
   source installer builds and publishes the native executable on Linux/macOS
   when Clang is available (skipping it gracefully otherwise), and
   `./bin/zincar` validates and dispatches `check`, `build` and single-file
-  `run` to it by default, with automatic fallback to the Python/source
-  launcher. On Windows x64, `sh tools/package-native.sh build --from-source` packages the
+  `run` to it by default, with automatic fallback to the source launcher.
+  For an installed valid native driver, the POSIX shell entry
+  dispatches `build`, `check`, `run` (including `--cache`), `emit-elf-asm`,
+  `emit-macho-asm`, `emit-c-abi`, `stack-report`, `rebootstrap`,
+  `--backend=llvm` builds, `run --native --backend=llvm` and `test`
+  (including `--cached` and CI strict partitions) without invoking Python.
+  `zincar.pkg` / `ZINCAR_MANIFEST` defaults (`entry`, `opt`, `target`, `out`,
+  `module`) are resolved natively for build/check/run/emit/stack-report/emit-c-abi.
+  The POSIX launcher itself is POSIX shell; when no installed driver is usable it
+  dispatches to native source tools built through `tools/checkout-tools.sh`.
+  Source-JIT execution is native on Linux x86-64/AArch64 and both macOS
+  architectures (`tools/jit_linux_host.c`, `tools/jit_runner.c`,
+  `tools/jit_macos_intel.c`); installed manifests are validated by
+  `tools/jit-status.sh`. On Windows x64,
+  `sh tools/package-native.sh build --from-source` packages the
   standalone `zincar.exe` candidate; the native executable handles those
   commands with embedded standard-library sources. See
   [native distribution prerequisites](docs/native-distribution-plan.md#build-and-publish-the-native-single-binary-driver)
@@ -108,12 +125,12 @@ your host. The Windows implementation has its own
 | Compare single-file `zincar run`, the standalone driver, Node.js and Bun | [Single-file JIT benchmark](bench/jit.md) |
 | Translate C libraries and maintain reproducible vendored sources | [C translation and vendored sources](docs/translation.md) |
 | Work toward a one-file native release | [Native distribution prerequisites](docs/native-distribution-plan.md) |
-| Understand how the seed or source history fits in | [Bootstrap specification](spec/bootstrap.md) and [bootstrap history](docs/bootstrap-history.md) |
+| Understand how the native source bootstrap works | [Bootstrap specification](spec/bootstrap.md) |
 
 ## Verify or recover the toolchain
 
-The native source bootstrap is the verification entry
-on Linux x86-64 and both native Mac architectures:
+Use the unified cross-platform entry from the checkout. On Linux x86-64,
+Apple Silicon macOS and Intel macOS:
 
 ```sh
 sh tools/bootstrap.sh --cold
@@ -122,25 +139,26 @@ sh tools/bootstrap.sh --cold
 On Windows x64:
 
 ```powershell
-pwsh -File tools/bootstrap.ps1 -Cold
+pwsh -NoProfile -File tools\bootstrap.ps1 -Cold
 ```
 
-It stages only UTF-8 source inputs, decodes the restricted seed from the
-auditable hex root, and verifies compiler and assembler rebuilds without
-Python or preinstalled Zincar. Use `--audit` (Windows: `-Audit`) for the
-two-independent-root audit, or `--toolchain NEW_DIRECTORY` (Windows:
-`-Toolchain NEW_DIRECTORY`) to export the verified compiler/assembler pair.
-The exported checksum manifest covers both tools and the hash list of the
-exact staged text inputs.
-Add `--verbose` (Windows: `-VerboseOutput`) for detailed output. The
-native entry does not yet install the multi-command CLI or JIT.
+The native roots stage only UTF-8 source inputs, decode the restricted seed
+from the auditable hex root, and verify compiler and assembler rebuilds
+without Python or preinstalled Zincar. Add `--audit` (Windows `-Audit`) for
+the two-independent-root audit, `--toolchain NEW_DIRECTORY`
+(`-Toolchain NEW_DIRECTORY`) to export the verified compiler/assembler pair,
+`--verify-sources MANIFEST` (`-VerifySources MANIFEST`) to check an exact
+source inventory, `--manifest-only` (`-ManifestOnly`) to print that inventory,
+and `--verbose` (`-VerboseOutput`) for detailed output. The exported checksum
+manifest covers both tools and the hash list of the exact staged text inputs.
+Cold verification does not install the multi-command CLI or JIT.
 
-The historical production snapshots and lock have been retired. The
-transitional `python3 tools/bootstrap.py --cold` command delegates to the
-native source entry. To install checkout-local development tools and JIT,
-use `python3 tools/bootstrap.py --install` (Windows: `python tools/bootstrap.py --install`).
-The installed toolchain is generated from verified current sources; the
-cold verification itself leaves no installed executable behind.
+The historical production snapshots and lock have been retired. To install
+checkout-local development tools and JIT, use `sh tools/bootstrap.sh --install`
+on POSIX or `pwsh -NoProfile -File tools/bootstrap.ps1 -Install` on Windows.
+The installed toolchain is generated from verified current sources; the cold
+verification itself leaves no installed executable behind. The checkout
+launcher itself is POSIX shell.
 
 For ordinary checkout development on the three native POSIX hosts,
 `bin/zincar` can refresh an intact, previously verified tool cache after
@@ -152,8 +170,8 @@ an incompatible predecessor take the genuine cold path. The explicit
 source-only cold and audit commands never consume this development cache.
 
 On Linux/macOS, the separate contributor check is
-`./bin/zincar test --trust`. Windows runs its own native
-[installation/recovery suite](docs/ci-phases.md). See the
+`./bin/zincar test --trust`. Windows uses the native PowerShell installer and
+CLI smoke checks described above. See the
 [maintainer workflow](docs/repository-map.md#verify-a-change) for the
 difference between cold provenance and normal tests.
 

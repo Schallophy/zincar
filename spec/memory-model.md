@@ -130,7 +130,7 @@ described in section 3:
   sides wrong together" is not the risk here.
 - Illegal input (unclosed string/object, trailing garbage, `1.5`, bad literal `tru`, missing value, empty input)
   both programs **exit non-zero** (both 1).
-- `./bin/zincar run tools/archcheck.zcr --raw -- layers.toml $(find cc ir limits asm0 tests -name '*.py')` and `./bin/zincar run tools/capcheck.zcr --raw -- compiler/*.zcr` both pass (no change to `compiler/`).
+- `./bin/zincar run tools/capcheck.zcr --raw -- compiler/*.zcr` passes (no change to `compiler/`).
 
 **Conclusion: for this program, (a) is feasible, with no blocker.** The information the boundary needs (`st.n`,
 `abase`/`aend`, the null sentinel) is available today.
@@ -172,7 +172,7 @@ The frame escape check follows these bindings just as it follows `alloc`. See
 ### Reproduction commands
 
 ```sh
-PY=python3.12 ./tools/bootstrap.py
+sh tools/bootstrap.sh
 B=.build/bootstrap/macos-aarch64
 $B/zincar1 experiments/json.zcr      --target=macos-aarch64 > /tmp/ref.s
 $B/zincar-as /tmp/ref.s --target=macos-aarch64 > /tmp/ref && chmod +x /tmp/ref

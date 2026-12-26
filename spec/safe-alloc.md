@@ -6,7 +6,7 @@
 > [growable path lists](stdlib.md#growable-path-lists-libpathlistzcr).
 
 > Status: **library prototype**. The design comparisons below describe the original experiment.
-> Current verification: run `python3 tools/bootstrap.py`, then
+> Current verification: run `sh tools/bootstrap.sh`, then
 > `./bin/zincar run experiments/safe_alloc/run.zcr --raw` and `./bin/zincar test safe`.
 > The current compiler supports fixed arrays with constant-expression bounds (§3.15).
 > This removes the need for a raw allocation in the caller.

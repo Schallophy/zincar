@@ -93,7 +93,7 @@ In **dependency order**, not alphabetical. Each item is the precondition for the
 2. **Syntax ladder**: implement the new feature in `compiler/` with the old syntax → bootstrap one generation → confirm
    `seed1` can compile it → only then use the new syntax in `compiler/`.
 3. **Every tier goes through**: golden expected output + `ir/interp.py` behavior comparison + A/B against the previous
-   `zincar1` + `tools/bootstrap.py` three-generation hashes.
+   `zincar1` + `sh tools/bootstrap.sh` three-generation hashes.
 4. **Acceptance criterion**: rewrite `experiments/json.zcr` with the new syntax, and its output on the same sample batch must be
    **byte-identical** to `experiments/json_v0.zcr` (type annotations already make the IR identical too);
    then add this program to the tests and the benchmark corpus.

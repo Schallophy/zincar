@@ -1,1909 +1,2884 @@
-#!/usr/bin/env python3
-# bin/zincar — build entry point: one command from .zcr to executable.
-#
-#     zincar <file.zcr> [-o out]
-#     zincar build [file] [-o out] [--target=T] [--no-opt] [--safe|--raw] [--backend=llvm]
-#     zincar run   [file] [--no-opt] [--safe|--raw] -- [args...]   (single-file JIT, optimized by default)
-#     zincar run --cache [--cache-dir=DIR] [file] [--no-opt] [--safe|--raw] -- [args...]  (opt-in repeat-run cache)
-#     zincar run --native [file] [--target=T] [--no-opt] [--safe|--raw] -- [args...]  (legacy native build+exec)
-#     zincar check [file] [--target=T] [--no-opt] [--safe|--raw]
-#     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--trust] [--keep-scratch]
-#
-# This is the host bootstrap, rewritten from shell to Python so the repository has no
-# shell driver left. Python builds only seed/; everything from zincar1 onwards is Zincar.
-# `zincar test` executes tests/runner.zcr, which owns the suite list and the job pool.
-#
-# With file omitted, search upward for zincar.pkg (entry = ...), then src/main.zcr.
-# The manifest is line-based and recognizes name / entry / opt / target / out plus
-# repeated module = PATH entries for explicitly listed local module sources.
+#!/bin/sh
+# POSIX checkout launcher. No Python launcher fallback is used: installed
+# native drivers handle the fast paths and native source tools handle the
+# remaining host commands.
+set -eu
+export LC_ALL=C
+ORIGINAL_PATH=${PATH-}
+if [ -n "$ORIGINAL_PATH" ]; then
+    PATH=$ORIGINAL_PATH:/usr/bin:/bin:/usr/sbin:/sbin
+else
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin
+fi
+export PATH
 
-import os
-import sys
-from time import perf_counter, time
+launcher_path=$0
+while [ -L "$launcher_path" ]; do
+    launcher_target=$(readlink "$launcher_path" 2>/dev/null) || break
+    case "$launcher_target" in
+        /*) launcher_path=$launcher_target ;;
+        *) launcher_path=$(dirname -- "$launcher_path")/$launcher_target ;;
+    esac
+done
+ROOT=$(CDPATH= cd -- "$(dirname -- "$launcher_path")/.." && pwd -P)
+CR=$(printf '\r')
+BOOTSTRAP=auto
+BOOTSTRAP_EXPLICIT=0
+NO_DRIVER_DISPATCH=0
+SOURCE_TOOLS_READY=0
+if [ "${ZINCAR_NO_NATIVE_DISPATCH:-}" = 1 ]; then
+    NO_DRIVER_DISPATCH=1
+fi
 
-sys.dont_write_bytecode = True
+host_system=$(uname -s 2>/dev/null || true)
+host_machine=$(uname -m 2>/dev/null || true)
+case "$host_system" in
+    MINGW*|MSYS*|CYGWIN*)
+        printf '%s\n' 'zincar: bin/zincar is the POSIX launcher and is not supported on native Windows.' \
+            'Use bin\zincar.cmd; install checkout tools with:' \
+            '  pwsh -NoProfile -File tools\bootstrap.ps1 -Install' >&2
+        exit 2
+        ;;
+esac
 
-ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-CACHE = os.path.join(ROOT, ".build")
-_TOOL_POLICY = None
-_JIT_TOOLS = None
+case "$host_system:$host_machine" in
+    Linux:x86_64)
+        HOST=linux-x86_64
+        HASH=sha256sum
+        ;;
+    Linux:aarch64)
+        HOST=linux-aarch64
+        HASH=sha256sum
+        ;;
+    Darwin:arm64)
+        HOST=macos-aarch64
+        HASH=shasum
+        ;;
+    Darwin:x86_64)
+        HOST=macos-x86_64
+        HASH=shasum
+        ;;
+    *)
+        HOST=
+        HASH=
+        ;;
+esac
 
-NATIVE_DRIVER = "zincar-native"
-NATIVE_MANIFEST = "native-driver.json"
-NATIVE_SCHEMA = 1
-NATIVE_RUN_TARGETS = ("linux-x86_64", "macos-aarch64")
-NATIVE_TARGETS = NATIVE_RUN_TARGETS + ("macos-x86_64",)
-NATIVE_INSTALL = "python3 tools/bootstrap.py --install"
+hash_stdin() {
+    if [ "$HASH" = shasum ]; then
+        shasum -a 256 | cut -d ' ' -f 1 | tr -d '\r'
+    else
+        sha256sum | cut -d ' ' -f 1 | tr -d '\r'
+    fi
+}
 
+stamp_hash() {
+    # Hash input files, extras, origin labels and host identity in the same order as the historical launcher.
+    {
+        (
+            cd "$ROOT" || exit 1
+            for sh_root in seed compiler cc asm0 ir limits rt lib tests tools \
+                bench experiments/bench experiments/real-project; do
+                [ -d "$sh_root" ] || continue
+                find "$sh_root" -type f ! -path '*/__pycache__/*' -print
+            done | LC_ALL=C sort | while IFS= read -r sh_file || [ -n "$sh_file" ]; do
+                [ -n "$sh_file" ] || continue
+                cat "$ROOT/$sh_file" 2>/dev/null || :
+            done
+            for sh_extra in bin/zincar; do
+                [ -f "$ROOT/$sh_extra" ] && cat "$ROOT/$sh_extra"
+            done
+            for sh_base in "$ROOT/.build" "$ROOT/.build/test"; do
+                [ -d "$sh_base" ] || continue
+                for sh_origin in "$sh_base"/*.origin; do
+                    [ -f "$sh_origin" ] || continue
+                    sh_label=$(trim_conf "$(cat "$sh_origin" 2>/dev/null || printf '?')")
+                    [ -n "$sh_label" ] || sh_label=?
+                    sh_rel=${sh_origin#"$ROOT"/}
+                    printf 'origin:%s=%s\n' "$sh_rel" "$sh_label"
+                done
+            done
+            printf '%s/%s\n' "$host_system" "$host_machine"
+        )
+    } 2>/dev/null | hash_stdin
+}
 
-def _native_sha256(path):
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(1 << 20)
-            if not chunk:
+quote_arg() {
+    qa_rest=$1
+    printf "'"
+    while :; do
+        case "$qa_rest" in
+            *"'"*)
+                qa_head=${qa_rest%%"'"*}
+                printf '%s' "$qa_head"
+                printf "'"
+                printf '\\'
+                printf "''"
+                qa_rest=${qa_rest#*"'"}
+                ;;
+            *)
+                printf '%s' "$qa_rest"
                 break
-            h.update(chunk)
-    return h.hexdigest()
+                ;;
+        esac
+    done
+    printf "'"
+}
 
+file_sha() {
+    if [ "$HASH" = shasum ]; then
+        shasum -a 256 "$1" | cut -d ' ' -f 1 | tr -d '\r'
+    else
+        sha256sum "$1" | cut -d ' ' -f 1 | tr -d '\r'
+    fi
+}
 
-def native_source_version(root):
-    """Content hash of every source/tool input compiled into the native driver."""
-    import hashlib
-    root = os.fspath(root)
-    rels = [
-        "bin/zincar",
-        "tools/bootstrap.py", "tools/tool_policy.py",
-        "tools/native_driver_host.c", "tools/native_driver_cabi.zcr",
-        "tools/native_driver_core.zcr",
-        "tools/fmt_cli.zcr", "tools/fmt_cli_core.zcr",
-        "tools/fmt_io_posix.zcr", "tools/fmt_io_windows.zcr",
-        "tools/fmt_core.zcr",
-    ]
-    for folder in ("compiler", "rt", "lib"):
-        base = os.path.join(root, folder)
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames.sort()
-            for name in sorted(filenames):
-                if name.endswith((".zcr", ".modules")):
-                    full = os.path.join(dirpath, name)
-                    rels.append(os.path.relpath(full, root).replace(os.sep, "/"))
-    h = hashlib.sha256()
-    for rel in sorted(set(rels)):
-        data = open(os.path.join(root, rel), "rb").read()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update(len(data).to_bytes(8, "little"))
-        h.update(data)
-    return h.hexdigest()
-
-
-def write_native_manifest(root, cache, target, binary_name=NATIVE_DRIVER, version=None):
-    """Atomically write the standalone native driver install manifest."""
-    import json
-    import tempfile
-    root = os.fspath(root)
-    cache = os.fspath(cache)
-    binary = os.path.join(cache, binary_name)
-    if version is None:
-        version = native_source_version(root)
-    manifest = {
-        "schema": NATIVE_SCHEMA,
-        "target": target,
-        "version": version,
-        "tool": {
-            "file": binary_name,
-            "sha256": _native_sha256(binary),
-            "size": os.path.getsize(binary),
-        },
-    }
-    fd, tmp = tempfile.mkstemp(prefix=".native-driver-", suffix=".tmp", dir=cache)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(manifest, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, os.path.join(cache, NATIVE_MANIFEST))
-    finally:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-    return manifest
-
-
-def validate_native_driver(root, cache, target):
-    """Return (path, status, detail). status: ok / absent / stale / unsupported / corrupt.
-
-    Read-only: never builds, repairs or writes an installed binary.
-    """
-    import json
-    root = os.fspath(root)
-    cache = os.fspath(cache)
-    manifest_path = os.path.join(cache, NATIVE_MANIFEST)
-    if not os.path.isfile(manifest_path):
-        return None, "absent", None
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as fh:
-            manifest = json.load(fh)
-    except (OSError, ValueError) as exc:
-        return None, "corrupt", "manifest cannot be read (%s)" % exc
-    if not isinstance(manifest, dict) or manifest.get("schema") != NATIVE_SCHEMA:
-        return None, "corrupt", "manifest has an unsupported schema"
-    if manifest.get("target") != target:
-        return None, "unsupported", "target %r is not %s" % (manifest.get("target"), target)
-    try:
-        expected = native_source_version(root)
-    except OSError as exc:
-        return None, "stale", "cannot hash the checkout sources (%s)" % exc
-    if manifest.get("version") != expected:
-        return None, "stale", "checkout sources changed since installation"
-    tool = manifest.get("tool")
-    if not isinstance(tool, dict) or tool.get("file") != NATIVE_DRIVER:
-        return None, "corrupt", "manifest does not describe %s" % NATIVE_DRIVER
-    path = os.path.join(cache, NATIVE_DRIVER)
-    if not os.path.isfile(path):
-        return None, "absent", "missing .build/%s" % NATIVE_DRIVER
-    if not os.access(path, os.X_OK):
-        return None, "corrupt", "%s is not executable" % NATIVE_DRIVER
-    try:
-        size = os.path.getsize(path)
-        digest = _native_sha256(path)
-    except OSError as exc:
-        return None, "corrupt", "%s cannot be read (%s)" % (NATIVE_DRIVER, exc)
-    if size != tool.get("size") or digest != tool.get("sha256"):
-        return None, "corrupt", "%s does not match the install manifest" % NATIVE_DRIVER
-    return path, "ok", None
-
-
-def native_dispatch_target(target):
-    """Choose the standalone driver for a host target, with safe fallback."""
-    if os.environ.get("ZINCAR_NO_NATIVE_DISPATCH") == "1":
-        return None, "fallback", "disabled"
-    if target not in NATIVE_TARGETS:
-        return None, "fallback", "unsupported host"
-    path, status, detail = validate_native_driver(ROOT, CACHE, target)
-    if status == "ok":
-        return path, "dispatch", None
-    if status == "corrupt":
-        return None, "error", detail
-    return None, "fallback", detail or status
-
-
-def report_corrupt_native_driver(detail):
-    sys.stderr.write("zincar: installed native driver %s; reinstall with '%s' from the source checkout\n"
-                     % (detail, NATIVE_INSTALL))
-    return 1
-
-
-def jit_tools():
-    global _JIT_TOOLS
-    if _JIT_TOOLS is None:
-        import runpy
-        _JIT_TOOLS = runpy.run_path(os.path.join(ROOT, "tools/jit_tools.py"))
-    return _JIT_TOOLS
-
-def tool_policy():
-    global _TOOL_POLICY
-    if _TOOL_POLICY is None:
-        import runpy
-        _TOOL_POLICY = runpy.run_path(os.path.join(ROOT, "tools/tool_policy.py"))
-    return _TOOL_POLICY
-
-# Output targets. windows-x86_64 is not a host target: the compiler tools always run on the
-# host and only the emitted artifact is Windows code.
-KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64", "linux-aarch64", "windows-aarch64")
-
-
-def usage(success=False):
-    stream = sys.stdout if success else sys.stderr
-    stream.write(
-        "usage: zincar <file.zcr> [-o out] [--target=T] [--no-opt] [--safe|--raw] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
-        "       zincar build [file] [-o out] [--target=T] [--no-opt] [--safe|--raw] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--no-opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; optimized by default, writes no cache)\n"
-        "       zincar run --cache [--cache-dir=DIR] <file.zcr> [...] -- [args...]         (opt-in repeat-run cache; standalone native driver only)\n"
-        "       zincar run --native [file] [--target=T] [--no-opt] [--safe|--raw] -- [args...]     (legacy native build + exec)\n"
-        "       zincar check [file] [--target=T] [--no-opt] [--safe|--raw]\n"
-        "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--no-opt] > file.s\n"
-        "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--no-opt] > file.s\n"
-        "       zincar emit-coff-asm [file] --target=windows-aarch64 [--no-opt] > file.s\n"
-        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64|macos-x86_64] [--backend=native|llvm] [--safe|--raw] [--no-opt] [--c-entry]\n"
-        "       zincar stack-report [file] [--target=T] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler|auto]\n"
-        "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--trust] [--keep-scratch]\n"
-        "       --safe / --raw  checked subset (default) / raw mode; mutually exclusive\n"
-        "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
-        "       --stack-guard  bound native build/run stack use at runtime\n"
-        "       --module-source PATH  register a named local source (repeat for native build/check of an explicit entry)\n"
-        "       --cache [--cache-dir=DIR]  opt-in repeat-run image cache (default: XDG_CACHE_HOME/zincar/run or ~/.cache/zincar/run)\n"
-        "       out defaults to <file without .zcr>; -o - writes to stdout\n"
-        "       T defaults to the host: linux-x86_64 / linux-aarch64 / macos-x86_64 / macos-aarch64\n"
-        "       emit-c-abi defaults to linux-x86_64, regardless of the host or manifest\n"
-        "       Windows targets are PE32+ output targets; not probed as Unix-launcher hosts\n"
-        "       --bootstrap=auto|self|anchor|native  native: source-root development tools\n"
-        "       test: full strict run by default; --trust adds independent cold bootstrap\n"
-        "       --strict       compatibility flag; also run the static gate with --fast\n"
-        "       --keep-scratch  retain zincar test's /tmp/zcr-run-<pid> scratch directory and print its path\n"
-        "                       (ZINCAR_KEEP_SCRATCH=1 is equivalent)\n"
-        "       -h, --help                 show this help without building\n"
-        "       zincar rebootstrap            rebuild the tools from the anchor chain\n"
+valid_native_driver() {
+    vnd_manifest="$ROOT/.build/native-driver.json"
+    vnd_driver="$ROOT/.build/zincar-native"
+    [ -f "$vnd_manifest" ] && [ -f "$vnd_driver" ] && [ -x "$vnd_driver" ] || return 1
+    vnd_schema=$(sed -n 's/^  "schema": \([0-9][0-9]*\),$/\1/p' "$vnd_manifest")
+    vnd_target=$(sed -n 's/^  "target": "\([^"]*\)",$/\1/p' "$vnd_manifest")
+    vnd_version=$(sed -n 's/^  "version": "\([0-9a-f][0-9a-f]*\)"$/\1/p' "$vnd_manifest")
+    vnd_file=$(sed -n 's/^    "file": "\([^"]*\)",$/\1/p' "$vnd_manifest")
+    vnd_sha=$(sed -n 's/^    "sha256": "\([0-9a-f][0-9a-f]*\)",$/\1/p' "$vnd_manifest")
+    vnd_size=$(sed -n 's/^    "size": \([0-9][0-9]*\)$/\1/p' "$vnd_manifest")
+    [ "$vnd_schema" = 1 ] || return 1
+    [ "$vnd_target" = "$HOST" ] || return 1
+    [ "$vnd_file" = zincar-native ] || return 1
+    [ -n "$vnd_version" ] && [ -n "$vnd_sha" ] && [ -n "$vnd_size" ] || return 1
+    case "$vnd_version" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#vnd_version}" -eq 64 ] || return 1
+    vnd_actual_size=$(wc -c < "$vnd_driver" | tr -d ' \r\n')
+    [ "$vnd_size" = "$vnd_actual_size" ] || return 1
+    vnd_actual_sha=$(file_sha "$vnd_driver")
+    [ "$vnd_sha" = "$vnd_actual_sha" ] || return 1
+    # Source edits after installation fall back to the complete launcher,
+    # which performs the exact source-content version check.
+    vnd_newer=$(
+        cd "$ROOT" || exit 1
+        vnd_changed=0
+        for vnd_rel in bin/zincar tools/tool-policy.sh \
+            tools/native_driver_host.c tools/native_driver_cabi.zcr \
+            tools/native_driver_core.zcr tools/fmt_cli.zcr tools/fmt_cli_core.zcr \
+            tools/fmt_io_posix.zcr tools/fmt_io_windows.zcr tools/fmt_core.zcr; do
+            if [ -f "$vnd_rel" ] && [ "$vnd_rel" -nt "$vnd_manifest" ]; then
+                vnd_changed=1
+                break
+            fi
+        done
+        if [ "$vnd_changed" = 0 ]; then
+            if [ -n "$(find compiler rt lib -type f \( -name '*.zcr' -o -name '*.modules' \) -newer "$vnd_manifest" -print -quit)" ]; then
+                vnd_changed=1
+            fi
+        fi
+        printf '%s' "$vnd_changed"
     )
-    sys.exit(0 if success else 2)
-
-
-def host_target():
-    system = os.uname().sysname
-    machine = os.uname().machine
-    if system == "Linux" and machine in ("x86_64", "aarch64"):
-        return "linux-" + machine
-    if system == "Darwin" and machine == "arm64":
-        return "macos-aarch64"
-    if system == "Darwin" and machine == "x86_64":
-        return "macos-x86_64"
-    return ""
-
-
-def wine_runner():
-    """Find a Wine executable, including the CrossOver copy on macOS.
-
-    The user-facing `zincar run` should not claim Wine is missing just because the
-    binary is not on PATH. An explicit WINE=... wins; otherwise use PATH, then the
-    standard CrossOver locations.
-    """
-    import shutil
-    explicit = os.environ.get("WINE")
-    if explicit:
-        return explicit
-    for name in ("wine", "wine64"):
-        p = shutil.which(name)
-        if p:
-            return p
-    if os.uname().sysname == "Darwin":
-        for p in (
-            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib/wine/x86_64-unix/wine",
-            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/CrossOver-Hosted Application/wine",
-        ):
-            if os.path.isfile(p) and os.access(p, os.X_OK):
-                return p
-    return None
-
-
-def python_for_seed():
-    import shutil
-    import subprocess
-    explicit = os.environ.get("PY")
-    if explicit:
-        return shutil.which(explicit) or explicit
-    def ok(exe):
-        try:
-            return subprocess.run([exe, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-        except OSError:
-            return False
-    if ok("python3"):
-        return shutil.which("python3") or "python3"
-    for cand in ("python3.14", "python3.13", "python3.12", "python3.11", "python3.10", "python3.9"):
-        if shutil.which(cand) and ok(cand):
-            return shutil.which(cand) or cand
-    sys.stderr.write("zincar: needs Python 3.9+ (set PY to an interpreter)\n")
-    sys.exit(2)
-
-
-def newest(paths, suffixes=None):
-    best = 0.0
-    for base in paths:
-        for dirpath, dirnames, filenames in os.walk(base):
-            if "__pycache__" in dirpath.split(os.sep):
-                continue
-            for name in filenames:
-                if suffixes and not name.endswith(suffixes):
-                    continue
-                try:
-                    best = max(best, os.path.getmtime(os.path.join(dirpath, name)))
-                except OSError:
-                    pass
-    return best
-
-
-def stale(product, sources, suffixes=None):
-    if not os.path.exists(product):
-        return True
-    return newest(sources, suffixes) > os.path.getmtime(product)
-
-
-def run(args, stdout=None, cwd=None):
-    """Run a command, letting stderr through; return the exit status."""
-    import subprocess
-    return subprocess.run(args, stdout=stdout, cwd=cwd).returncode
-
-
-def replace_atomically(tmp, final):
-    try:
-        os.chmod(tmp, 0o755)
-    except OSError:
-        pass
-    os.replace(tmp, final)
-
-
-def anchor_chain():
-    """The frozen compiler versions under bootstrap/, oldest first."""
-    path = os.path.join(ROOT, "bootstrap.lock")
-    if not os.path.exists(path):
-        return []
-    chain = []
-    with open(path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            key, _, value = line.partition("=")
-            if key.strip() == "chain":
-                chain = value.strip().split()
-    return chain
-
-
-class Tools:
-    def __init__(self, target, bootstrap="auto"):
-        # target is the platform the compiler tools themselves run on and are built for.
-        # Cross-emission is selected per invocation (see assemble_to); the tool cache itself
-        # must never be rebuilt for an output-only target such as Windows.
-        # bootstrap: auto (previous build, anchor on cold start/failure), self, or anchor.
-        self.target = target
-        self.bootstrap = bootstrap
-        self.chain = anchor_chain()
-        self._native_ready = False
-        self._stack_policy = {}
-        self._py = None
-        self.zincarc = os.path.join(ROOT, "zincarc")
-        self.seed1 = os.path.join(CACHE, "seed1." + target)
-        self.seedas = os.path.join(CACHE, "seed-as." + target)
-        if target in ("linux-x86_64", "linux-aarch64"):
-            self.c1 = os.path.join(CACHE, "zincar1")
-            self.asm = os.path.join(CACHE, "zincar-as")
-            self.base = os.path.join(CACHE, "zincar1.base")
-        elif target == "macos-x86_64":
-            self.c1 = os.path.join(CACHE, "zincar1.macos")
-            self.asm = os.path.join(CACHE, "zincar-as.macos")
-            self.base = os.path.join(CACHE, "zincar1.base.macos")
-        elif target == "macos-aarch64":
-            self.c1 = os.path.join(CACHE, "zincar1.aarch64")
-            self.asm = os.path.join(CACHE, "zincar-as.aarch64")
-            self.base = os.path.join(CACHE, "zincar1.base.aarch64")
-        else:
-            sys.stderr.write("zincar: unknown --target=%s (expected linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64)\n" % target)
-            sys.exit(2)
-
-    @property
-    def py(self):
-        # Current native tools do not need a seed interpreter on warm builds.
-        # Keep the same discovery policy and defer it until the seed or bridge runs.
-        if self._py is None:
-            self._py = python_for_seed()
-        return self._py
-
-    # -- staleness ---------------------------------------------------------
-    def bridge_mtime(self):
-        if self.target != "macos-aarch64":
-            return 0
-        return max(os.path.getmtime(os.path.join(ROOT, "asm0", f))
-                   for f in ("arm64asm.py", "arm64_bridge.py"))
-
-    def historical_asm(self, src):
-        if self.target != "macos-aarch64":
-            return src
-        import subprocess
-        return subprocess.check_output([
-            self.py, os.path.join(ROOT, "asm0", "arm64_bridge.py"),
-            src, os.path.join(CACHE, "arm64-bridge")], text=True).rstrip("\n")
-
-    def seed_stale(self):
-        if not (os.path.exists(self.seed1) and os.path.exists(self.seedas)):
-            return True
-        return max(newest([os.path.join(ROOT, "seed")], ".zcr"), self.bridge_mtime()) > min(
-            os.path.getmtime(self.seed1), os.path.getmtime(self.seedas))
-
-    def c1_stale(self):
-        return (stale(self.c1, [os.path.join(ROOT, d) for d in ('compiler',)], ".zcr")
-                or os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")) > os.path.getmtime(self.c1)
-                or not self.live_main_current(self.c1))
-
-    def base_stale(self):
-        return (stale(self.base, [os.path.join(ROOT, d) for d in ('compiler', 'rt')], ".zcr")
-                or os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")) > os.path.getmtime(self.base)
-                or not self.live_main_current(self.base))
-
-    def asm_stale(self):
-        if not os.path.exists(self.asm):
-            return True
-        for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/a64_codec.zcr",
-                  "compiler/as_branch.zcr", "compiler/as_span.zcr", "compiler/as_symbol_sizes.zcr",
-                  "compiler/as.modules",
-                  "compiler/stack.zcr", "compiler/limits.zcr", "lib/sha256.zcr"):
-            if os.path.getmtime(os.path.join(ROOT, p)) > os.path.getmtime(self.asm):
-                return True
-        return newest([os.path.join(ROOT, "rt")]) > os.path.getmtime(self.asm)
-
-    # -- builders ----------------------------------------------------------
-    def ensure_anchor(self):
-        """Build the bootstrap chain from the Python seed. Each anchor is immutable:
-        build it once into .build/anchor/<name> and reuse it. cwd=src so `$RT` resolves
-        to the snapshot's own rt/."""
-        report_timing = os.environ.get("ZINCAR_COLD_TIMING") == "1"
-        self.ensure_seed()
-        prev1, prev_as = self.seed1, self.seedas
-        for name in self.chain:
-            src = os.path.join(ROOT, "bootstrap", name, "src")
-            if not os.path.isdir(src):
-                sys.stderr.write("zincar: bootstrap anchor missing: %s\n" % src)
-                sys.exit(2)
-            d = os.path.join(CACHE, "anchor", name)
-            z1 = os.path.join(d, "zincar1")
-            za = os.path.join(d, "zincar-as")
-            if (os.path.exists(z1) and os.path.exists(za)
-                    and min(os.path.getmtime(z1), os.path.getmtime(za)) >= self.bridge_mtime()):
-                prev1, prev_as = z1, za
-                continue
-            os.makedirs(d, exist_ok=True)
-            if report_timing:
-                start = perf_counter()
-
-            # Anchors cut before the compiler/ rename keep src/zincar; anchors cut after it
-            # use src/compiler. Detect per snapshot instead of rewriting the immutable ones.
-            pre = "compiler" if os.path.exists(os.path.join(src, "compiler", "as.zcr")) else "zincar"
-
-            stack = self.tool_stack_args(prev1, live=False)
-            try:
-                as_modules = tool_policy()["snapshot_module_args"](src, "as")
-                main_modules = tool_policy()["snapshot_module_args"](src, "main")
-            except ValueError as exc:
-                sys.stderr.write("zincar: %s\n" % exc)
-                sys.exit(2)
-            asm_src = self.historical_asm(os.path.join(src, pre, "as.zcr"))
-            if self.compile_then_assemble(
-                    [prev1, asm_src, "--target=" + self.target] + stack + as_modules,
-                    prev_as, za, cwd=src) != 0:
-                sys.exit(1)
-
-            if self.compile_then_assemble(
-                    [prev1, pre + "/main.zcr", "--target=" + self.target] + stack + main_modules,
-                    za, z1, cwd=src) != 0:
-                sys.exit(1)
-            if report_timing:
-                sys.stderr.write(f"Bootstrap timing: POSIX anchor {name} "
-                                 f"{(perf_counter() - start) * 1000:.0f} ms\n")
-            prev1, prev_as = z1, za
-        return prev1, prev_as
-
-    def ensure_seed(self):
-        if not self.seed_stale():
-            return
-        import subprocess
-        start = perf_counter()
-        os.makedirs(CACHE, exist_ok=True)
-        for src, final in (("seed/main.zcr", self.seed1), ("seed/as.zcr", self.seedas)):
-            tmp = final + ".new.%d" % os.getpid()
-            try:
-                with open(tmp, "wb") as out:
-                    source = os.path.join(ROOT, src)
-                    if final == self.seedas:
-                        source = self.historical_asm(source)
-                    rc = run([self.py, self.zincarc, source,
-                              "--target=" + self.target, "-o", tmp], stdout=subprocess.DEVNULL)
-                if rc != 0:
-                    sys.exit(1)
-                replace_atomically(tmp, final)
-            finally:
-                try:
-                    if os.path.exists(tmp):
-                        os.unlink(tmp)
-                except OSError:
-                    pass
-        if os.environ.get("ZINCAR_COLD_TIMING") == "1":
-            sys.stderr.write(f"Bootstrap timing: POSIX Python seed {(perf_counter() - start) * 1000:.0f} ms\n")
-
-    def capture_stage(self, argv, cwd=None):
-        import subprocess
-        result = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE)
-        return result.returncode, result.stdout
-
-    def publish_image(self, out, data):
-        try:
-            if os.path.lexists(out):
-                try:
-                    os.unlink(out)
-                except OSError:
-                    pass
-            with open(out, "wb") as fh:
-                fh.write(data)
-            os.chmod(out, 0o755)
-        except OSError:
-            try:
-                os.unlink(out)
-            except OSError:
-                pass
-            return 1
-        return 0
-
-    def assemble_bytes(self, assembler, data, out, target=None):
-        import subprocess
-        tgt = target or self.target
-        # Feed the assembly through stdin while naming an inherited descriptor:
-        # historical anchor assemblers and the standalone Apple Silicon CLI
-        # only accept a file name, while current x86 assemblers also support
-        # --stdin. /dev/fd/0 works for both without creating an input file.
-        source_arg = "/dev/fd/0" if os.name == "posix" else "--stdin"
-        result = subprocess.run([assembler, source_arg, "--target=" + tgt],
-                                input=data, stdout=subprocess.PIPE)
-        if result.returncode != 0:
-            return 1
-        return self.publish_image(out, result.stdout)
-
-    def compile_then_assemble(self, argv, assembler, out, target=None, cwd=None):
-        rc, cas = self.capture_stage(argv, cwd=cwd)
-        if rc != 0:
-            return 1
-        return self.assemble_bytes(assembler, cas, out, target)
-
-    def compile_to(self, compiler, src, out, opt=False):
-        args = [compiler, os.path.join(ROOT, src), "--target=" + self.target]
-        args.append("--opt" if opt else "--no-opt")
-        rc, cas = self.capture_stage(args)
-        if rc != 0:
-            return 1
-        return self.publish_image(out, cas)
-
-    def assemble_by(self, assembler, src, out, target=None):
-        try:
-            with open(src, "rb") as fh:
-                data = fh.read()
-        except OSError:
-            return 1
-        return self.assemble_bytes(assembler, data, out, target)
-
-    def assemble_to(self, src, out, emit_target=None):
-        # The native assembler writes all four formats, Windows included. asm0/zincaras.py
-        # stays the cold-start assembler and the test referee, not a day-to-day path.
-        return self.assemble_by(self.asm, src, out, emit_target or self.target)
-
-    # -- bootstrap origin ---------------------------------------------------
-    #
-    # The next generation is built by the previous cached compiler when it exists. The anchor
-    # chain is the cold-start floor and the forced path (--bootstrap=anchor). Origin files
-    # record which compiler produced each cached tool, so the --cached stamp changes when the
-    # path changes even though the sources did not.
-
-    def set_origin(self, product, label):
-        try:
-            with open(product + ".origin", "w", encoding="utf-8") as fh:
-                fh.write(label + "\n")
-        except OSError:
-            pass
-
-    def get_origin(self, product):
-        try:
-            with open(product + ".origin", "r", encoding="utf-8") as fh:
-                return fh.read().strip()
-        except OSError:
-            return ""
-
-    def anchor_label(self):
-        return "anchor:" + (self.chain[-1] if self.chain else "seed")
-
-    def cached_pair(self):
-        """The previous cached generation's (compiler, assembler), or None for the anchor."""
-        if self.bootstrap == "anchor":
-            return None
-        if os.path.exists(self.base) and os.path.exists(self.asm):
-            return self.base, self.asm
-        if self.bootstrap == "self":
-            sys.stderr.write("zincar: --bootstrap=self needs a cached generation in %s; "
-                             "run once with --bootstrap=anchor\n" % CACHE)
-            sys.exit(2)
-        return None
-
-    def tool_stack_args(self, compiler, *, live=True):
-        key = compiler, live
-        if key not in self._stack_policy:
-            self._stack_policy[key] = tool_policy()["tool_stack_args"](
-                compiler, "--target=" + self.target, wrapped=False, live=live)
-        return self._stack_policy[key]
-
-    def build_asm(self, compiler, assembler, label):
-        """Compile compiler/as.zcr with <compiler>, assemble with <assembler>."""
-        module_args = self.live_as_args()
-        argv = [compiler, os.path.join(ROOT, "compiler/as.zcr"), "--opt",
-                "--target=" + self.target] + self.tool_stack_args(compiler) + module_args
-        if self.compile_then_assemble(argv, assembler, self.asm, cwd=ROOT) != 0:
-            return 1
-        self.set_origin(self.asm, label)
-        return 0
-
-    def live_main_args(self):
-        return tool_policy()["live_main_module_args"](absolute=True)
-
-    def live_as_args(self):
-        return tool_policy()["live_as_module_args"](absolute=True)
-
-    def live_main_marker(self, module_args):
-        import hashlib
-        h = hashlib.sha256()
-        for arg in module_args:
-            h.update(os.fsencode(os.path.relpath(arg[16:], ROOT)) + b"\0")
-        return "\nmodules:" + h.hexdigest()
-
-    def live_main_current(self, product):
-        return self.get_origin(product).endswith(self.live_main_marker(self.live_main_args()))
-
-    def set_live_main_origin(self, product, label, module_args):
-        self.set_origin(product, label.split("\n", 1)[0] + self.live_main_marker(module_args))
-
-    def build_base(self, compiler, label, main_assembly=None):
-        """Compile compiler/main.zcr with <compiler>; the new zincar-as assembles it."""
-        module_args = self.live_main_args()
-        argv = [compiler, os.path.join(ROOT, "compiler/main.zcr"),
-                "--target=" + self.target] + self.tool_stack_args(compiler) + module_args
-        if main_assembly is not None and main_assembly[0] == argv:
-            status = self.assemble_bytes(self.asm, main_assembly[1], self.base)
-        else:
-            status = self.compile_then_assemble(argv, self.asm, self.base, cwd=ROOT)
-        if status != 0:
-            return 1
-        self.set_live_main_origin(self.base, label, module_args)
-        return 0
-
-    def build_test_tools(self, compiler, assembler, label, main_assembly=None):
-        """The bootstrap test pair. The new zincar-as assembles zincar1 and zincar-be."""
-        d = os.path.join(CACHE, "test")
-        for src, out, asm in (
-                ("compiler/as.zcr", os.path.join(d, "zincar-as"), assembler),
-                ("compiler/main.zcr", os.path.join(d, "zincar1"),
-                 os.path.join(d, "zincar-as")),
-                ("compiler/asmprint.zcr", os.path.join(d, "zincar-be"),
-                 os.path.join(d, "zincar-as"))):
-            module_args = (self.live_as_args() if src == "compiler/as.zcr" else
-                           self.live_main_args() if src in ("compiler/main.zcr", "compiler/asmprint.zcr") else [])
-            argv = [compiler, os.path.join(ROOT, src),
-                    "--target=" + self.target] + self.tool_stack_args(compiler) + module_args
-            if src == "compiler/main.zcr" and main_assembly is not None:
-                rc, cas = self.capture_stage(argv, cwd=ROOT)
-                if rc != 0 or self.assemble_bytes(asm, cas, out) != 0:
-                    return 1
-                main_assembly.extend((argv, cas))
-            elif self.compile_then_assemble(argv, asm, out, cwd=ROOT) != 0:
-                return 1
-            if module_args:
-                self.set_live_main_origin(out, label, module_args)
-            else:
-                self.set_origin(out, label)
-        return 0
-    def ensure_asm(self):
-        if self.bootstrap != "anchor" and not self.asm_stale():
-            return
-        os.makedirs(CACHE, exist_ok=True)
-        pair = self.cached_pair()
-        if pair is not None:
-            if self.build_asm(pair[0], pair[1], "self") == 0:
-                return
-            if self.bootstrap == "self":
-                sys.exit(1)
-            sys.stderr.write("zincar: the cached compiler could not build zincar-as; "
-                             "falling back to the anchor chain\n")
-        prev1, prev_as = self.ensure_anchor()
-        if self.build_asm(prev1, prev_as, self.anchor_label()) != 0:
-            sys.exit(1)
-
-    def ensure_base(self):
-        if self.bootstrap != "anchor" and not self.base_stale():
-            return
-        os.makedirs(CACHE, exist_ok=True)
-        pair = self.cached_pair()
-        if pair is not None:
-            if self.build_base(pair[0], "self") == 0:
-                return
-            if self.bootstrap == "self":
-                sys.exit(1)
-            sys.stderr.write("zincar: the cached compiler could not build the next zincar1; "
-                             "falling back to the anchor chain\n")
-        prev1, _ = self.ensure_anchor()
-        if self.build_base(prev1, self.anchor_label()) != 0:
-            sys.exit(1)
-
-    def ensure_native_tools(self):
-        """Transitional checkout adapter: build from the cold native source root."""
-        import subprocess
-        import tempfile
-        from pathlib import Path
-
-        if self._native_ready:
-            return
-        if self.target not in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
-            sys.stderr.write("zincar: native checkout bootstrap is not supported on this host\n")
-            sys.exit(2)
-        # The checkout integrity helper uses host system tools, not the caller's
-        # executable search path. Keep the user's environment for program execution.
-        host_env = dict(os.environ, PATH=os.defpath)
-        cache_helper = ["/bin/sh", os.path.join(ROOT, "tools/checkout-bootstrap-cache.sh")]
-        if self.bootstrap == "native-auto" and subprocess.run(
-                cache_helper + ["check"], cwd=ROOT, env=host_env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-            self._native_ready = True
-            return
-        os.makedirs(os.path.join(CACHE, "test"), exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="zincar-native-dev-") as tmp:
-            pair = Path(tmp) / "verified"
-            refreshed = (self.bootstrap == "native-auto" and subprocess.run(
-                cache_helper + ["refresh", str(pair)], cwd=ROOT, env=host_env,
-                stdout=sys.stderr).returncode == 0)
-            if not refreshed:
-                result = subprocess.run(["/bin/sh", os.path.join(ROOT, "tools/bootstrap.sh"),
-                                         "--toolchain", str(pair)], cwd=ROOT, env=host_env,
-                                        stdout=sys.stderr)
-                if result.returncode != 0:
-                    sys.exit(1)
-            c1, asm = str(pair / "zincar1"), str(pair / "zincar-as")
-            label = ("native-predecessor:" if refreshed else "native-source:") + _native_sha256(
-                pair / "SOURCE_SHA256SUMS")
-            # The audited source root has already proved three independent
-            # generations. This same-run installation translates the base
-            # compiler once; still assemble it with both the test assembler
-            # and the freshly built optimized assembler and check both
-            # resulting binaries against that verified fixed point.
-            main_assembly = []
-            if self.build_test_tools(c1, asm, label, main_assembly) != 0:
-                sys.exit(1)
-            for name in ("zincar1", "zincar-as"):
-                if _native_sha256(Path(CACHE) / "test" / name) != _native_sha256(pair / name):
-                    sys.stderr.write("zincar: native test tool fixed point differs: %s\n" % name)
-                    sys.exit(1)
-            if self.build_asm(c1, asm, label) != 0 or self.build_base(c1, label, main_assembly) != 0:
-                sys.exit(1)
-            if _native_sha256(self.base) != _native_sha256(pair / "zincar1"):
-                sys.stderr.write("zincar: native base compiler fixed point differs\n")
-                sys.exit(1)
-            module_args = self.live_main_args()
-            argv = [self.base, os.path.join(ROOT, "compiler/main.zcr"), "--opt",
-                    "--target=" + self.target, tool_policy()["COMPILER_STACK"]] + module_args
-            if self.compile_then_assemble(argv, self.asm, self.c1, cwd=ROOT) != 0:
-                sys.exit(1)
-            self.set_live_main_origin(self.c1, "opt:" + label, module_args)
-            if subprocess.run(cache_helper + ["record", str(pair / "SOURCE_SHA256SUMS")], cwd=ROOT,
-                              env=host_env).returncode != 0:
-                sys.stderr.write("zincar: could not record native checkout tools\n")
-                sys.exit(1)
-        self._native_ready = True
-
-    def ensure_tools(self):
-        if self.bootstrap in ("native", "native-auto"):
-            self.ensure_native_tools()
-            return
-        if self.target == "linux-aarch64":
-            if self.bootstrap != "auto":
-                sys.stderr.write("zincar: Linux AArch64 uses verified cross-installed tools; "
-                                 "native seed bootstrap is not supported\n")
-                sys.exit(2)
-            import runpy
-            linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
-            try:
-                linux_jit["validate_installed"](ROOT, CACHE, self.target)
-            except (OSError, ValueError) as exc:
-                sys.stderr.write("zincar: %s; provision with '%s'\n" %
-                                 (exc, linux_jit["ARM_INSTALL"]))
-                sys.exit(1)
-            return
-        os.makedirs(CACHE, exist_ok=True)
-        need = (self.bootstrap == "anchor" or self.seed_stale() or self.c1_stale()
-                or self.base_stale() or self.asm_stale())
-        self.ensure_seed()
-        if not need:
-            return
-        self.ensure_asm()
-        self.ensure_base()
-        module_args = self.live_main_args()
-        argv = [self.base, os.path.join(ROOT, "compiler/main.zcr"), "--opt",
-                "--target=" + self.target, tool_policy()["COMPILER_STACK"]] + module_args
-        if self.compile_then_assemble(argv, self.asm, self.c1, cwd=ROOT) != 0:
-            sys.exit(1)
-        # The optimized build's origin is the base it came from.
-        self.set_live_main_origin(self.c1, "opt:" + self.get_origin(self.base), module_args)
-
-    def ensure_mkexe(self):
-        if self.target == "linux-aarch64":
-            # ensure_tools authenticated the complete cross-installed set.
-            return os.path.join(CACHE, "mkexe")
-        product = os.path.join(CACHE, "mkexe." + self.target)
-        source = os.path.join(ROOT, "tools", "mkexe.zcr")
-        deps = [os.path.join(ROOT, "lib"), os.path.join(ROOT, "rt")]
-        required = max(os.path.getmtime(p) for p in (source, self.c1, self.asm))
-        if os.path.exists(product) and os.path.getmtime(product) >= max(required, newest(deps, ".zcr")):
-            return product
-        rc, cas = self.capture_stage([self.c1, source, "--target=" + self.target, "--opt"], cwd=ROOT)
-        if rc != 0:
-            sys.exit(1)
-        # Parallel callers may already be executing the cached driver. Publish
-        # a complete executable only; never unlink or truncate the live image.
-        import tempfile
-        with tempfile.TemporaryDirectory(prefix=".mkexe-", dir=CACHE) as work:
-            staged = os.path.join(work, "driver")
-            if self.assemble_bytes(self.asm, cas, staged) != 0:
-                sys.exit(1)
-            os.replace(staged, product)
-        return product
-
-    def native_build(self, src, out, target, flags):
-        import subprocess
-        driver = self.ensure_mkexe()
-        args = [driver, self.c1, self.asm, target, src, out, stdlib_arg()] + flags
-        if out == "-":
-            return subprocess.run(args).returncode
-        return run(args, stdout=subprocess.DEVNULL)
-
-    def ensure_test_tools(self):
-        """The suites use the bootstrap test pair; individual checks select --no-opt
-        when they need the literal/unoptimized path. The release tools are --opt self-builds."""
-        d = os.path.join(CACHE, "test")
-        if self.bootstrap in ("native", "native-auto"):
-            self.ensure_native_tools()
-            return d
-        os.makedirs(d, exist_ok=True)
-        z1 = os.path.join(d, "zincar1")
-        za = os.path.join(d, "zincar-as")
-        zbe = os.path.join(d, "zincar-be")
-        srcs = [os.path.join(ROOT, d) for d in ("compiler", "rt", "lib")]
-        need = (self.bootstrap == "anchor"
-                or not (os.path.exists(z1) and os.path.exists(za) and os.path.exists(zbe)))
-        if not need and newest(srcs) > min(os.path.getmtime(za), os.path.getmtime(z1),
-                                           os.path.getmtime(zbe)):
-            need = True
-        if not need:
-            return d
-        # The test toolchain is the calibration reference for the suites' goldens, so it stays
-        # anchored; the release tools (build/run) are the incremental self-builds.
-        prev1, prev_as = self.ensure_anchor()
-        if self.build_test_tools(prev1, prev_as, self.anchor_label()) != 0:
-            sys.exit(1)
-        return d
-
-    def link_test_seeds(self):
-        d = os.path.join(CACHE, "test")
-        os.makedirs(d, exist_ok=True)
-        for name, src in (("seed1", self.seed1), ("seed-as", self.seedas)):
-            link = os.path.join(d, name)
-            if os.path.lexists(link):
-                if os.path.realpath(link) == os.path.realpath(src):
-                    continue
-                os.unlink(link)
-            os.symlink(src, link)
-        return d
-
-    def ensure_loader(self):
-        """Build tests/lib/runmacho.c once. It maps a static Mach-O and jumps into it,
-        bypassing macOS's ~0.3 s first-exec scan for every freshly written test binary.
-        Store it with the other cached test artifacts."""
-        if os.uname().sysname != "Darwin" or os.uname().machine != "arm64":
-            return None
-        import shutil
-        import subprocess
-        src = os.path.join(ROOT, "tests/lib/runmacho.c")
-        out = os.path.join(ROOT, ".cache/zincar-tests/runmacho")
-        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(src):
-            return out
-        clang = shutil.which("clang")
-        if not clang:
-            return None
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        tmp = out + ".new.%d" % os.getpid()
-        try:
-            rc = subprocess.run([clang, "-O2", "-o", tmp, src],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL).returncode
-            if rc != 0:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                return None
-            os.chmod(tmp, 0o755)
-            os.replace(tmp, out)
-        except OSError:
-            return None
-        return out
-
-    def ensure_runner(self):
-        src = os.path.join(ROOT, "tests/runner.zcr")
-        binp = os.path.join(CACHE, "runner")
-        deps = [src,
-                os.path.join(ROOT, "tests/lib/suite.zcr"),
-                os.path.join(ROOT, "lib/proc.zcr"),
-                os.path.join(ROOT, "rt/zcr.zcr"),
-                self.c1, self.asm]
-        if os.path.exists(binp):
-            newest_dep = max(os.path.getmtime(p) for p in deps)
-            if newest_dep <= os.path.getmtime(binp):
-                return binp
-        argv = [self.c1, src, "--target=" + self.target, tool_policy()["COMPILER_STACK"]]
-        if self.compile_then_assemble(argv, self.asm, binp) != 0:
-            sys.exit(1)
-        return binp
-
-
-def manifest_path():
-    explicit = os.environ.get("ZINCAR_MANIFEST")
-    if explicit:
-        return explicit if os.path.isfile(explicit) else None
-    d = os.getcwd()
-    while True:
-        p = os.path.join(d, "zincar.pkg")
-        if os.path.isfile(p):
-            return p
-        parent = os.path.dirname(d)
-        if parent == d:
-            return None
-        d = parent
-
-
-def manifest_load(path):
-    mf = {"entry": None, "name": None, "opt": None, "target": None, "out": None,
-          "modules": []}
-    with open(path, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.rstrip("\n")
-            if not line or line.lstrip().startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip().strip('"')
-            if k == "module":
-                if v:
-                    mf["modules"].append(v)
-            elif k in mf:
-                mf[k] = v
-    return mf
-
-
-def stamp_hash():
-    import hashlib
-    import subprocess
-    h = hashlib.sha256()
-    roots = ["seed", "compiler", "cc", "asm0", "ir", "limits", "rt", "lib",
-             "tests", "tools", "bench", "experiments/bench", "experiments/real-project"]
-    files = []
-    for root in roots:
-        base = os.path.join(ROOT, root)
-        for dirpath, dirnames, filenames in os.walk(base):
-            if "__pycache__" in dirpath.split(os.sep):
-                continue
-            for name in filenames:
-                files.append(os.path.join(dirpath, name))
-    files.sort()
-    for path in files:
-        try:
-            with open(path, "rb") as fh:
-                while True:
-                    chunk = fh.read(1 << 20)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-        except OSError:
-            pass
-    for extra in ("zincarc", "bin/zincar"):
-        path = os.path.join(ROOT, extra)
-        if os.path.isfile(path):
-            with open(path, "rb") as fh:
-                h.update(fh.read())
-    # Which bootstrap produced the cached tools is part of the input: switching between the
-    # previous build and the anchor chain must invalidate a prior pass record.
-    for base in (CACHE, os.path.join(CACHE, "test")):
-        try:
-            names = sorted(os.listdir(base))
-        except OSError:
-            continue
-        for name in names:
-            if not name.endswith(".origin"):
-                continue
-            path = os.path.join(base, name)
-            try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    label = fh.read().strip()
-            except OSError:
-                label = "?"
-            h.update(("origin:%s=%s\n" % (os.path.relpath(path, ROOT), label)).encode())
-    h.update(("%s/%s\n" % (os.uname().sysname, os.uname().machine)).encode())
-    h.update(subprocess.run(["python3", "--version"], stdout=subprocess.PIPE).stdout)
-    return h.hexdigest()
-
-
-_STALE_SCRATCH_FALLBACK_SECONDS = 24 * 60 * 60
-_STALE_SCRATCH_PATTERN = r"^(zcr-run|zincar-bootstrap|zcr-baseline)-([1-9][0-9]*)(?:-[1-9][0-9]*)?$"
-
-
-def _pid_is_alive(pid):
-    """True when pid is alive, False when it is gone, None if unsupported."""
-    if os.name != "posix" or not hasattr(os, "kill"):
-        return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OverflowError:
-        return False
-    except OSError:
-        return None
-    return True
-
-
-def sweep_stale_test_scratch():
-    """Remove stale scratch directories left in /tmp by an interrupted test run.
-
-    Only directories owned by this UID whose names match prefix + numeric PID
-    are touched. Live processes, symlinks, non-directories and other users'
-    entries are skipped. Failures are ignored so cleanup cannot break a test.
-    """
-    if os.environ.get("ZINCAR_NO_SCRATCH_SWEEP") == "1" or os.name != "posix":
-        return 0
-    import re
-    import shutil
-    import stat
-    pattern = re.compile(_STALE_SCRATCH_PATTERN)
-    try:
-        uid = os.getuid()
-        own_pid = os.getpid()
-        names = os.listdir("/tmp")
-    except (AttributeError, OSError):
-        return 0
-    removed = 0
-    for name in names:
-        match = pattern.match(name)
-        if not match:
-            continue
-        pid = int(match.group(2))
-        if pid == own_pid:
-            continue
-        path = os.path.join("/tmp", name)
-        try:
-            info = os.lstat(path)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
-            continue
-        alive = _pid_is_alive(pid)
-        if alive is True:
-            continue
-        if alive is None:
-            try:
-                if time() - info.st_mtime < _STALE_SCRATCH_FALLBACK_SECONDS:
-                    continue
-            except OSError:
-                continue
-        try:
-            shutil.rmtree(path, ignore_errors=True)
-            removed += 1
-        except OSError:
-            continue
-    return removed
-
-
-def parse_test_args(args):
-    jobs = None
-    update = False
-    strict = False
-    trust = False
-    keep = False
-    mode = "full"
-    names = []
-    while args:
-        a = args.pop(0)
-        if a == "-j":
-            if not args:
-                usage()
-            jobs = args.pop(0)
-        elif a.startswith("-j") and len(a) > 2:
-            jobs = a[2:]
-        elif a == "--update":
-            update = True
-        elif a == "--strict":
-            strict = True
-        elif a == "--trust":
-            trust = True
-        elif a == "--keep-scratch":
-            keep = True
-        elif a == "--fast":
-            mode = "fast"
-        elif a == "--cached":
-            mode = "cached"
-        elif a == "--list":
-            mode = "list"
-        elif a.startswith("-"):
-            usage()
-        else:
-            names.append(a)
-    if jobs is not None:
-        try:
-            jobs = int(jobs)
-        except ValueError:
-            usage()
-        if jobs < 1:
-            usage()
-    # A complete test run always enforces the legacy-suite gate. Keep --strict
-    # accepted for compatibility and as an explicit check in smoke mode.
-    strict = strict or mode != "fast"
-    return jobs, update, strict, mode, names, trust, keep
-
-
-def run_test(args, bootstrap="auto"):
-    import subprocess
-    tgt = host_target()
-    if not tgt:
-        sys.stderr.write("zincar: cannot detect --target from the host (%s/%s); specify it explicitly\n"
-                         % (os.uname().sysname, os.uname().machine))
-        sys.exit(2)
-    jobs_arg, update, strict, mode, names, trust, keep = parse_test_args(list(args))
-    prepared_build_only = (os.environ.get("ZINCAR_CI_PREPARED_BUILD_ONLY") == "1"
-                           and not trust and not os.path.lexists(os.path.join(ROOT, "bootstrap.lock")))
-    if bootstrap == "native" and os.path.lexists(os.path.join(ROOT, "bootstrap.lock")) and (trust or "build" in names or "seed" in names or (not names and (mode not in ("fast", "list") or (mode == "fast" and strict)))):
-        sys.stderr.write("zincar: native checkout tests require explicit live suite names or --fast; legacy build/seed/trust tests use the historical route while the lock remains\n")
-        sys.exit(2)
-    sweep_stale_test_scratch()
-    if os.environ.get("ZINCAR_KEEP_SCRATCH") == "1":
-        keep = True
-    tag = "trust" if trust else "full"
-    cache_tag = tag + "-strict-v1"
-
-    if mode == "cached" and not names:
-        stamp = stamp_hash()
-        record = os.path.join(ROOT, ".cache/zincar-tests", "pass-%s-%s" % (cache_tag, stamp))
-        if os.path.exists(record):
-            print("cached: input unchanged, last %s run passed (%s)" % (tag, stamp))
-            sys.exit(0)
-        print("cached: no passing record for current input, running full")
-        mode = "full"
-
-    tools = Tools(tgt, bootstrap)
-    tools.ensure_tools()
-    test_dir = tools.ensure_test_tools()
-    if bootstrap not in ("native", "native-auto"):
-        tools.link_test_seeds()
-    tools.ensure_loader()
-    runner = tools.ensure_runner()
-
-    if jobs_arg is None:
-        try:
-            jobs_arg = min(12, (os.cpu_count() or 4) * 2)
-        except NotImplementedError:
-            jobs_arg = 4
-
-    argv = [runner, ROOT, test_dir, tgt, os.environ.get("PATH", ""),
-            python_for_seed(), str(jobs_arg)]
-    if mode == "fast":
-        argv.append("--fast")
-    if update:
-        argv.append("--update")
-    if strict:
-        argv.append("--strict")
-    if mode == "list":
-        argv.append("--list")
-    if trust:
-        argv.append("--trust")
-    if prepared_build_only:
-        argv.append("--prepared-build-only")
-    partition = os.environ.get("ZINCAR_CI_STRICT_PARTITION")
-    if partition is not None:
-        if (partition not in ("core", "compiler", "build") or not prepared_build_only
-                or names or update or mode not in ("full", "list")):
-            raise SystemExit("invalid prepared CI strict partition")
-        argv.append("--ci-strict-" + partition)
-    if keep:
-        argv.append("--keep-scratch")
-    argv.extend(names)
-
-    rc = subprocess.run(argv, cwd=ROOT).returncode
-    if rc == 0 and mode == "full" and not names and not prepared_build_only:
-        stamp = stamp_hash()
-        record = os.path.join(ROOT, ".cache/zincar-tests", "pass-%s-%s" % (cache_tag, stamp))
-        os.makedirs(os.path.dirname(record), exist_ok=True)
-        open(record, "w").close()
-    sys.exit(rc)
-
-
-def stdlib_arg():
-    return "--stdlib-root=" + os.path.join(ROOT, "lib")
-
-
-def llvm_build(tools, src, out, target, opt, llvm_o, flags):
-    import shutil
-    import subprocess
-    emit = [tools.c1, src, "--backend=llvm", "--target=" + target,
-            "--source-cwd=" + os.getcwd(), stdlib_arg()] + flags
-    emitted = subprocess.run(emit, stdout=subprocess.PIPE)
-    if emitted.returncode != 0:
-        return 1
-    clang = shutil.which("clang") or shutil.which("clang.exe")
-    if not clang and os.environ.get("ProgramFiles"):
-        candidate = os.path.join(os.environ["ProgramFiles"], "LLVM", "bin", "clang.exe")
-        if os.path.isfile(candidate):
-            clang = candidate
-    if not clang:
-        sys.stderr.write("zincar: --backend=llvm requires clang (not found in PATH)\n")
-        return 1
-    arch = []
-    link = []
-    stack = []
-    if target == "macos-x86_64":
-        arch = ["-arch", "x86_64"]
-    elif target == "macos-aarch64":
-        link = ["-nostartfiles", "-Wl,-e,_start"]
-        stack = ["-Wl,-stack_size,0x1400000"]
-    elif target == "windows-x86_64":
-        arch = ["--target=x86_64-pc-windows-msvc", "-fuse-ld=lld"]
-    o = "-O0"
-    if opt:
-        o = "-O2"
-    if llvm_o:
-        o = "-O" + llvm_o
-    base = [clang] + arch + [o] + link + stack + ["-Wno-override-module"]
-    if os.name == "posix":
-        # Keep the IR in the pipe on POSIX; Clang still creates its own
-        # private temporary object files internally.
-        rc = subprocess.run(base + ["-x", "ir", "-", "-o", out],
-                            input=emitted.stdout).returncode
-    else:
-        ll = os.path.join(CACHE, "tmp.%d.ll" % os.getpid())
-        try:
-            with open(ll, "wb") as fh:
-                fh.write(emitted.stdout)
-            rc = run(base + [ll, "-o", out])
-        finally:
-            try:
-                os.unlink(ll)
-            except OSError:
-                pass
-    if rc == 0:
-        os.chmod(out, 0o755)
-    return rc
-
-
-def llvm_run(tools, src, out, target, opt, llvm_o, flags, prog_args):
-    import signal
-    import subprocess
-    import tempfile
-    # This backend always rebuilds. Never publish into the native mkexe cache:
-    # concurrent native and LLVM runs must not execute one another's images.
-    with tempfile.TemporaryDirectory(prefix=".llvm-run-", dir=os.path.dirname(out)) as work:
-        staged = os.path.join(work, os.path.basename(out))
-        if llvm_build(tools, src, staged, target, opt, llvm_o, flags) != 0:
-            return 1
-
-        with subprocess.Popen([staged] + prog_args) as child:
-            def forward(signum, frame):
-                try:
-                    child.send_signal(signum)
-                except ProcessLookupError:
-                    pass
-
-            previous = {}
-            try:
-                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                    if signal.getsignal(sig) != signal.SIG_IGN:
-                        previous[sig] = signal.signal(sig, forward)
-                status = child.wait()
-            finally:
-                for sig, handler in previous.items():
-                    signal.signal(sig, handler)
-    if status < 0:
-        sig = -status
-        # Match execv's shell-visible termination by signal after cleanup.
-        if sig not in (signal.SIGKILL, signal.SIGSTOP):
-            signal.signal(sig, signal.SIG_DFL)
-        os.kill(os.getpid(), sig)
-        return 128 + sig
-    return status
-
-
-def run_rebootstrap(bootstrap="anchor"):
-    tgt = host_target()
-    if not tgt:
-        sys.stderr.write("zincar: cannot detect the host target for rebootstrap\n")
-        sys.exit(2)
-    native = bootstrap in ("native", "native-auto")
-    tools = Tools(tgt, "native" if native else "anchor")
-    tools.ensure_tools()
-    tools.ensure_test_tools()
-    if native:
-        print("rebootstrap: zincar-as / zincar1 / test tools rebuilt from the native source root (%s)" % tgt)
-    else:
-        tools.link_test_seeds()
-        print("rebootstrap: zincar-as / zincar1 / test tools rebuilt from the anchor chain (%s)" % tgt)
-    sys.exit(0)
-
-
-def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, stack_guard, prog_args,
-                        cache=False, cache_dir=None):
-    if not explicit_src:
-        sys.stderr.write("zincar: bare 'zincar run' is reserved for future project mode and is not implemented; "
-                         "run a single file: zincar run ./script.zcr -- args, or use 'zincar run --native' "
-                         "for the legacy native build-and-run\n")
-        return 2
-    host = host_target()
-    if host not in ("macos-aarch64", "macos-x86_64", "linux-x86_64", "linux-aarch64"):
-        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on "
-                         "macOS arm64/x86-64 and Linux x86-64/AArch64 "
-                         "(host %s); use 'zincar run --native %s -- args' for the legacy native build-and-run, "
-                         "or 'zincar build' then execute\n" % (host or "unknown", src))
-        return 2
-    if backend != "native":
-        sys.stderr.write("zincar: single-file JIT run requires the native backend (got --backend=%s); "
-                         "use 'zincar run --native' for the legacy native build or 'zincar build --backend=%s'\n"
-                         % (backend, backend))
-        return 2
-    if target and target != host:
-        sys.stderr.write("zincar: single-file JIT run targets the host %s (got --target=%s); "
-                         "use 'zincar run --native --target=%s ...' for legacy cross/execution\n" % (host, target, target))
-        return 2
-    if stack_guard:
-        sys.stderr.write("zincar: single-file JIT run does not support --stack-guard; "
-                         "use 'zincar run --native --stack-guard ...' for the legacy native path\n")
-        return 2
-    if stack == "auto":
-        sys.stderr.write("zincar: single-file JIT run does not support --stack=auto; "
-                         "use zincar run --native --stack=auto for automatic stack sizing\n")
-        return 2
-
-    # The AOT-only Intel driver does not participate in script execution.
-    # Its separate installed JIT path verifies its own compiler/runner pair.
-    native, action, detail = (native_dispatch_target(host) if host in NATIVE_RUN_TARGETS
-                              else (None, "fallback", "unsupported host"))
-    if action == "error":
-        return report_corrupt_native_driver(detail)
-    if action == "dispatch" and host in NATIVE_RUN_TARGETS:
-        argv = [native, "run"]
-        if cache:
-            argv.append("--cache")
-            if cache_dir:
-                argv.append("--cache-dir=" + cache_dir)
-        if not safe:
-            argv.append("--raw")
-        argv.append("--opt" if opt else "--no-opt")
-        if stack is not None:
-            argv.append("--stack=" + stack)
-        if target:
-            argv.append("--target=" + target)
-        argv.append(stdlib_arg())
-        argv.append(src)
-        if prog_args:
-            argv.append("--")
-            argv.extend(prog_args)
-        try:
-            os.execv(native, argv)
-        except OSError as exc:
-            if cache:
-                sys.stderr.write("zincar: cannot execute installed native driver (%s); reinstall with '%s'\n"
-                                 % (exc, NATIVE_INSTALL))
-                return 1
-            # A raced or unusable dispatch falls back to the source launcher path.
-    if cache:
-        if host not in NATIVE_RUN_TARGETS:
-            sys.stderr.write("zincar: run --cache is only supported by the standalone native driver on "
-                             "Linux x86-64 and macOS arm64\n")
-        else:
-            sys.stderr.write("zincar: run --cache requires a current installed standalone native driver "
-                             "(%s); reinstall with '%s' from the source checkout\n"
-                             % (detail or action, NATIVE_INSTALL))
-        return 1
-
-    flags = []
-    flags.append("--opt" if opt else "--no-opt")
-    if safe:
-        flags.append("--safe")
-    if stack is not None:
-        flags.append("--stack=" + stack)
-    if host in ("linux-x86_64", "linux-aarch64"):
-        tool = os.path.join(ROOT, "tools/jit_linux.py")
-        with open(tool, "r", encoding="utf-8") as fh:
-            code = compile(fh.read(), tool, "exec")
-        linux_jit = {"__name__": "zincar_jit_linux", "__file__": tool}
-        exec(code, linux_jit)
-        return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args, target=host)
-    import signal
-    import subprocess
-    jt = jit_tools()
-    if host == "macos-x86_64":
-        import runpy
-        intel = runpy.run_path(os.path.join(ROOT, "tools/jit_macos_intel.py"))
-        return intel["run_single_file"](jt, ROOT, CACHE, src, stdlib_arg(),
-                                        "--source-cwd=" + os.getcwd(), flags, prog_args)
-    installed, err = jt["validate_installed"](ROOT, CACHE)
-    if err is not None:
-        sys.stderr.write("zincar: %s\n" % err)
-        return 1
-    run_argv = [installed["runner"], installed["jitc"], src, stdlib_arg(),
-                "--source-cwd=" + os.getcwd()] + flags + ["--"] + prog_args
-    child = None
-    try:
-        child = subprocess.Popen(run_argv)
-        rc = child.wait()
-    except KeyboardInterrupt:
-        rc = child.poll() if child is not None else None
-        if child is not None and rc is None:
-            try:
-                child.send_signal(signal.SIGINT)
-            except OSError:
-                pass
-            try:
-                rc = child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                rc = child.wait()
-        return 130
-    if rc < 0:
-        sig = -rc
-        if sig != signal.SIGINT:
-            sys.stderr.write("zincar: JIT script terminated by signal %d\n" % sig)
-        return 128 + sig
-    return rc
-
-
-def windows_arm64_aot(cmd, src, out, safe, opt, bootstrap):
-    import subprocess
-    import tempfile
-    from pathlib import Path
-    host = "" if os.name == "nt" else host_target()
-    if not host:
-        sys.stderr.write("zincar: Windows ARM64 AOT requires an existing supported host compiler\n")
-        return 2
-    tools = Tools(host, bootstrap)
-    tools.ensure_tools()
-    argv = [tools.c1, src, "--target=windows-aarch64", "--emit=coff-asm",
-            "--source-cwd=" + os.getcwd(), stdlib_arg()]
-    argv += (["--safe"] if safe else []) + (["--opt"] if opt else ["--no-opt"])
-    comp = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE)
-    if comp.returncode:
-        return comp.returncode
-    runtime = Path(ROOT) / "cc/back/windows_aarch64_runtime.s"
-    asm = comp.stdout.decode("ascii") + runtime.read_text(encoding="utf-8")
-    if cmd == "emit-coff-asm":
-        sys.stdout.write(asm)
-        return 0
-    # Reuse only the assembler/linker pipeline, not the Python seed parser or backend.
-    if ROOT not in sys.path:
-        sys.path.insert(0, ROOT)
-    from cc.windows_aarch64_link import link
-    path = Path(out or (Path(src).stem + ".exe"))
-    if path.resolve() == Path(src).resolve():
-        sys.stderr.write("zincar: -o points at the source file itself\n")
-        return 2
-    try:
-        if out == "-":
-            with tempfile.TemporaryDirectory(prefix="zincar-pe-") as tmp:
-                image = Path(tmp) / "out.exe"
-                link(asm, image, stack=32 * 1024**2)
-                sys.stdout.buffer.write(image.read_bytes())
-        else:
-            link(asm, path, stack=32 * 1024**2)
-    except (OSError, RuntimeError) as exc:
-        sys.stderr.write(f"zincar: {exc}\n")
-        return 1
+    [ "$vnd_newer" = 0 ] || return 1
+    NATIVE_DRIVER=$vnd_driver
     return 0
+}
 
+driver_status_full() {
+    DS_STATUS=
+    DS_PATH=
+    DS_DETAIL=
+    ds_out=$(/bin/sh "$ROOT/tools/native-driver-status.sh" "$ROOT" "$ROOT/.build" "$HOST" 2>/dev/null) || {
+        DS_STATUS=corrupt
+        DS_DETAIL="status helper failed"
+        return 1
+    }
+    DS_STATUS=$(printf '%s\n' "$ds_out" | sed -n '1p' | tr -d '\r')
+    DS_PATH=$(printf '%s\n' "$ds_out" | sed -n '2p' | tr -d '\r')
+    DS_DETAIL=$(printf '%s\n' "$ds_out" | sed -n '3p' | tr -d '\r')
+    [ -n "$DS_STATUS" ] || DS_STATUS=corrupt
+}
 
-def main(argv):
-    bootstrap = "auto"
-    bootstrap_explicit = False
-    rest = []
-    for i, a in enumerate(argv):
-        if a == "--":
-            rest.extend(argv[i:])
-            break
-        if a.startswith("--bootstrap="):
-            v = a.split("=", 1)[1]
-            if v not in ("auto", "self", "anchor", "native"):
-                sys.stderr.write("zincar: unknown --bootstrap=%s (expected auto / self / anchor / native)\n" % v)
-                sys.exit(2)
-            bootstrap = v
-            bootstrap_explicit = True
-        else:
-            rest.append(a)
-    argv = rest
-    # A missing historical lock is the explicit migration boundary. Never
-    # silently bypass a present (even invalid) lock in the legacy verifier.
-    if not os.path.lexists(os.path.join(ROOT, "bootstrap.lock")) and host_target() in (
-            "linux-x86_64", "macos-aarch64", "macos-x86_64"):
-        if bootstrap == "auto":
-            bootstrap = "native-auto"
-        elif bootstrap in ("anchor", "self"):
-            sys.stderr.write("zincar: historical checkout bootstrap is unavailable; use --bootstrap=native\n")
-            sys.exit(2)
+driver_dispatch_ready() {
+    if [ "$NO_DRIVER_DISPATCH" = 1 ]; then
+        DS_STATUS=disabled
+        DS_PATH=
+        DS_DETAIL=disabled
+        return 1
+    fi
+    if valid_native_driver; then
+        DS_STATUS=ok
+        DS_PATH=$NATIVE_DRIVER
+        DS_DETAIL=
+        return 0
+    fi
+    if ! driver_status_full; then
+        return 1
+    fi
+    if [ "$DS_STATUS" = ok ] && [ -n "$DS_PATH" ]; then
+        NATIVE_DRIVER=$DS_PATH
+        return 0
+    fi
+    return 1
+}
 
-    cmd = "build"
-    if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "emit-macho-asm", "emit-coff-asm", "emit-c-abi", "test", "rebootstrap"):
-        cmd = argv.pop(0)
+report_corrupt_native_driver() {
+    printf "zincar: installed native driver %s; reinstall with 'sh tools/bootstrap.sh --install' from the source checkout\n" "$1" >&2
+    exit 1
+}
 
-    if argv and argv[0] in ("-h", "--help"):
-        usage(success=len(argv) == 1)
-
-    if cmd in ("rebootstrap", "test") and host_target() == "linux-aarch64":
-        sys.stderr.write("zincar: Linux AArch64 does not yet support native source replay "
-                         "or the source-based full suite; provision the cross-built package\n")
-        sys.exit(2)
-
-    if cmd == "rebootstrap":
-        if argv:
-            usage()
-        run_rebootstrap(bootstrap)
-
-    if cmd == "test":
-        run_test(argv, bootstrap)
-
-    src = ""
-    out = ""
-    target = ""
-    opt = True
-    safety_mode = None
-    backend = "native"
-    llvm_o = ""
-    stack = None
-    stack_guard = False
-    native_run = False
-    cache = False
-    cache_dir = None
-    c_entry = False
-    module_sources = []
-    prog_args = []
-
-    while argv:
-        a = argv.pop(0)
-        if a == "-o":
-            if not argv or cmd in ("stack-report", "emit-elf-asm", "emit-macho-asm", "emit-coff-asm", "emit-c-abi"):
-                usage()
-            out = argv.pop(0)
-        elif a.startswith("--target="):
-            target = a.split("=", 1)[1]
-        elif a == "--module-source":
-            if not argv or not argv[0]:
-                usage()
-            module_sources.append("--module-source=" + argv.pop(0))
-        elif a.startswith("--module-source="):
-            module_sources.append(a)
-        elif a == "--opt":
-            opt = True
-        elif a == "--no-opt":
-            opt = False
-        elif a.startswith("--backend="):
-            backend = a.split("=", 1)[1]
-            if backend not in ("native", "llvm"):
-                sys.stderr.write("zincar: unknown --backend=%s (expected native / llvm)\n" % backend)
-                sys.exit(2)
-        elif a == "--stack-guard":
-            stack_guard = True
-        elif a == "--c-entry":
-            c_entry = True
-        elif a == "--native":
-            native_run = True
-        elif a == "--cache":
-            cache = True
-        elif a.startswith("--cache-dir="):
-            if not a[12:]:
-                usage()
-            cache_dir = a[12:]
-        elif a == "--cache-dir":
-            if not argv or not argv[0]:
-                usage()
-            cache_dir = argv.pop(0)
-        elif a.startswith("--stack="):
-            if stack is not None:
-                sys.stderr.write("zincar: --stack may be specified only once\n")
-                sys.exit(2)
-            stack = a.split("=", 1)[1]
-            if stack not in ("compiler", "auto"):
-                digits = stack[:-3] if stack.endswith("MiB") else ""
-                if (not digits or len(digits) > 4 or digits[0] not in "123456789"
-                        or any(c not in "0123456789" for c in digits) or int(digits) > 1024):
-                    sys.stderr.write("zincar: --stack expects 1MiB..1024MiB, compiler or auto\n")
-                    sys.exit(2)
-        elif a.startswith("--llvm-O="):
-            llvm_o = a.split("=", 1)[1]
-            if llvm_o not in ("0", "1", "2", "3", "s", "z"):
-                sys.stderr.write("zincar: unknown --llvm-O=%s (expected 0 / 1 / 2 / 3 / s / z)\n" % llvm_o)
-                sys.exit(2)
-        elif a in ("--safe", "--raw"):
-            if safety_mode is not None and safety_mode != a:
-                sys.stderr.write("zincar: --safe and --raw are mutually exclusive\n")
-                sys.exit(2)
-            safety_mode = a
-        elif a == "--":
-            prog_args.extend(argv)
-            argv = []
-            break
-        elif a.startswith("-"):
-            usage()
-        else:
-            if not src:
-                src = a
-            elif cmd == "run":
-                prog_args.append(a)
-                prog_args.extend(argv)
-                argv = []
+scan_run_native_args() {
+    srn_fast=1
+    srn_native=0
+    srn_source=0
+    srn_target=$HOST
+    srn_saw_target=0
+    srn_saw_safe=0
+    srn_saw_raw=0
+    srn_prog_started=0
+    while [ "$#" -gt 0 ] && [ "$srn_prog_started" = 0 ]; do
+        srn_arg=$1
+        shift
+        case "$srn_arg" in
+            --)
                 break
-            else:
-                usage()
+                ;;
+            -h|--help|-o|--llvm-O=*|--cache|--cache-dir|--cache-dir=*|--c-entry)
+                srn_fast=0
+                ;;
+            --native)
+                srn_native=$((srn_native + 1))
+                ;;
+            --opt|--no-opt|--safe|--raw|--stack-guard|--backend=native)
+                if [ "$srn_arg" = --safe ]; then srn_saw_safe=1; fi
+                if [ "$srn_arg" = --raw ]; then srn_saw_raw=1; fi
+                ;;
+            --backend=*)
+                srn_fast=0
+                ;;
+            --target=*)
+                srn_target=${srn_arg#--target=}
+                srn_saw_target=1
+                ;;
+            --stack=*)
+                [ "$srn_arg" != --stack=auto ] || srn_fast=0
+                ;;
+            --module-source)
+                if [ "$#" -eq 0 ] || [ -z "$1" ]; then srn_fast=0; else shift; fi
+                ;;
+            --module-source=*)
+                ;;
+            --*|-*)
+                srn_fast=0
+                ;;
+            *)
+                if [ "$srn_source" = 0 ]; then
+                    srn_source=1
+                else
+                    srn_prog_started=1
+                fi
+                ;;
+        esac
+    done
+    if [ "$srn_saw_target" = 0 ] && [ -n "$PM_TARGET" ]; then
+        srn_target=$PM_TARGET
+    fi
+    [ "$srn_target" = "$HOST" ] || srn_fast=0
+    if [ "$srn_source" = 0 ] && [ -z "$PM_ENTRY" ]; then srn_fast=0; fi
+    if [ "$srn_native" != 1 ]; then srn_fast=0; fi
+    if [ "$srn_saw_safe" = 1 ] && [ "$srn_saw_raw" = 1 ]; then srn_fast=0; fi
+    [ "$srn_fast" = 1 ]
+}
 
-    # Default at the public boundary only. Frozen compilers and the build
-    # driver still accept --safe and do not know the --raw spelling.
-    safe = safety_mode != "--raw"
-    if cache_dir is not None and not cache:
-        sys.stderr.write("zincar: --cache-dir requires --cache\n")
-        sys.exit(2)
-    if cache and cmd != "run":
-        sys.stderr.write("zincar: --cache requires the run command\n")
-        sys.exit(2)
-    if native_run and cmd != "run":
-        sys.stderr.write("zincar: --native requires the run command\n")
-        sys.exit(2)
-    if cache and native_run:
-        sys.stderr.write("zincar: --cache is not supported by run --native; use the default single-file run\n")
-        sys.exit(2)
-    if module_sources and (cmd not in ("build", "check", "emit-c-abi") and not (cmd == "run" and native_run)):
-        sys.stderr.write("zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)\n")
-        sys.exit(2)
-    explicit_src = bool(src)
-    if cmd == "run" and not native_run:
-        if out or llvm_o or bootstrap_explicit:
-            sys.stderr.write("zincar: -o, --llvm-O and --bootstrap select build behavior and are not "
-                             "supported by single-file JIT run; use zincar build or run --native\n")
-            sys.exit(2)
-        sys.exit(run_jit_single_file(src, explicit_src, target, backend, opt, safe,
-                                     stack, stack_guard, prog_args, cache, cache_dir))
+ensure_native_mkexe() {
+    enm_mkexe="$ROOT/.build/mkexe.$HOST"
+    enm_need=0
+    if [ ! -x "$enm_mkexe" ]; then
+        enm_need=1
+    else
+        for enm_dep in "$ROOT/tools/mkexe.zcr" "$NATIVE_C1" "$NATIVE_ASM"; do
+            if [ "$enm_dep" -nt "$enm_mkexe" ]; then enm_need=1; break; fi
+        done
+        if [ "$enm_need" = 0 ]; then
+            if [ -n "$(find "$ROOT/lib" "$ROOT/rt" -type f -name '*.zcr' -newer "$enm_mkexe" -print -quit)" ]; then
+                enm_need=1
+            fi
+        fi
+    fi
+    if [ "$enm_need" = 1 ]; then
+        mkdir -p "$ROOT/.build"
+        enm_tmp=$(mktemp -d "$ROOT/.build/.mkexe-XXXXXX") || return 1
+        enm_rc=0
+        (cd "$ROOT" && "$NATIVE_C1" "$ROOT/tools/mkexe.zcr" "--target=$HOST" --opt) > "$enm_tmp/mkexe.cas" || enm_rc=$?
+        if [ "$enm_rc" = 0 ]; then
+            "$NATIVE_ASM" /dev/fd/0 "--target=$HOST" < "$enm_tmp/mkexe.cas" > "$enm_tmp/driver" || enm_rc=$?
+        fi
+        if [ "$enm_rc" != 0 ]; then
+            rm -rf "$enm_tmp"
+            return 1
+        fi
+        chmod 755 "$enm_tmp/driver" || { rm -rf "$enm_tmp"; return 1; }
+        if ! mv -f "$enm_tmp/driver" "$enm_mkexe"; then
+            rm -rf "$enm_tmp"
+            return 1
+        fi
+        rm -rf "$enm_tmp"
+    fi
+    NATIVE_MKEXE=$enm_mkexe
+    return 0
+}
 
-    mf = manifest_path()
-    if mf:
-        m = manifest_load(mf)
-        if cmd != "emit-c-abi" and not target and m["target"]:
-            target = m["target"]
-        if m["opt"] == "true":
-            opt = True
-        elif m["opt"] == "false":
-            opt = False
-        if not src and m["entry"]:
-            src = os.path.join(os.path.dirname(mf), m["entry"])
-        if not out and m["out"]:
-            out = m["out"]
-        base = os.path.dirname(os.path.abspath(mf))
-        for module in m["modules"]:
-            flag = "--module-source=" + os.path.join(base, module)
-            if flag not in module_sources:
-                module_sources.append(flag)
+write_run_native_scripts() {
+    wrn_build=$1
+    wrn_exec=$2
+    wrn_bin=$3
+    wrn_tmp=$4
+    wrn_source=$5
+    shift 5
+    wrn_source_seen=0
+    wrn_prog=0
+    wrn_opt=1
+    wrn_safe=1
+    wrn_stack=
+    wrn_guard=0
+    printf '#!/bin/sh\nexec ' > "$wrn_build"
+    quote_arg "$NATIVE_MKEXE" >> "$wrn_build"
+    printf ' ' >> "$wrn_build"
+    quote_arg "$NATIVE_C1" >> "$wrn_build"
+    printf ' ' >> "$wrn_build"
+    quote_arg "$NATIVE_ASM" >> "$wrn_build"
+    printf ' ' >> "$wrn_build"
+    quote_arg "$HOST" >> "$wrn_build"
+    printf ' ' >> "$wrn_build"
+    quote_arg "$wrn_source" >> "$wrn_build"
+    printf ' ' >> "$wrn_build"
+    quote_arg "$wrn_bin" >> "$wrn_build"
+    printf ' ' >> "$wrn_build"
+    quote_arg "--stdlib-root=$ROOT/lib" >> "$wrn_build"
+    printf ' ' >> "$wrn_build"
 
-    if not src and os.path.isfile("src/main.zcr"):
-        src = "src/main.zcr"
-    if not src:
-        usage()
-    if module_sources and (cmd not in ("build", "check", "emit-c-abi") and not (cmd == "run" and native_run)
-                           or not src or target == "windows-aarch64"):
-        sys.stderr.write("zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)\n")
-        sys.exit(2)
+    printf '#!/bin/sh\nrm -rf -- ' > "$wrn_exec"
+    quote_arg "$wrn_tmp" >> "$wrn_exec"
+    printf '\nexec ' >> "$wrn_exec"
+    quote_arg "$wrn_bin" >> "$wrn_exec"
+    printf ' ' >> "$wrn_exec"
 
-    if not target:
-        target = "linux-x86_64" if cmd == "emit-c-abi" else host_target()
-        if not target:
-            sys.stderr.write("zincar: cannot detect --target from the host (%s/%s); specify it explicitly\n"
-                             % (os.uname().sysname, os.uname().machine))
-            sys.exit(2)
+    while [ "$#" -gt 0 ]; do
+        wrn_arg=$1
+        shift
+        if [ "$wrn_arg" = "--" ]; then
+            wrn_prog=1
+            while [ "$#" -gt 0 ]; do
+                quote_arg "$1" >> "$wrn_exec"
+                printf ' ' >> "$wrn_exec"
+                shift
+            done
+            break
+        fi
+        if [ "$wrn_prog" = 1 ]; then
+            quote_arg "$wrn_arg" >> "$wrn_exec"
+            printf ' ' >> "$wrn_exec"
+            continue
+        fi
+        case "$wrn_arg" in
+            --native|--target=*|--backend=native)
+                ;;
+            --opt)
+                wrn_opt=1
+                ;;
+            --no-opt)
+                wrn_opt=0
+                ;;
+            --safe)
+                wrn_safe=1
+                ;;
+            --raw)
+                wrn_safe=0
+                ;;
+            --stack=*)
+                wrn_stack=$wrn_arg
+                ;;
+            --stack-guard)
+                wrn_guard=1
+                ;;
+            --module-source)
+                quote_arg "--module-source=$1" >> "$wrn_build"
+                printf ' ' >> "$wrn_build"
+                shift
+                ;;
+            --module-source=*)
+                quote_arg "$wrn_arg" >> "$wrn_build"
+                printf ' ' >> "$wrn_build"
+                ;;
+            *)
+                if [ "$wrn_source_seen" = 0 ]; then
+                    wrn_source_seen=1
+                else
+                    wrn_prog=1
+                    quote_arg "$wrn_arg" >> "$wrn_exec"
+                    printf ' ' >> "$wrn_exec"
+                fi
+                ;;
+        esac
+    done
+    if [ -n "$PM_MODULES" ]; then
+        wrn_oldifs=$IFS
+        IFS='
+'
+        for wrn_mod in $PM_MODULES; do
+            [ -n "$wrn_mod" ] || continue
+            quote_arg "--module-source=$wrn_mod" >> "$wrn_build"
+            printf ' ' >> "$wrn_build"
+        done
+        IFS=$wrn_oldifs
+    fi
+    case "$PM_OPT" in
+        true) wrn_opt=1 ;;
+        false) wrn_opt=0 ;;
+    esac
+    if [ "$wrn_opt" = 1 ]; then
+        printf -- '--opt ' >> "$wrn_build"
+    else
+        printf -- '--no-opt ' >> "$wrn_build"
+    fi
+    if [ "$wrn_safe" = 1 ]; then
+        printf -- '--safe ' >> "$wrn_build"
+    fi
+    if [ -n "$wrn_stack" ]; then
+        quote_arg "$wrn_stack" >> "$wrn_build"
+        printf ' ' >> "$wrn_build"
+    fi
+    if [ "$wrn_guard" = 1 ]; then
+        printf -- '--stack-guard ' >> "$wrn_build"
+    fi
+    printf '\n' >> "$wrn_build"
+    printf '\n' >> "$wrn_exec"
+    chmod 700 "$wrn_build" "$wrn_exec"
+}
 
-    if target not in KNOWN_TARGETS:
-        sys.stderr.write("zincar: unknown --target=%s (expected %s)\n"
-                         % (target, " / ".join(KNOWN_TARGETS)))
-        sys.exit(2)
+try_native_run_legacy() {
+    if ! native_tools_valid || ! ensure_native_mkexe; then
+        return 1
+    fi
+    tnr_work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-run-native.XXXXXX") || return 1
+    tnr_source=
+    # Find the source path for the output basename.
+    tnr_src_seen=0
+    tnr_skip=0
+    for tnr_arg in "$@"; do
+        if [ "$tnr_skip" = 1 ]; then
+            tnr_skip=0
+            continue
+        fi
+        if [ "$tnr_arg" = -- ]; then break; fi
+        case "$tnr_arg" in
+            --module-source)
+                tnr_skip=1
+                ;;
+            -*) ;;
+            *)
+                if [ "$tnr_src_seen" = 0 ]; then
+                    tnr_source=$tnr_arg
+                    tnr_src_seen=1
+                else
+                    break
+                fi
+                ;;
+        esac
+    done
+    if [ -z "$tnr_source" ] && [ -n "$PM_ENTRY" ]; then
+        tnr_source=$PM_ENTRY
+    fi
+    [ -n "$tnr_source" ] || return 1
+    tnr_base=$(basename "$tnr_source")
+    case "$tnr_base" in
+        *.zcr) tnr_base=${tnr_base%.zcr} ;;
+    esac
+    [ -n "$tnr_base" ] || tnr_base=a.out
+    mkdir -p "$ROOT/.build/run"
+    tnr_bin="$ROOT/.build/run/$tnr_base"
+    write_run_native_scripts "$tnr_work/build.sh" "$tnr_work/exec.sh" "$tnr_bin" "$tnr_work" "$tnr_source" "$@"
+    tnr_rc=0
+    /bin/sh "$tnr_work/build.sh" || tnr_rc=$?
+    if [ "$tnr_rc" -ne 0 ]; then
+        rm -rf "$tnr_work"
+        exit "$tnr_rc"
+    fi
+    exec /bin/sh "$tnr_work/exec.sh"
+}
 
-    source_cwd = "--source-cwd=" + os.getcwd()
+trim_conf() {
+    printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
 
-    if target == "windows-aarch64" and cmd != "check":
-        if cmd not in ("build", "emit-coff-asm") or backend != "native" or stack or stack_guard or llvm_o:
-            sys.stderr.write("zincar: Windows ARM64 supports native AOT builds or COFF assembly without stack options\n")
-            sys.exit(2)
-        sys.exit(windows_arm64_aot(cmd, os.path.abspath(src), out, safe, opt, bootstrap))
+load_project_manifest() {
+    PM_FILE=
+    if [ -n "${ZINCAR_MANIFEST:-}" ]; then
+        if [ -f "$ZINCAR_MANIFEST" ]; then
+            PM_FILE=$ZINCAR_MANIFEST
+        fi
+    else
+        lpm_dir=$(pwd -P)
+        while :; do
+            if [ -f "$lpm_dir/zincar.pkg" ]; then
+                PM_FILE="$lpm_dir/zincar.pkg"
+                break
+            fi
+            lpm_parent=$(dirname "$lpm_dir")
+            if [ "$lpm_parent" = "$lpm_dir" ]; then break; fi
+            lpm_dir=$lpm_parent
+        done
+    fi
+    PM_ENTRY=
+    PM_OPT=
+    PM_TARGET=
+    PM_OUT=
+    PM_MODULES=
+    [ -n "$PM_FILE" ] || return 1
+    lpm_absdir=$(CDPATH= cd -- "$(dirname -- "$PM_FILE")" 2>/dev/null && pwd -P) || lpm_absdir=$(pwd -P)
+    while IFS= read -r lpm_line || [ -n "$lpm_line" ]; do
+        lpm_line=${lpm_line%"$CR"}
+        lpm_line=$(trim_conf "$lpm_line")
+        case "$lpm_line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        lpm_key=$(trim_conf "${lpm_line%%=*}")
+        lpm_val=$(trim_conf "${lpm_line#*=}")
+        while :; do
+            case "$lpm_val" in
+                \"*) lpm_val=${lpm_val#\"} ;;
+                *) break ;;
+            esac
+        done
+        while :; do
+            case "$lpm_val" in
+                *\") lpm_val=${lpm_val%\"} ;;
+                *) break ;;
+            esac
+        done
+        case "$lpm_key" in
+            module)
+                [ -n "$lpm_val" ] || continue
+                case "$lpm_val" in
+                    /*) lpm_mod=$lpm_val ;;
+                    *) lpm_mod="$lpm_absdir/$lpm_val" ;;
+                esac
+                if [ -z "$PM_MODULES" ]; then
+                    PM_MODULES=$lpm_mod
+                else
+                    PM_MODULES="$PM_MODULES
+$lpm_mod"
+                fi
+                ;;
+            entry) PM_ENTRY=$lpm_val ;;
+            opt) PM_OPT=$lpm_val ;;
+            target) PM_TARGET=$lpm_val ;;
+            out) PM_OUT=$lpm_val ;;
+        esac
+    done < "$PM_FILE"
+    if [ -n "$PM_ENTRY" ]; then
+        case "$PM_ENTRY" in
+            /*) ;;
+            *)
+                lpm_mdir=$(dirname -- "$PM_FILE")
+                if [ "$lpm_mdir" != "." ]; then
+                    PM_ENTRY="$lpm_mdir/$PM_ENTRY"
+                fi
+                ;;
+        esac
+    fi
+    return 0
+}
 
-    if cmd == "emit-coff-asm":
-        sys.stderr.write("zincar: emit-coff-asm requires the Windows ARM64 native target\n")
-        sys.exit(2)
+has_project_manifest() {
+    if [ -n "${ZINCAR_MANIFEST:-}" ]; then
+        [ -f "$ZINCAR_MANIFEST" ]
+        return $?
+    fi
+    hpm_dir=$(pwd -P)
+    while :; do
+        if [ -f "$hpm_dir/zincar.pkg" ]; then return 0; fi
+        hpm_parent=$(dirname "$hpm_dir")
+        if [ "$hpm_parent" = "$hpm_dir" ]; then return 1; fi
+        hpm_dir=$hpm_parent
+    done
+}
 
-    if cmd == "emit-c-abi":
-        if target not in ("linux-x86_64", "windows-x86_64", "macos-aarch64", "macos-x86_64") or stack is not None or stack_guard or llvm_o:
-            sys.stderr.write("zincar: emit-c-abi needs Linux/Windows x86-64 or macOS, no stack or linker options\n")
-            sys.exit(2)
-        if c_entry and (backend != "native" or target not in ("linux-x86_64", "macos-aarch64")):
-            sys.stderr.write("zincar: emit-c-abi --c-entry needs native Linux x86-64 or macOS arm64 output\n")
-            sys.exit(2)
-        host = host_target()
-        if not host:
-            sys.stderr.write("zincar: cannot detect host toolchain for emit-c-abi\n")
-            sys.exit(2)
-        # Use the installed standalone emitter only after the same native
-        # driver content/manifest validation as build and check. An explicit
-        # bootstrap request retains the source driver.
-        if not bootstrap_explicit and host in NATIVE_TARGETS:
-            native, action, detail = native_dispatch_target(host)
-            if action == "error":
-                sys.exit(report_corrupt_native_driver(detail))
-            if action == "dispatch":
-                nav = [native, "emit-c-abi", src, "--target=" + target,
-                       "--backend=" + backend, stdlib_arg(),
-                       "--safe" if safe else "--raw", *module_sources]
-                nav.append("--opt" if opt else "--no-opt")
-                if c_entry:
-                    nav.append("--c-entry")
-                try:
-                    os.execv(native, nav)
-                except OSError:
-                    pass
-        tools = Tools(host, bootstrap)
-        tools.ensure_tools()
-        mode = "--emit=llvm" if backend == "llvm" else (
-            "--emit=coff-asm" if target == "windows-x86_64" else "--emit=elf-asm" if target == "linux-x86_64" else "--emit=macho-intel-asm" if target == "macos-x86_64" else "--emit=asm")
-        flags = list(module_sources) + (["--opt"] if opt else ["--no-opt"]) + (["--safe"] if safe else []) + (["--c-entry"] if c_entry else [])
-        sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi", source_cwd, stdlib_arg()] + flags))
+native_tools_valid() {
+    case "$HOST" in
+        linux-x86_64) ntv_suffix= ;;
+        macos-aarch64) ntv_suffix=.aarch64 ;;
+        macos-x86_64) ntv_suffix=.macos ;;
+        *) return 1 ;;
+    esac
+    ntv_c1="$ROOT/.build/zincar1$ntv_suffix"
+    ntv_asm="$ROOT/.build/zincar-as$ntv_suffix"
+    [ -x "$ntv_c1" ] && [ -x "$ntv_asm" ] || return 1
+    env PATH=/bin:/usr/bin /bin/sh "$ROOT/tools/checkout-bootstrap-cache.sh" check >/dev/null 2>&1 || return 1
+    NATIVE_C1=$ntv_c1
+    NATIVE_ASM=$ntv_asm
+    NATIVE_SUFFIX=$ntv_suffix
+    return 0
+}
 
-    if c_entry:
-        sys.stderr.write("zincar: --c-entry requires emit-c-abi\n")
-        sys.exit(2)
+scan_emit_stack_args() {
+    ses_cmd=$1
+    shift
+    ses_fast=1
+    ses_source=0
+    ses_opt=1
+    ses_target=$HOST
+    ses_saw_target=0
+    ses_safe=1
+    ses_saw_safe=0
+    ses_saw_raw=0
+    while [ "$#" -gt 0 ]; do
+        ses_arg=$1
+        shift
+        case "$ses_arg" in
+            -h|--help|--|--native|--cache|--cache-dir|--cache-dir=*|--c-entry|--llvm-O=*|--module-source|--module-source=*|--backend=llvm)
+                ses_fast=0
+                ;;
+            --backend=*)
+                [ "$ses_arg" = --backend=native ] || ses_fast=0
+                ;;
+            --opt)
+                ses_opt=1
+                ;;
+            --no-opt)
+                ses_opt=0
+                ;;
+            --safe)
+                ses_saw_safe=1
+                ses_safe=1
+                ;;
+            --raw)
+                ses_saw_raw=1
+                ;;
+            --target=*)
+                ses_target=${ses_arg#--target=}
+                ses_saw_target=1
+                ;;
+            --stack=*)
+                ;;
+            --stack-guard)
+                if [ "$ses_cmd" = stack-report ]; then ses_fast=0; fi
+                ;;
+            --*|-*)
+                ses_fast=0
+                ;;
+            *)
+                if [ "$ses_source" = 0 ]; then ses_source=1; else ses_fast=0; fi
+                ;;
+        esac
+    done
+    if [ "$ses_saw_target" = 0 ] && [ -n "$PM_TARGET" ]; then
+        ses_target=$PM_TARGET
+    fi
+    [ "$ses_target" = "$HOST" ] || ses_fast=0
+    ES_NEED_SOURCE=0
+    if [ "$ses_source" = 0 ]; then
+        if [ -n "$PM_ENTRY" ] && [ -z "$PM_MODULES" ]; then
+            ES_NEED_SOURCE=1
+        else
+            ses_fast=0
+        fi
+    fi
+    if [ -n "$PM_MODULES" ]; then ses_fast=0; fi
+    case "$PM_OPT" in
+        true) ses_opt=1 ;;
+        false) ses_opt=0 ;;
+    esac
+    [ "$ses_saw_safe" = 0 ] || [ "$ses_saw_raw" = 0 ] || ses_fast=0
+    [ "$ses_saw_raw" = 1 ] && ses_safe=0
+    FAST_SAFE=$ses_safe
+    ES_OPT=$ses_opt
+    [ "$ses_fast" = 1 ]
+}
 
-    if cmd == "emit-macho-asm" and (target != "macos-aarch64" or backend != "native"):
-        sys.stderr.write("zincar: emit-macho-asm requires the macOS ARM64 native target\n")
-        sys.exit(2)
+scan_emit_cabi_args() {
+    sec_fast=1
+    sec_source=0
+    sec_opt=1
+    while [ "$#" -gt 0 ]; do
+        sec_arg=$1
+        shift
+        case "$sec_arg" in
+            -h|--help|--|-o|--stack=*|--stack-guard|--llvm-O=*|--cache|--cache-dir|--cache-dir=*)
+                sec_fast=0
+                ;;
+            --c-entry|--safe|--raw)
+                ;;
+            --opt)
+                sec_opt=1
+                ;;
+            --no-opt)
+                sec_opt=0
+                ;;
+            --backend=native|--backend=llvm)
+                ;;
+            --target=linux-x86_64|--target=windows-x86_64|--target=macos-aarch64|--target=macos-x86_64)
+                ;;
+            --target=*)
+                sec_fast=0
+                ;;
+            --module-source)
+                if [ "$#" -eq 0 ] || [ -z "$1" ]; then sec_fast=0; else shift; fi
+                ;;
+            --module-source=*)
+                ;;
+            --*|-*)
+                sec_fast=0
+                ;;
+            *)
+                if [ "$sec_source" = 0 ]; then sec_source=1; else sec_fast=0; fi
+                ;;
+        esac
+    done
+    if [ "$sec_source" = 0 ]; then
+        if [ -n "$PM_ENTRY" ]; then
+            CABI_NEED_SOURCE=1
+        else
+            sec_fast=0
+        fi
+    fi
+    case "$PM_OPT" in
+        true) sec_opt=1 ;;
+        false) sec_opt=0 ;;
+    esac
+    CABI_OPT=$sec_opt
+    [ "$sec_fast" = 1 ]
+}
 
-    if cmd == "emit-elf-asm" and (target not in ("linux-x86_64", "linux-aarch64") or backend != "native"):
-        sys.stderr.write("zincar: emit-elf-asm requires a Linux native target\n")
-        sys.exit(2)
+# The scans below admit only argument sets that map exactly to an installed
+# native driver or native source tool path; all others use the source path.
+scan_build_llvm_args() {
+    llb_fast=1
+    llb_backend=0
+    llb_src=
+    llb_out=
+    llb_opt=1
+    llb_o=
+    llb_safe=1
+    llb_target=$HOST
+    llb_saw_target=0
+    llb_saw_out=0
+    llb_saw_safe=0
+    llb_saw_raw=0
+    while [ "$#" -gt 0 ]; do
+        llb_arg=$1
+        shift
+        case "$llb_arg" in
+            -h|--help|--|--stack=*|--stack-guard|--c-entry|--native|--cache|--cache-dir|--cache-dir=*|--module-source)
+                llb_fast=0
+                ;;
+            --backend=llvm)
+                llb_backend=1
+                ;;
+            --backend=*)
+                llb_fast=0
+                ;;
+            --opt)
+                llb_opt=1
+                ;;
+            --no-opt)
+                llb_opt=0
+                ;;
+            --safe)
+                llb_safe=1
+                llb_saw_safe=1
+                ;;
+            --raw)
+                llb_safe=0
+                llb_saw_raw=1
+                ;;
+            --llvm-O=*)
+                llb_v=${llb_arg#--llvm-O=}
+                case "$llb_v" in
+                    0|1|2|3|s|z) llb_o=$llb_v ;;
+                    *) llb_fast=0 ;;
+                esac
+                ;;
+            --target=*)
+                llb_target=${llb_arg#--target=}
+                llb_saw_target=1
+                ;;
+            --module-source=*)
+                ;;
+            -o)
+                if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+                    llb_fast=0
+                else
+                    llb_out=$1
+                    llb_saw_out=1
+                    shift
+                fi
+                ;;
+            --*|-*)
+                llb_fast=0
+                ;;
+            *)
+                if [ -z "$llb_src" ]; then
+                    llb_src=$llb_arg
+                else
+                    llb_fast=0
+                fi
+                ;;
+        esac
+    done
+    if [ "$llb_saw_target" = 0 ] && [ -n "$PM_TARGET" ]; then
+        llb_target=$PM_TARGET
+    fi
+    if [ -z "$llb_src" ] && [ -n "$PM_ENTRY" ]; then
+        llb_src=$PM_ENTRY
+    fi
+    if [ "$llb_saw_out" = 0 ] && [ -n "$PM_OUT" ]; then
+        llb_out=$PM_OUT
+    fi
+    case "$PM_OPT" in
+        true) llb_opt=1 ;;
+        false) llb_opt=0 ;;
+    esac
+    if [ "$llb_saw_safe" = 1 ] && [ "$llb_saw_raw" = 1 ]; then llb_fast=0; fi
+    [ "$llb_backend" = 1 ] || llb_fast=0
+    [ -n "$llb_src" ] || llb_fast=0
+    [ "$llb_out" != "-" ] || llb_fast=0
+    case "$llb_target" in
+        linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64) ;;
+        *) llb_fast=0 ;;
+    esac
+    if [ "$llb_target" = linux-x86_64 ] && [ "$HOST" != linux-x86_64 ]; then
+        llb_fast=0
+    fi
+    LLVM_BACKEND=$llb_backend
+    LLVM_SRC=$llb_src
+    LLVM_OUT=$llb_out
+    LLVM_OPT=$llb_opt
+    LLVM_O=$llb_o
+    LLVM_SAFE=$llb_safe
+    LLVM_TARGET=$llb_target
+    [ "$llb_fast" = 1 ]
+}
 
-    if target == "linux-aarch64" and stack_guard:
-        sys.stderr.write("zincar: linux-aarch64 does not yet support --stack-guard\n")
-        sys.exit(2)
+write_llvm_emit_script() {
+    wle_script=$1
+    shift
+    printf '#!/bin/sh\nexec ' > "$wle_script"
+    quote_arg "$NATIVE_C1" >> "$wle_script"
+    printf ' --backend=llvm ' >> "$wle_script"
+    quote_arg "--target=$LLVM_TARGET" >> "$wle_script"
+    printf ' ' >> "$wle_script"
+    quote_arg "--source-cwd=$(pwd -P)" >> "$wle_script"
+    printf ' ' >> "$wle_script"
+    quote_arg "--stdlib-root=$ROOT/lib" >> "$wle_script"
+    printf ' ' >> "$wle_script"
+    if [ "$LLVM_SAFE" = 1 ]; then
+        printf -- '--safe ' >> "$wle_script"
+    fi
+    wle_skip_out=0
+    wle_source_seen=0
+    for wle_arg in "$@"; do
+        if [ "$wle_skip_out" = 1 ]; then
+            wle_skip_out=0
+            continue
+        fi
+        if [ "$wle_arg" = "--" ]; then
+            break
+        fi
+        case "$wle_arg" in
+            -o)
+                wle_skip_out=1
+                continue
+                ;;
+            --llvm-O=*|--native|--target=*|--backend=native|--backend=llvm)
+                continue
+                ;;
+            -*)
+                quote_arg "$wle_arg" >> "$wle_script"
+                printf ' ' >> "$wle_script"
+                continue
+                ;;
+        esac
+        if [ "$wle_source_seen" = 0 ]; then
+            quote_arg "$wle_arg" >> "$wle_script"
+            printf ' ' >> "$wle_script"
+            wle_source_seen=1
+        else
+            break
+        fi
+    done
+    if [ "$wle_source_seen" = 0 ] && [ -n "$LLVM_SRC" ]; then
+        quote_arg "$LLVM_SRC" >> "$wle_script"
+        printf ' ' >> "$wle_script"
+    fi
+    if [ -n "$PM_MODULES" ]; then
+        wle_oldifs=$IFS
+        IFS='
+'
+        for wle_mod in $PM_MODULES; do
+            [ -n "$wle_mod" ] || continue
+            quote_arg "--module-source=$wle_mod" >> "$wle_script"
+            printf ' ' >> "$wle_script"
+        done
+        IFS=$wle_oldifs
+    fi
+    if [ "$LLVM_OPT" = 1 ]; then
+        printf -- '--opt ' >> "$wle_script"
+    else
+        printf -- '--no-opt ' >> "$wle_script"
+    fi
+    printf '\n' >> "$wle_script"
+    chmod 700 "$wle_script"
+}
 
-    if target == "linux-aarch64" and cmd == "run" and host_target() != target:
-        sys.stderr.write("zincar: linux-aarch64 is a cross output here; use build and run it on AArch64 Linux\n")
-        sys.exit(2)
+llvm_compile_to() {
+    lct_out=$1
+    shift
+    lct_dir=$(mktemp -d "${TMPDIR:-/tmp}/zincar-llvm.XXXXXX") || return 1
+    lct_emit="$lct_dir/emit.sh"
+    lct_ir="$lct_dir/out.ll"
+    write_llvm_emit_script "$lct_emit" "$@"
+    lct_rc=0
+    /bin/sh "$lct_emit" > "$lct_ir" || lct_rc=$?
+    if [ "$lct_rc" -ne 0 ]; then
+        rm -rf "$lct_dir"
+        return 1
+    fi
+    set -- "$LLVM_CLANG"
+    case "$LLVM_TARGET" in
+        macos-x86_64)
+            set -- "$@" -arch x86_64
+            ;;
+        windows-x86_64)
+            set -- "$@" --target=x86_64-pc-windows-msvc -fuse-ld=lld
+            ;;
+    esac
+    if [ -n "$LLVM_O" ]; then
+        set -- "$@" "-O$LLVM_O"
+    elif [ "$LLVM_OPT" = 1 ]; then
+        set -- "$@" -O2
+    else
+        set -- "$@" -O0
+    fi
+    if [ "$LLVM_TARGET" = macos-aarch64 ]; then
+        set -- "$@" -nostartfiles -Wl,-e,_start -Wl,-stack_size,0x1400000
+    fi
+    set -- "$@" -Wno-override-module -x ir - -o "$lct_out"
+    lct_rc=0
+    "$@" < "$lct_ir" || lct_rc=$?
+    rm -rf "$lct_dir"
+    if [ "$lct_rc" -ne 0 ]; then
+        return 1
+    fi
+    chmod 755 "$lct_out" 2>/dev/null || :
+    return 0
+}
 
-    if stack_guard and (cmd not in ("build", "run", "emit-elf-asm", "emit-macho-asm") or backend != "native"):
-        sys.stderr.write("zincar: --stack-guard requires a native build or run\n")
-        sys.exit(2)
+try_llvm_build() {
+    if ! native_tools_valid; then
+        return 1
+    fi
+    llv_clang=$(command -v clang 2>/dev/null || true)
+    if [ -z "$llv_clang" ]; then
+        printf '%s\n' 'zincar: --backend=llvm requires clang (not found in PATH)' >&2
+        exit 1
+    fi
+    LLVM_CLANG=$llv_clang
+    llv_out=$LLVM_OUT
+    if [ -z "$llv_out" ]; then
+        llv_base=$(basename "$LLVM_SRC")
+        case "$llv_base" in
+            *.zcr) llv_base=${llv_base%.zcr} ;;
+        esac
+        [ -n "$llv_base" ] || llv_base=a.out
+        if [ "$LLVM_TARGET" = windows-x86_64 ]; then
+            llv_base="$llv_base.exe"
+        fi
+        llv_out=$llv_base
+    fi
+    if [ -e "$LLVM_SRC" ] && [ -e "$llv_out" ] && [ "$LLVM_SRC" -ef "$llv_out" ]; then
+        return 1
+    fi
+    if ! llvm_compile_to "$llv_out" "$@"; then
+        exit 1
+    fi
+    exit 0
+}
 
-    if stack is not None and (cmd == "check" or backend != "native"):
-        sys.stderr.write("zincar: --stack requires a native build or run\n")
-        sys.exit(2)
+scan_run_llvm_args() {
+    srl_fast=1
+    srl_native=0
+    srl_backend=
+    srl_src=
+    srl_opt=1
+    srl_o=
+    srl_safe=1
+    srl_target=$HOST
+    srl_saw_target=0
+    srl_saw_safe=0
+    srl_saw_raw=0
+    srl_prog=0
+    while [ "$#" -gt 0 ] && [ "$srl_prog" = 0 ]; do
+        srl_arg=$1
+        shift
+        case "$srl_arg" in
+            --)
+                break
+                ;;
+            -h|--help|-o|--cache|--cache-dir|--cache-dir=*|--c-entry|--stack=auto|--module-source)
+                srl_fast=0
+                ;;
+            --native)
+                srl_native=$((srl_native + 1))
+                ;;
+            --backend=llvm)
+                srl_backend=llvm
+                ;;
+            --backend=*)
+                srl_fast=0
+                ;;
+            --opt)
+                srl_opt=1
+                ;;
+            --no-opt)
+                srl_opt=0
+                ;;
+            --safe)
+                srl_safe=1
+                srl_saw_safe=1
+                ;;
+            --raw)
+                srl_safe=0
+                srl_saw_raw=1
+                ;;
+            --llvm-O=*)
+                srl_v=${srl_arg#--llvm-O=}
+                case "$srl_v" in
+                    0|1|2|3|s|z) srl_o=$srl_v ;;
+                    *) srl_fast=0 ;;
+                esac
+                ;;
+            --target=*)
+                srl_target=${srl_arg#--target=}
+                srl_saw_target=1
+                ;;
+            --module-source=*|--stack=*|--stack-guard)
+                ;;
+            --*|-*)
+                srl_fast=0
+                ;;
+            *)
+                if [ -z "$srl_src" ]; then
+                    srl_src=$srl_arg
+                else
+                    srl_prog=1
+                fi
+                ;;
+        esac
+    done
+    if [ "$srl_saw_target" = 0 ] && [ -n "$PM_TARGET" ]; then
+        srl_target=$PM_TARGET
+    fi
+    if [ -z "$srl_src" ] && [ -n "$PM_ENTRY" ]; then
+        srl_src=$PM_ENTRY
+    fi
+    case "$PM_OPT" in
+        true) srl_opt=1 ;;
+        false) srl_opt=0 ;;
+    esac
+    if [ "$srl_saw_safe" = 1 ] && [ "$srl_saw_raw" = 1 ]; then srl_fast=0; fi
+    [ "$srl_native" = 1 ] || srl_fast=0
+    [ "$srl_backend" = llvm ] || srl_fast=0
+    [ -n "$srl_src" ] || srl_fast=0
+    [ "$srl_target" = "$HOST" ] || srl_fast=0
+    case "$HOST" in
+        linux-x86_64|macos-aarch64|macos-x86_64) ;;
+        *) srl_fast=0 ;;
+    esac
+    LLVM_SRC=$srl_src
+    LLVM_OPT=$srl_opt
+    LLVM_O=$srl_o
+    LLVM_SAFE=$srl_safe
+    LLVM_TARGET=$srl_target
+    [ "$srl_fast" = 1 ]
+}
 
-    if cmd == "stack-report" and backend != "native":
-        sys.stderr.write("zincar: stack-report requires the native backend\n")
-        sys.exit(2)
+write_llvm_run_exec_script() {
+    wlr_script=$1
+    wlr_bin=$2
+    shift 2
+    printf '#!/bin/sh\nexec ' > "$wlr_script"
+    quote_arg "$wlr_bin" >> "$wlr_script"
+    printf ' ' >> "$wlr_script"
+    wlr_source_seen=0
+    wlr_prog=0
+    wlr_skip_module=0
+    while [ "$#" -gt 0 ]; do
+        wlr_arg=$1
+        shift
+        if [ "$wlr_skip_module" = 1 ]; then
+            wlr_skip_module=0
+            continue
+        fi
+        if [ "$wlr_prog" = 1 ]; then
+            quote_arg "$wlr_arg" >> "$wlr_script"
+            printf ' ' >> "$wlr_script"
+            continue
+        fi
+        if [ "$wlr_arg" = "--" ]; then
+            wlr_prog=1
+            continue
+        fi
+        case "$wlr_arg" in
+            --module-source)
+                wlr_skip_module=1
+                ;;
+            -*)
+                ;;
+            *)
+                if [ "$wlr_source_seen" = 0 ]; then
+                    wlr_source_seen=1
+                else
+                    wlr_prog=1
+                    quote_arg "$wlr_arg" >> "$wlr_script"
+                    printf ' ' >> "$wlr_script"
+                fi
+                ;;
+        esac
+    done
+    printf '\n' >> "$wlr_script"
+    chmod 700 "$wlr_script"
+}
 
-    if backend == "llvm":
-        if target not in ("macos-aarch64", "macos-x86_64", "linux-x86_64", "windows-x86_64"):
-            sys.stderr.write("zincar: LLVM backend supports only macos-aarch64, macos-x86_64, linux-x86_64 and windows-x86_64 (got %s)\n" % target)
-            sys.exit(2)
-        if target == "linux-x86_64" and host_target() != "linux-x86_64" and cmd != "check":
-            sys.stderr.write("zincar: LLVM linux-x86_64 must be linked on a Linux host; use zincar1 --backend=llvm to emit .ll\n")
-            sys.exit(2)
+try_llvm_run() {
+    if ! native_tools_valid; then
+        return 1
+    fi
+    llr_clang=$(command -v clang 2>/dev/null || true)
+    if [ -z "$llr_clang" ]; then
+        printf '%s\n' 'zincar: --backend=llvm requires clang (not found in PATH)' >&2
+        exit 1
+    fi
+    LLVM_CLANG=$llr_clang
+    mkdir -p "$ROOT/.build/run"
+    llr_dir=$(mktemp -d "$ROOT/.build/run/.llvm-run-XXXXXX") || return 1
+    llr_base=$(basename "$LLVM_SRC")
+    case "$llr_base" in
+        *.zcr) llr_base=${llr_base%.zcr} ;;
+    esac
+    [ -n "$llr_base" ] || llr_base=a.out
+    llr_bin="$llr_dir/$llr_base"
+    if ! llvm_compile_to "$llr_bin" "$@"; then
+        rm -rf "$llr_dir"
+        exit 1
+    fi
+    llr_exec="$llr_dir/exec.sh"
+    write_llvm_run_exec_script "$llr_exec" "$llr_bin" "$@"
+    llr_rc=0
+    /bin/sh "$llr_exec" || llr_rc=$?
+    rm -rf "$llr_dir"
+    if [ "$llr_rc" -gt 128 ]; then
+        llr_sig=$((llr_rc - 128))
+        if [ "$llr_sig" != 9 ] && [ "$llr_sig" != 19 ]; then
+            case "$llr_sig" in
+                1) kill -HUP "$$" 2>/dev/null || exit "$llr_rc" ;;
+                2) kill -INT "$$" 2>/dev/null || exit "$llr_rc" ;;
+                13) kill -PIPE "$$" 2>/dev/null || exit "$llr_rc" ;;
+                15) kill -TERM "$$" 2>/dev/null || exit "$llr_rc" ;;
+                *) kill -s "$llr_sig" "$$" 2>/dev/null || exit "$llr_rc" ;;
+            esac
+        fi
+        exit "$llr_rc"
+    fi
+    exit "$llr_rc"
+}
 
-    # The compiler itself must run on this host. Cross-emitting Windows code does not mean
-    # building (or executing) a Windows compiler.
-    tool_target = target
-    if cmd == "check" or target == "windows-x86_64" or (cmd in (
-            "build", "run", "stack-report", "emit-elf-asm", "emit-macho-asm") and backend == "native"):
-        tool_target = host_target()
-        if not tool_target:
-            sys.stderr.write("zincar: cannot detect the host toolchain target; cannot build the compiler\n")
-            sys.exit(2)
-    tools = Tools(tool_target, bootstrap)
-    flags = list(module_sources)
-    flags.append("--opt" if opt else "--no-opt")
-    if safe:
-        flags.append("--safe")
+scan_run_args() {
+    sr_fast=1
+    sr_source=0
+    sr_stop=0
+    while [ "$#" -gt 0 ] && [ "$sr_stop" = 0 ]; do
+        sr_arg=$1
+        shift
+        case "$sr_arg" in
+            --)
+                sr_stop=1
+                ;;
+            -h|--help|--native|--stack-guard|--stack=auto|--module-source|--module-source=*|-o|--llvm-O=*|--unknown)
+                sr_fast=0
+                ;;
+            --opt|--no-opt|--safe|--raw|--cache|--backend=native)
+                ;;
+            --cache-dir)
+                if [ "$#" -eq 0 ] || [ -z "$1" ]; then sr_fast=0; else shift; fi
+                ;;
+            --cache-dir=*)
+                [ -n "${sr_arg#--cache-dir=}" ] || sr_fast=0
+                ;;
+            --stack=*)
+                ;;
+            --target=*)
+                [ "${sr_arg#--target=}" = "$HOST" ] || sr_fast=0
+                ;;
+            --*|-*)
+                sr_fast=0
+                ;;
+            *)
+                if [ "$sr_source" = 0 ]; then
+                    sr_source=1
+                else
+                    # The rest is program argv; copy it verbatim.
+                    sr_stop=1
+                fi
+                ;;
+        esac
+    done
+    [ "$sr_fast" = 1 ] && [ "$sr_source" = 1 ]
+}
 
-    if stack is not None:
-        flags.append("--stack=" + stack)
-    if stack_guard:
-        flags.append("--stack-guard")
+scan_build_args() {
+    sb_cmd=$1
+    shift
+    sb_fast=1
+    sb_source=0
+    sb_saw_target=0
+    sb_target=$HOST
+    sb_saw_out=0
+    while [ "$#" -gt 0 ]; do
+        sb_arg=$1
+        shift
+        case "$sb_arg" in
+            -h|--help|--|--native|--cache|--cache-dir|--cache-dir=*|--c-entry|--llvm-O=*)
+                sb_fast=0
+                ;;
+            --opt|--no-opt|--safe|--raw|--backend=native)
+                ;;
+            --backend=*)
+                sb_fast=0
+                ;;
+            --target=*)
+                sb_target=${sb_arg#--target=}
+                sb_saw_target=1
+                ;;
+            --module-source)
+                if [ "$#" -eq 0 ] || [ -z "$1" ]; then sb_fast=0; else shift; fi
+                ;;
+            --module-source=*)
+                ;;
+            --stack=*|--stack-guard)
+                if [ "$sb_cmd" = check ]; then sb_fast=0; fi
+                ;;
+            -o)
+                if [ "$sb_cmd" = check ] || [ "$#" -eq 0 ] || [ -z "$1" ]; then
+                    sb_fast=0
+                else
+                    sb_saw_out=1
+                    shift
+                fi
+                ;;
+            --*|-*)
+                sb_fast=0
+                ;;
+            *)
+                if [ "$sb_source" = 0 ]; then
+                    sb_source=1
+                else
+                    sb_fast=0
+                fi
+                ;;
+        esac
+    done
+    if [ "$sb_saw_target" = 0 ] && [ -n "$PM_TARGET" ]; then
+        sb_target=$PM_TARGET
+    fi
+    [ "$sb_target" = "$HOST" ] || sb_fast=0
+    SB_NEED_SOURCE=0
+    if [ "$sb_source" = 0 ] && [ -n "$PM_ENTRY" ]; then
+        SB_NEED_SOURCE=1
+    elif [ "$sb_source" = 0 ]; then
+        sb_fast=0
+    fi
+    SB_NEED_OUT=0
+    if [ "$sb_cmd" = build ] && [ "$sb_saw_out" = 0 ] && [ -n "$PM_OUT" ]; then
+        SB_NEED_OUT=1
+    fi
+    [ "$sb_fast" = 1 ]
+}
 
-    if cmd in ("build", "check") and not bootstrap_explicit and backend == "native" and not llvm_o:
-        host = host_target()
-        if target in NATIVE_TARGETS and target == host:
-            native, action, detail = native_dispatch_target(target)
-            if action == "error":
-                sys.exit(report_corrupt_native_driver(detail))
-            if action == "dispatch":
-                nav = [native, cmd]
-                if cmd == "build" and out:
-                    nav.extend(["-o", out])
-                if safety_mode == "--raw":
-                    nav.append("--raw")
-                elif safety_mode == "--safe":
-                    nav.append("--safe")
-                nav.append("--opt" if opt else "--no-opt")
-                if stack is not None:
-                    nav.append("--stack=" + stack)
-                if stack_guard:
-                    nav.append("--stack-guard")
-                if target:
-                    nav.append("--target=" + target)
-                nav.append(stdlib_arg())
-                nav.extend(module_sources)
-                nav.append(src)
-                try:
-                    os.execv(native, nav)
-                except OSError:
-                    pass
+scan_test_args() {
+    st_fast=1
+    st_jobs=
+    st_update=0
+    st_strict=0
+    st_trust=0
+    st_keep=0
+    st_mode=full
+    st_names=
+    st_saw_jobs=0
+    while [ "$#" -gt 0 ]; do
+        st_arg=$1
+        shift
+        case "$st_arg" in
+            -j)
+                if [ "$#" -eq 0 ]; then st_fast=0; else st_jobs=$1; st_saw_jobs=1; shift; fi
+                ;;
+            -j*)
+                st_jobs=${st_arg#-j}
+                st_saw_jobs=1
+                ;;
+            --update) st_update=1 ;;
+            --strict) st_strict=1 ;;
+            --trust) st_trust=1 ;;
+            --keep-scratch) st_keep=1 ;;
+            --fast) st_mode=fast ;;
+            --cached) st_mode=cached ;;
+            --list) st_mode=list ;;
+            -*)
+                st_fast=0
+                ;;
+            *)
+                st_names="${st_names}${st_names:+
+}$st_arg"
+                ;;
+        esac
+    done
+    if [ "$st_saw_jobs" = 1 ]; then
+        case "$st_jobs" in
+            ''|*[!0-9]*) st_fast=0 ;;
+            *)
+                if [ "$st_jobs" -lt 1 ] 2>/dev/null; then st_fast=0; fi
+                ;;
+        esac
+    fi
+    if [ "$st_mode" != fast ]; then st_strict=1; fi
+    if [ "${ZINCAR_KEEP_SCRATCH:-}" = 1 ]; then st_keep=1; fi
+    TEST_JOBS=$st_jobs
+    TEST_UPDATE=$st_update
+    TEST_STRICT=$st_strict
+    TEST_TRUST=$st_trust
+    TEST_KEEP=$st_keep
+    TEST_MODE=$st_mode
+    TEST_NAMES=$st_names
+    [ "$st_fast" = 1 ]
+}
 
-    if cmd == "emit-macho-asm":
-        tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=asm", source_cwd, stdlib_arg()] + flags))
+try_native_test() {
+    tnt_prepared=0
+    if [ "${ZINCAR_CI_PREPARED_BUILD_ONLY:-}" = 1 ] && [ "$TEST_TRUST" = 0 ] && \
+        [ ! -e "$ROOT/bootstrap.lock" ] && [ ! -L "$ROOT/bootstrap.lock" ]; then
+        tnt_prepared=1
+    fi
+    tnt_stamp=
+    tnt_record=
+    if [ "$TEST_MODE" = cached ] && [ -z "$TEST_NAMES" ]; then
+        tnt_tag=full
+        if [ "$TEST_TRUST" = 1 ]; then tnt_tag=trust; fi
+        tnt_cache_tag="$tnt_tag-strict-v1"
+        tnt_stamp=$(stamp_hash)
+        tnt_record="$ROOT/.cache/zincar-tests/pass-$tnt_cache_tag-$tnt_stamp"
+        if [ -f "$tnt_record" ]; then
+            printf 'cached: input unchanged, last %s run passed (%s)\n' "$tnt_tag" "$tnt_stamp"
+            exit 0
+        fi
+        printf 'cached: no passing record for current input, running full\n'
+        TEST_MODE=full
+    fi
+    tnt_partition=
+    if [ "${ZINCAR_CI_STRICT_PARTITION+x}" = x ]; then
+        tnt_partition=$ZINCAR_CI_STRICT_PARTITION
+        case "$tnt_partition" in
+            core|compiler|build) ;;
+            *) return 1 ;;
+        esac
+        if [ "$tnt_prepared" != 1 ] || [ -n "$TEST_NAMES" ] || [ "$TEST_UPDATE" = 1 ]; then
+            return 1
+        fi
+        if [ "$TEST_MODE" != full ] && [ "$TEST_MODE" != list ]; then
+            return 1
+        fi
+    fi
+    if ! native_tools_valid; then
+        return 1
+    fi
+    tnt_src="$ROOT/tests/runner.zcr"
+    tnt_bin="$ROOT/.build/runner"
+    tnt_need=0
+    if [ ! -x "$tnt_bin" ]; then
+        tnt_need=1
+    else
+        for tnt_dep in "$tnt_src" "$ROOT/tests/lib/suite.zcr" "$ROOT/lib/proc.zcr" \
+            "$ROOT/rt/zcr.zcr" "$NATIVE_C1" "$NATIVE_ASM"; do
+            if [ "$tnt_dep" -nt "$tnt_bin" ]; then tnt_need=1; break; fi
+        done
+    fi
+    if [ "$tnt_need" = 1 ]; then
+        tnt_tmp=$(mktemp -d "$ROOT/.build/.runner-XXXXXX") || return 1
+        tnt_rc=0
+        (cd "$ROOT" && "$NATIVE_C1" "$tnt_src" "--target=$HOST" --stack=compiler) > "$tnt_tmp/runner.cas" || tnt_rc=$?
+        if [ "$tnt_rc" = 0 ]; then
+            "$NATIVE_ASM" /dev/fd/0 "--target=$HOST" < "$tnt_tmp/runner.cas" > "$tnt_tmp/runner" || tnt_rc=$?
+        fi
+        if [ "$tnt_rc" != 0 ]; then
+            rm -rf "$tnt_tmp"
+            return 1
+        fi
+        chmod 755 "$tnt_tmp/runner" || { rm -rf "$tnt_tmp"; return 1; }
+        if ! mv -f "$tnt_tmp/runner" "$tnt_bin"; then
+            rm -rf "$tnt_tmp"
+            return 1
+        fi
+        rm -rf "$tnt_tmp"
+    fi
+    if [ "$HOST" = macos-aarch64 ]; then
+        tnt_loader_src="$ROOT/tests/lib/runmacho.c"
+        tnt_loader="$ROOT/.cache/zincar-tests/runmacho"
+        if [ ! -x "$tnt_loader" ] || [ "$tnt_loader_src" -nt "$tnt_loader" ]; then
+            tnt_clang=$(command -v clang 2>/dev/null || true)
+            if [ -n "$tnt_clang" ]; then
+                mkdir -p "$(dirname "$tnt_loader")"
+                tnt_loader_tmp="$tnt_loader.new.$$"
+                if "$tnt_clang" -O2 -o "$tnt_loader_tmp" "$tnt_loader_src" >/dev/null 2>&1; then
+                    chmod 755 "$tnt_loader_tmp"
+                    mv -f "$tnt_loader_tmp" "$tnt_loader"
+                else
+                    rm -f "$tnt_loader_tmp"
+                fi
+            fi
+        fi
+    fi
+    tnt_jobs=$TEST_JOBS
+    if [ -z "$tnt_jobs" ]; then
+        tnt_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf 2)
+        case "$tnt_cpus" in ''|*[!0-9]*) tnt_cpus=4 ;; esac
+        tnt_jobs=$((tnt_cpus * 2))
+        if [ "$tnt_jobs" -gt 12 ]; then tnt_jobs=12; fi
+        if [ "$tnt_jobs" -lt 1 ]; then tnt_jobs=4; fi
+    fi
+    tnt_script=$(mktemp "${TMPDIR:-/tmp}/zincar-test.XXXXXX") || return 1
+    if [ -z "$tnt_record" ] && [ "$TEST_MODE" = full ] && [ -z "$TEST_NAMES" ] && [ "$tnt_prepared" = 0 ]; then
+        tnt_stamp=$(stamp_hash)
+        tnt_tag=full
+        if [ "$TEST_TRUST" = 1 ]; then tnt_tag=trust; fi
+        tnt_record="$ROOT/.cache/zincar-tests/pass-$tnt_tag-strict-v1-$tnt_stamp"
+    fi
+    {
+        printf '#!/bin/sh\nrm -f -- "$0"\n'
+        quote_arg "$tnt_bin"
+        printf ' '
+        quote_arg "$ROOT"
+        printf ' '
+        quote_arg "$ROOT/.build/test"
+        printf ' '
+        quote_arg "$HOST"
+        printf ' '
+        quote_arg "${PATH:-}"
+        printf ' '
+        quote_arg ''
+        printf ' '
+        quote_arg "$tnt_jobs"
+        printf ' '
+        if [ "$TEST_MODE" = fast ]; then printf -- '--fast '; fi
+        if [ "$TEST_UPDATE" = 1 ]; then printf -- '--update '; fi
+        if [ "$TEST_STRICT" = 1 ]; then printf -- '--strict '; fi
+        if [ "$TEST_MODE" = list ]; then printf -- '--list '; fi
+        if [ "$TEST_TRUST" = 1 ]; then printf -- '--trust '; fi
+        if [ "$tnt_prepared" = 1 ]; then printf -- '--prepared-build-only '; fi
+        if [ -n "$tnt_partition" ]; then printf '%s ' "--ci-strict-$tnt_partition"; fi
+        if [ "$TEST_KEEP" = 1 ]; then printf -- '--keep-scratch '; fi
+        if [ -n "$TEST_NAMES" ]; then
+            tnt_oldifs=$IFS
+            IFS='
+'
+            for tnt_name in $TEST_NAMES; do
+                [ -n "$tnt_name" ] || continue
+                quote_arg "$tnt_name"
+                printf ' '
+            done
+            IFS=$tnt_oldifs
+        fi
+        printf '\nrc=$?\n'
+        if [ -n "$tnt_record" ]; then
+            printf 'if [ "$rc" -eq 0 ]; then mkdir -p '
+            quote_arg "$(dirname "$tnt_record")"
+            printf ' && : > '
+            quote_arg "$tnt_record"
+            printf '; fi\n'
+        fi
+        printf 'exit "$rc"\n'
+    } > "$tnt_script"
+    chmod 700 "$tnt_script" || { rm -f "$tnt_script"; return 1; }
+    exec /bin/sh "$tnt_script"
+}
 
-    if cmd == "emit-elf-asm":
-        tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=elf-asm", source_cwd, stdlib_arg()] + flags))
+try_emit_manifest() {
+    tem_flag=$1
+    shift
+    if ! native_tools_valid; then
+        return 1
+    fi
+    tem_script=$(mktemp "${TMPDIR:-/tmp}/zincar-emit-manifest.XXXXXX") || return 1
+    printf '#!/bin/sh\nrm -f -- "$0"\nexec ' > "$tem_script"
+    quote_arg "$NATIVE_C1" >> "$tem_script"
+    printf ' --target=' >> "$tem_script"
+    quote_arg "$HOST" >> "$tem_script"
+    printf ' ' >> "$tem_script"
+    quote_arg "$tem_flag" >> "$tem_script"
+    printf ' ' >> "$tem_script"
+    quote_arg "--source-cwd=$(pwd -P)" >> "$tem_script"
+    printf ' ' >> "$tem_script"
+    quote_arg "--stdlib-root=$ROOT/lib" >> "$tem_script"
+    printf ' ' >> "$tem_script"
+    if [ "${FAST_SAFE:-1}" = 1 ]; then
+        printf -- '--safe ' >> "$tem_script"
+    fi
+    for tem_arg in "$@"; do
+        quote_arg "$tem_arg" >> "$tem_script"
+        printf ' ' >> "$tem_script"
+    done
+    if [ "${ES_NEED_SOURCE:-0}" = 1 ] && [ -n "$PM_ENTRY" ]; then
+        quote_arg "$PM_ENTRY" >> "$tem_script"
+        printf ' ' >> "$tem_script"
+    fi
+    if [ "${ES_OPT:-1}" = 1 ]; then
+        printf -- '--opt ' >> "$tem_script"
+    else
+        printf -- '--no-opt ' >> "$tem_script"
+    fi
+    printf '\n' >> "$tem_script"
+    chmod 700 "$tem_script" || { rm -f "$tem_script"; return 1; }
+    exec /bin/sh "$tem_script"
+}
 
-    if cmd == "stack-report":
-        tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--stack-report", source_cwd, stdlib_arg()] + flags))
+try_cabi_manifest() {
+    if ! valid_native_driver; then
+        return 1
+    fi
+    tcm_script=$(mktemp "${TMPDIR:-/tmp}/zincar-cabi-manifest.XXXXXX") || return 1
+    printf '#!/bin/sh\nrm -f -- "$0"\nexec ' > "$tcm_script"
+    quote_arg "$NATIVE_DRIVER" >> "$tcm_script"
+    printf ' emit-c-abi ' >> "$tcm_script"
+    quote_arg "--stdlib-root=$ROOT/lib" >> "$tcm_script"
+    printf ' ' >> "$tcm_script"
+    for tcm_arg in "$@"; do
+        quote_arg "$tcm_arg" >> "$tcm_script"
+        printf ' ' >> "$tcm_script"
+    done
+    if [ "${CABI_NEED_SOURCE:-0}" = 1 ] && [ -n "$PM_ENTRY" ]; then
+        quote_arg "$PM_ENTRY" >> "$tcm_script"
+        printf ' ' >> "$tcm_script"
+    fi
+    if [ -n "$PM_MODULES" ]; then
+        tcm_oldifs=$IFS
+        IFS='
+'
+        for tcm_mod in $PM_MODULES; do
+            [ -n "$tcm_mod" ] || continue
+            tcm_have=0
+            for tcm_arg in "$@"; do
+                [ "$tcm_arg" = "--module-source=$tcm_mod" ] && tcm_have=1
+            done
+            if [ "$tcm_have" = 0 ]; then
+                quote_arg "--module-source=$tcm_mod" >> "$tcm_script"
+                printf ' ' >> "$tcm_script"
+            fi
+        done
+        IFS=$tcm_oldifs
+    fi
+    if [ "${CABI_OPT:-1}" = 1 ]; then
+        printf -- '--opt ' >> "$tcm_script"
+    else
+        printf -- '--no-opt ' >> "$tcm_script"
+    fi
+    printf '\n' >> "$tcm_script"
+    chmod 700 "$tcm_script" || { rm -f "$tcm_script"; return 1; }
+    exec /bin/sh "$tcm_script"
+}
 
-    if cmd == "check":
-        import subprocess
-        tools.ensure_tools()
-        rc = run([tools.c1, src, "--emit=ir", "--target=" + target, source_cwd, stdlib_arg()] + flags, stdout=subprocess.DEVNULL)
-        sys.exit(rc)
+try_native_manifest() {
+    tnm_cmd=$1
+    shift
+    if ! valid_native_driver; then
+        return 1
+    fi
+    tnm_script=$(mktemp "${TMPDIR:-/tmp}/zincar-manifest-native.XXXXXX") || return 1
+    printf '#!/bin/sh\nexec ' > "$tnm_script"
+    quote_arg "$NATIVE_DRIVER" >> "$tnm_script"
+    printf ' ' >> "$tnm_script"
+    quote_arg "$tnm_cmd" >> "$tnm_script"
+    printf ' ' >> "$tnm_script"
+    quote_arg "--stdlib-root=$ROOT/lib" >> "$tnm_script"
+    printf ' ' >> "$tnm_script"
+    for tnm_arg in "$@"; do
+        quote_arg "$tnm_arg" >> "$tnm_script"
+        printf ' ' >> "$tnm_script"
+    done
+    if [ "${SB_NEED_SOURCE:-0}" = 1 ] && [ -n "$PM_ENTRY" ]; then
+        quote_arg "$PM_ENTRY" >> "$tnm_script"
+        printf ' ' >> "$tnm_script"
+    fi
+    if [ "${SB_NEED_OUT:-0}" = 1 ] && [ -n "$PM_OUT" ] && [ "$tnm_cmd" = build ]; then
+        printf -- '-o ' >> "$tnm_script"
+        quote_arg "$PM_OUT" >> "$tnm_script"
+        printf ' ' >> "$tnm_script"
+    fi
+    if [ -n "$PM_MODULES" ]; then
+        tnm_oldifs=$IFS
+        IFS='
+'
+        for tnm_mod in $PM_MODULES; do
+            [ -n "$tnm_mod" ] || continue
+            tnm_have=0
+            tnm_prev=0
+            for tnm_arg in "$@"; do
+                if [ "$tnm_prev" = 1 ] && [ "$tnm_arg" = "$tnm_mod" ]; then tnm_have=1; fi
+                if [ "$tnm_arg" = "--module-source=$tnm_mod" ]; then tnm_have=1; fi
+                if [ "$tnm_arg" = "--module-source" ]; then tnm_prev=1; else tnm_prev=0; fi
+            done
+            if [ "$tnm_have" = 0 ]; then
+                quote_arg "--module-source=$tnm_mod" >> "$tnm_script"
+                printf ' ' >> "$tnm_script"
+            fi
+        done
+        IFS=$tnm_oldifs
+    fi
+    case "$PM_OPT" in
+        true) printf -- '--opt ' >> "$tnm_script" ;;
+        false) printf -- '--no-opt ' >> "$tnm_script" ;;
+    esac
+    printf '\n' >> "$tnm_script"
+    chmod 700 "$tnm_script"
+    tnm_rc=0
+    /bin/sh "$tnm_script" || tnm_rc=$?
+    rm -f "$tnm_script"
+    exit "$tnm_rc"
+}
 
-    if not out:
-        out = os.path.basename(src)
-        if out.endswith(".zcr"):
-            out = out[:-4]
-        if not out:
-            out = "a.out"
-        if target == "windows-x86_64":
-            out += ".exe"
+try_native() {
+    if ! valid_native_driver; then
+        return 1
+    fi
+    exec "$NATIVE_DRIVER" "$@"
+}
 
-    tools.ensure_tools()
+usage_launcher() {
+    usage_code=$1
+    if [ "$usage_code" = 0 ]; then
+        usage_fd=1
+    else
+        usage_fd=2
+    fi
+    cat >&"$usage_fd" <<'USAGE_EOF'
+usage: zincar <file.zcr> [-o out] [--target=T] [--no-opt] [--safe|--raw] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]
+       zincar build [file] [-o out] [--target=T] [--no-opt] [--safe|--raw] [--backend=native|llvm]
+       zincar run <file.zcr> [--no-opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; optimized by default, writes no cache)
+       zincar run --cache [--cache-dir=DIR] <file.zcr> [...] -- [args...]         (opt-in repeat-run cache; standalone native driver only)
+       zincar run --native [file] [--target=T] [--no-opt] [--safe|--raw] -- [args...]     (legacy native build + exec)
+       zincar check [file] [--target=T] [--no-opt] [--safe|--raw]
+       zincar emit-macho-asm [file] [--target=macos-aarch64] [--no-opt] > file.s
+       zincar emit-elf-asm [file] [--target=linux-x86_64] [--no-opt] > file.s
+       zincar emit-coff-asm [file] --target=windows-aarch64 [--no-opt] > file.s
+       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64|macos-x86_64] [--backend=native|llvm] [--safe|--raw] [--no-opt] [--c-entry]
+       zincar stack-report [file] [--target=T] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler|auto]
+       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--trust] [--keep-scratch]
+       --safe / --raw  checked subset (default) / raw mode; mutually exclusive
+       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)
+       --stack-guard  bound native build/run stack use at runtime
+       --module-source PATH  register a named local source (repeat for native build/check of an explicit entry)
+       --cache [--cache-dir=DIR]  opt-in repeat-run image cache (default: XDG_CACHE_HOME/zincar/run or ~/.cache/zincar/run)
+       out defaults to <file without .zcr>; -o - writes to stdout
+       T defaults to the host: linux-x86_64 / linux-aarch64 / macos-x86_64 / macos-aarch64
+       emit-c-abi defaults to linux-x86_64, regardless of the host or manifest
+       Windows targets are PE32+ output targets; not probed as Unix-launcher hosts
+       --bootstrap=auto|self|anchor|native  native: source-root development tools
+       test: full strict run by default; --trust adds independent cold bootstrap
+       --strict       compatibility flag; also run the static gate with --fast
+       --keep-scratch  retain zincar test's /tmp/zcr-run-<pid> scratch directory and add its path
+                       (ZINCAR_KEEP_SCRATCH=1 is equivalent)
+       -h, --help                 show this help without building
+       zincar rebootstrap            rebuild the tools from the anchor chain
+USAGE_EOF
+    exit "$usage_code"
+}
 
-    if cmd == "run":
-        os.makedirs(os.path.join(CACHE, "run"), exist_ok=True)
-        base = os.path.basename(src)
-        if base.endswith(".zcr"):
-            base = base[:-4]
-        run_bin = os.path.join(CACHE, "run", base or "a.out")
-        if target == "windows-x86_64":
-            run_bin += ".exe"
-        if backend == "llvm":
-            sys.exit(llvm_run(tools, src, run_bin, target, opt, llvm_o, flags, prog_args))
-        rc = tools.native_build(src, run_bin, target, flags)
-        if rc != 0:
-            sys.exit(rc)
-        if target == "windows-x86_64":
-            wine = wine_runner()
-            if not wine:
-                sys.stderr.write("zincar: cannot run a Windows PE on this host: wine/wine64 not found\n")
-                sys.stderr.write("zincar: the executable was written to %s\n" % run_bin)
-                sys.exit(1)
-            env = os.environ.copy()
-            env.setdefault("WINEPREFIX", os.path.join(CACHE, "run", "wineprefix"))
-            env.setdefault("WINEDEBUG", "-all")
-            os.execve(wine, [wine, run_bin] + prog_args, env)
-        os.execv(run_bin, [run_bin] + prog_args)
+append_module_path() {
+    if [ -z "$P_MODULES" ]; then
+        P_MODULES=$1
+    else
+        P_MODULES="$P_MODULES
+$1"
+    fi
+}
 
-    if out != "-" and os.path.exists(src) and os.path.exists(out) and os.path.samefile(src, out):
-        sys.stderr.write("zincar: -o points at the source file itself: %s\n" % out)
-        sys.exit(2)
+parse_cli() {
+    pc_cmd=$1
+    shift
+    P_SRC=
+    P_SRC_SET=0
+    P_OUT=
+    P_HAS_OUT=0
+    P_TARGET=
+    P_OPT=1
+    P_SAFETY=
+    P_BACKEND=native
+    P_LLVM_O=
+    P_STACK=
+    P_STACK_GUARD=0
+    P_CACHE=0
+    P_CACHE_DIR=
+    P_C_ENTRY=0
+    P_NATIVE_RUN=0
+    P_MODULES=
+    P_PROG_Q=
+    P_PROG_STARTED=0
+    while [ "$#" -gt 0 ]; do
+        pc_arg=$1
+        shift
+        if [ "$P_PROG_STARTED" = 1 ]; then
+            P_PROG_Q="$P_PROG_Q $(quote_arg "$pc_arg")"
+            continue
+        fi
+        case "$pc_arg" in
+            -o)
+                case "$pc_cmd" in
+                    stack-report|emit-elf-asm|emit-macho-asm|emit-coff-asm|emit-c-abi)
+                        usage_launcher 2
+                        ;;
+                esac
+                [ "$#" -gt 0 ] || usage_launcher 2
+                P_OUT=$1
+                P_HAS_OUT=1
+                shift
+                ;;
+            --target=*)
+                P_TARGET=${pc_arg#--target=}
+                ;;
+            --module-source)
+                [ "$#" -gt 0 ] && [ -n "$1" ] || usage_launcher 2
+                append_module_path "$1"
+                shift
+                ;;
+            --module-source=*)
+                pc_value=${pc_arg#--module-source=}
+                [ -n "$pc_value" ] || usage_launcher 2
+                append_module_path "$pc_value"
+                ;;
+            --opt)
+                P_OPT=1
+                ;;
+            --no-opt)
+                P_OPT=0
+                ;;
+            --backend=*)
+                pc_value=${pc_arg#--backend=}
+                case "$pc_value" in
+                    native|llvm) P_BACKEND=$pc_value ;;
+                    *)
+                        printf 'zincar: unknown --backend=%s (expected native / llvm)\n' "$pc_value" >&2
+                        exit 2
+                        ;;
+                esac
+                ;;
+            --stack-guard)
+                P_STACK_GUARD=1
+                ;;
+            --c-entry)
+                P_C_ENTRY=1
+                ;;
+            --native)
+                P_NATIVE_RUN=1
+                ;;
+            --cache)
+                P_CACHE=1
+                ;;
+            --cache-dir=*)
+                pc_value=${pc_arg#--cache-dir=}
+                [ -n "$pc_value" ] || usage_launcher 2
+                P_CACHE_DIR=$pc_value
+                ;;
+            --cache-dir)
+                [ "$#" -gt 0 ] && [ -n "$1" ] || usage_launcher 2
+                P_CACHE_DIR=$1
+                shift
+                ;;
+            --stack=*)
+                pc_value=${pc_arg#--stack=}
+                if [ -n "$P_STACK" ]; then
+                    printf '%s\n' 'zincar: --stack may be specified only once' >&2
+                    exit 2
+                fi
+                case "$pc_value" in
+                    compiler|auto)
+                        P_STACK=$pc_value
+                        ;;
+                    *)
+                        pc_digits=${pc_value%MiB}
+                        pc_ok=1
+                        if [ "$pc_digits" = "$pc_value" ] || [ -z "$pc_digits" ] ||
+                            [ "${#pc_digits}" -gt 4 ]; then
+                            pc_ok=0
+                        else
+                            case "$pc_digits" in
+                                0|[!1-9]*|*[!0-9]*) pc_ok=0 ;;
+                            esac
+                            if [ "$pc_ok" = 1 ] && [ "$pc_digits" -gt 1024 ]; then
+                                pc_ok=0
+                            fi
+                        fi
+                        if [ "$pc_ok" = 0 ]; then
+                            printf '%s\n' 'zincar: --stack expects 1MiB..1024MiB, compiler or auto' >&2
+                            exit 2
+                        fi
+                        P_STACK=$pc_value
+                        ;;
+                esac
+                ;;
+            --llvm-O=*)
+                pc_value=${pc_arg#--llvm-O=}
+                case "$pc_value" in
+                    0|1|2|3|s|z) P_LLVM_O=$pc_value ;;
+                    *)
+                        printf 'zincar: unknown --llvm-O=%s (expected 0 / 1 / 2 / 3 / s / z)\n' "$pc_value" >&2
+                        exit 2
+                        ;;
+                esac
+                ;;
+            --safe|--raw)
+                if [ -n "$P_SAFETY" ] && [ "$P_SAFETY" != "$pc_arg" ]; then
+                    printf '%s\n' 'zincar: --safe and --raw are mutually exclusive' >&2
+                    exit 2
+                fi
+                P_SAFETY=$pc_arg
+                ;;
+            --)
+                P_PROG_STARTED=1
+                while [ "$#" -gt 0 ]; do
+                    P_PROG_Q="$P_PROG_Q $(quote_arg "$1")"
+                    shift
+                done
+                ;;
+            -h|--help|-*)
+                usage_launcher 2
+                ;;
+            *)
+                if [ "$P_SRC_SET" = 0 ]; then
+                    P_SRC=$pc_arg
+                    P_SRC_SET=1
+                elif [ "$pc_cmd" = run ]; then
+                    P_PROG_Q="$P_PROG_Q $(quote_arg "$pc_arg")"
+                    P_PROG_STARTED=1
+                else
+                    usage_launcher 2
+                fi
+                ;;
+        esac
+    done
+    if [ -n "$P_CACHE_DIR" ] && [ "$P_CACHE" = 0 ]; then
+        printf '%s\n' 'zincar: --cache-dir requires --cache' >&2
+        exit 2
+    fi
+    if [ "$P_CACHE" = 1 ] && [ "$pc_cmd" != run ]; then
+        printf '%s\n' 'zincar: --cache requires the run command' >&2
+        exit 2
+    fi
+    if [ "$P_NATIVE_RUN" = 1 ] && [ "$pc_cmd" != run ]; then
+        printf '%s\n' 'zincar: --native requires the run command' >&2
+        exit 2
+    fi
+    if [ "$P_CACHE" = 1 ] && [ "$P_NATIVE_RUN" = 1 ]; then
+        printf '%s\n' 'zincar: --cache is not supported by run --native; use the default single-file run' >&2
+        exit 2
+    fi
+    if [ -n "$P_MODULES" ]; then
+        case "$pc_cmd" in
+            build|check|emit-c-abi)
+                ;;
+            run)
+                [ "$P_NATIVE_RUN" = 1 ] || {
+                    printf '%s\n' 'zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
+                    exit 2
+                }
+                ;;
+            *)
+                printf '%s\n' 'zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
+                exit 2
+                ;;
+        esac
+    fi
+}
 
-    for flag in module_sources:
-        listed = flag.split("=", 1)[1]
-        if (out != "-" and os.path.exists(listed) and os.path.exists(out)
-                and os.path.samefile(listed, out)):
-            sys.stderr.write("zincar: -o points at a listed module source: %s\n" % out)
-            sys.exit(2)
+module_flags_q() {
+    MODULE_FLAGS_Q=
+    if [ -n "$P_MODULES" ]; then
+        while IFS= read -r mfq_mod || [ -n "$mfq_mod" ]; do
+            [ -n "$mfq_mod" ] || continue
+            MODULE_FLAGS_Q="$MODULE_FLAGS_Q $(quote_arg "--module-source=$mfq_mod")"
+        done <<EOF
+$P_MODULES
+EOF
+    fi
+}
 
-    if backend == "llvm":
-        if out == "-":
-            sys.stderr.write("zincar: --backend=llvm requires -o to name a file (clang cannot write an executable to stdout)\n")
-            sys.exit(2)
-        sys.exit(0 if llvm_build(tools, src, out, target, opt, llvm_o, flags) == 0 else 1)
+source_flags_q() {
+    module_flags_q
+    SOURCE_FLAGS_Q=$MODULE_FLAGS_Q
+    if [ "$P_OPT" = 1 ]; then
+        SOURCE_FLAGS_Q="$SOURCE_FLAGS_Q --opt"
+    else
+        SOURCE_FLAGS_Q="$SOURCE_FLAGS_Q --no-opt"
+    fi
+    if [ "$P_SAFETY" != "--raw" ]; then
+        SOURCE_FLAGS_Q="$SOURCE_FLAGS_Q --safe"
+    fi
+    if [ -n "$P_STACK" ]; then
+        SOURCE_FLAGS_Q="$SOURCE_FLAGS_Q $(quote_arg "--stack=$P_STACK")"
+    fi
+    if [ "$P_STACK_GUARD" = 1 ]; then
+        SOURCE_FLAGS_Q="$SOURCE_FLAGS_Q --stack-guard"
+    fi
+}
 
-    sys.exit(tools.native_build(src, out, target, flags))
+ensure_host_tools() {
+    if [ "$SOURCE_TOOLS_READY" = 1 ]; then
+        return 0
+    fi
+    if [ "$BOOTSTRAP_EXPLICIT" = 1 ] && [ "$BOOTSTRAP" = native ]; then
+        ZINCAR_FORCE_NATIVE=1 /bin/sh "$ROOT/tools/checkout-tools.sh" ensure "$HOST" >&2 || return 1
+    elif ! native_tools_valid; then
+        /bin/sh "$ROOT/tools/checkout-tools.sh" ensure "$HOST" >&2 || return 1
+    fi
+    native_tools_valid || return 1
+    SOURCE_TOOLS_READY=1
+    return 0
+}
 
+ensure_host_mkexe() {
+    ensure_host_tools || return 1
+    NATIVE_MKEXE=$(/bin/sh "$ROOT/tools/checkout-tools.sh" ensure-mkexe "$HOST") || return 1
+    [ -x "$NATIVE_MKEXE" ]
+}
 
-if __name__ == "__main__":
-    main(sys.argv[1:])
+resolve_host_or_fail() {
+    if [ -z "$HOST" ]; then
+        printf 'zincar: cannot detect --target from the host (%s/%s); specify it explicitly\n' \
+            "$host_system" "$host_machine" >&2
+        exit 2
+    fi
+}
+
+run_source_jit() {
+    if [ "$P_OPT" = 1 ]; then rj_opt=--opt; else rj_opt=--no-opt; fi
+    if [ "$P_SAFETY" = "--raw" ]; then rj_safe=0; else rj_safe=1; fi
+    rj_stack=$P_STACK
+    rj_cwd=$(pwd -P)
+    if [ "$HOST" = macos-aarch64 ]; then
+        rj_paths=$(/bin/sh "$ROOT/tools/jit-status.sh" "$ROOT" "$ROOT/.build" "$HOST") || exit 1
+        rj_jitc=$(printf '%s\n' "$rj_paths" | sed -n '1p')
+        rj_runner=$(printf '%s\n' "$rj_paths" | sed -n '2p')
+        rj_flags=$rj_opt
+        if [ "$rj_safe" = 1 ]; then rj_flags="$rj_flags --safe"; fi
+        if [ -n "$rj_stack" ]; then rj_flags="$rj_flags $(quote_arg "--stack=$rj_stack")"; fi
+        rj_q="$(quote_arg "$rj_runner") $(quote_arg "$rj_jitc") $(quote_arg "$P_SRC") $(quote_arg "--stdlib-root=$ROOT/lib") $(quote_arg "--source-cwd=$rj_cwd") $rj_flags -- $P_PROG_Q"
+        eval "set -- $rj_q"
+        rj_rc=0
+        "$@" || rj_rc=$?
+        if [ "$rj_rc" -gt 128 ]; then
+            rj_sig=$((rj_rc - 128))
+            if [ "$rj_sig" != 2 ]; then
+                printf 'zincar: JIT script terminated by signal %d\n' "$rj_sig" >&2
+            fi
+        fi
+        exit "$rj_rc"
+    fi
+    case "$HOST" in
+        linux-x86_64|linux-aarch64)
+            rj_paths=$(/bin/sh "$ROOT/tools/jit-status.sh" "$ROOT" "$ROOT/.build" "$HOST") || exit 1
+            rj_c1=$(printf '%s\n' "$rj_paths" | sed -n '1p')
+            rj_as=$(printf '%s\n' "$rj_paths" | sed -n '2p')
+            rj_host=$(printf '%s\n' "$rj_paths" | sed -n '3p')
+            rj_flags=$rj_opt
+            if [ "$rj_safe" = 1 ]; then rj_flags="$rj_flags --safe"; fi
+            if [ -n "$rj_stack" ]; then rj_flags="$rj_flags $(quote_arg "--stack=$rj_stack")"; fi
+            rj_q="$(quote_arg "$rj_host") $(quote_arg "$HOST") $(quote_arg "$rj_c1") $(quote_arg "$rj_as") $(quote_arg "--stdlib-root=$ROOT/lib") $(quote_arg "--source-cwd=$rj_cwd") $(quote_arg "$P_SRC") $rj_flags -- $P_PROG_Q"
+            eval "set -- $rj_q"
+            exec "$@"
+            ;;
+    esac
+    if [ "$HOST" = macos-x86_64 ]; then
+        rj_paths=$(/bin/sh "$ROOT/tools/jit-status.sh" "$ROOT" "$ROOT/.build" "$HOST") || exit 1
+        rj_jitc=$(printf '%s\n' "$rj_paths" | sed -n '1p')
+        rj_as=$(printf '%s\n' "$rj_paths" | sed -n '2p')
+        rj_runner=$(printf '%s\n' "$rj_paths" | sed -n '3p')
+        rj_flags=$rj_opt
+        if [ "$rj_safe" = 1 ]; then rj_flags="$rj_flags --safe"; fi
+        if [ -n "$rj_stack" ]; then rj_flags="$rj_flags $(quote_arg "--stack=$rj_stack")"; fi
+        rj_q="$(quote_arg "$rj_runner") $(quote_arg "$rj_jitc") $(quote_arg "$rj_as") $(quote_arg "$P_SRC") $(quote_arg "--stdlib-root=$ROOT/lib") $(quote_arg "--source-cwd=$rj_cwd") $rj_flags -- $P_PROG_Q"
+        eval "set -- $rj_q"
+        rj_rc=0
+        "$@" || rj_rc=$?
+        if [ "$rj_rc" -gt 128 ]; then
+            rj_sig=$((rj_rc - 128))
+            if [ "$rj_sig" != 2 ]; then
+                printf 'zincar: JIT script terminated by signal %d\n' "$rj_sig" >&2
+            fi
+        fi
+        exit "$rj_rc"
+    fi
+    printf 'zincar: unsupported single-file run host: %s\n' "$HOST" >&2
+    exit 2
+}
+
+run_default_command() {
+    if [ "$P_HAS_OUT" = 1 ] || [ -n "$P_LLVM_O" ] || [ "$BOOTSTRAP_EXPLICIT" = 1 ]; then
+        printf '%s\n' 'zincar: -o, --llvm-O and --bootstrap select build behavior and are not supported by single-file JIT run; use zincar build or run --native' >&2
+        exit 2
+    fi
+    if [ "$P_SRC_SET" = 0 ]; then
+        printf '%s\n' "zincar: bare 'zincar run' is reserved for future project mode and is not implemented; run a single file: zincar run ./script.zcr -- args, or use 'zincar run --native' for the legacy native build-and-run" >&2
+        exit 2
+    fi
+    case "$HOST" in
+        macos-aarch64|macos-x86_64|linux-x86_64|linux-aarch64) ;;
+        *)
+            printf "zincar: single-file run uses the native JIT and is only implemented on macOS arm64/x86-64 and Linux x86-64/AArch64 (host %s); use 'zincar run --native %s -- args' for the legacy native build-and-run, or 'zincar build' then execute\n" "${HOST:-unknown}" "$P_SRC" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$P_BACKEND" != native ]; then
+        printf "zincar: single-file JIT run requires the native backend (got --backend=%s); use 'zincar run --native' for the legacy native build or 'zincar build --backend=%s'\n" "$P_BACKEND" "$P_BACKEND" >&2
+        exit 2
+    fi
+    if [ -n "$P_TARGET" ] && [ "$P_TARGET" != "$HOST" ]; then
+        printf "zincar: single-file JIT run targets the host %s (got --target=%s); use 'zincar run --native --target=%s ...' for legacy cross/execution\n" "$HOST" "$P_TARGET" "$P_TARGET" >&2
+        exit 2
+    fi
+    if [ "$P_STACK_GUARD" = 1 ]; then
+        printf '%s\n' "zincar: single-file JIT run does not support --stack-guard; use 'zincar run --native --stack-guard ...' for the legacy native path" >&2
+        exit 2
+    fi
+    if [ "$P_STACK" = auto ]; then
+        printf '%s\n' "zincar: single-file JIT run does not support --stack=auto; use zincar run --native --stack=auto for automatic stack sizing" >&2
+        exit 2
+    fi
+    rdc_run_target=0
+    case "$HOST" in
+        linux-x86_64|macos-aarch64) rdc_run_target=1 ;;
+    esac
+    if [ "$rdc_run_target" = 1 ] && [ "$NO_DRIVER_DISPATCH" != 1 ]; then
+        driver_dispatch_ready || :
+        if [ "$DS_STATUS" = corrupt ]; then
+            report_corrupt_native_driver "$DS_DETAIL"
+        fi
+        if [ "$DS_STATUS" = ok ]; then
+            rdc_q="$(quote_arg "$NATIVE_DRIVER") run"
+            if [ "$P_CACHE" = 1 ]; then
+                rdc_q="$rdc_q --cache"
+                if [ -n "$P_CACHE_DIR" ]; then
+                    rdc_q="$rdc_q $(quote_arg "--cache-dir=$P_CACHE_DIR")"
+                fi
+            fi
+            if [ "$P_SAFETY" = "--raw" ]; then rdc_q="$rdc_q --raw"; fi
+            if [ "$P_OPT" = 1 ]; then rdc_q="$rdc_q --opt"; else rdc_q="$rdc_q --no-opt"; fi
+            if [ -n "$P_STACK" ]; then rdc_q="$rdc_q $(quote_arg "--stack=$P_STACK")"; fi
+            if [ -n "$P_TARGET" ]; then rdc_q="$rdc_q $(quote_arg "--target=$P_TARGET")"; fi
+            rdc_q="$rdc_q $(quote_arg "--stdlib-root=$ROOT/lib") $(quote_arg "$P_SRC")"
+            if [ -n "$P_PROG_Q" ]; then
+                rdc_q="$rdc_q -- $P_PROG_Q"
+            fi
+            eval "exec $rdc_q"
+        fi
+    fi
+    if [ "$P_CACHE" = 1 ]; then
+        if [ "$rdc_run_target" != 1 ]; then
+            rdc_state="unsupported host"
+        elif [ "$NO_DRIVER_DISPATCH" = 1 ]; then
+            rdc_state=disabled
+        elif [ -n "$DS_DETAIL" ]; then
+            rdc_state=$DS_DETAIL
+        else
+            rdc_state=$DS_STATUS
+        fi
+        if [ "$rdc_run_target" != 1 ]; then
+            printf '%s\n' 'zincar: run --cache is only supported by the standalone native driver on Linux x86-64 and macOS arm64' >&2
+        else
+            printf "zincar: run --cache requires a current installed standalone native driver (%s); reinstall with 'sh tools/bootstrap.sh --install' from the source checkout\n" "${rdc_state:-absent}" >&2
+        fi
+        exit 1
+    fi
+    run_source_jit
+    exit 1
+}
+
+apply_manifest_values() {
+    if [ -z "$PM_FILE" ]; then
+        return 0
+    fi
+    if [ "$cmd" != emit-c-abi ] && [ -z "$P_TARGET" ] && [ -n "$PM_TARGET" ]; then
+        P_TARGET=$PM_TARGET
+    fi
+    case "$PM_OPT" in
+        true) P_OPT=1 ;;
+        false) P_OPT=0 ;;
+    esac
+    if [ "$P_SRC_SET" = 0 ] && [ -n "$PM_ENTRY" ]; then
+        P_SRC=$PM_ENTRY
+        P_SRC_SET=1
+    fi
+    if [ "$P_HAS_OUT" = 0 ] && [ -n "$PM_OUT" ]; then
+        P_OUT=$PM_OUT
+        P_HAS_OUT=1
+    fi
+    if [ -n "$PM_MODULES" ]; then
+        while IFS= read -r amv_mod || [ -n "$amv_mod" ]; do
+            [ -n "$amv_mod" ] || continue
+            amv_have=0
+            if [ -n "$P_MODULES" ]; then
+                while IFS= read -r amv_existing || [ -n "$amv_existing" ]; do
+                    [ "$amv_existing" = "$amv_mod" ] && amv_have=1
+                done <<EOF
+$P_MODULES
+EOF
+            fi
+            if [ "$amv_have" = 0 ]; then
+                append_module_path "$amv_mod"
+            fi
+        done <<EOF
+$PM_MODULES
+EOF
+    fi
+}
+
+finish_target() {
+    if [ -z "$P_TARGET" ]; then
+        if [ "$cmd" = emit-c-abi ]; then
+            P_TARGET=linux-x86_64
+        else
+            resolve_host_or_fail
+            P_TARGET=$HOST
+        fi
+    fi
+    case "$P_TARGET" in
+        linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64|linux-aarch64|windows-aarch64)
+            ;;
+        *)
+            printf 'zincar: unknown --target=%s (expected linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64 / linux-aarch64 / windows-aarch64)\n' "$P_TARGET" >&2
+            exit 2
+            ;;
+    esac
+}
+
+run_legacy_native_command() {
+    ensure_host_tools || exit 1
+    ensure_host_mkexe || exit 1
+    mkdir -p "$ROOT/.build/run"
+    rln_base=$(basename -- "$P_SRC")
+    case "$rln_base" in
+        *.zcr) rln_base=${rln_base%.zcr} ;;
+    esac
+    [ -n "$rln_base" ] || rln_base=a.out
+    rln_bin="$ROOT/.build/run/$rln_base"
+    if [ "$P_TARGET" = windows-x86_64 ]; then
+        rln_bin="$rln_bin.exe"
+    fi
+    source_flags_q
+    rln_q="$(quote_arg "$NATIVE_MKEXE") $(quote_arg "$NATIVE_C1") $(quote_arg "$NATIVE_ASM") $(quote_arg "$P_TARGET") $(quote_arg "$P_SRC") $(quote_arg "$rln_bin") $(quote_arg "--stdlib-root=$ROOT/lib") $SOURCE_FLAGS_Q"
+    rln_rc=0
+    eval "$rln_q >/dev/null" || rln_rc=$?
+    if [ "$rln_rc" != 0 ]; then
+        exit "$rln_rc"
+    fi
+    if [ "$P_TARGET" = windows-x86_64 ]; then
+        rln_wine=${WINE:-}
+        if [ -z "$rln_wine" ]; then
+            rln_wine=$(command -v wine 2>/dev/null || command -v wine64 2>/dev/null || true)
+        fi
+        if [ -z "$rln_wine" ] && [ "$host_system" = Darwin ]; then
+            for rln_cand in \
+                "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib/wine/x86_64-unix/wine" \
+                "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/CrossOver-Hosted Application/wine"; do
+                if [ -x "$rln_cand" ]; then rln_wine=$rln_cand; break; fi
+            done
+        fi
+        if [ -z "$rln_wine" ]; then
+            printf '%s\n' 'zincar: cannot run a Windows PE on this host: wine/wine64 not found' >&2
+            printf 'zincar: the executable was written to %s\n' "$rln_bin" >&2
+            exit 1
+        fi
+        export WINEPREFIX="${WINEPREFIX:-$ROOT/.build/run/wineprefix}"
+        export WINEDEBUG="${WINEDEBUG:--all}"
+        if [ -n "$P_PROG_Q" ]; then
+            eval "set -- $(quote_arg "$rln_wine") $(quote_arg "$rln_bin") $P_PROG_Q"
+        else
+            eval "set -- $(quote_arg "$rln_wine") $(quote_arg "$rln_bin")"
+        fi
+        exec "$@"
+    fi
+    if [ -n "$P_PROG_Q" ]; then
+        eval "set -- $(quote_arg "$rln_bin") $P_PROG_Q"
+    else
+        eval "set -- $(quote_arg "$rln_bin")"
+    fi
+    exec "$@"
+}
+
+driver_build_check() {
+    dbc_q="$(quote_arg "$NATIVE_DRIVER") $(quote_arg "$cmd")"
+    if [ "$cmd" = build ] && [ "$P_HAS_OUT" = 1 ]; then
+        dbc_q="$dbc_q -o $(quote_arg "$P_OUT")"
+    fi
+    if [ "$P_SAFETY" = "--raw" ]; then
+        dbc_q="$dbc_q --raw"
+    elif [ "$P_SAFETY" = "--safe" ]; then
+        dbc_q="$dbc_q --safe"
+    fi
+    if [ "$P_OPT" = 1 ]; then dbc_q="$dbc_q --opt"; else dbc_q="$dbc_q --no-opt"; fi
+    if [ -n "$P_STACK" ]; then dbc_q="$dbc_q $(quote_arg "--stack=$P_STACK")"; fi
+    if [ "$P_STACK_GUARD" = 1 ]; then dbc_q="$dbc_q --stack-guard"; fi
+    dbc_q="$dbc_q $(quote_arg "--target=$P_TARGET") $(quote_arg "--stdlib-root=$ROOT/lib")"
+    module_flags_q
+    dbc_q="$dbc_q $MODULE_FLAGS_Q $(quote_arg "$P_SRC")"
+    eval "exec $dbc_q"
+}
+
+driver_cabi() {
+    dca_q="$(quote_arg "$NATIVE_DRIVER") emit-c-abi $(quote_arg "$P_SRC") $(quote_arg "--target=$P_TARGET") $(quote_arg "--backend=$P_BACKEND") $(quote_arg "--stdlib-root=$ROOT/lib")"
+    if [ "$P_SAFETY" = "--raw" ]; then dca_q="$dca_q --raw"; else dca_q="$dca_q --safe"; fi
+    if [ "$P_OPT" = 1 ]; then dca_q="$dca_q --opt"; else dca_q="$dca_q --no-opt"; fi
+    module_flags_q
+    dca_q="$dca_q $MODULE_FLAGS_Q"
+    if [ "$P_C_ENTRY" = 1 ]; then dca_q="$dca_q --c-entry"; fi
+    eval "exec $dca_q"
+}
+
+source_build_command() {
+    ensure_host_tools || exit 1
+    ensure_host_mkexe || exit 1
+    sbc_out=$P_OUT
+    if [ "$P_HAS_OUT" = 0 ]; then
+        sbc_out=$(basename -- "$P_SRC")
+        case "$sbc_out" in
+            *.zcr) sbc_out=${sbc_out%.zcr} ;;
+        esac
+        [ -n "$sbc_out" ] || sbc_out=a.out
+        if [ "$P_TARGET" = windows-x86_64 ]; then
+            sbc_out="$sbc_out.exe"
+        fi
+    fi
+    if [ "$sbc_out" != "-" ] && [ -e "$P_SRC" ] && [ -e "$sbc_out" ] && [ "$P_SRC" -ef "$sbc_out" ]; then
+        printf 'zincar: -o points at the source file itself: %s\n' "$sbc_out" >&2
+        exit 2
+    fi
+    if [ -n "$P_MODULES" ] && [ "$sbc_out" != "-" ]; then
+        while IFS= read -r sbc_mod || [ -n "$sbc_mod" ]; do
+            [ -n "$sbc_mod" ] || continue
+            if [ -e "$sbc_mod" ] && [ -e "$sbc_out" ] && [ "$sbc_mod" -ef "$sbc_out" ]; then
+                printf 'zincar: -o points at a listed module source: %s\n' "$sbc_out" >&2
+                exit 2
+            fi
+        done <<EOF
+$P_MODULES
+EOF
+    fi
+    source_flags_q
+    sbc_q="$(quote_arg "$NATIVE_MKEXE") $(quote_arg "$NATIVE_C1") $(quote_arg "$NATIVE_ASM") $(quote_arg "$P_TARGET") $(quote_arg "$P_SRC") $(quote_arg "$sbc_out") $(quote_arg "--stdlib-root=$ROOT/lib") $SOURCE_FLAGS_Q"
+    sbc_rc=0
+    if [ "$sbc_out" = "-" ]; then
+        eval "$sbc_q" || sbc_rc=$?
+    else
+        eval "$sbc_q >/dev/null" || sbc_rc=$?
+    fi
+    exit "$sbc_rc"
+}
+
+source_check_command() {
+    ensure_host_tools || exit 1
+    source_flags_q
+    sck_q="$(quote_arg "$NATIVE_C1") $(quote_arg "$P_SRC") --emit=ir $(quote_arg "--target=$P_TARGET") $(quote_arg "--source-cwd=$(pwd -P)") $(quote_arg "--stdlib-root=$ROOT/lib") $SOURCE_FLAGS_Q"
+    sck_rc=0
+    eval "$sck_q >/dev/null" || sck_rc=$?
+    exit "$sck_rc"
+}
+
+source_emit_command() {
+    ensure_host_tools || exit 1
+    source_flags_q
+    case "$cmd" in
+        emit-elf-asm) sec_flag=--emit=elf-asm ;;
+        emit-macho-asm) sec_flag=--emit=asm ;;
+        stack-report) sec_flag=--stack-report ;;
+    esac
+    sec_q="$(quote_arg "$NATIVE_C1") $(quote_arg "$P_SRC") $(quote_arg "--target=$P_TARGET") $sec_flag $(quote_arg "--source-cwd=$(pwd -P)") $(quote_arg "--stdlib-root=$ROOT/lib") $SOURCE_FLAGS_Q"
+    sec_rc=0
+    eval "$sec_q" || sec_rc=$?
+    exit "$sec_rc"
+}
+
+source_cabi_command() {
+    ensure_host_tools || exit 1
+    case "$P_BACKEND:$P_TARGET" in
+        llvm:*) sca_mode=--emit=llvm ;;
+        *:windows-x86_64) sca_mode=--emit=coff-asm ;;
+        *:linux-x86_64) sca_mode=--emit=elf-asm ;;
+        *:macos-x86_64) sca_mode=--emit=macho-intel-asm ;;
+        *) sca_mode=--emit=asm ;;
+    esac
+    module_flags_q
+    sca_flags=$MODULE_FLAGS_Q
+    if [ "$P_OPT" = 1 ]; then sca_flags="$sca_flags --opt"; else sca_flags="$sca_flags --no-opt"; fi
+    if [ "$P_SAFETY" != "--raw" ]; then sca_flags="$sca_flags --safe"; fi
+    if [ "$P_C_ENTRY" = 1 ]; then sca_flags="$sca_flags --c-entry"; fi
+    sca_q="$(quote_arg "$NATIVE_C1") $(quote_arg "$P_SRC") $(quote_arg "--target=$P_TARGET") $sca_mode --c-abi $(quote_arg "--source-cwd=$(pwd -P)") $(quote_arg "--stdlib-root=$ROOT/lib") $sca_flags"
+    sca_rc=0
+    eval "$sca_q" || sca_rc=$?
+    exit "$sca_rc"
+}
+
+find_clang_plain() {
+    fcp_clang=${CLANG:-}
+    if [ -z "$fcp_clang" ]; then
+        fcp_clang=$(command -v clang 2>/dev/null || command -v clang.exe 2>/dev/null || true)
+    fi
+    if [ -z "$fcp_clang" ]; then
+        printf '%s\n' 'zincar: --backend=llvm requires clang (not found in PATH)' >&2
+        return 1
+    fi
+    printf '%s\n' "$fcp_clang"
+}
+
+source_llvm_build_generic() {
+    ensure_host_tools || exit 1
+    slb_out=$P_OUT
+    if [ "$P_HAS_OUT" = 0 ]; then
+        slb_out=$(basename -- "$P_SRC")
+        case "$slb_out" in
+            *.zcr) slb_out=${slb_out%.zcr} ;;
+        esac
+        [ -n "$slb_out" ] || slb_out=a.out
+        if [ "$P_TARGET" = windows-x86_64 ]; then slb_out="$slb_out.exe"; fi
+    fi
+    if [ "$slb_out" = "-" ]; then
+        printf '%s\n' 'zincar: --backend=llvm requires -o to name a file (clang cannot write an executable to stdout)' >&2
+        exit 2
+    fi
+    if [ -e "$P_SRC" ] && [ -e "$slb_out" ] && [ "$P_SRC" -ef "$slb_out" ]; then
+        printf 'zincar: -o points at the source file itself: %s\n' "$slb_out" >&2
+        exit 2
+    fi
+    if [ -n "$P_MODULES" ]; then
+        while IFS= read -r slb_mod || [ -n "$slb_mod" ]; do
+            [ -n "$slb_mod" ] || continue
+            if [ -e "$slb_mod" ] && [ -e "$slb_out" ] && [ "$slb_mod" -ef "$slb_out" ]; then
+                printf 'zincar: -o points at a listed module source: %s\n' "$slb_out" >&2
+                exit 2
+            fi
+        done <<EOF
+$P_MODULES
+EOF
+    fi
+    slb_clang=$(find_clang_plain) || exit 1
+    module_flags_q
+    slb_flags=$MODULE_FLAGS_Q
+    if [ "$P_OPT" = 1 ]; then slb_flags="$slb_flags --opt"; else slb_flags="$slb_flags --no-opt"; fi
+    if [ "$P_SAFETY" != "--raw" ]; then slb_flags="$slb_flags --safe"; fi
+    slb_tmp=$(mktemp "${TMPDIR:-/tmp}/zincar-llvm.XXXXXX") || exit 1
+    slb_emit="$(quote_arg "$NATIVE_C1") $(quote_arg "$P_SRC") --backend=llvm $(quote_arg "--target=$P_TARGET") $(quote_arg "--source-cwd=$(pwd -P)") $(quote_arg "--stdlib-root=$ROOT/lib") $slb_flags"
+    slb_rc=0
+    eval "$slb_emit" > "$slb_tmp" || slb_rc=$?
+    if [ "$slb_rc" != 0 ]; then
+        rm -f -- "$slb_tmp"
+        exit "$slb_rc"
+    fi
+    case "$P_TARGET" in
+        macos-x86_64) set -- "$slb_clang" -arch x86_64 ;;
+        macos-aarch64) set -- "$slb_clang" -nostartfiles -Wl,-e,_start -Wl,-stack_size,0x1400000 ;;
+        windows-x86_64) set -- "$slb_clang" --target=x86_64-pc-windows-msvc -fuse-ld=lld ;;
+        *) set -- "$slb_clang" ;;
+    esac
+    if [ -n "$P_LLVM_O" ]; then
+        set -- "$@" "-O$P_LLVM_O"
+    elif [ "$P_OPT" = 1 ]; then
+        set -- "$@" -O2
+    else
+        set -- "$@" -O0
+    fi
+    set -- "$@" -Wno-override-module -x ir - -o "$slb_out"
+    slb_rc=0
+    "$@" < "$slb_tmp" || slb_rc=$?
+    rm -f -- "$slb_tmp"
+    if [ "$slb_rc" = 0 ]; then
+        chmod 755 "$slb_out" 2>/dev/null || :
+    fi
+    exit "$slb_rc"
+}
+
+windows_arm64_command() {
+    ensure_host_tools || exit 1
+    waa_safe=1
+    if [ "$P_SAFETY" = "--raw" ]; then waa_safe=0; fi
+    waa_tmp=$(mktemp "${TMPDIR:-/tmp}/zincar-coff.XXXXXX") || exit 1
+    module_flags_q
+    waa_flags=$MODULE_FLAGS_Q
+    if [ "$P_OPT" = 1 ]; then waa_flags="$waa_flags --opt"; else waa_flags="$waa_flags --no-opt"; fi
+    if [ "$waa_safe" = 1 ]; then waa_flags="$waa_flags --safe"; fi
+    waa_emit="$(quote_arg "$NATIVE_C1") $(quote_arg "$P_SRC") --target=windows-aarch64 --emit=coff-asm $(quote_arg "--source-cwd=$(pwd -P)") $(quote_arg "--stdlib-root=$ROOT/lib") $waa_flags"
+    waa_rc=0
+    eval "$waa_emit" > "$waa_tmp" || waa_rc=$?
+    if [ "$waa_rc" != 0 ]; then
+        rm -f -- "$waa_tmp"
+        exit "$waa_rc"
+    fi
+    if [ "$cmd" = emit-coff-asm ]; then
+        cat "$waa_tmp" "$ROOT/cc/back/windows_aarch64_runtime.s"
+        rm -f -- "$waa_tmp"
+        exit 0
+    fi
+    waa_out=$P_OUT
+    if [ "$P_HAS_OUT" = 0 ]; then
+        waa_base=$(basename -- "$P_SRC")
+        case "$waa_base" in *.zcr) waa_base=${waa_base%.zcr} ;; esac
+        waa_out="$waa_base.exe"
+    fi
+    if [ "$waa_out" != "-" ]; then
+        waa_resolved_src=$(CDPATH= cd -- "$(dirname -- "$P_SRC")" && pwd -P)/$(basename -- "$P_SRC")
+        waa_parent=$(dirname -- "$waa_out")
+        mkdir -p "$waa_parent" 2>/dev/null || :
+        waa_resolved_out=$(CDPATH= cd -- "$waa_parent" 2>/dev/null && pwd -P)/$(basename -- "$waa_out")
+        if [ "$waa_resolved_src" = "$waa_resolved_out" ]; then
+            rm -f -- "$waa_tmp"
+            printf '%s\n' 'zincar: -o points at the source file itself' >&2
+            exit 2
+        fi
+    fi
+    waa_clang=${ZINCAR_WINDOWS_ARM64_CLANG:-}
+    if [ -z "$waa_clang" ]; then
+        waa_clang=$(command -v clang 2>/dev/null || command -v clang.exe 2>/dev/null || true)
+    fi
+    if [ -z "$waa_clang" ]; then
+        rm -f -- "$waa_tmp"
+        printf '%s\n' 'zincar: windows-aarch64 requires clang on PATH (or set ZINCAR_WINDOWS_ARM64_CLANG)' >&2
+        exit 1
+    fi
+    waa_lld=${ZINCAR_WINDOWS_ARM64_LLD:-}
+    if [ -z "$waa_lld" ]; then
+        waa_lld=$(command -v lld-link 2>/dev/null || command -v lld-link.exe 2>/dev/null || true)
+    fi
+    if [ -z "$waa_lld" ]; then
+        rm -f -- "$waa_tmp"
+        printf '%s\n' 'zincar: windows-aarch64 requires lld-link on PATH (or set ZINCAR_WINDOWS_ARM64_LLD)' >&2
+        exit 1
+    fi
+    waa_work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-winarm.XXXXXX") || {
+        rm -f -- "$waa_tmp"
+        exit 1
+    }
+    cat "$waa_tmp" "$ROOT/cc/back/windows_aarch64_runtime.s" > "$waa_work/unit.s"
+    rm -f -- "$waa_tmp"
+    waa_rc=0
+    (cd "$waa_work" && "$waa_clang" --target=aarch64-pc-windows-msvc -c unit.s -o unit.obj) >/dev/null 2>"$waa_work/tool.err" || waa_rc=$?
+    if [ "$waa_rc" != 0 ]; then
+        waa_detail=$(cat "$waa_work/tool.err")
+        printf 'zincar: Windows ARM64 %s failed: %s\n' "$(basename -- "$waa_clang")" "$waa_detail" >&2
+        rm -rf -- "$waa_work"
+        exit 1
+    fi
+    cat > "$waa_work/KERNEL32.def" <<'EOF'
+LIBRARY KERNEL32.dll
+EXPORTS
+ExitProcess
+GetCommandLineW
+VirtualAlloc
+VirtualFree
+LocalFree
+WideCharToMultiByte
+MultiByteToWideChar
+GetLastError
+GetStdHandle
+ReadFile
+WriteFile
+CreateFileW
+CloseHandle
+Sleep
+EOF
+    cat > "$waa_work/SHELL32.def" <<'EOF'
+LIBRARY SHELL32.dll
+EXPORTS
+CommandLineToArgvW
+EOF
+    for waa_lib in KERNEL32 SHELL32; do
+        waa_rc=0
+        (cd "$waa_work" && "$waa_lld" /lib /machine:arm64 "/def:$waa_lib.def" "/out:$waa_lib.lib") >/dev/null 2>"$waa_work/tool.err" || waa_rc=$?
+        if [ "$waa_rc" != 0 ]; then
+            waa_detail=$(cat "$waa_work/tool.err")
+            printf 'zincar: Windows ARM64 %s failed: %s\n' "$(basename -- "$waa_lld")" "$waa_detail" >&2
+            rm -rf -- "$waa_work"
+            exit 1
+        fi
+    done
+    waa_rc=0
+    (cd "$waa_work" && "$waa_lld" /machine:arm64 /entry:zcr_windows_start /subsystem:console /nodefaultlib /Brepro /stack:33554432,65536 /out:unit.exe unit.obj KERNEL32.lib SHELL32.lib) >/dev/null 2>"$waa_work/tool.err" || waa_rc=$?
+    if [ "$waa_rc" != 0 ]; then
+        waa_detail=$(cat "$waa_work/tool.err")
+        printf 'zincar: Windows ARM64 %s failed: %s\n' "$(basename -- "$waa_lld")" "$waa_detail" >&2
+        rm -rf -- "$waa_work"
+        exit 1
+    fi
+    waa_rc=0
+    if [ "$waa_out" = "-" ]; then
+        cat "$waa_work/unit.exe" || waa_rc=$?
+    else
+        cp -f "$waa_work/unit.exe" "$waa_out" || waa_rc=$?
+    fi
+    rm -rf -- "$waa_work"
+    if [ "$waa_rc" != 0 ]; then
+        printf '%s\n' 'zincar: Windows ARM64 link failed' >&2
+        exit 1
+    fi
+    exit 0
+}
+
+sweep_stale_test_scratch() {
+    [ "${ZINCAR_NO_SCRATCH_SWEEP:-}" = 1 ] && return 0
+    [ -d /tmp ] || return 0
+    sts_self=$$
+    for sts_path in /tmp/*; do
+        [ -L "$sts_path" ] && continue
+        [ -d "$sts_path" ] || continue
+        sts_name=${sts_path##*/}
+        case "$sts_name" in
+            zcr-run-*) sts_rest=${sts_name#zcr-run-} ;;
+            zincar-bootstrap-*) sts_rest=${sts_name#zincar-bootstrap-} ;;
+            zcr-baseline-*) sts_rest=${sts_name#zcr-baseline-} ;;
+            *) continue ;;
+        esac
+        sts_pid=$sts_rest
+        case "$sts_rest" in
+            *-*)
+                sts_pid=${sts_rest%%-*}
+                sts_suffix=${sts_rest#*-}
+                case "$sts_suffix" in ''|*[!0-9]*|0*) continue ;; esac
+                ;;
+        esac
+        case "$sts_pid" in ''|*[!0-9]*|0*) continue ;; esac
+        [ "$sts_pid" = "$sts_self" ] && continue
+        if kill -0 "$sts_pid" 2>/dev/null; then continue; fi
+        sts_uid=$(stat -c '%u' "$sts_path" 2>/dev/null || stat -f '%u' "$sts_path" 2>/dev/null || true)
+        [ -n "$sts_uid" ] && [ "$sts_uid" = "$(id -u)" ] || continue
+        rm -rf -- "$sts_path" 2>/dev/null || :
+    done
+    return 0
+}
+
+test_command() {
+    if ! scan_test_args "$@"; then
+        usage_launcher 2
+    fi
+    if [ "$HOST" = linux-aarch64 ]; then
+        printf '%s\n' 'zincar: Linux AArch64 does not yet support native source replay or the source-based full suite; provision the cross-built package' >&2
+        exit 2
+    fi
+    if [ -e "$ROOT/bootstrap.lock" ] && [ "$BOOTSTRAP" = native ] && {
+        [ "$TEST_TRUST" = 1 ] ||
+        case "$TEST_NAMES" in *build*|*seed*) true ;; *) false ;; esac
+    }; then
+        printf '%s\n' 'zincar: native checkout tests require explicit live suite names or --fast; legacy build/seed/trust tests use the historical route while the lock remains' >&2
+        exit 2
+    fi
+    sweep_stale_test_scratch
+    if ! native_tools_valid; then
+        ensure_host_tools || exit 1
+    fi
+    if try_native_test "$@"; then
+        exit 1
+    fi
+    exit 1
+}
+
+rebootstrap_command() {
+    if [ "$HOST" = linux-aarch64 ]; then
+        printf '%s\n' 'zincar: Linux AArch64 does not yet support native source replay or the source-based full suite; provision the cross-built package' >&2
+        exit 2
+    fi
+    exec /bin/sh "$ROOT/tools/bootstrap.sh" --install
+}
+
+# Strip global --bootstrap options before the terminating "--".
+strip_q=
+strip_done=0
+while [ "$#" -gt 0 ]; do
+    strip_arg=$1
+    shift
+    if [ "$strip_done" = 0 ]; then
+        if [ "$strip_arg" = "--" ]; then
+            strip_done=1
+        else
+            case "$strip_arg" in
+                --bootstrap=*)
+                    strip_value=${strip_arg#--bootstrap=}
+                    case "$strip_value" in
+                        auto|self|anchor|native)
+                            BOOTSTRAP=$strip_value
+                            BOOTSTRAP_EXPLICIT=1
+                            continue
+                            ;;
+                        *)
+                            printf 'zincar: unknown --bootstrap=%s (expected auto / self / anchor / native)\n' "$strip_value" >&2
+                            exit 2
+                            ;;
+                    esac
+                    ;;
+                --bootstrap)
+                    printf '%s\n' 'zincar: --bootstrap requires --bootstrap=auto|self|anchor|native' >&2
+                    exit 2
+                    ;;
+            esac
+        fi
+    fi
+    strip_q="$strip_q $(quote_arg "$strip_arg")"
+done
+eval "set -- $strip_q"
+
+if [ ! -e "$ROOT/bootstrap.lock" ] && [ ! -L "$ROOT/bootstrap.lock" ]; then
+    if [ "$BOOTSTRAP" = auto ]; then
+        BOOTSTRAP=native-auto
+    elif [ "$BOOTSTRAP" = anchor ] || [ "$BOOTSTRAP" = self ]; then
+        printf '%s\n' 'zincar: historical checkout bootstrap is unavailable; use --bootstrap=native' >&2
+        exit 2
+    fi
+fi
+
+if [ "$#" -eq 0 ]; then
+    usage_launcher 2
+fi
+case "$1" in
+    -h|--help)
+        if [ "$#" -eq 1 ]; then usage_launcher 0; else usage_launcher 2; fi
+        ;;
+esac
+cmd=build
+case "$1" in
+    build|run|check|stack-report|emit-elf-asm|emit-macho-asm|emit-coff-asm|emit-c-abi|test|rebootstrap)
+        cmd=$1
+        shift
+        ;;
+esac
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        -h|--help)
+            if [ "$#" -eq 1 ]; then usage_launcher 0; else usage_launcher 2; fi
+            ;;
+    esac
+fi
+
+case "$cmd" in
+    test)
+        test_command "$@"
+        ;;
+    rebootstrap)
+        if [ "$#" -ne 0 ]; then usage_launcher 2; fi
+        rebootstrap_command
+        ;;
+esac
+
+parse_cli "$cmd" "$@"
+
+if [ "$cmd" = run ] && [ "$P_NATIVE_RUN" = 0 ]; then
+    run_default_command
+fi
+
+PM_FILE=
+PM_ENTRY=
+PM_OPT=
+PM_TARGET=
+PM_OUT=
+PM_MODULES=
+load_project_manifest || :
+apply_manifest_values
+
+if [ "$P_SRC_SET" = 0 ] && [ -f src/main.zcr ]; then
+    P_SRC=src/main.zcr
+fi
+
+# Second module-source check after manifest defaults.
+if [ -n "$P_MODULES" ]; then
+    if [ "$cmd" != build ] && [ "$cmd" != check ] && [ "$cmd" != emit-c-abi ] &&
+        ! { [ "$cmd" = run ] && [ "$P_NATIVE_RUN" = 1 ]; }; then
+        printf '%s\n' 'zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
+        exit 2
+    fi
+    if [ "$P_SRC_SET" = 0 ] || [ "$P_TARGET" = windows-aarch64 ]; then
+        printf '%s\n' 'zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
+        exit 2
+    fi
+fi
+if [ "$P_SRC_SET" = 0 ]; then
+    usage_launcher 2
+fi
+
+finish_target
+
+if [ "$P_TARGET" = windows-aarch64 ] && [ "$cmd" != check ]; then
+    if { [ "$cmd" != build ] && [ "$cmd" != emit-coff-asm ]; } ||
+        [ "$P_BACKEND" != native ] || [ -n "$P_STACK" ] || [ "$P_STACK_GUARD" = 1 ] ||
+        [ -n "$P_LLVM_O" ]; then
+        printf '%s\n' 'zincar: Windows ARM64 supports native AOT builds or COFF assembly without stack options' >&2
+        exit 2
+    fi
+    windows_arm64_command
+fi
+if [ "$cmd" = emit-coff-asm ]; then
+    printf '%s\n' 'zincar: emit-coff-asm requires the Windows ARM64 native target' >&2
+    exit 2
+fi
+
+if [ "$cmd" = emit-c-abi ]; then
+    case "$P_TARGET" in
+        linux-x86_64|windows-x86_64|macos-aarch64|macos-x86_64)
+            ;;
+        *)
+            printf '%s\n' 'zincar: emit-c-abi needs Linux/Windows x86-64 or macOS, no stack or linker options' >&2
+            exit 2
+            ;;
+    esac
+    if [ -n "$P_STACK" ] || [ "$P_STACK_GUARD" = 1 ] || [ -n "$P_LLVM_O" ]; then
+        printf '%s\n' 'zincar: emit-c-abi needs Linux/Windows x86-64 or macOS, no stack or linker options' >&2
+        exit 2
+    fi
+    if [ "$P_C_ENTRY" = 1 ] && { [ "$P_BACKEND" != native ] ||
+        { [ "$P_TARGET" != linux-x86_64 ] && [ "$P_TARGET" != macos-aarch64 ]; }; }; then
+        printf '%s\n' 'zincar: emit-c-abi --c-entry needs native Linux x86-64 or macOS arm64 output' >&2
+        exit 2
+    fi
+    resolve_host_or_fail
+    if [ "$BOOTSTRAP_EXPLICIT" != 1 ]; then
+        case "$HOST" in
+            linux-x86_64|macos-aarch64|macos-x86_64)
+                driver_dispatch_ready || :
+                if [ "$DS_STATUS" = corrupt ]; then
+                    report_corrupt_native_driver "$DS_DETAIL"
+                fi
+                if [ "$DS_STATUS" = ok ]; then
+                    driver_cabi
+                fi
+                ;;
+        esac
+    fi
+    source_cabi_command
+fi
+
+if [ "$P_C_ENTRY" = 1 ]; then
+    printf '%s\n' 'zincar: --c-entry requires emit-c-abi' >&2
+    exit 2
+fi
+if [ "$cmd" = emit-macho-asm ] && { [ "$P_TARGET" != macos-aarch64 ] || [ "$P_BACKEND" != native ]; }; then
+    printf '%s\n' 'zincar: emit-macho-asm requires the macOS ARM64 native target' >&2
+    exit 2
+fi
+if [ "$cmd" = emit-elf-asm ]; then
+    case "$P_TARGET:$P_BACKEND" in
+        linux-x86_64:native|linux-aarch64:native) ;;
+        *)
+            printf '%s\n' 'zincar: emit-elf-asm requires a Linux native target' >&2
+            exit 2
+            ;;
+    esac
+fi
+if [ "$P_TARGET" = linux-aarch64 ] && [ "$P_STACK_GUARD" = 1 ]; then
+    printf '%s\n' 'zincar: linux-aarch64 does not yet support --stack-guard' >&2
+    exit 2
+fi
+if [ "$P_TARGET" = linux-aarch64 ] && [ "$cmd" = run ] && [ "$HOST" != linux-aarch64 ]; then
+    printf '%s\n' 'zincar: linux-aarch64 is a cross output here; use build and run it on AArch64 Linux' >&2
+    exit 2
+fi
+if [ "$P_STACK_GUARD" = 1 ]; then
+    case "$cmd" in
+        build|run|emit-elf-asm|emit-macho-asm)
+            [ "$P_BACKEND" = native ] || {
+                printf '%s\n' 'zincar: --stack-guard requires a native build or run' >&2
+                exit 2
+            }
+            ;;
+        *)
+            printf '%s\n' 'zincar: --stack-guard requires a native build or run' >&2
+            exit 2
+            ;;
+    esac
+fi
+if [ -n "$P_STACK" ] && { [ "$cmd" = check ] || [ "$P_BACKEND" != native ]; }; then
+    printf '%s\n' 'zincar: --stack requires a native build or run' >&2
+    exit 2
+fi
+if [ "$cmd" = stack-report ] && [ "$P_BACKEND" != native ]; then
+    printf '%s\n' 'zincar: stack-report requires the native backend' >&2
+    exit 2
+fi
+if [ "$P_BACKEND" = llvm ]; then
+    case "$P_TARGET" in
+        macos-aarch64|macos-x86_64|linux-x86_64|windows-x86_64) ;;
+        *)
+            printf 'zincar: LLVM backend supports only macos-aarch64, macos-x86_64, linux-x86_64 and windows-x86_64 (got %s)\n' "$P_TARGET" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$P_TARGET" = linux-x86_64 ] && [ "$HOST" != linux-x86_64 ] && [ "$cmd" != check ]; then
+        printf '%s\n' 'zincar: LLVM linux-x86_64 must be linked on a Linux host; use zincar1 --backend=llvm to emit .ll' >&2
+        exit 2
+    fi
+fi
+
+resolve_host_or_fail
+
+case "$cmd" in
+    run)
+        if [ "$P_BACKEND" = llvm ]; then
+            ensure_host_tools || exit 1
+            if scan_run_llvm_args "$@"; then
+                if try_llvm_run "$@"; then :; fi
+            fi
+            printf '%s\n' 'zincar: unsupported run --backend=llvm option combination' >&2
+            exit 2
+        fi
+        run_legacy_native_command
+        ;;
+    build)
+        if [ "$P_BACKEND" = llvm ]; then
+            ensure_host_tools || exit 1
+            if scan_build_llvm_args "$@"; then
+                if try_llvm_build "$@"; then :; fi
+            fi
+            source_llvm_build_generic
+        fi
+        if [ "$BOOTSTRAP_EXPLICIT" != 1 ] && [ "$P_TARGET" = "$HOST" ]; then
+            case "$HOST" in
+                linux-x86_64|macos-aarch64|macos-x86_64)
+                    driver_dispatch_ready || :
+                    if [ "$DS_STATUS" = corrupt ]; then
+                        report_corrupt_native_driver "$DS_DETAIL"
+                    fi
+                    if [ "$DS_STATUS" = ok ]; then
+                        driver_build_check
+                    fi
+                    ;;
+            esac
+        fi
+        source_build_command
+        ;;
+    check)
+        if [ "$P_BACKEND" = native ] && [ "$BOOTSTRAP_EXPLICIT" != 1 ] && [ "$P_TARGET" = "$HOST" ]; then
+            case "$HOST" in
+                linux-x86_64|macos-aarch64|macos-x86_64)
+                    driver_dispatch_ready || :
+                    if [ "$DS_STATUS" = corrupt ]; then
+                        report_corrupt_native_driver "$DS_DETAIL"
+                    fi
+                    if [ "$DS_STATUS" = ok ]; then
+                        driver_build_check
+                    fi
+                    ;;
+            esac
+        fi
+        source_check_command
+        ;;
+    emit-elf-asm|emit-macho-asm|stack-report)
+        source_emit_command
+        ;;
+    *)
+        usage_launcher 2
+        ;;
+esac

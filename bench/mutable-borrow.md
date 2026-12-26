@@ -37,7 +37,7 @@ uses the installed compiler for IR and rejection checks. Commands:
 python3 -I -B tests/borrow.py
 python3 -I -B tests/core_acceptance.py
 ./bin/zincar test -j 4 --trust --strict
-python3 -I -B tools/bootstrap.py --cold
+sh tools/bootstrap.sh --cold
 ```
 
 ## Isolated #83 JSON Writer experiment

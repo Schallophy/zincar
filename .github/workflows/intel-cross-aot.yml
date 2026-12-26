@@ -1,13 +1,10 @@
 name: Intel macOS cross-built AOT handoff
 
-# Supplemental acceptance for this handoff only; unrelated PRs stay at
-# one ordinary check per host, with manual reruns still available.
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - .github/workflows/intel-cross-aot.yml
-      - tests/macho_intel_cross_build.py
 
 permissions:
   contents: read
@@ -24,14 +21,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Cross-build via host CLI
+        shell: bash
         run: |
-          python -I -B tests/macho_intel_cross_build.py build intel-images
+          set -euo pipefail
+          sh tools/bootstrap.sh --install
+          mkdir -p intel-images
+          ./bin/zincar build examples/hello.zcr --target=macos-x86_64 --raw -o intel-images/hello
           printf '%s\n' "$GITHUB_SHA" "${{ matrix.host }}" > intel-images/receipt
       - uses: actions/upload-artifact@v4
         with:
@@ -42,26 +39,26 @@ jobs:
           retention-days: 5
 
   intel:
-    name: Execute both cross-built artifacts on native Intel macOS
+    name: Execute both cross-built binaries on native Intel macOS
     needs: cross
     runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           pattern: intel-${{ github.sha }}-from-*
           path: intel-artifacts
       - name: Validate and execute the transferred images (no Rosetta)
+        shell: bash
         run: |
+          set -euo pipefail
           for host in ubuntu-24.04 macos-15; do
             dir="intel-artifacts/intel-${GITHUB_SHA}-from-$host"
             printf '%s\n' "$GITHUB_SHA" "$host" | cmp - "$dir/receipt"
-            python -I -B tests/macho_intel_cross_build.py verify "$dir"
+            chmod +x "$dir/hello"
+            output=$("$dir/hello")
+            printf '%s\n' "$output" | grep -Fq 'hello, zincar'
           done

@@ -24,9 +24,9 @@ esac
 mkdir "$work/source"
 (cd "$root"; git archive HEAD) | tar -x -C "$work/source" \
     --exclude='bootstrap/20*' --exclude=bootstrap.lock \
-    --exclude=seed --exclude=cc --exclude=asm0 --exclude=zincarc
+    --exclude=seed --exclude=cc --exclude=asm0
 cd "$work/source"
-test ! -e bootstrap.lock && test ! -e seed && test ! -e cc && test ! -e asm0 && test ! -e zincarc
+test ! -e bootstrap.lock && test ! -e seed && test ! -e cc && test ! -e asm0
 test -d bootstrap/native
 test "$(find bootstrap -maxdepth 1 -type d -name '20*' | wc -l | tr -d ' ')" = 0
 # Batch hashing must preserve exact digest order and argument boundaries.
@@ -48,17 +48,16 @@ if sh tools/bootstrap.sh --verify-sources "$work/batch.manifest"; then
     exit 1
 fi
 echo 'PASS: batch source hashes match serial digests and exact inventory'
-python_command=${PYTHON:-python3}
 # Cold builds initiated from an unrelated project must resolve tool
 # sources relative to the checkout, while compiling the caller's file.
 mkdir "$work/project"
 printf '%s\n' 'fn main() i64 { return 42; }' > "$work/project/main.zcr"
 started=$(date +%s)
-(cd "$work/project"; "$python_command" -I -B "$work/source/bin/zincar" build main.zcr --raw -o probe)
+(cd "$work/project"; "$work/source/bin/zincar" build main.zcr --raw -o probe)
 printf 'Checkout cold build: %ss\n' "$(( $(date +%s) - started ))"
 rc=0; "$work/project/probe" || rc=$?
 test "$rc" = 42
-"$python_command" -I -B bin/zincar test -j 2 math
+bin/zincar test -j 2 math
 test ! -e .build/anchor
 test -z "$(find .build -name 'seed1*' -o -name 'seed-as*')"
 grep -F 'native-source:' ".build/zincar1$suffix.origin"
@@ -71,7 +70,7 @@ rc=0; "$work/fib" || rc=$?
 test "$rc" = 55
 # Warm ordinary builds use the content-checked current checkout cache.
 cp ".build/native-checkout.$target.sha256" "$work/receipt"
-"$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/warm" > "$work/warm.log" 2>&1
+bin/zincar build examples/fib.zcr --raw -o "$work/warm" > "$work/warm.log" 2>&1
 cmp "$work/receipt" ".build/native-checkout.$target.sha256"
 if grep -F 'Zincar native bootstrap' "$work/warm.log"; then
     echo 'Warm build unexpectedly performed a cold bootstrap.' >&2
@@ -80,10 +79,9 @@ fi
 rc=0; "$work/warm" || rc=$?
 test "$rc" = 55
 # A warm checkout build must not discover a shell, interpreter or tool
-# through the caller's PATH. Use an absolute interpreter solely for the launcher.
-python_absolute=$(command -v "$python_command")
+# through the caller's PATH. Invoke the shell by absolute path solely for the launcher.
 mkdir "$work/no-path"
-PATH="$work/no-path" PY= "$python_absolute" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/warm-no-path" > "$work/warm.log" 2>&1
+PATH="$work/no-path" /bin/sh bin/zincar build examples/fib.zcr --raw -o "$work/warm-no-path" > "$work/warm.log" 2>&1
 cmp "$work/receipt" ".build/native-checkout.$target.sha256"
 cmp "$work/warm" "$work/warm-no-path"
 if grep -F 'Zincar native bootstrap' "$work/warm.log"; then
@@ -106,7 +104,7 @@ fi
 test "$(cat "$work/existing-output/sentinel")" = preserve
 test "$(find "$work/existing-output" -type f | wc -l | tr -d ' ')" = 1
 started=$(date +%s)
-"$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/refreshed" > "$work/refreshed.log" 2>&1
+bin/zincar build examples/fib.zcr --raw -o "$work/refreshed" > "$work/refreshed.log" 2>&1
 printf 'Checkout verified refresh: %ss\n' "$(( $(date +%s) - started ))"
 grep -F 'Native checkout: verified predecessor rebuilt current three-generation fixed points.' "$work/refreshed.log"
 if grep -F 'Zincar native bootstrap' "$work/refreshed.log"; then
@@ -165,7 +163,7 @@ if sh tools/checkout-bootstrap-cache.sh check; then
     echo 'Invalidated cache unexpectedly accepted.' >&2
     exit 1
 fi
-"$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/recovered" > "$work/recovered.log" 2>&1
+bin/zincar build examples/fib.zcr --raw -o "$work/recovered" > "$work/recovered.log" 2>&1
 grep -F 'Zincar native bootstrap' "$work/recovered.log"
 sh tools/checkout-bootstrap-cache.sh check
 cmp "$work/warm" "$work/recovered"

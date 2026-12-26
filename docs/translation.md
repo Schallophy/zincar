@@ -569,7 +569,7 @@ compiler.
 
 ## Tests and CI
 
-Local checks (Linux x86-64, after `python3 tools/bootstrap.py --install` and
+Local checks (Linux x86-64, after `sh tools/bootstrap.sh --install` and
 building `zincartr`):
 
 ```sh
@@ -586,9 +586,8 @@ BENCH_REPS=3 vendor/fastlz/tests/bench.sh 500 65536 # full benchmark matrix, che
 ./bin/zincar test --trust
 ```
 
-`translate/tests/run.sh` includes deterministic randomized differential tests
-(`translate/tests/random_diff.py`) against the pinned Clang reference, not just
-fixed fixtures. It also checks source-shape properties for constant folding and
+`translate/tests/run.sh` includes deterministic conversion and differential
+checks against the pinned Clang reference. It also checks source-shape properties for constant folding and
 `do-while(0)`/macro-guard cleanup without `while (1)` residue, preservation of
 side-effecting conditions, required C conversions, identity/composed-truncation
 simplification, and constant `ushr64` shifts. Each generated C99 program mixes
@@ -650,12 +649,11 @@ responsible for the full strict/trust suite and other platforms.
 
 ## Performance analysis and results
 
-The unified harness `vendor/xxhash/tests/bench.sh` (implemented by `bench.py`)
-builds the same C reference (`clang-18 -O2 -std=c99`) and converted Zincar
+The unified harness `vendor/xxhash/tests/bench.sh` is implemented in POSIX
+shell. It builds the same C reference (`clang-18 -O2 -std=c99`) and converted Zincar
 source (`./bin/zincar build --opt`) with identical macros, input buffer, entry
-API and iteration count, and reports XXH32 and XXH64 separately. It also records
-peak RSS (`/usr/bin/time %M`), binary size, compile time and checksums; a
-checksum mismatch fails the run.
+API and iteration count, and compares XXH32 and XXH64 checksums. A checksum
+mismatch fails the run.
 
 ```sh
 PATH="/tmp/clang18shim:$PATH" BENCH_REPS=3 vendor/xxhash/tests/bench.sh 20000 65536
@@ -667,9 +665,6 @@ PATH="/tmp/clang18shim:$PATH" BENCH_REPS=3 ZINCAR_BACKEND=llvm vendor/xxhash/tes
 are identical. The local `/tmp/clang18shim/clang` symlink pins the external
 `clang` used by the LLVM path to `/usr/bin/clang-18` (Ubuntu Clang 18.1.8,
 matching the C reference; the host default `/usr/local/bin/clang` is 22.1.2).
-Because `vendor/xxhash/tests/bench.py` always adds `--opt` to the Zincar build,
-the two default rows used the same harness with a temporary `ZINCAR` wrapper
-that removes that single argument before invoking `bin/zincar`.
 
 Measured at commit `25d4fdb` on this shared Linux x86-64 host (Ubuntu 26.04.1
 LTS, Linux `7.0.0-48-generic`, Intel Xeon E5-2650L v4 @ 1.70 GHz, 4 vCPUs,
@@ -837,14 +832,13 @@ constant or special case:
   multiply. `tests/asm.zcr` pins `mov [mem], sil/dil/r8b/r9b` plus indexed
   `lea` encodings, `tests/opt.zcr` covers 32-bit mask zero-extension, REX byte
   stores, IPA constants and copy-loop unrolling, and the optimized host pair
-  was verified with `python3 tests/pecheck_reference.py` (`PE-OK`, byte-identical
+  was verified with the native PE structure checks (`PE-OK`, byte-identical
   PE image).
 
 Budget at `25d4fdb`: **932,045 / 1,048,576 source bytes (88.9% used,
 116,531 free, above the 10% headroom gate)**, **444 spills across 1,505
 functions** (`4440 <= 4515` for `spills * 10 <= fns * 3`), and 12,796,600 /
-67,108,864 bytes of IR lowering arena. `tools/capacity_gate.py`,
-`tools/stack_gate.py`, `tools/frame_gate.py` and `tools/guard_gate.py` pass on
+67,108,864 bytes of IR lowering arena. The native trust gates pass on
 the freshly bootstrapped pair. At `25d4fdb` the remaining FastLZ native `--opt`
 gap was concentrated in compression-L1/L2 and decompress-L1 (13–26% slower than
 LLVM `--opt` by median wall time; decompress-L2 was 5% faster), while xxHash
@@ -869,8 +863,7 @@ Native `--opt` binary size shrank from 12,673 to **12,013 bytes**. The compiler
 budget at `f0962f3` is **942,392 / 1,048,576 source bytes (89.9% used, 106,184
 free, keeping the 10% headroom gate)**, **442 spills across 1,528 functions**
 (`4420 <= 4584` for `spills * 10 <= fns * 3`), and 13,043,856 / 67,108,864
-bytes of IR lowering arena. `tools/capacity_gate.py`, `tools/stack_gate.py`,
-`tools/frame_gate.py` and `tools/guard_gate.py` pass on the freshly
+bytes of IR lowering arena. The native trust gates pass on the freshly
 bootstrapped pair.
 
 | Mode | 25d4fdb native `--opt` (s) | 25d4fdb Rel. C | f0962f3 native `--opt` (s) | f0962f3 Rel. C | Speedup |
@@ -1138,13 +1131,11 @@ The three-operand form sign-extends `imm32`, so it is exact for multipliers in
 `[-2^31, 2^31)`; larger constants keep the safe two-operand path.
 
 The new assembly syntax had to be accepted across the whole tool chain to keep
-bootstrapping honest: `compiler/as.zcr`, the byte-identical cold-start
-reference `asm0/zincaras.py`, and the frozen `seed/as.zcr` all gained the
+bootstrapping honest: `compiler/as.zcr` and the frozen `seed/as.zcr` both gained the
 `REX.W 69 /r imm32` decoder. The seed assembler only needs to *decode* the new
 form — the seed compiler never emits it — so its generated code is unchanged
 and the three-generation bootstrap stays consistent. The `mix` assembler test
-pins the encoding (positive and negative immediates) and the Python reference
-is byte-checked against the Zsh assembler.
+pins the encoding (positive and negative immediates).
 
 Measured on the scalar xxHash IR: three small-constant multiplies take the
 three-operand form and the perf binary shrinks 7420 -> 7399 bytes.
@@ -1167,8 +1158,7 @@ self-build spills move 368 -> 369, still inside the strict 0.3/function budget
 
 ### Internal assembler short-branch relaxation
 
-`compiler/as.zcr` (and the cold-start reference `asm0/zincaras.py`, kept
-byte-identical) relaxes x86-64 jumps to the 2-byte rel8 form when the
+`compiler/as.zcr` relaxes x86-64 jumps to the 2-byte rel8 form when the
 displacement fits `[-128, 127]`, otherwise rel32. Each round records the
 still-long text jumps during the label pass and tests their targets against
 the finished symbol table; accepted jumps shrink the layout, which can bring

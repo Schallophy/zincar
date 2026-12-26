@@ -2,10 +2,8 @@
 //
 // Replaces tests/backend.sh.
 //
-//   Path A: ir/interp.py       — interpret the IR directly
-//   Path B: zincar-be -> zincar-as -> run the machine code
-//
-// Both must return the same exit code. The LLVM section (all 13 IR instructions)
+//   Path: zincar-be -> zincar-as -> run the machine code and compare against the expected exit code.
+// The LLVM section (all 13 IR instructions)
 // runs only when clang is installed and skips, counted as a pass, when it is not.
 
 include "lib/suite.zcr";
@@ -207,46 +205,27 @@ fn bk_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, binp) i64 {
     return tst_run_quiet_ld(av, env);
 }
 
-// Interpreter result == native exit code.
+// Native machine-code result against the expected exit code.
 fn bk_compare(st, tc, scratch, file, arg, want, env, buf, cap, stem, casp, binp) i64 {
-    let av = alloc(6 * 8);
-    put64(av + 0, get64(tc + 0));       // python3
-    put64(av + 8, "ir/interp.py");
-    put64(av + 16, file);
-    var k = 3;
-    if (arg != 0) {
-        put64(av + 24, arg);
-        k = 4;
-    }
-    put64(av + k * 8, 0);
-    let by_interp = tst_run_quiet(av, env);
-    if (by_interp != want) {
-        tst_out("  FAIL ");
-        tst_out(tst_basename(file));
-        tst_out(" interpreter exit code ");
-        tst_putn(by_interp);
-        tst_out(", expected ");
-        tst_putn(want);
-        tst_out("\n");
-        put64(st + 8, get64(st + 8) + 1);
-        return 0;
-    }
-
     let code = bk_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, binp);
     if (code < 0) { return 0; }
     if (code == want) {
         put64(st, get64(st) + 1);
         tst_out("  PASS ");
+        tst_out(stem);
+        tst_out("  program=");
+        tst_putn(code);
+        tst_out("\n");
     } else {
         put64(st + 8, get64(st + 8) + 1);
         tst_out("  FAIL ");
+        tst_out(stem);
+        tst_out("  program=");
+        tst_putn(code);
+        tst_out(", expected ");
+        tst_putn(want);
+        tst_out("\n");
     }
-    tst_out(stem);
-    tst_out("  interpreter=");
-    tst_putn(by_interp);
-    tst_out("  program=");
-    tst_putn(code);
-    tst_out("\n");
     return 0;
 }
 
@@ -473,7 +452,7 @@ fn bk_x86_ir(st, tc, clang, z1, ir, want, tag, scratch, env, buf, cap) i64 {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: backend.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: backend.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);

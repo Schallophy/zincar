@@ -249,9 +249,6 @@ fn cg_positive(st, gen, ir, src, label, needles, nneedles, env, out, cap, peer,
     let d = alloc(1024);
     tst_cat(d, label, ": structural IR");
     cg_expect_ir(st, d, out, n, needles, nneedles);
-    let d2 = alloc(1024);
-    tst_cat(d2, label, ": interpreter behavior");
-    cg_interp(st, py, script, irfile, 0, dir, env, want_code, want_out, d2, peer, cap);
     return n;
 }
 
@@ -404,7 +401,7 @@ fn cg_literal_pool(st, gen, scratch, env) i64 {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: codegen.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: codegen.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -426,10 +423,6 @@ fn main(hp, sp) i64 {
     let pr = tst_capture(pwdav, env, root, 1023);
     let rn = tst_trim_nl(root, tst_len(pr));
     put8(root + rn, 0);
-    let interp = alloc(1024);
-    var ip = tst_append(interp, 0, root);
-    ip = tst_append(interp, ip, "/ir/interp.py");
-    put8(interp + ip, 0);
 
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", target);
@@ -468,7 +461,7 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot write the wc interpreter input");
     }
 
-    tst_out("[2/6] Examples: structural canonical IR and interpreter behavior\n");
+    tst_out("[2/6] Examples: structural canonical IR\n");
     let src = alloc(1024);
     var nc = 0;
 
@@ -486,7 +479,7 @@ fn main(hp, sp) i64 {
     put64(nd + nc * 8, "br "); nc = nc + 1;
     put64(nd + nc * 8, "ret 42"); nc = nc + 1;
     cg_positive(st, gen, ir, src, "bits.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
-                errb, ERR_CAP - 1, gotir, python, interp, 0, 42, "");
+                errb, ERR_CAP - 1, gotir, 0, 0, 0, 42, "");
 
     tst_path(src, "examples", "fib.zcr");
     nc = 0;
@@ -498,7 +491,7 @@ fn main(hp, sp) i64 {
     put64(nd + nc * 8, "fn main():"); nc = nc + 1;
     put64(nd + nc * 8, "t0 = 10"); nc = nc + 1;
     let fib_n = cg_positive(st, gen, ir, src, "fib.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
-                         errb, ERR_CAP - 1, gotir, python, interp, 0, 55, "");
+                         errb, ERR_CAP - 1, gotir, 0, 0, 0, 55, "");
     if (fib_n != 0) {
         cg_check_ref(st, "fib.zcr matches hand-written examples/fib10.ir", out, fib_n, "examples/fib10.ir");
     }
@@ -513,7 +506,7 @@ fn main(hp, sp) i64 {
     put64(nd + nc * 8, "t1 = 462"); nc = nc + 1;
     put64(nd + nc * 8, "fn main():"); nc = nc + 1;
     cg_positive(st, gen, ir, src, "gcd.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
-                errb, ERR_CAP - 1, gotir, python, interp, 0, 21, "");
+                errb, ERR_CAP - 1, gotir, 0, 0, 0, 21, "");
 
     tst_path(src, "examples", "hello.zcr");
     if (cg_pre(st, flat, src, flatout, env, errb, ERR_CAP - 1) != 0) {
@@ -526,7 +519,7 @@ fn main(hp, sp) i64 {
         put64(nd + nc * 8, "1 + 1 = "); nc = nc + 1;
         put64(nd + nc * 8, "zcr_strlen(\\\"abcd\\\") = "); nc = nc + 1;
         cg_positive(st, gen, ir, flatout, "hello.zcr (after expansion)", nd, nc, env,
-                    out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, python, interp, 0, 0,
+                    out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, 0, 0, 0, 0,
                     "hello, zincar\n1 + 1 = 2\nzcr_strlen(\"abcd\") = 4\n");
     }
 
@@ -542,7 +535,7 @@ fn main(hp, sp) i64 {
     put64(nd + nc * 8, "% 3"); nc = nc + 1;
     put64(nd + nc * 8, "ret 7"); nc = nc + 1;
     cg_positive(st, gen, ir, src, "logic.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
-                errb, ERR_CAP - 1, gotir, python, interp, 0, 7, "");
+                errb, ERR_CAP - 1, gotir, 0, 0, 0, 7, "");
 
     tst_path(src, "examples", "sum.zcr");
     nc = 0;
@@ -553,7 +546,7 @@ fn main(hp, sp) i64 {
     put64(nd + nc * 8, "fn main():"); nc = nc + 1;
     put64(nd + nc * 8, "t0 = 10"); nc = nc + 1;
     let sn = cg_positive(st, gen, ir, src, "sum.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
-                         errb, ERR_CAP - 1, gotir, python, interp, 0, 45, "");
+                         errb, ERR_CAP - 1, gotir, 0, 0, 0, 45, "");
     if (sn != 0) {
         cg_check_ref(st, "sum.zcr matches hand-written examples/sum10.ir", out, sn, "examples/sum10.ir");
     }
@@ -571,7 +564,7 @@ fn main(hp, sp) i64 {
         put64(nd + nc * 8, "lines, "); nc = nc + 1;
         put64(nd + nc * 8, "words"); nc = nc + 1;
         cg_positive(st, gen, ir, flatout, "wc.zcr (after expansion)", nd, nc, env,
-                    out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, python, interp, wcdir, 0,
+                    out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, 0, 0, wcdir, 0,
                     "14 bytes, 2 lines, 3 words\n");
     }
 
@@ -596,7 +589,7 @@ fn main(hp, sp) i64 {
     put64(nd + nc * 8, "load[t0 + 16]"); nc = nc + 1;
     put64(nd + nc * 8, "t5 + t6"); nc = nc + 1;
     cg_positive(st, gen, ir, enumsrc, "enum tag, payload words and sret", nd, nc, env,
-                out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, python, interp, 0, 42, "");
+                out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, 0, 0, 0, 42, "");
 
     let constsrc = alloc(1024);
     tst_path(constsrc, scratch, "const.zcr");
@@ -611,7 +604,7 @@ fn main(hp, sp) i64 {
     put64(nd + nc * 8, "ret t4"); nc = nc + 1;
     let cn = cg_positive(st, gen, ir, constsrc, "const: alloc accepts constant expressions",
                          nd, nc, env, out, OUT_CAP - 1, peer, errb, ERR_CAP - 1,
-                         gotir, python, interp, 0, 65, "");
+                         gotir, 0, 0, 0, 65, "");
     if (cn != 0) {
         if (tst_find(out, cn, "SRC_CAP") >= 0 || tst_find(out, cn, "BUF_CAP") >= 0) {
             tst_bad(st, "const: leftover constant name in IR");

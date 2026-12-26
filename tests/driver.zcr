@@ -442,7 +442,7 @@ fn dv_stack_graph(st, z1, tflag, scratch, env, count, label) {
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
-        tst_out("usage: driver.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        tst_out("usage: driver.zcr <tools> <scratch> <target> <PATH> <reserved>\n");
         return 2;
     }
     let tools = zcr_argv(sp, 1);
@@ -475,10 +475,6 @@ fn main(hp, sp) i64 {
     let pr = tst_capture(av, env, root, 1023);
     let rn = tst_trim_nl(root, tst_len(pr));
     put8(root + rn, 0);
-    let interp = alloc(1024);
-    var ip = tst_append(interp, 0, root);
-    ip = tst_append(interp, ip, "/ir/interp.py");
-    put8(interp + ip, 0);
 
     let buf = alloc(IR_CAP);
     let rbuf = alloc(IR_CAP);
@@ -501,7 +497,7 @@ fn main(hp, sp) i64 {
     let mn = tst_read("compiler/main.zcr", buf, IR_CAP - 1);
     tst_out("  PASS compiler/main.zcr compiled successfully (");
     tst_putn(dv_count_nl(buf, mn));
-    tst_out(" lines; Python only compiles seed)\n");
+    tst_out(" lines)\n");
     put64(st, get64(st) + 1);
 
     let examples = alloc(8 * 8);
@@ -721,8 +717,6 @@ fn main(hp, sp) i64 {
             if (tst_write_n(irpath, buf, tst_len(r), env) != 0) {
                 tst_bad(st, "cannot write the IR");
             } else {
-                dv_interp(st, py, interp, irpath, 0, artifactdir, env, get8(exits + i), expected, lbl, outbuf, 65535);
-
                 put64(av + 0, be);
                 put64(av + 8, irpath);
                 put64(av + 16, lflag);
@@ -838,8 +832,6 @@ fn main(hp, sp) i64 {
             tst_bad(st, "cannot write optimized IR");
         } else {
             dv_expect_ir(st, "fib --opt: structural IR", rbuf, tst_len(opt_ir), "call fib(");
-            dv_interp(st, py, interp, irpath, 0, artifactdir, env, 55, "",
-                      "Option --opt preserves fib interpreter behavior (55)", outbuf, 65535);
         }
     }
 

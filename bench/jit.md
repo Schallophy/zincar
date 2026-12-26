@@ -11,7 +11,7 @@ history and was not remeasured in this refresh.
 Host and versions: Ubuntu 26.04.1 LTS, Linux `7.0.0-48-generic` x86_64, Intel
 Xeon E5-2650L v4 @ 1.70 GHz, 4 vCPUs, repository commit `5fd6048`, Python
 3.14.4, Node.js v26.15.1, Bun 1.5.0. The standalone driver was built from that
-checkout by `python3 tools/bootstrap.py --install` using
+checkout by `sh tools/bootstrap.sh --install` using
 `/usr/local/bin/clang` (Ubuntu clang 22.1.2), then copied to a clean bin
 directory as `zincar` (`2,726,232`-byte static ELF, SHA-256
 `2b280e7a3bd67f3e812ababdff24b436f81a13e05840e6b0bde9b635f0d70ada`). It was
@@ -122,7 +122,7 @@ python3 -I -B tests/jit_bench.py
 ```
 
 The script stages fresh source checkouts with no `.build`, runs the real source installer
-(`python3 tools/bootstrap.py --install`), then executes never-run empty/filter scripts through the
+(`sh tools/bootstrap.sh --install`), then executes never-run empty/filter scripts through the
 freshly installed launcher. There is no `prepare-jit`, `--jit`, `--no-write`, or warm-cache step.
 Every measured execution validates exit code, exact stdout and stderr bytes. Installation and
 execution are measured separately and are never added together.
@@ -161,4 +161,4 @@ the compiler compiling `jitc`). Native baseline execution is the direct built ex
 
 The measured execution path writes no toolchain cache, temporary file, or executable; the script
 itself may still write user-specified files. Installation writes the paired tools and manifest
-under the fresh checkout's `.build/` as part of `tools/bootstrap.py --install`.
+under the fresh checkout's `.build/` as part of `sh tools/bootstrap.sh --install`.

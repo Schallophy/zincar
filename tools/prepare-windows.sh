@@ -31,9 +31,9 @@ build() {
     bin/zincar build "$source" --target=windows-x86_64 "$@" -o - >"$dst/$output.exe"
     "$checker" "$dst/$output.exe"
 }
-tool_stack=$(python3 -I -B tools/tool_policy.py)
-main_modules=$(python3 -I -B tools/tool_policy.py --live-main-module-args)
-as_modules=$(python3 -I -B tools/tool_policy.py --live-as-module-args)
+tool_stack=$(sh tools/tool-policy.sh)
+main_modules=$(sh tools/tool-policy.sh --live-main-module-args)
+as_modules=$(sh tools/tool-policy.sh --live-as-module-args)
 # The policy emits one validated, whitespace-free option per line.
 # shellcheck disable=SC2086
 build compiler/main.zcr bin/zincar1 --raw "$tool_stack" $main_modules
