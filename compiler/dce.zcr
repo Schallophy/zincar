@@ -10,9 +10,9 @@
 // bundles the IR text parser and AST dump used only by `zincar-ir`/`zincar-ast`.
 // These functions are unreachable; dropping them shrinks the binary and the assembly/compile time.
 //
-// Also eliminate dead temps in a function: a pure definition (constant/copy/arithmetic/
-// address-of) with no whole-function use is dropped, recomputed round by round; then
-// data-section symbols unreferenced by a reachable `Global` are dropped; no new IR.
+// Also eliminate dead temps and calls proved to have no effects and to terminate.
+// Whole-function uses include loop back edges. Newly dead definitions are queued;
+// the call graph is then traversed again if a call was removed. No new IR.
 include "fnmeta.zcr";
 include "ir.zcr";
 // A fixed index of every function before pruning, at most half full. Use the
@@ -48,11 +48,185 @@ fn dce_pure(x){
   }
   return 0;
 }
-fn dce_mark_uses(x,marks,epoch){
+// A function can be removed only if every instruction is known to be effect-free
+// and every execution returns. Do not infer purity from an unused return.
+// Integer division, floating-point operations, memory accesses, allocation and
+// syscalls are deliberately excluded from this proof, even if their result dies.
+fn dce_call_safe_op(x){
+  let k=ik(x);
+  if(k==1||k==2||k==6||k==7||k==8||k==9||k==10||k==12){return 1;}
+  if(k==3){
+    let op=i_f1(x);
+    return (op>=1&&op<=3)||(op>=6&&op<=IR_U64_USHR)||op==IR_U64_ULT;
+  }
+  return 0;
+}
+
+// Branch labels are local to one function. Use an epoch-stamped hash table of
+// instruction ordinals so checking all jumps is linear in the size of the IR.
+fn dce_label_slot(t,mask,key,ep){
+  var k=((key>>4)^(key>>17))&mask;
+  while(1){
+    let p=t+k*24;
+    if(get64(p+16)!=ep||get64(p)==key){return p;}
+    k=(k+1)&mask;
+  }
+  return 0;
+}
+fn dce_forward_label(t,mask,key,ep,pos){
+  let p=dce_label_slot(t,mask,key,ep);
+  return get64(p+16)==ep&&get64(p+8)>pos;
+}
+fn dce_forward_cfg(f,t,mask,ep){
+  var pos=0;
+  var x=fn_head(f);
+  while(x!=0){
+    if(ik(x)==6){
+      let key=i_f1(x);
+      let p=dce_label_slot(t,mask,key,ep);
+      if(get64(p+16)==ep){return 0;}
+      put64(p,key);put64(p+8,pos);put64(p+16,ep);
+    }
+    pos=pos+1;x=i_next(x);
+  }
+  pos=0;x=fn_head(f);
+  while(x!=0){
+    let k=ik(x);
+    if((k==7||k==8)&& !dce_forward_label(t,mask,i_f1(x),ep,pos)){return 0;}
+    if(k==8&& !dce_forward_label(t,mask,i_imm(x),ep,pos)){return 0;}
+    pos=pos+1;x=i_next(x);
+  }
+  return 1;
+}
+
+// Prove a subset of the call graph bottom-up. Each locally admissible function
+// waits on all of its direct callees; reverse edges discharge these dependencies
+// when a callee is proved. Cycles (including recursion), unknown callees, and
+// callers of unsupported functions never become ready. Storage is proportional
+// to counted functions, call sites and the largest candidate's label table.
+fn dce_prove_calls(h,table,mask,slots,q,proved){
+  if(c_abi(h)!=0){return 0;}
+  let pending=fn_meta_alloc(slots*8);
+  zcr_memset(pending,0-1,slots*8);
+  var calls=0;var maxlabels=0;
+  var f=fns(h);
+  while(f!=0){
+    // Reject back edges separately, after sizing the label table.
+    var ok=fn_tail(f)!=0&&ik(fn_tail(f))==10&&zcr_strcmp(sdata(fn_name(f)),"main")!=0;
+    var nc=0;var nl=0;var x=fn_head(f);
+    while(x!=0&&ok){
+      if(!dce_call_safe_op(x)){ok=0;}
+      if(ik(x)==6){nl=nl+1;}
+      if(ik(x)==9){
+        let callee=get64(dce_fn_slot(table,mask,i_f1(x)));
+        if(callee==0||fn_np(callee)!=i_nargs(x)){ok=0;}
+        nc=nc+1;
+      }
+      x=i_next(x);
+    }
+    if(ok){
+      let i=(dce_fn_slot(table,mask,fn_name(f))-table)/8;
+      put64(pending+i*8,nc);
+      calls=calls+nc;
+      if(nl>maxlabels){maxlabels=nl;}
+    }
+    f=get64(f);
+  }
+  let labelslots=fn_slot_count(maxlabels);
+  let labels=fn_meta_alloc(labelslots*24);
+  zcr_memset(labels,0,labelslots*24);
+  let reverse=fn_meta_alloc(slots*8);
+  zcr_memset(reverse,0,slots*8);
+  let edgebytes=(calls+1)*16;
+  let edges=fn_meta_alloc(edgebytes);
+  var ne=0;var ep=0;var qn=0;
+  f=fns(h);
+  while(f!=0){
+    let i=(dce_fn_slot(table,mask,fn_name(f))-table)/8;
+    let n=get64(pending+i*8);
+    if(n>=0){
+      ep=ep+1;
+      if(!dce_forward_cfg(f,labels,labelslots-1,ep)){
+        put64(pending+i*8,0-1);
+      }else{
+        if(n==0){put64(q+qn*8,i);qn=qn+1;}
+        var x=fn_head(f);
+        while(x!=0){
+          if(ik(x)==9){
+            let ci=(dce_fn_slot(table,mask,i_f1(x))-table)/8;
+            let p=edges+ne*16;
+            put64(p,i);put64(p+8,get64(reverse+ci*8));
+            put64(reverse+ci*8,p);ne=ne+1;
+          }
+          x=i_next(x);
+        }
+      }
+    }
+    f=get64(f);
+  }
+  var qi=0;
+  while(qi<qn){
+    let i=get64(q+qi*8);qi=qi+1;
+    put8(proved+i,1);
+    var p=get64(reverse+i*8);
+    while(p!=0){
+      let j=get64(p);
+      let n=get64(pending+j*8);
+      if(n>0){
+        put64(pending+j*8,n-1);
+        if(n==1){put64(q+qn*8,j);qn=qn+1;}
+      }
+      p=get64(p+8);
+    }
+  }
+  fn_meta_free(edges,edgebytes);
+  fn_meta_free(reverse,slots*8);
+  fn_meta_free(labels,labelslots*24);
+  fn_meta_free(pending,slots*8);
+  return 0;
+}
+
+fn dce_dead_call(x,table,mask,proved){
+  if(ik(x)!=9||proved==0){return 0;}
+  let slot=dce_fn_slot(table,mask,i_f1(x));
+  return get64(slot)!=0&&get8(proved+(slot-table)/8)!=0;
+}
+
+// Temporary records: [generation, use count, first removable definition].
+// The instruction's reserved scratch word (+112) chains candidates, then the
+// deletion queue. Survivors are cleared before leaving the phase.
+fn dce_temp(t,n,ep){
+  let p=t+n*24;
+  if(get64(p)!=ep){put64(p,ep);put64(p+8,0);put64(p+16,0);}
+  return p;
+}
+fn dce_enqueue(x,q){
+  put64(x+112,get64(q)|2);
+  put64(q,x);
+  return 0;
+}
+fn dce_use(t,n,ep,q){
+  let p=dce_temp(t,n,ep);
+  let c=get64(p+8);
+  if(q==0){
+    put64(p+8,c+1);
+  }else{
+    put64(p+8,c-1);
+    if(c==1){
+      var x=get64(p+16);
+      while(x!=0){
+        let nx=get64(x+112)&(0-4);
+        dce_enqueue(x,q);x=nx;
+      }
+    }
+  }
+  return 0;
+}
+fn dce_update_uses(x,t,ep,q){
   var s=0;
   while(s<3){
     if(vtag(x+32,s)==1){
-      put64(marks+vnum(x+32,s)*8,epoch);
+      dce_use(t,vnum(x+32,s),ep,q);
     }
     s=s+1;
   }
@@ -63,50 +237,61 @@ fn dce_mark_uses(x,marks,epoch){
     while(j<i_nargs(x)){
       if(get64(ap+j*16)==1){
         let n=get64(ap+j*16+8);
-        put64(marks+n*8,epoch);
+        dce_use(t,n,ep,q);
       }
       j=j+1;
     }
   }
   return 0;
 }
-// Intra-function dead temp elimination. Whole-function use presence is the conservative
-// criterion: a pure definition's dst is kept as long as it has any use; after deletion
-// the next round recomputes, so dead chains (a used only by b, b used by none) are
-// collected round by round. Loop back-edge uses count too, so back-edge values survive.
-// One epoch per round distinguishes both removed uses and function-local temp IDs.
-fn dce_func_insns(f,marks,epoch){
-  var stamp=epoch;
-  var changed=1;
-  var round=0;
-  while(changed!=0&&round<8){
-    changed=0;
-    stamp=stamp+1;
-    if(stamp==0){zcr_memset(marks,0,TMP_MAX*8);stamp=1;}
-    var x=fn_head(f);
-    while(x!=0){
-      dce_mark_uses(x,marks,stamp);
-      if(x==fn_tail(f)){break;}
-      x=i_next(x);
+// Whole-function use count is conservative for repeated definitions and loops:
+// keep all definitions until their common temporary has no remaining use.
+// Unlike rescanning until an arbitrary round cap, the queue visits each deleted
+// def/call once and drops its operand uses, including the call argument list.
+fn dce_func_insns(f,t,ep,table,mask,proved,q){
+  put64(q,0);
+  var x=fn_head(f);
+  while(x!=0){
+    put64(x+112,0);
+    dce_update_uses(x,t,ep,0);
+    let d=i_dst(x);
+    let call=dce_dead_call(x,table,mask,proved);
+    if((d>=0&&dce_pure(x)!=0)||call){
+      if(d>=0){
+        let p=dce_temp(t,d,ep);
+        put64(x+112,get64(p+16)|1);put64(p+16,x);
+      }else{put64(x+112,1);}
     }
-    var prev=0;
-    x=fn_head(f);
-    while(x!=0){
-      let nx=i_next(x);
-      let d=i_dst(x);
-      if(d>=0&&dce_pure(x)!=0&&get64(marks+d*8)!=stamp){
-        if(prev==0){put64(f+24,nx);}
-        else{put64(prev+104,nx);}
-        if(fn_tail(f)==x){put64(f+32,prev);}
-        changed=1;
-      }else{
-        prev=x;
-      }
-      x=nx;
-    }
-    round=round+1;
+    x=i_next(x);
   }
-  return stamp;
+  x=fn_head(f);
+  while(x!=0){
+    if((get64(x+112)&1)!=0){
+      let d=i_dst(x);
+      if(d<0||get64(dce_temp(t,d,ep)+8)==0){dce_enqueue(x,q);}
+    }
+    x=i_next(x);
+  }
+  var removed_calls=0;
+  while(get64(q)!=0){
+    x=get64(q);
+    put64(q,get64(x+112)&(0-4));
+    put64(x+112,2);
+    if(ik(x)==9){removed_calls=1;}
+    dce_update_uses(x,t,ep,q);
+  }
+  var prev=0;x=fn_head(f);
+  while(x!=0){
+    let nx=i_next(x);
+    if(get64(x+112)==2){
+      if(prev==0){put64(f+24,nx);}else{put64(prev+104,nx);}
+      if(fn_tail(f)==x){put64(f+32,prev);}
+    }else{
+      put64(x+112,0);prev=x;
+    }
+    x=nx;
+  }
+  return removed_calls;
 }
 fn dce_build_table(h,table,mask)i64{
   var f=fns(h);
@@ -196,19 +381,35 @@ fn dce_module(h){
   dce_reach(table,mask,marks,mainf,q);
   // Keep only the marked functions; rewire the fns chain and the tail.
   dce_filter(h,table,mask,marks);
+  // Reuse the reachability marks and queue to prove terminating pure callees.
+  // Hosted modules may contain foreign, exported or indirectly invoked code.
+  // Their calls are not candidates for this whole-program inference.
+  zcr_memset(marks,0,slots);
+  dce_prove_calls(h,table,mask,slots,q,marks);
+  // A single scratch table serves every function; its domain is the existing IR
+  // temporary ID space, not an additional analysis cap.
+  let uses=fn_meta_alloc(TMP_MAX*24);
+  zcr_memset(uses,0,TMP_MAX*24);
+  let pending=alloc(8);
+  var epoch=0;
+  var removed_calls=0;
+  f=fns(h);
+  while(f!=0){
+    epoch=epoch+1;
+    if(dce_func_insns(f,uses,epoch,table,mask,marks,pending)){removed_calls=1;}
+    f=get64(f);
+  }
+  fn_meta_free(uses,TMP_MAX*24);
+  // If a call was deleted, its callee might no longer be reachable. Do not
+  // wait for a later pipeline pass to remove it and its data references.
+  if(removed_calls){
+    zcr_memset(marks,0,slots);
+    dce_reach(table,mask,marks,mainf,q);
+    dce_filter(h,table,mask,marks);
+  }
   fn_meta_free(marks,slots);
   fn_meta_free(q,n*8);
   fn_meta_free(table,slots*8);
-  // Intra-function dead temps (pure definitions with no use in the whole function).
-  // A single zeroed scratch table serves every function and elimination round.
-  let uses=alloc(TMP_MAX*8);
-  zcr_memset(uses,0,TMP_MAX*8);
-  var epoch=0;
-  f=fns(h);
-  while(f!=0){
-    epoch=dce_func_insns(f,uses,epoch);
-    f=get64(f);
-  }
   // Data section: keep only symbols referenced by a `Global` instruction of a **reachable**
   // function. Strings/globals inside unreachable functions disappear with them.
   var d=datas(h);

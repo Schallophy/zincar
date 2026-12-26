@@ -45,6 +45,19 @@ It does not speculate loads, syscalls, division, or other possibly
 observable operations. The object compiler's `--no-cfg` turns off only this
 pass for differential investigation; optimized JIT uses it as well.
 
+Dead-call elimination in `dce.zcr` proves a conservative subset of direct
+calls both effect-free and terminating before discarding an unused result or
+void call. A candidate must have only known non-trapping integer operations
+and forward control flow ending in a return; each direct callee must itself
+be proved. Loads, stores, allocation, division/remainder, floating operations,
+syscalls, unresolved/foreign calls, backward branches and recursive call
+cycles are not admitted to this proof. The analysis does not infer purity
+for hosted C ABI modules. Like inlining, removing a call can reduce resource
+use such as the final native stack reservation; the stack report describes
+the resulting program. Whole-function use counts (including loop back-edges)
+drive a deletion worklist, and another reachability walk removes callees
+or data made unreachable by the optimization.
+
 ## 0. Conclusion
 
 **The recommended approach is the hybrid one:**
