@@ -1431,6 +1431,19 @@ fn main(hp, sp) i64 {
         tst_out("[3b15] Constant expressions in array bounds\n");
         fv_case(st, bufs, env, "bound_named", "const ITEMS = 3;\nfn main() i64 {\n    let a: [ITEMS]i16 = [-1, 30, 12];\n    let v: readonly i16[] = a;\n    return len(v) != ITEMS || a[0] != -1 || a[1] + a[2] != 42;\n}\n", 0);
         fv_case(st, bufs, env, "bound_arithmetic", "const CAP = 32;\nconst HEADER = 8;\nfn main() i64 {\n    var a: [HEADER + 2 * CAP]u8 = [];\n    a[71] = 42;\n    return len(a) != 72 || a[71] != 42 || a[0] != 0;\n}\n", 0);
+        fv_case(st, bufs, env, "bound_growth", "const N = 1048576;\nfn main() i64 { var a: [N + 1]u8 = []; a[N] = 42; return len(a) != N + 1 || a[N] != 42 || a[0] != 0 || sizeof([1048577]u16) != 2097154; }\n", 0);
+        let types = alloc(65536);
+        var ti = 0;
+        var to = 0;
+        while (ti < 1100) {
+            to = tst_append(types, to, "struct S");
+            to = tst_append_dec(types, to, ti);
+            to = tst_append(types, to, " { x: i64 }\n");
+            ti = ti + 1;
+        }
+        to = tst_append(types, to, "enum Plain { Value(i64) }\nenum Generic<T> { None, Some(T) }\nfn value() Generic<i32> { return Generic<i32>.Some(42); }\nfn plain() Plain { return Plain.Value(42); }\nfn main() i64 { let s = S1099 { x: 42 }; if s.x != 42 { return 1; } match (plain()) { case Value(x) { if x != 42 { return 2; } } } match (value()) { case Some(x) { return x != 42; } case None() { return 3; } } }\n");
+        put8(types + to, 0);
+        fv_case(st, bufs, env, "named_type_growth", types, 0);
         fv_case(st, bufs, env, "bound_size", "struct Pair { a: u8, b: u32 }\nconst LEN = 3;\nconst TOTAL = sizeof([LEN + 1]i16);\nfn main() i64 {\n    let a: [sizeof(Pair) + TOTAL]u8 = [];\n    return len(a) != 16 || sizeof([sizeof([LEN]i16)]u32) != 24;\n}\n", 0);
         fv_case(st, bufs, env, "view_signature", "fn pass(a: readonly u8[]) readonly u8[] { return a; }\nconst CAP = 2;\nfn main() i64 {\n    let a: [CAP]u8 = [8, 42];\n    let b = pass(a);\n    return len(b) != 2 || b[1] != 42;\n}\n", 0);
         fv_case(st, bufs, env, "bound_short", "fn main() i64 {\n    let a: [1 || (1/0)]i32 = [7];\n    return len(a) != 1 || a[0] != 7;\n}\n", 0);
@@ -1695,13 +1708,13 @@ fn main(hp, sp) i64 {
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_local", "fn main() i64 { let n = 2; let a: [n]i64 = []; return len(a); }\n", "1|semantic error|array length: n is not a defined constant");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_call", "fn cap() i64 { return 2; }\nfn main() i64 { let a: [cap()]u8 = []; return len(a); }\n", "2|semantic error|array length must be a constant expression");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_call", "fn cap() i64 { return 2; }\nfn main() i64 { return sizeof([1 || cap()]u8); }\n", "2|semantic error|array length must be a constant expression");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_too_large", "const N = 1048576;\nfn main() i64 { return sizeof([N + 1]u8); }\n", "2|semantic error|array length must be between 1 and 1048576 inclusive");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_zero", "const N = 2;\nfn main() i64 { let a: [N - 2]u8 = []; return len(a); }\n", "2|semantic error|array length must be between 1 and 1048576 inclusive");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_negative", "fn main() i64 { return sizeof([-1]i32); }\n", "1|semantic error|array length must be between 1 and 1048576 inclusive");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_too_large", "const N = 2251799813685247;\nfn main() i64 { return sizeof([N + 1]u8); }\n", "2|semantic error|array length must be between 1 and 2251799813685247 inclusive");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_zero", "const N = 2;\nfn main() i64 { let a: [N - 2]u8 = []; return len(a); }\n", "2|semantic error|array length must be between 1 and 2251799813685247 inclusive");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_negative", "fn main() i64 { return sizeof([-1]i32); }\n", "1|semantic error|array length must be between 1 and 2251799813685247 inclusive");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_init", "const N = 4;\nfn main() i64 { let a: [N]i32 = [2, 3]; return 0; }\n", "2|semantic error|array initializer expects 4 elements, got 2 (use [] to zero-initialize)");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_forward", "const K = sizeof([N]i16);\nconst N = 2;\nfn main() i64 { return K; }\n", "1|semantic error|array length: N is not a defined constant");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_arg", "fn f() i64 { let a: [NONE]i32 = []; return 0; }\nfn main() i64 { return 0; }\n", "1|semantic error|array length: NONE is not a defined constant");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_return", "fn f() i64 { let a: [1 - 1]i32 = []; return 0; }\nfn main() i64 { return 0; }\n", "1|semantic error|array length must be between 1 and 1048576 inclusive");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_return", "fn f() i64 { let a: [1 - 1]i32 = []; return 0; }\nfn main() i64 { return 0; }\n", "1|semantic error|array length must be between 1 and 2251799813685247 inclusive");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "array_short", "fn main() i64 { let a: [3]i16 = [1, 2]; return 0; }\n", "1|semantic error|array initializer expects 3 elements, got 2 (use [] to zero-initialize)");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "array_long", "fn main() i64 { let a: [1]u8 = [1, 2]; return 0; }\n", "1|semantic error|array initializer expects 1 elements, got 2 (use [] to zero-initialize)");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "array_width", "fn main() i64 { let a: [2]i16 = [0, 32768]; return 0; }\n", "1|semantic error|integer literal 32768 does not fit i16 (use a value that fits or a wider type; or use .trunc_i16() / .checked_i16() for an explicit conversion)");

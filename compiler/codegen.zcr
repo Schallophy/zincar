@@ -669,20 +669,20 @@ fn ensure_cft(g, tc, line) {
     let raw = get64(node + 56);
     var len = 0;
     if (raw < 0) { len = 0; }
-    else if (raw <= ARRAY_MAX) { len = raw; }
+    else if (raw <= ARRAY_LENGTH_MAX) { len = raw; }
     else {
         let prog = get64(g + 208);
-        let bound = ast_at(get64(prog + 56), raw - ARRAY_MAX - 1);
+        let bound = ast_at(get64(prog + 56), raw - ARRAY_BOUND_TAG);
         check_bound_expr(g, bound);
         let box = alloc(8);
         if (c_try(g, bound, box) == 0) {
             g_fail(g, line, "C array field length must be a constant expression");
         }
         len = get64(box);
-        if (len < 1 || len > ARRAY_MAX) {
+        if (len < 1 || len > ARRAY_LENGTH_MAX) {
             g_pre(g, line);
             zcr_eprint("C array field length must be between 1 and ");
-            zcr_eputn(ARRAY_MAX);
+            zcr_eputn(ARRAY_LENGTH_MAX);
             g_done(" inclusive");
         }
     }
@@ -2025,10 +2025,10 @@ fn resolve_bound(g, raw) {
         g_fail(g, n_line(x), "array length must be a constant expression");
     }
     let n = get64(box);
-    if (n < 1 || n > ARRAY_MAX) {
+    if (n < 1 || n > ARRAY_LENGTH_MAX) {
         g_pre(g, n_line(x));
         zcr_eprint("array length must be between 1 and ");
-        zcr_eputn(ARRAY_MAX);
+        zcr_eputn(ARRAY_LENGTH_MAX);
         g_done(" inclusive");
     }
     // The element tag for f32/f64 fixed arrays is C_F32 plus C_F64_ELEM_FLAG;
@@ -8710,7 +8710,6 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(p + 16, 0);
     put64(p + 24, file);
     ast_init_growing(p);
-    put64(p + 64, alloc(STRUCT_TAB));
     put64(p + 56, map);
     if (map != 0 && get64(map + 40) != 0) {
         mod_resolve(h, p, map);

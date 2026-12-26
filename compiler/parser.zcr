@@ -2,7 +2,8 @@
 // State block p: +0 toks, +8 ntok, +16 i, +24 file, +32 arena bump,
 // +40 nnode, +48 cap, +56 map, +64 structs, +72 nstruct, +80/88/96 dump
 // buffer, +104 binder, +112 directory, +120 prog, +128 dir bytes,
-// +136 C fnptr descriptors, +144 count, +152 hosted-C mode.
+// +136 C fnptr descriptors, +144 count, +152 hosted-C mode,
+// +160 struct table capacity (bytes).
 // Node (64 bytes): +0 kind, +8 line, +16 name, +24 namelen, +32 child,
 // +40 sibling, +48 extra, +56 blob. Children form first-child/sibling chains.
 include "lex.zcr";
@@ -255,10 +256,10 @@ const AST_CHUNK_LOG = 8;
 const AST_CHUNK_NODES = 1 << AST_CHUNK_LOG;
 const AST_CHUNK_MASK = AST_CHUNK_NODES - 1;
 const AST_CHUNK_BYTES = AST_CHUNK_NODES * AST_NODE_BYTES;
-const AST_CONTEXT_BYTES = 160;
+const AST_CONTEXT_BYTES = 168;
 // Grow only the directory of pointers; existing syntax pages never move.
 const AST_DIR_INITIAL = 64;
-const AST_DYNAMIC_MAX = (9223372036854775807 >> 9) - ARRAY_MAX - 1; // encoded array-bound ordinal must fit in signed i64
+const AST_DYNAMIC_MAX = ARRAY_BOUND_TAG - 1; // bound-node ordinals fit under the function-return flags
 fn ast_init_growing(p) {
 	let bytes = AST_DIR_INITIAL * 8;
 	let directory = sys_mem_alloc(bytes);
@@ -268,6 +269,9 @@ fn ast_init_growing(p) {
 	put64(p + 112, directory);
 	put64(p + 48, AST_DIR_INITIAL * AST_CHUNK_NODES);
 	put64(p + 128, bytes);
+	put64(p + 64, 0);
+	put64(p + 72, 0);
+	put64(p + 160, 0);
 	return 0;
 }
 fn ast_reserve(p, count) {
@@ -309,6 +313,9 @@ fn ast_release(p) {
 		sys_mem_free(get64(dir + i * 8), AST_CHUNK_BYTES);
 	}
 	sys_mem_free(dir, get64(p + 128));
+	if (get64(p + 64) != 0 && sys_mem_free(get64(p + 64), get64(p + 160)) != 0) {
+		ast_error(p, "cannot release named type table");
+	}
 	return 0;
 }
 // The encoding is a node ordinal, independent of memory addresses. A
@@ -411,8 +418,8 @@ fn parse_block(p) {
 // This encoding only lives in the AST and codegen does not read it — so the output for source without annotations is unchanged.
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// The struct name table. When parsing a type the name has to be resolved to an id first; the table is allocated at the head
-// of the AST arena (parse_program reserves STRUCT_TAB bytes). The name is registered first and the fields are parsed afterwards,
+// The struct name table has stable row indices, not stable addresses. When parsing
+// a type the name has to be resolved to an id first. The name is registered first and the fields are parsed afterwards,
 // so a self-reference like `struct Node { c: *Node }` passes.
 // ---------------------------------------------------------------------------
 fn struct_find(p, ptr, len) {
@@ -438,15 +445,29 @@ fn struct_add(p, ptr, len) {
 		perr_end();
 	}
 	let n = get64(p + 72);
-	if (n >= STRUCT_MAX) {
-		perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-		w("too many structs (limit 128)");
-		perr_end();
+	// Declaration nodes encode the named-type identity in their low 32
+	// bits, independently of layout and visibility flags.
+	if (n >= 4294967296) {
+		ast_error(p, "named type identity is not representable");
+	}
+	let cap = get64(p + 160);
+	if ((n+1)*32 > cap) {
+		var bytes = cap * 2;
+		if (bytes == 0) { bytes = 1024; }
+		let fresh = sys_mem_alloc(bytes);
+		if (fresh <= 0) { ast_error(p, "cannot allocate named type table"); }
+		let old = get64(p + 64);
+		if (n != 0) { zcr_memcpy(fresh, old, n*32); }
+		if (old != 0 && sys_mem_free(old, cap) != 0) {
+			ast_error(p, "cannot release named type table");
+		}
+		put64(p + 64, fresh);
+		put64(p + 160, bytes);
 	}
 	let e = get64(p + 64) + n * 32;
 	put64(e + 0, ptr);
 	put64(e + 8, len);
-	put64(e + 16, n);
+	put64(e + 16, 0); // attributes only; identity is the row index
 	put64(e + 24, 10);
 	put64(p + 72, n + 1);
 	return n;
@@ -623,13 +644,17 @@ fn is_enum(c) { return (c & 15) == 11; }
 fn is_record(c) { return (c & 255) == 10; } // bare struct, never *struct
 const AST_RECORD_VALUE = 49;
 const AST_RECORD_FIELD = 50;
-fn enum_instance(tc) { return is_enum(tc) && (tc >> 8) >= STRUCT_MAX; }
+// A distinct high-bit tag permits any ordinary named-type id without
+// misclassifying it as an instantiated generic enum. Bits 16..47 carry the
+// declaration id; bits 8..15 carry the two scalar type arguments.
+const ENUM_INSTANCE_TAG = 1 << 60;
+fn enum_instance(tc) { return is_enum(tc) && (tc & ENUM_INSTANCE_TAG) != 0; }
 fn enum_decl_id(tc) {
-	if (enum_instance(tc)) { return ((tc >> 8) - STRUCT_MAX) >> 8; }
+	if (enum_instance(tc)) { return (tc >> 16) & 4294967295; }
 	return tc >> 8;
 }
 fn enum_type_argument(tc, second) {
-	let payload = (tc >> 8) - STRUCT_MAX;
+	let payload = tc >> 8;
 	if (second) { return payload & 15; }
 	return (payload >> 4) & 15;
 }
@@ -639,7 +664,7 @@ fn enum_open(tc) {
 		enum_type_argument(tc, 1) == TYPE_PARAM);
 }
 fn enum_code(decl, first, second) {
-	return 11 | ((STRUCT_MAX + 256 * decl + 16 * first + second) << 8);
+	return ENUM_INSTANCE_TAG | (decl << 16) | (first << 12) | (second << 8) | 11;
 }
 fn enum_binders(p, tc) {
 	return (get64(get64(p + 64) + enum_decl_id(tc) * 32 + 16) >> 8) & 3;
@@ -700,30 +725,30 @@ fn type_pointer_depth(c) {
 	if (!is_named(c) && ((c >> 8) & 1) != 0) { return 0; }
 	return (c >> 4) & 15;
 }
-// A literal length stays in the usual 1..ARRAY_MAX range. An expression lives
+// A literal length fits the type-code payload. An expression lives
 // in the same AST arena and is indexed relative to the program node, never by
 // a host address. The parser cannot yet know constants or padded struct sizes.
 // The tag cannot collide with a checked literal, a slice (length 0) or a struct.
 fn array_bound_node(prog, tc) {
-	if (is_named(tc) || (tc & 256) == 0 || (tc >> 9) <= ARRAY_MAX) {
+	if (is_named(tc) || (tc & 256) == 0 || (tc >> 9) < ARRAY_BOUND_TAG) {
 		return 0;
 	}
-	return ast_at(get64(prog + 56), (tc >> 9) - ARRAY_MAX - 1);
+	return ast_at(get64(prog + 56), (tc >> 9) - ARRAY_BOUND_TAG);
 }
 fn parse_array_bound(p) {
 	let nt = tk(p, 0);
 	if (tk_kind(nt) == 1 && at_op1(p, "]")) {
 		let len = tk_val(nt);
-		if (len < 1 || len > ARRAY_MAX) {
+		if (len < 1 || len > ARRAY_LENGTH_MAX) {
 			perr_begin(p, tk_line(nt), tk_col(nt));
-			w("The array length must be a positive integer not exceeding the upper bound");
+			w("array length must be positive and representable in the type code");
 			perr_end();
 		}
 		adv(p);
 		return len;
 	}
 	let bound = parse_expr(p);
-	return ARRAY_MAX + 1 + ast_index(p, bound);
+	return ARRAY_BOUND_TAG + ast_index(p, bound);
 }
 fn type_base_here(p, t) {
 	let binder = get64(p + 104);
@@ -2590,7 +2615,7 @@ fn parse_c_aggregate(p, tag, kw, is_union, init_flags) {
 	put64(s + 56, parse_c_attrs(p, init_flags));
 	let nt = need_ident(p, "(C aggregate name)");
 	let sid = struct_add(p, tk_ptr(nt), tk_len(nt));
-	put64(get64(p + 64) + sid * 32 + 16, sid | (((get64(nt + 48) & 3) == 1) << 10));
+	put64(get64(p + 64) + sid * 32 + 16, (((get64(nt + 48) & 3) == 1) << 10));
 	put64(get64(p + 64) + sid * 32 + 24, is_union + 13);
 	nd_set_name(s, tk_ptr(nt), tk_len(nt));
 	put64(s + 56, c_agg_blob(sid, is_union, parse_c_attrs(p, get64(s + 56) & 511)));
@@ -3128,7 +3153,7 @@ fn parse_struct(p) {
 	let kw = adv(p);                               // struct
 	let nt = need_ident(p, "(struct name)");
 	let sid = struct_add(p, tk_ptr(nt), tk_len(nt));   // register first: this supports `c: *Node`
-	put64(get64(p + 64) + sid * 32 + 16, sid | (((get64(nt + 48) & 3) == 1) << 10));
+	put64(get64(p + 64) + sid * 32 + 16, (((get64(nt + 48) & 3) == 1) << 10));
 	need_op(p, "{", "(struct field table)");
 	let s = nd_new(p, 22);
 	put64(s + 8, tk_line(kw));
@@ -3276,7 +3301,7 @@ fn parse_enum(p) {
 			count = 2;
 		}
 		need_op(p, ">", "(at most two enum type parameters)");
-		put64(get64(p + 64) + id * 32 + 16, id | (count << 8) | (((get64(t + 48) & 3) == 1) << 10) | (standard << 11));
+		put64(get64(p + 64) + id * 32 + 16, (count << 8) | (((get64(t + 48) & 3) == 1) << 10) | (standard << 11));
 	}
 	var used = 0;
 	need_op(p, "{", "(enum)");
