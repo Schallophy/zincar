@@ -216,8 +216,9 @@ fn main(hp, sp) i64 {
     let binbuf = alloc(OPT_IR_CAP);
 
     // A relational result is 0 or 1: its u32 truncation mask is a no-op.
+    // Load the operands at run time to keep the comparison itself observable in IR.
     tst_out("[2/17] Relational results need no truncation mask\n");
-    let s1 = "fn eqm(x: i64) u32 {\n    let c: u32 = (x == 3).trunc_u32();\n    return c;\n}\nfn main() i64 { return eqm(3) + eqm(4) * 10; }\n";
+    let s1 = "fn eqm(x: i64) u32 {\n    let c: u32 = (x == 3).trunc_u32();\n    return c;\n}\nfn main() i64 { let p: *i64 = alloc(16); p[0] = 3; p[1] = 4; return eqm(p[0]) + eqm(p[1]) * 10; }\n";
     if (tst_write_str(src, s1, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
     var r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     var n = tst_len(r);
@@ -365,8 +366,9 @@ fn main(hp, sp) i64 {
     opt_rc(st, "runtime negation result (41 on true, 7 on false)",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
+    // Runtime operands isolate mask folding from call-site constant evaluation.
     tst_out("[12/17] Adjacent mask chains fold when the outer mask is a subset\n");
-    let s13 = "fn narrow(x: i64) i64 {\n    let a: i64 = x & 4294967295;\n    let b: i64 = a & 8191;\n    return b;\n}\nfn main() i64 {\n    if (narrow(-1) == 8191 && narrow(12345) == 4153) { return 42; }\n    return 9;\n}\n";
+    let s13 = "fn narrow(x: i64) i64 {\n    let a: i64 = x & 4294967295;\n    let b: i64 = a & 8191;\n    return b;\n}\nfn main() i64 {\n    let p: *i64 = alloc(16); p[0] = -1; p[1] = 12345;\n    if (narrow(p[0]) == 8191 && narrow(p[1]) == 4153) { return 42; }\n    return 9;\n}\n";
     if (tst_write_str(src, s13, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }
     r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
