@@ -33,10 +33,12 @@ const SRC_BUF     = SRC_MAX + 1;   // one extra byte for zcr_readfile's probe
 const AST_NODE_BYTES = 64;
 const AST_BYTES = 6 * 1024 * 1024;
 const AST_MAX   = AST_BYTES / AST_NODE_BYTES;
-const BLOB_MAX  = 262144;          // string byte pool: unescaping only shrinks, so source size bounds it
-const ARRAY_MAX = 1048576;         // length limit of [N]T (for compile-time bounds checks)
-const STRUCT_MAX = 128;            // max number of structs per file
-const STRUCT_TAB = STRUCT_MAX * 32; // struct name table in the parser (name + length + id)
+// Function return annotations reserve bits 61..63 for flags. The high
+// remaining bit distinguishes unresolved array-bound ordinals from literal
+// lengths; the length starts at bit 9. This is a type-code encoding bound.
+// 2^(60-9); keep the literal readable by existing independent limit oracles.
+const ARRAY_BOUND_TAG = 2251799813685248;
+const ARRAY_LENGTH_MAX = ARRAY_BOUND_TAG - 1;
 
 // The compiler profile must be derived from AST_MAX; ordinary programs do not need it.
 //
@@ -74,24 +76,22 @@ const CONSTS_REC   = 32;           // one record: name, len, value bits, type
 const CONSTS_BYTES = CONSTS_MAX * CONSTS_REC;
 
 // ---------------------------------------------------------------------------
-// loader: one arena cut into six segments (layout in loader.zcr)
+// loader: growable vectors and pinned path chunks (layout in loader.zcr)
 // ---------------------------------------------------------------------------
 
 const PATH_MAX  = 1024;            // length of a normalized path
-const PATH_POOL = 65536;           // path name pool
-const INC_MAX   = 512;             // include file count / nesting depth / path segment count
-const INC_BYTES = INC_MAX * 8;     // one each for the expanded table and the ancestor stack
 const LD_STD_ROOT = 200;          // after flat capacity (+192)
 const LD_WINDOWS = 208;          // native path syntax independent of target
 const LD_REGISTRY = 216;         // optional explicit module-source records
 const LD_REGISTRY_COUNT = 224;
 const LD_ROW_BYTES = 232;        // allocated extent of the two line-map columns
-const LD_STATE  = 248;             // the descriptor itself
-const IMPORT_BYTES = INC_MAX * 24;  // importer path, target path and expanded line
+const LD_SEEN_BYTES = 248;
+const LD_STACK_BYTES = 256;
+const LD_EDGE_BYTES = 264;
+const LD_STATE  = 272;             // the descriptor itself
 // Cap for zincar-ast --expanded direct reads, not for the heap-backed compiler loader.
 const LD_TEXT_MAX = 1048576;
 const LD_READ_CHUNK = 256 * 1024;  // bound one portable native read, not the source size
-const LD_ARENA  = PATH_POOL + INC_BYTES * 2 + IMPORT_BYTES;
 
 // ---------------------------------------------------------------------------
 // IR: the arena for module state. The four shells (main / gen / irprint / asmprint) share it; none
