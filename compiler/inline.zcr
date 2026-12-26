@@ -15,6 +15,10 @@ include "fnmeta.zcr";
 // These credits guide profitability, not representability of an input.
 const IL_LEAF_CREDIT=24;
 const IL_NATIVE_CREDIT=32;
+// The current native backend still rejects functions with more than 8192
+// value slots. Retain its existing representability guard until that backend
+// contract is changed; this is not an inlining profitability budget.
+const INLINE_VAL_MAX=8192;
 fn il_alloc(h){
   let x=halloc(h,120);
   var i=0;
@@ -494,7 +498,7 @@ fn inline_func(h,f,credit,extended,s){
   if(extended!=0&&(il_calls(callee,fn_name(callee))!=0||
     il_calls(callee,fn_name(f))!=0)){prev=x;x=after;continue;}
   let cmax=il_tmp_max(callee);
-  if(next_temp+cmax>=TMP_MAX){
+  if(next_temp+cmax>=INLINE_VAL_MAX||next_temp+cmax>=TMP_MAX){
    prev=x;
    x=after;
    continue;
