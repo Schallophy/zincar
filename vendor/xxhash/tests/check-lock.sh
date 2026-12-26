@@ -16,7 +16,7 @@ check_hash() {
     echo "PASS lock hash $rel"
 }
 entry_sha() {
-    sed -n "s/^ *\"$1 sha256=\([0-9a-f][0-9a-f]*\)\",\{0,1\}$/\1/p" "$LOCK" | head -n 1
+    sed -n "s|^ *\"$1 sha256=\([0-9a-f][0-9a-f]*\)\",\{0,1\}$|\1|p" "$LOCK" | head -n 1
 }
 section_sha() {
     awk -v section="$1" '

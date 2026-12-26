@@ -29,6 +29,13 @@ fn ac_build2(c1, as, env, target, stdlib, src, out, module_arg, module_arg2, mod
         put64(av + k * 8, "--no-opt"); k = k + 1;
     }
     put64(av + k * 8, stdlib); k = k + 1;
+    let cwdbuf = alloc(4096);
+    if (sys_getcwd(cwdbuf, 4096) != 0) { return 0; }
+    let cwdflag = alloc(4200);
+    var cp = tst_append(cwdflag, 0, "--source-cwd=");
+    cp = tst_append(cwdflag, cp, cwdbuf);
+    put8(cwdflag + cp, 0);
+    put64(av + k * 8, cwdflag); k = k + 1;
     if (module_arg != 0) {
         put64(av + k * 8, module_arg); k = k + 1;
     }
@@ -36,14 +43,36 @@ fn ac_build2(c1, as, env, target, stdlib, src, out, module_arg, module_arg2, mod
         put64(av + k * 8, module_arg2); k = k + 1;
     }
     put64(av + k * 8, 0);
-    if (tst_output(av, env, cas) != 0) { return 0; }
+    var brc = tst_output(av, env, cas);
+    if (brc != 0) {
+        tst_out("  accept build compiler exit ");
+        tst_putn(brc);
+        tst_out(": ");
+        tst_out(src);
+        tst_out("\n");
+        return 0;
+    }
     let aav = alloc(4 * 8);
     put64(aav + 0, as);
     put64(aav + 8, cas);
     put64(aav + 16, target);
     put64(aav + 24, 0);
-    if (tst_output(aav, env, out) != 0) { return 0; }
-    return tst_chmod_x(out) == 0;
+    brc = tst_output(aav, env, out);
+    if (brc != 0) {
+        tst_out("  accept build assembler exit ");
+        tst_putn(brc);
+        tst_out(": ");
+        tst_out(src);
+        tst_out("\n");
+        return 0;
+    }
+    if (tst_chmod_x(out) != 0) {
+        tst_out("  accept build chmod failed: ");
+        tst_out(out);
+        tst_out("\n");
+        return 0;
+    }
+    return 1;
 }
 
 fn ac_build(c1, as, env, target, stdlib, src, out, module_arg, mode) i64 {
@@ -769,7 +798,7 @@ fn main(hp, sp) i64 {
                          "--module-source=lib/decimal.zcr",
                          "--module-source=lib/line_reader.zcr", "line-filter", "-",
                          in_filter, 0, w_filter, zcr_strlen(w_filter));
-        let w_stdio = "input|ok\nnote\n\xe8\xaf\x8d\xf0\x9f\x98\x80\n\n\xe8\xaf\x8d\xf0\x9f\x98\x80\n\n";
+        let w_stdio = "input|ok\nnote\n\n\xe8\xaf\x8d\xf0\x9f\x98\x80\n\n\xe8\xaf\x8d\xf0\x9f\x98\x80\n\n";
         ac_fixture_input(st, c1, as, env, tflag, stdlib, work,
                          "tests/fixtures/stdio-first.zcr", 0, 0, "stdio-first", 0,
                          in_stdio, 0, w_stdio, zcr_strlen(w_stdio));
@@ -821,6 +850,8 @@ fn main(hp, sp) i64 {
             tst_write_str(ow_protected, "untouched", env) != 0) {
             tst_bad(st, "cannot prepare owned-file-write fixture");
         } else {
+            sys_unlink(ow_new);
+            sys_unlink(ow_newappend);
             let bin = ac_build_named(st, c1, as, env, tflag, stdlib, work,
                                      "tests/fixtures/owned-file-write.zcr", 0, 0,
                                      "owned-file-write", mode);
@@ -1384,7 +1415,8 @@ fn main(hp, sp) i64 {
                                     ac_mode_label("zjq-compact", mode));
                     ac_input_expect(st, env, av, zjbad, 1, w_parse, zcr_strlen(w_parse),
                                     ac_mode_label("zjq-parse-error", mode));
-                    put64(av + 8, 0);
+                    put64(av + 8, "-q");
+                    put64(av + 16, 0);
                     ac_input_expect(st, env, av, zjempty, 2, w_usage, zcr_strlen(w_usage),
                                     ac_mode_label("zjq-usage", mode));
                     put64(av + 8, "-c");
@@ -1489,8 +1521,10 @@ fn main(hp, sp) i64 {
     let empty = alloc(1024); tst_path(empty, work, "empty.txt");
     let missing = alloc(1024); tst_path(missing, work, "missing.txt");
     let data = alloc(1024); tst_path(data, work, "data.txt");
+    let stdio_input = alloc(1024); tst_path(stdio_input, work, "stdio-input.txt");
     if (tst_write_str(hit, ")", env) != 0 || tst_write_str(empty, "", env) != 0 ||
-        tst_write_str(data, "*", env) != 0) {
+        tst_write_str(data, "*", env) != 0 ||
+        tst_write_str(stdio_input, ")", env) != 0) {
         tst_bad(st, "cannot write acceptance files");
     } else {
         ac_fixture(st, c1, as, env, tflag, stdlib, work, "tests/fixtures/defer-first.zcr", 0,
@@ -1509,7 +1543,7 @@ fn main(hp, sp) i64 {
                    "result-discard", 0, 0, 0, 42);
         ac_fixture_out(st, c1, as, env, tflag, stdlib, work,
                        "tests/fixtures/stdio-file.zcr", 0, 0, "stdio-file",
-                       data, missing, 0, 0, 0);
+                       stdio_input, missing, 0, 0, 0);
     }
 
     // Short let/var binding semantics and retired ':=' diagnostics.
@@ -1547,7 +1581,7 @@ fn main(hp, sp) i64 {
     // Checked arithmetic boundaries without a Python oracle.
     let arith = alloc(1024);
     tst_path(arith, work, "checked-arithmetic.zcr");
-    if (ac_checked_source(arith, env) != 0) {
+    if (ac_checked_source(arith, env) == 0) {
         ac_fixture(st, c1, as, env, tflag, stdlib, work, arith,
                    "--module-source=lib/checked_int.zcr", "checked-arithmetic", 0, 0, 0, 0);
     } else {

@@ -164,7 +164,16 @@ printf 'Assembler capacity: ordinary labels preserved across repeated growth\n'
 # Exact explicit symbol-memory budget and refusal cases.
 max_symbols=16384
 sb_budget=$(((max_symbols + max_symbols * 2) * 32))
-printf '_start:\n    mov eax, 60\n    mov edi, 42\n    syscall\n' > "$W/small.cas"
+case "$TARGET" in
+    *aarch64*)
+        printf '.text\n.globl _start\n_start:\n    ret\n' > "$W/small.cas"
+        missing_head='.text\n_start:\n    b ordinary_missing_name\n'
+        ;;
+    *)
+        printf '_start:\n    mov eax, 60\n    mov edi, 42\n    syscall\n' > "$W/small.cas"
+        missing_head='_start:\n    jmp ordinary_missing_name\n'
+        ;;
+esac
 awk -v n="$max_symbols" 'BEGIN { for (i = 0; i < n - 1; i++) printf "boundary_fixture_%d:\n", i }' > "$W/boundary-definitions.s"
 cat "$W/small.cas" "$W/boundary-definitions.s" > "$W/full.cas"
 asm_report "$W/full.cas" "$TARGET" "$W/fit.rep" "--symbol-memory-budget=$sb_budget"
@@ -186,7 +195,7 @@ if [ "$TARGET" = linux-x86_64 ]; then
     if "$W/full-symbols" >/dev/null 2>&1; then fs_rc=0; else fs_rc=$?; fi
     [ "$fs_rc" = 42 ] || gate_fail "program at symbol limit did not execute normally"
 fi
-{ printf '_start:\n    jmp ordinary_missing_name\n'; cat "$W/boundary-definitions.s"; } > "$W/missing.cas"
+{ printf "$missing_head"; cat "$W/boundary-definitions.s"; } > "$W/missing.cas"
 gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/missing.cas" "$FLAG" "--symbol-memory-budget=$sb_budget"
 [ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F "undefined symbol 'ordinary_missing_name" "$GATE_WORK_UNUSED.err" >/dev/null ||
     gate_fail "missing name at full capacity was not diagnosed as undefined"

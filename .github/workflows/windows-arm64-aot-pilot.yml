@@ -63,12 +63,13 @@ jobs:
         run: |
           foreach ($name in 'plain', 'opt') {
             $exe = Join-Path $PWD "aot/$name.exe"
-            $sample = Join-Path $env:RUNNER_TEMP "$name-input.bin"
-            [IO.File]::WriteAllBytes($sample, [byte[]]@(0xE6))
             $out = Join-Path $env:RUNNER_TEMP "$name-out.txt"
             $append = Join-Path $env:RUNNER_TEMP "$name-append.txt"
-            & $exe "" $sample $out $append
-            if ($LASTEXITCODE -ne 42) { throw "$name exited $LASTEXITCODE" }
-            if ([IO.File]::ReadAllText($out) -ne 'firstsecond') { throw "$name output mismatch" }
-            if ([IO.File]::ReadAllText($append) -ne 'append') { throw "$name append mismatch" }
+            $sample = [string][char]0x6D4B + [char]0x8BD5
+            foreach ($pass in 1..2) {
+              & $exe "" $sample $out $append
+              if ($LASTEXITCODE -ne 42) { throw "$name exited $LASTEXITCODE" }
+              if ([IO.File]::ReadAllText($out) -ne 'firstsecond') { throw "$name output mismatch" }
+              if ([IO.File]::ReadAllText($append) -ne ('append' * $pass)) { throw "$name append mismatch" }
+            }
           }

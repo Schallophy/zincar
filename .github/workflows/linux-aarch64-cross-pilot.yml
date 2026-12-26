@@ -29,10 +29,30 @@ jobs:
         run: |
           set -euo pipefail
           sh tools/bootstrap.sh --install
-          mkdir -p "$RUNNER_TEMP/zincar-arm64"
+          pkg="$RUNNER_TEMP/zincar-arm64"
+          mkdir -p "$pkg"
           ./bin/zincar build tests/fixtures/linux-aarch64-cross.zcr \
-            --target=linux-aarch64 -o "$RUNNER_TEMP/zincar-arm64/linux-aarch64-cross"
-          test -s "$RUNNER_TEMP/zincar-arm64/linux-aarch64-cross"
+            --target=linux-aarch64 --safe --no-opt -o "$pkg/plain"
+          ./bin/zincar build tests/fixtures/linux-aarch64-cross.zcr \
+            --target=linux-aarch64 --safe --opt -o "$pkg/opt"
+          ./bin/zincar build tests/fixtures/linux-aarch64-cross.zcr \
+            --target=linux-aarch64 -o "$pkg/linux-aarch64-cross"
+          main_args=()
+          while IFS= read -r arg; do
+            [ -n "$arg" ] && main_args+=("$arg")
+          done < <(sh tools/tool-policy.sh --live-main-module-args)
+          as_args=()
+          while IFS= read -r arg; do
+            [ -n "$arg" ] && as_args+=("$arg")
+          done < <(sh tools/tool-policy.sh --live-as-module-args)
+          ./bin/zincar build compiler/main.zcr --target=linux-aarch64 --raw \
+            --stack=compiler "${main_args[@]}" -o "$pkg/zincar1"
+          ./bin/zincar build compiler/as.zcr --target=linux-aarch64 --raw \
+            --stack=compiler "${as_args[@]}" -o "$pkg/zincar-as"
+          ./bin/zincar build tools/mkexe.zcr --target=linux-aarch64 --raw \
+            --stack=compiler -o "$pkg/mkexe"
+          sh tools/write-linux-jit-manifest.sh "$PWD" "$pkg" linux-aarch64
+          test -s "$pkg/linux-aarch64-cross"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-aarch64-pilot
@@ -59,6 +79,7 @@ jobs:
           test "$(uname -m)" = aarch64
           exe="$RUNNER_TEMP/zincar-arm64/linux-aarch64-cross"
           input="$RUNNER_TEMP/input.bin"
+          chmod +x "$exe"
           printf 'in\nok' > "$input"
           set +e
           output=$(printf 'pipe\n' | "$exe" "--a" "" "$input" 2>"$RUNNER_TEMP/err.txt")
