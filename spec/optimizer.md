@@ -79,6 +79,16 @@ not prove a call is pure or terminating; the original call is still executed.
 Hosted C ABI functions have external callers and are not specialized by this
 closed-world pass.
 
+A stronger straight-line proof also summarizes single-parameter leaf results
+as `S*p0+C`, with `S` equal to -1, 0 or 1, using wrapping integer add/sub,
+copies and constants only. It rejects unproved reads, branches, loads,
+potentially trapping operations and every other effect. When inlining is
+enabled, a proved summary can replace a dynamic direct call with one scalar
+IR instruction rather than cloning a callee body. The existing reverse
+call graph and work queue visit each affected caller once to coalesce adjacent
+affine arithmetic. `--no-inline` keeps dynamic calls for diagnosis; constant
+propagation remains active independently.
+
 ## 0. Conclusion
 
 **The recommended approach is the hybrid one:**

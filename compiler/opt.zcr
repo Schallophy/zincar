@@ -348,7 +348,7 @@ fn opt_dce(f,c,ep){
 // from here instead of keeping them as live locals — the register-allocation self-build spill
 // budget is sensitive to live-variable growth in opt_module/opt_copy_fold, as
 // the earlier mask-context packing showed.
-const CC_BYTES=64;
+const CC_BYTES=72;
 fn opt_dcnt(cc,n){
   if(n<0||n>=OPT_CAP){return 0;}
   let dc=get64(cc+8);
@@ -521,27 +521,37 @@ fn opt_affine_delta(x,s){
 fn opt_affine_negative(x,s){return i_f1(x)==2&&s==1;}
 // Called by the existing adjacent-copy walk, so modules without a match do
 // not pay for another complete pass. Keep its use/def counts current.
-fn opt_affine_fold(f,cc,x,y){
+fn opt_affine_can_fold(cc,x,y){
   let sx=opt_affine_slot(x);let sy=opt_affine_slot(y);
   if(sx<0||sy<0){return 0;}
-  let c=get64(cc);let ep=get64(cc+24);
   let d=i_dst(x);let e=i_dst(y);
   if(d<0||e<0||vtag(y+32,sy)!=1||vnum(y+32,sy)!=d||
-     (d!=e&&(d>=OPT_CAP||opt_cnt(c,d,ep)!=1))){return 0;}
-  let nx=opt_affine_negative(x,sx);let ny=opt_affine_negative(y,sy);
-  let tag=vtag(x+32,sx);let arg=vnum(x+32,sx);
+     (d!=e&&(d>=OPT_CAP||opt_cnt(get64(cc),d,get64(cc+24))!=1))){return 0;}
+  return 1;
+}
+fn opt_affine_set(x,s,neg,delta){
+  if(neg!=0){
+    put64(x+16,2);vset(x+32,1,vtag(x+32,s),vnum(x+32,s));vset(x+32,0,0,delta);
+  }else{
+    put64(x+16,1);vset(x+32,0,vtag(x+32,s),vnum(x+32,s));vset(x+32,1,0,delta);
+  }
+}
+fn opt_affine_merge(x,y){
+  let sx=opt_affine_slot(x);let sy=opt_affine_slot(y);
+  let ny=opt_affine_negative(y,sy);
   var delta=opt_affine_delta(x,sx);
   if(ny!=0){delta=0-delta;}
   delta=delta+opt_affine_delta(y,sy);
-  if(nx!=ny){
-    put64(x+16,2);vset(x+32,0,0,delta);vset(x+32,1,tag,arg);
-  }else{
-    put64(x+16,1);vset(x+32,0,tag,arg);vset(x+32,1,0,delta);
-  }
-  put64(x+8,e);
-  opt_unlink(f,x,y,i_next(y));
-  if(d<OPT_CAP){opt_bump(c,d,0-1,ep);}
+  put64(x+8,i_dst(y));
+  opt_affine_set(x,sx,opt_affine_negative(x,sx)!=ny,delta);
+}
+fn opt_affine_fold(f,cc,x,y){
+  if(!opt_affine_can_fold(cc,x,y)){return 0;}
+  let d=i_dst(x);
+  if(d<OPT_CAP){opt_bump(get64(cc),d,0-1,get64(cc+24));}
   opt_dcnt_dec(cc,d);
+  opt_affine_merge(x,y);
+  opt_unlink(f,x,y,i_next(y));
   return 1;
 }
 fn opt_chain_prep(f,x,c){
@@ -1283,9 +1293,9 @@ fn opt_mul_norm(f,cc){
 // 0 = not yet observed, 1 = one constant, 2 = dynamic/conflicting. A pending
 // value is not a proof: seed unresolved facts as dynamic and drain once more
 // before using any result. No call graph cloning or recursive evaluation.
-const IPA_ROW_BYTES = 56;
+const IPA_ROW_BYTES = 72; // +56/+64: proved affine result kind/offset
 const IPA_EDGE_BYTES = 16;
-const IPA_STATE_BYTES = 152;
+const IPA_STATE_BYTES = 160;
 fn opt_ipa_sub(y,j,t){
  var s=0;
  while(s<3){if(vtag(y+32,s)==2&&vnum(y+32,s)==j){vset(y+32,s,1,t);}s=s+1;}
@@ -1407,6 +1417,110 @@ fn ipa_leaf(f){
   if(k==10){return i_next(x)==0&&i_dst(x)==0;}
   if(k!=1&&k!=2&&k!=3){return 0;}
   x=i_next(x);
+ }
+ return 0;
+}
+// Prove a pure, terminating single-parameter leaf result of the form
+// S*p0+C (S in {-1, 0, 1}). The general scalar leaf evaluator also accepts
+// potentially trapping operations, so its admission test alone is not enough
+// to remove a runtime call. This stronger proof accepts only wrapping integer
+// add/sub, Const, Copy and the terminal Ret; never a load, check or branch.
+// The last symbolic definition is enough for adjacent chains. A read of any
+// other temporary is unproved, not an opportunity to approximate it.
+fn ipa_affine_value(tag,num,last,out){
+ if(tag==0){put64(out,num);return 0;}
+ if(tag==2&&num==0){put64(out,0);return 1;}
+ if(tag==1&&num==get64(last)){put64(out,get64(last+16));return get64(last+8);}
+ return 2;
+}
+fn ipa_affine_slot(x,j,last,out){
+ return ipa_affine_value(vtag(x+32,j),vnum(x+32,j),last,out);
+}
+fn ipa_affine_binary(x,last,out){
+ let op=i_f1(x);if(op!=1&&op!=2){return 2;}
+ let other=alloc(8);
+ let a=ipa_affine_slot(x,0,last,out);let b=ipa_affine_slot(x,1,last,other);
+ if(a==2||b==2){return 2;}
+ if(op==1){put64(out,get64(out)+get64(other));return a+b;}
+ put64(out,get64(out)-get64(other));return a-b;
+}
+fn ipa_affine_summary(row){
+ let last=alloc(24);put64(last,0-1);
+ let a=alloc(8);
+ var x=fn_head(get64(row));
+ while(x!=0){
+  let k=ik(x);var coefficient=0;var offset=0;
+  if(k==1){offset=i_imm(x);}
+  else if(k==2){coefficient=ipa_affine_slot(x,0,last,a);if(coefficient==2){return 0;}offset=get64(a);}
+  else if(k==3){
+   coefficient=ipa_affine_binary(x,last,a);if(coefficient<0-1||coefficient>1){return 0;}
+   offset=get64(a);
+  }else if(k==10){
+   if(i_next(x)!=0||i_dst(x)!=0){return 0;}
+   coefficient=ipa_affine_slot(x,0,last,a);
+   if(coefficient!=2){
+    var kind=1;if(coefficient==1){kind=2;}else if(coefficient==0-1){kind=3;}
+    put64(row+56,kind);put64(row+64,get64(a));
+   }
+   return 0;
+  }else{return 0;}
+  if(coefficient<0-1||coefficient>1||i_dst(x)<0){return 0;}
+  put64(last,i_dst(x));put64(last+8,coefficient);put64(last+16,offset);
+  x=i_next(x);
+ }
+ return 0;
+}
+fn ipa_affine_rewrite(x,target){
+ let kind=get64(target+56);if(kind==0||i_nargs(x)!=1){return 0;}
+ let offset=get64(target+64);let ap=i_argp(x);
+ let tag=get64(ap);let arg=get64(ap+8);
+ if(kind==1){opt_to_const(x,offset);}
+ else if(tag==0){
+  if(kind==2){opt_to_const(x,arg+offset);}else{opt_to_const(x,offset-arg);}
+ }else if(kind==2&&offset==0){opt_to_copy(x,tag,arg);}
+ else{
+  put64(x,3);put64(x+24,0);vset(x+32,2,0,0);
+  if(kind==2){put64(x+16,1);vset(x+32,0,tag,arg);vset(x+32,1,0,offset);}
+  else{put64(x+16,2);vset(x+32,0,0,offset);vset(x+32,1,tag,arg);}
+ }
+ put64(x+80,0);put64(x+88,0);
+ return 1;
+}
+fn ipa_affine_prepare(s){
+ let rows=get64(s+8);let n=get64(s+24);var i=0;
+ while(i<n){
+  let row=rows+i*IPA_ROW_BYTES;let f=get64(row);
+  if(fn_np(f)==1&&get64(row+48)!=0&&zcr_strcmp(sdata(fn_name(f)),"main")!=0){ipa_affine_summary(row);}
+  i=i+1;
+ }
+ return 0;
+}
+fn ipa_affine_apply(s,cc){
+ // The solver's queue is empty, so reuse it to visit each affected caller
+ // once. Original reverse edges may include constant calls already rewritten
+ // by IPA; the live instruction and arity still have to match below.
+ let rows=get64(s+8);let n=get64(s+24);var i=0;
+ while(i<n){
+  let row=rows+i*IPA_ROW_BYTES;
+  if(get64(row+56)!=0){
+   var edge=get64(row+32);
+   while(edge!=0){ipa_enqueue(s,get64(edge));edge=get64(edge+8);}
+  }
+  i=i+1;
+ }
+ while(get64(s+56)!=0){
+  let f=get64(ipa_dequeue(s));var x=fn_head(f);var rewritten=0;
+  while(x!=0){
+   if(ik(x)==9&&i_dst(x)>=0&&i_nargs(x)==1){
+    let target=ipa_lookup(s,i_f1(x));
+    if(target!=0){rewritten=rewritten+ipa_affine_rewrite(x,target);}
+   }
+   x=i_next(x);
+  }
+  if(rewritten!=0){
+   put64(cc+24,get64(cc+24)+1);opt_count(f,get64(cc),get64(cc+24));
+   put64(cc+32,get64(cc+32)+1);opt_copy_fold(f,cc);
+  }
  }
  return 0;
 }
@@ -1557,6 +1671,7 @@ const IPA_CALL_COUNT = 120;
 const IPA_MAX_TEMP = 128;
 const IPA_LEAF_MAX_TEMP = 136;
 const IPA_LEAF_MAX_PARAM = 144;
+const IPA_OPT_CONTEXT = 152;
 fn ipa_size_fn(s,f){
  put64(s+IPA_PARAM_COUNT,get64(s+IPA_PARAM_COUNT)+fn_np(f));
  let fm=opt_ipa_max(f);
@@ -1642,18 +1757,26 @@ fn ipa_release(s){
  fn_meta_free(get64(s+8),get64(s+24)*IPA_ROW_BYTES);
  fn_meta_free(get64(s),get64(s+16)*16);
 }
-fn opt_ipa(h){
+fn ipa_finish(h,s){
+ let cc=get64(s+IPA_OPT_CONTEXT);
+ if(get64(cc+64)!=0){ipa_affine_prepare(s);}
+ ipa_rewrite(h,s);
+ if(get64(cc+64)!=0){ipa_affine_apply(s,cc);}
+ ipa_release(s);
+ return 0;
+}
+fn opt_ipa(h,cc){
  if(c_abi(h)!=0){return 0;} // Exported functions and indirect calls have open callers.
  let n=ir_fn_count(h);if(n<=0){return 0;}
  let s=alloc(IPA_STATE_BYTES);zcr_memset(s,0,IPA_STATE_BYTES);
  let ls=alloc(IPA_STATE_BYTES);zcr_memset(ls,0,IPA_STATE_BYTES);
  let lr=alloc(IPA_ROW_BYTES);zcr_memset(lr,0,IPA_ROW_BYTES);
- put64(s+80,ls);put64(s+88,lr);put64(s+24,n);
+ put64(s+80,ls);put64(s+88,lr);put64(s+24,n);put64(s+IPA_OPT_CONTEXT,cc);
  // Count actual records; no arbitrary function or parameter threshold.
  var f=fns(h);while(f!=0){ipa_size_fn(s,f);f=get64(f);}
  ipa_allocate(s);ipa_rows(h,s);ipa_edges(s);
  ipa_solve(h,s);ipa_pending(s);ipa_solve(h,s);
- ipa_rewrite(h,s);ipa_release(s);
+ ipa_finish(h,s);
  return 0;
 }
 fn opt_u_inst(h,k,d,f1,im){
@@ -1968,7 +2091,7 @@ fn oad(f,ac){
  }
  return get64(ac+16);
 }
-fn opt_module(h){
+fn opt_module(h,do_inline){
  let t=alloc(OPT_VAL_BYTES);
  let c=alloc(OPT_CNT_BYTES);
  let mt=alloc(OPT_MASK_BYTES);
@@ -1988,6 +2111,7 @@ fn opt_module(h){
  put64(cc+32,1);// def-count generation
  put64(cc+40,alloc(AD_BYTES));oad_i(get64(cc+40));
  put64(cc+48,alloc(OPT_CAP*16));put64(cc+56,0);
+ put64(cc+64,do_inline);
   // All tables are invalidated by epoch; initial values are 0 and epochs start at 1, so 0 never matches.
  var i=0;
  while(i<OPT_CAP){
@@ -2049,6 +2173,6 @@ fn opt_module(h){
   }
   f=get64(f);
  }
- opt_ipa(h);
+ opt_ipa(h,cc);
  return 0;
 }

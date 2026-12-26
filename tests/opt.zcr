@@ -526,6 +526,47 @@ fn main(hp, sp) i64 {
     opt_rc(st, "power-of-two division and remainder match truncating semantics",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
+    tst_out("[Affine calls] Proved dynamic scalar leaves replace calls without cloning\n");
+    let leaf_text = alloc(131072);
+    var leaf_len = tst_append(leaf_text, 0, "var touched: i64 = 0;\nfn flip(x:i64) i64 {return 17-x;}\nfn double(x:i64) i64 {return x+x;}\nfn divide(x:i64) i64 {return 100/x;}\nfn branch(x:i64) i64 {if x>0 {return x+3;} return x-3;}\nfn touch(x:i64) i64 {touched=x;return x;}\nfn width(x:u8) u8 {var y=x; y+=250; y+=8; return y;}\nfn copyid(x:i64) i64 {return x;}\n");
+    var leaf_i = 1;
+    while (leaf_i <= 1000) {
+        leaf_len = tst_append(leaf_text, leaf_len, "fn leaf_");
+        leaf_len = tst_append_dec(leaf_text, leaf_len, leaf_i);
+        leaf_len = tst_append(leaf_text, leaf_len, "(x:i64)i64 {return x+");
+        leaf_len = tst_append_dec(leaf_text, leaf_len, leaf_i);
+        leaf_len = tst_append(leaf_text, leaf_len, ";}\n");
+        leaf_i = leaf_i + 1;
+    }
+    leaf_len = tst_append(leaf_text, leaf_len, "fn main() i64 {\n var input: [1]i64 = [];\n let seed=input[0];\n var x=seed;\n");
+    leaf_i = 1;
+    while (leaf_i <= 1000) {
+        leaf_len = tst_append(leaf_text, leaf_len, "x=leaf_");
+        leaf_len = tst_append_dec(leaf_text, leaf_len, leaf_i);
+        leaf_len = tst_append(leaf_text, leaf_len, "(x);\n");
+        leaf_i = leaf_i + 1;
+    }
+    leaf_len = tst_append(leaf_text, leaf_len, "x=flip(x);\n x=flip(x);\n x=copyid(x);\n if (x!=seed+500500 || x!=500500) {return 1;}\n if (double(seed+2)!=4 || divide(seed+4)!=25) {return 2;}\n if (branch(seed+1)!=4 || branch(seed-1)!=-4) {return 3;}\n if (touch(x)!=x || touched!=x) {return 4;}\n if (width((seed+254).trunc_u8())!=0) {return 5;}\n return 42;\n}\n");
+    if (tst_write_n(src, leaf_text, leaf_len, env) != 0) { tst_bad(st, "cannot write affine leaf case"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--safe", "--opt", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "main", body, 65535);
+    opt_check(st, "1000 dynamic affine calls disappear beyond the inlining budget",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, "call leaf_") == 0 && opt_count(body, bn, "+ 500500") >= 1);
+    opt_check(st, "a negative coefficient and an identity leaf compose with dynamic values",
+              bn > 0 && opt_count(body, bn, "call flip") == 0 && opt_count(body, bn, "call copyid") == 0);
+    opt_check(st, "non-affine, potentially trapping, branching, effectful, and narrow leaves retain their calls",
+              bn > 0 && opt_count(body, bn, "call double") == 1 && opt_count(body, bn, "call divide") == 1 &&
+              opt_count(body, bn, "call branch") == 2 && opt_count(body, bn, "call touch") == 1 && opt_count(body, bn, "call width") == 1);
+    opt_rc(st, "dynamic affine summaries preserve all arithmetic and observable effects",
+           opt_run(z1, zas, src, tflag, env, "--safe", "--opt", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+    opt_rc(st, "unoptimized dynamic affine calls agree at runtime",
+           opt_run(z1, zas, src, tflag, env, "--safe", "--no-opt", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+    r = opt_ir(z1, src, tflag, env, "--safe", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    opt_check(st, "no-inline retains dynamic calls for inspection",
+              tst_code(r) == 0 && opt_count(ir, n, "call leaf_") == 1000);
+
     // Keep the calls for IR assertions, independently of pure-call DCE.
     tst_out("[IPA] Fixed-point call graph, open inputs, and observable effects\n");
     let ipa_chain = "fn leaf(x: i64) i64 { return x + 1; }\nfn mid(x: i64) i64 { return leaf(x) + 14; }\nfn top(x: i64) i64 { return mid(x) + 17; }\nfn main() i64 { return top(10); }\nfn sentinel() i64 { return 7; }\n";
