@@ -117,7 +117,10 @@ fn main(hp, sp) i64 {
 
     tst_out("[2/3] Leaf functions: inline with --opt, retain with --no-inline\n");
 
-    let leaf_src = "fn add1(x) i64 { return x + 1; }\nfn main() i64 { return add1(41); }\n";
+    // The raw test entry ABI supplies the actual process argument count.
+    // Keep it unknown at compile time so IPA cannot erase the call independently
+    // of the inlining switch (no extra command-line arguments means x == 41).
+    let leaf_src = "fn add1(x) i64 { return x + 1; }\nfn main(hp,sp) i64 { return add1(get64(sp) + 40); }\n";
     if (tst_write_str(leaf, leaf_src, env) != 0) {
         tst_bad(st, "cannot write leaf.zcr");
         return tst_summary(st, "inline");
@@ -160,7 +163,7 @@ fn main(hp, sp) i64 {
 
     // Two leaf functions of the same name length: the old implementation compared the string record
     // header (next=0 + length), so equal lengths hit falsely and g2 got inlined as f2. Each must find its own.
-    let samelen_src = "fn f2(x) i64 { return x + 10; }\nfn g2(x) i64 { return x * 3; }\nfn main() i64 { return f2(2) + g2(4); }\n";
+    let samelen_src = "fn f2(x) i64 { return x + 10; }\nfn g2(x) i64 { return x * 3; }\nfn main(hp,sp) i64 { let n=get64(sp); return f2(n + 1) + g2(n + 3); }\n";
     if (tst_write_str(samelen, samelen_src, env) != 0) {
         tst_bad(st, "cannot write samelen.zcr");
         return tst_summary(st, "inline");
@@ -233,7 +236,9 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot write discarded return-only inline fixture");
         return tst_summary(st, "inline");
     }
-    rc = il_run(z1, zas, leaf, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    // Disable DCE so the discarded identity calls still reach the inliner,
+    // including the return-only splice immediately before a block/return.
+    rc = il_run(z1, zas, leaf, tflag, env, "--opt", "--no-dce", 2, cas, bin, casbuf, binbuf, IR_CAP - 1);
     if (rc == 42) {
         tst_ok(st, "Discarded return-only inline keeps the next block and returns 42");
     } else {
@@ -241,7 +246,7 @@ fn main(hp, sp) i64 {
     }
 
     // A small branchy leaf with multiple returns is inlined by the CFG path.
-    let branch_src = "fn pick(x: i64) i64 { if (x > 0) { return x + 1; } return x - 1; }\nfn main() i64 { return pick(45) + pick(-3); }\n";
+    let branch_src = "fn pick(x: i64) i64 { if (x > 0) { return x + 1; } return x - 1; }\nfn main(hp,sp) i64 { let n=get64(sp); return pick(n + 44) + pick(n - 4); }\n";
     if (tst_write_str(leaf, branch_src, env) != 0) {
         tst_bad(st, "cannot write multi-block inline fixture");
         return tst_summary(st, "inline");
