@@ -436,7 +436,8 @@ fn opt_unlink(f,prev,x,nx){
   if(fn_tail(f)==x){put64(f+32,prev);}
   return 0;
 }
-// Fold copies per the two rules above. Returns how many copies were folded.
+// Fold copies per the two rules above, as well as adjacent affine arithmetic
+// while visiting the same instructions. Return how many folds were made.
 fn opt_reads(x,d){
  let k=ik(x);
  if(k==2||k==4||(k==10&&i_dst(x)!=0-1)){return opt_read_slot(x,0,d);}
@@ -498,6 +499,50 @@ fn opt_read_count(x,d){
  var c=0;
  if(k==9||k==13){let ap=i_argp(x);var j=0;while(j<i_nargs(x)){if(get64(ap+j*16)==1&&get64(ap+j*16+8)==d){c=c+1;}j=j+1;}}
  return c;
+}
+// Adjacent integer add/subtract instructions with one immediate each denote
+// affine functions S*v+C (S = +1 or -1) in the ring of 64-bit words. Compose
+// them without eliding intermediate truncations, checks, reads or branches.
+// A mutable destination overwritten by its sole adjacent successor needs no
+// whole-function single-use proof: all later uses see that overwrite. For
+// different destinations the intermediate must have exactly one read.
+fn opt_affine_slot(x){
+  // The caller has already restricted both instructions to integer add/sub.
+  let a=vtag(x+32,0);let b=vtag(x+32,1);
+  if((a==1||a==2)&&b==0){return 0;}
+  if(a==0&&(b==1||b==2)){return 1;}
+  return 0-1;
+}
+fn opt_affine_delta(x,s){
+  let n=vnum(x+32,1-s);
+  if(i_f1(x)==2&&s==0){return 0-n;}
+  return n;
+}
+fn opt_affine_negative(x,s){return i_f1(x)==2&&s==1;}
+// Called by the existing adjacent-copy walk, so modules without a match do
+// not pay for another complete pass. Keep its use/def counts current.
+fn opt_affine_fold(f,cc,x,y){
+  let sx=opt_affine_slot(x);let sy=opt_affine_slot(y);
+  if(sx<0||sy<0){return 0;}
+  let c=get64(cc);let ep=get64(cc+24);
+  let d=i_dst(x);let e=i_dst(y);
+  if(d<0||e<0||vtag(y+32,sy)!=1||vnum(y+32,sy)!=d||
+     (d!=e&&(d>=OPT_CAP||opt_cnt(c,d,ep)!=1))){return 0;}
+  let nx=opt_affine_negative(x,sx);let ny=opt_affine_negative(y,sy);
+  let tag=vtag(x+32,sx);let arg=vnum(x+32,sx);
+  var delta=opt_affine_delta(x,sx);
+  if(ny!=0){delta=0-delta;}
+  delta=delta+opt_affine_delta(y,sy);
+  if(nx!=ny){
+    put64(x+16,2);vset(x+32,0,0,delta);vset(x+32,1,tag,arg);
+  }else{
+    put64(x+16,1);vset(x+32,0,tag,arg);vset(x+32,1,0,delta);
+  }
+  put64(x+8,e);
+  opt_unlink(f,x,y,i_next(y));
+  if(d<OPT_CAP){opt_bump(c,d,0-1,ep);}
+  opt_dcnt_dec(cc,d);
+  return 1;
 }
 fn opt_chain_prep(f,x,c){
  let y=i_next(x);
@@ -647,6 +692,12 @@ fn opt_copy_fold(f,cc){
     let nx=i_next(x);
     let kind=ik(x);
     if(kind!=2){
+      if(kind==3&&prev!=0&&(i_f1(x)==1||i_f1(x)==2)&&ik(prev)==3&&
+         (i_f1(prev)==1||i_f1(prev)==2)&&opt_affine_fold(f,cc,prev,x)!=0){
+        folded=folded+1;
+        x=nx;// the composed arithmetic stays adjacent to the next candidate
+        continue;
+      }
       if(kind==6||kind==7||kind==8||kind==10){entry=0;}
       prev=x;
       x=nx;

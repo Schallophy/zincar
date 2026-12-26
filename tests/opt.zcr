@@ -389,6 +389,48 @@ fn main(hp, sp) i64 {
     opt_rc(st, "runtime CSE result (24 and 304)",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
+    tst_out("Adjacent integer affine chains compose without crossing observable boundaries\n");
+    let affine_text = alloc(32768);
+    var affine_len = tst_append(affine_text, 0, "fn plus(x:i64)i64 { var y=x; y=y+13; y=7+y; y=y-3; y=3-y; y=4-y; return y; }\nfn reversed(x:i64)i64 { return 17 - (x+4-9); }\nfn wrap(x:i64)i64 { return (x+9223372036854775807)+2; }\nfn hold(x:i64)i64 { let a=x+4; let b=a+9; return a*100+b; }\nfn split(x:i64, choice:i64)i64 { var y=x+3; if choice!=0 { y=y+4; } return y+5; }\nfn u8wrap(x:u8) u8 {var v=x;v+=250;v+=8;return v;}\nfn i8wrap(x:i8) i8 {var v=x;v+=127;v+=2;return v;}\nfn cancel(x:i64) i64 {return (x+3)-3;}\nfn main() i64 {\n    var input: [1]i64 = [];\n    let seed = input[0];\n    let min: i64 = (0 - 9223372036854775807 - 1) + seed;\n    let max: i64 = 9223372036854775807 + seed;\n    if (plus(seed+1)!=19 || plus(seed-7)!=11) { return 1; }\n    if (reversed(seed+5)!=17 || reversed(seed-1)!=23) { return 2; }\n    if (wrap(max)!=0 || wrap(min)!=1 || wrap(seed-1)!=(0 - 9223372036854775807 - 1)) { return 3; }\n    if (hold(seed+2)!=615 || hold(seed-6)!=-193) { return 4; }\n    if (split(seed+5,seed)!=13 || split(seed+5,seed+1)!=17 || split(seed-1,seed)!=7) { return 5; }\n    if (u8wrap((seed+254).trunc_u8())!=0 || u8wrap((seed+255).trunc_u8())!=1 || i8wrap((seed+127).trunc_i8())!=0 || i8wrap((seed-128).trunc_i8())!=1) { return 6; }\n    if (cancel(seed+3)!=3 || cancel(min)!=(0 - 9223372036854775807 - 1)) { return 7; }\n    if (long_chain(seed)!=500500 || long_chain(seed+7)!=500507) { return 8; }\n    return 42;\n}\nfn long_chain(x: i64) i64 { var a=x;\n");
+    // Generate a long nonconstant chain rather than depending on a short
+    // constant-only fixture; a pairwise pass should collapse it in one walk.
+    var affine_i = 1;
+    while (affine_i <= 1000) {
+        affine_len = tst_append(affine_text, affine_len, "a=a+");
+        affine_len = tst_append_dec(affine_text, affine_len, affine_i);
+        affine_len = tst_append(affine_text, affine_len, ";\n");
+        affine_i = affine_i + 1;
+    }
+    affine_len = tst_append(affine_text, affine_len, "return a;\n}\n");
+    if (tst_write_n(src, affine_text, affine_len, env) != 0) { tst_bad(st, "cannot write affine case"); return tst_summary(st, "opt"); }
+    r = opt_ir(z1, src, tflag, env, "--safe", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "long_chain", body, 65535);
+    opt_check(st, "1000 adjacent constant additions become one dynamic addition",
+              tst_code(r) == 0 && bn > 0 && opt_count(body, bn, " + ") == 1 && opt_count(body, bn, "+ 500500") == 1);
+    bn = opt_fn_body(ir, n, "plus", body, 65535);
+    opt_check(st, "mixed commutative and reversed add/sub chains compose",
+              bn > 0 && opt_count(body, bn, " + ") == 1 && opt_count(body, bn, "+ 18") == 1 && opt_count(body, bn, " - ") == 0);
+    bn = opt_fn_body(ir, n, "reversed", body, 65535);
+    opt_check(st, "a negative affine coefficient remains a subtraction",
+              bn > 0 && opt_count(body, bn, "22 - p0") == 1 && opt_count(body, bn, " + ") == 0);
+    bn = opt_fn_body(ir, n, "wrap", body, 65535);
+    opt_check(st, "constant composition wraps at the word width",
+              bn > 0 && opt_count(body, bn, "+ -9223372036854775807") == 1);
+    bn = opt_fn_body(ir, n, "hold", body, 65535);
+    opt_check(st, "a separately read intermediate is retained",
+              bn > 0 && opt_count(body, bn, "+ 4") == 1 && opt_count(body, bn, "+ 9") == 1);
+    bn = opt_fn_body(ir, n, "split", body, 65535);
+    opt_check(st, "conditional updates keep their separate branch values",
+              bn > 0 && opt_count(body, bn, "+ 3") == 1 && opt_count(body, bn, "+ 4") == 1 && opt_count(body, bn, "+ 5") == 1);
+    bn = opt_fn_body(ir, n, "u8wrap", body, 65535);
+    opt_check(st, "an intermediate narrow truncation remains intact",
+              bn > 0 && opt_count(body, bn, "& 255") >= 2 && opt_count(body, bn, "+ 250") == 1 && opt_count(body, bn, "+ 8") == 1);
+    opt_rc(st, "affine chains preserve checked-mode wrapping and branch semantics",
+           opt_run(z1, zas, src, tflag, env, "--safe", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+    opt_rc(st, "unoptimized affine reference returns the same result",
+           opt_run(z1, zas, src, tflag, env, "--safe", "--no-opt", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
     tst_out("[14/17] Multi-constant IPA, REX byte stores, and counted copy-loop unrolling\n");
     let s15 = "fn rec(a: i64, b: i64, c: i64, d: i64) i64 {\n    return a * 1000 + b * 100 + c * 10 + d;\n}\nfn put4(p: *u8, v: i64) i64 {\n    p[0] = (v % 256).trunc_u8();\n    p[1] = ((v / 256) % 256).trunc_u8();\n    p[2] = ((v / 65536) % 256).trunc_u8();\n    p[3] = ((v / 16777216) % 256).trunc_u8();\n    return 0;\n}\nfn copyf(dest: *u8, src: *u8, n: i64) i64 {\n    var d: *u8 = dest;\n    var s: *u8 = src;\n    var c: u32 = n.trunc_u32();\n    while (1) {\n        let old0: *u8 = d;\n        d = old0 + 1;\n        let ptr1: *u8 = old0;\n        let old2: *u8 = s;\n        s = old2 + 1;\n        ptr1[0] = old2[0];\n        var next3: u32 = (c - 1).trunc_u32();\n        c = next3;\n        if (!(next3 != 0)) { break; }\n    }\n    return 0;\n}\nfn main() i64 {\n    if (rec(1, 2, 3, 4) != 1234) { return 1; }\n    let p: *u8 = alloc(64);\n    let vv: *i64 = alloc(8);\n    vv[0] = 17744;\n    put4(p, vv[0]);\n    if (p[0] != 80 || p[1] != 69 || p[2] != 0 || p[3] != 0) { return 2; }\n    let b: *u8 = alloc(32);\n    var i: i64 = 0;\n    while (i < 32) { b[i] = (i + 1).trunc_u8(); i = i + 1; }\n    copyf(b + 2, b, 5);\n    if (b[0] != 1 || b[1] != 2 || b[2] != 1 || b[3] != 2 || b[4] != 1 || b[5] != 2 || b[6] != 1) { return 3; }\n    var n: i64 = 1;\n    while (n <= 8) {\n        i = 0;\n        while (i < 32) { b[i] = (i + 11).trunc_u8(); i = i + 1; }\n        copyf(b + 16, b, n);\n        i = 0;\n        while (i < n) { if (b[16 + i] != ((i + 11) & 255).trunc_u8()) { return 4; } i = i + 1; }\n        n = n + 1;\n    }\n    return 42;\n}\n";
     if (tst_write_str(src, s15, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "opt"); }

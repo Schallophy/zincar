@@ -39,6 +39,14 @@ require a single definition and exactly one read, which must mask off those
 bits. Integer checks emitted by the frontend are not replaced by a weaker
 source-level arithmetic contract.
 
+The adjacent-copy walk also composes integer add/subtract instructions with
+one constant operand into a single affine operation `±x + c`, using the IR's
+64-bit wrapping semantics. It requires an adjacent successor that either
+overwrites the intermediate destination or is its only reader. Explicit
+truncations, checks and control-flow boundaries remain separate instructions;
+the rewrite cannot cross them. A long chain collapses in one walk rather
+than requiring an optimization round for every composed pair.
+
 After local/loop passes, `cfg.zcr` applies dominance-checked constants and
 simplifies branches, unreachable blocks, trampolines and eligible joins.
 It does not speculate loads, syscalls, division, or other possibly
