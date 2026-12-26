@@ -30,7 +30,7 @@
 > This document answers only four questions: what problem is being solved, what a value looks like,
 > whether the IR/ABI has to change, and how far the first increment goes. It does not write a
 > "memory-safety vision", and it does not mix dangling/aliasing/frame escape into the slice's account.
-> Constraint premise: the Python side is frozen; `compiler/` follows the syntax ladder; the IR is the waist and only allows thirteen instructions;
+> Constraint premise: `compiler/` follows the syntax ladder; the IR is the waist and only allows thirteen instructions;
 > the target has a single i64 value model, no generics, and dynamic Mach-O/ELF backends.
 
 ## 1. The problem: the length is a convention, not a value
@@ -48,7 +48,7 @@ Today every "array" decays into one address, and the length is stored separately
 | `rt/zcr.zcr` | `zcr_strlen` ends by finding the 0; a string has no length | scanning a non-string just keeps reading |
 
 `[N]T` only closed one notch in 2026-12: the index of a static length N gets a trap inserted by the frontend
-(`gen_bounds_check` at `compiler/codegen.zcr:1183`, the regression is in `tests/front.sh [3b2]`).
+(`gen_bounds_check` at `compiler/codegen.zcr:1183`, the regression is in `tests/front.zcr [3b2]`).
 But `*T` and "the length lives in a variable next to it" are still not checked at all. The conclusion matches section 6 of the ADR:
 **what is missing is not the checking code, it is that the length is not bound to the pointer as one value.**
 
@@ -133,7 +133,7 @@ The reasons, ordered by the repository constraints:
 
 ### 3.1 The waist: no new value shape, no new instructions
 
-IR's `Val` has only `tN` / `pN` / immediate, each an i64 (`ir/model.py:28-60`).
+IR's `Val` has only `tN` / `pN` / immediate, each an i64 (`compiler/ir.zcr`).
 A slice is **two** `Val`, not merged into one. The lowering of `s[i]` lands entirely on the existing instructions:
 
 ```
@@ -158,9 +158,9 @@ This is exactly what `gen_bounds_check` (`compiler/codegen.zcr:1183`) already do
 just replace the constant N with the runtime `tlen`. The check of `[N]T` has already shown that this lowering holds on the existing
 IR; the slice only makes the length come from the value instead of the type code.
 
-**No changes needed** to: `ir/model.py`, `ir/printer.py`, `ir/interp.py`,
-`compiler/ir.zcr`, `compiler/backend.zcr`, `compiler/backend_arm64.zcr`, `compiler/as.zcr`.
-The IR interpreter therefore remains an independent referee for slice behavior: the same IR must give the same result in the interpreter and in machine code.
+**No changes needed** to: `compiler/ir.zcr`, `compiler/backend.zcr`, `compiler/backend_arm64.zcr`, `compiler/as.zcr`.
+The same IR therefore still feeds both native backends unchanged, and slice behavior is pinned by the
+native contract suites.
 
 ### 3.2 Parameters, return, fields, assignment, comparison
 
@@ -320,8 +320,8 @@ The order (consistent with `spec/json-language-features.md` §4 and `seed/README
 5. Re-baseline the stable `compiler/*.zcr` into `seed/` (once at the end of each tier, see `json-language-features.md`).
 
 The key to **avoiding a second language** is: no change to the semantics of `*T`/`[N]T`, no new backend, no new
-IR instruction -- `readonly T[]` is just one type in the same grammar. The Python side does not follow, and does not
-need to: it compiles only `seed/`.
+IR instruction -- `readonly T[]` is just one type in the same grammar. The frozen `seed/` snapshot does not follow,
+and does not need to: it compiles only its earlier restricted stage.
 
 ## 6. Cost, risk, first increment
 
@@ -363,12 +363,12 @@ need to: it compiles only `seed/`.
 construction allows only `alloc(N)` (only `readonly u8[]`), `[N]T` decay and string literals; `len`/`ptr`
 are inlined; **no** slice fields, slice returns, slice comparison or struct slice elements. That way:
 
-- Not a single line of IR/interpreter/backend changes;
+- Not a single line of IR/backend changes;
 - The `buf` of `json_safe` can still be a `readonly u8[]` local (or `st.buf` stays a `*u8` +
   `st.n`, until the v2 fields);
 - The most common path, "`buf[0..n]` + passing the slice to a function", no longer passes the length by hand.
 
-**Acceptance tests** (suggested as a new section of `tests/front.sh`, leaving the old goldens alone):
+**Acceptance tests** (suggested for `tests/front.zcr`):
 
 1. **IR shape**: `fn f(s: readonly i64[]) i64 { return s[0]; }` compiles to `fn f(p0, p1)`,
    with two comparisons + two `br`s + the `syscall exit` of the failure block in the IR, and no new instruction;
@@ -381,7 +381,7 @@ are inlined; **no** slice fields, slice returns, slice comparison or struct slic
 4. **null/empty**: `var n: readonly u8[] = 0; if (n == 0) ...` is legal; `len(n) == 0`;
    `n[0]` traps; `n[0..0]` is still null and does not trap.
 5. **Regression**: `sh tools/bootstrap.sh` gives the same three-generation hash;
-   `tests/front.sh` and `tests/semantics.sh` pass; `experiments/json_safe.zcr`
+   `tests/front.zcr` and `tests/semantics.zcr` pass; `experiments/json_safe.zcr`
    still compiles without being rewritten (the old type path is unaffected).
 6. **Prototype differential comparison**: the four outputs of `experiments/slices_proto/run.zcr` are identical; the accessor
    instruction count does not exceed today's `at_ctx` (see the appendix).
@@ -402,7 +402,7 @@ are inlined; **no** slice fields, slice returns, slice comparison or struct slic
   `compiler/codegen.zcr` lowers a slice into a pair of ordinary i64 (ptr/len), the variable record grows 48→64 bytes,
   and the signature record 32→40 bytes (the declared parameter count and the IR slot count are kept apart); `compiler/limits.zcr` follows
   with `VARS_BYTES` / `FNS_BYTES`. `seed/` has been re-baselined against the new source.
-- IR, interpreter, both backends and the assembler have **zero changes**; the default IR/assembly of a non-slice program is byte-identical.
+- IR, both backends and the assembler have **zero changes**; the default IR/assembly of a non-slice program is byte-identical.
 - The index check has the same shape as for `[N]u8` (`i < 0 || i >= len`), with the message
   `<file>:<line>: index out of bounds` and exit code 1.
 - Known limitations:
@@ -410,7 +410,7 @@ are inlined; **no** slice fields, slice returns, slice comparison or struct slic
     (diagnostic: slice indexing only supports variables/parameters).
   - Every slice parameter occupies **two ABI slots** (ptr, len); from the 7th slot on, stack arguments work as usual.
   - The N of `alloc(N)` still has to be a literal or a constant; slices do not solve VLA.
-- Regression: `tests/front.sh [3b3]` covers construction, out-of-range, negative index, strings, `[N]u8` decay,
+- Regression: `tests/front.zcr [3b3]` covers construction, out-of-range, negative index, strings, `[N]u8` decay,
   argument passing, assignment and null; the arm64 / x86-64 three-generation hashes are recorded again after this rebaseline
   (see `README.md` and `MAC.md`).
 

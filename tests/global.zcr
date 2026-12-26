@@ -21,20 +21,6 @@ fn gd_path(dst, dir, name, suffix) i64 {
     return p;
 }
 
-// PATH plus PYTHONPATH=. (the frozen interpreter imports from the repo root).
-fn gd_env_py(buf, env, path) i64 {
-    var q = tst_append(buf, 0, "PATH=");
-    q = tst_append(buf, q, path);
-    put8(buf + q, 0);
-    let p1 = q + 1;
-    q = tst_append(buf, p1, "PYTHONPATH=.");
-    put8(buf + q, 0);
-    put64(env, buf);
-    put64(env + 8, buf + p1);
-    put64(env + 16, 0);
-    return q + 1;
-}
-
 fn gd_u16(p, o) i64 {
     return get8(p + o) + get8(p + o + 1) * 256;
 }
@@ -386,16 +372,13 @@ fn main(hp, sp) i64 {
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
-    let python = zcr_argv(sp, 5);
+    let reserved = zcr_argv(sp, 5);
     let st = alloc(16);
     tst_reset(st);
 
     let envb = alloc(8192);
     let env = alloc(16);
     tst_env(envb, env, path);
-    let penvb = alloc(8192);
-    let penv = alloc(24);
-    gd_env_py(penvb, penv, path);
 
     let z1 = alloc(1024);
     tst_path(z1, tools, "zincar1");
@@ -442,7 +425,7 @@ fn main(hp, sp) i64 {
     put64(c + 128, b_err);
     put64(c + 136, b_out);
     put64(c + 144, b_src);
-    put64(c + 152, python);
+    put64(c + 152, reserved);
 
     tst_out("[1/4] Toolchain\n");
     if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {

@@ -18,8 +18,8 @@ concatenation, and a nonzero exit for missing/unreadable inputs. On POSIX:
 ```sh
 ./bin/zincar build examples/zcat.zcr -o /tmp/zcat --safe --module-source lib/stream.zcr
 /tmp/zcat file1 file2
-python3 -I -B tests/zcat_smoke.py
+./bin/zincar test acceptance
 ```
 
-On Windows the smoke test uses the installed source-build tools through
-`bin\zincar.cmd`.
+On Windows the same acceptance suite uses the installed source-build tools
+through `bin\zincar.cmd`.

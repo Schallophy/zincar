@@ -37,21 +37,21 @@ cc -std=c11 -no-pie host.c calc-llvm.o -o demo-llvm
 ./demo-llvm                         # exit 0
 ```
 
-The Linux gate `python3 -I -B tests/c_abi_linux.py` requires GNU binutils,
-a C compiler (`CC`, default `cc`) and opaque-pointer Clang (`CLANG`, default
-`clang`). It verifies global and undefined symbols, failure without the C
-definitions, argument order across the register/stack boundary, signed
-extremes, zero-argument calls, call-scoped pointer writes and null forwarding, and rejection of invalid declarations,
-calls and targets. For a seven-`i64` call, a test-only prologue-free SysV
-function verifies that entry `rsp % 16` is 8. Both output paths run with
-and without Zincar optimization. The scalar matrix links with both C compilers
-and checks signed and unsigned limits, void calls, and deliberately unspecified
-high bits on register inputs, stack inputs, and returns. On macOS,
-`python3 -B tests/c_abi_macos.py` compiles and links native Mach-O objects
-with Clang and executes the C host on the running macOS architecture.
-Its `--emit-only --arch arm64` or `--emit-only --arch x86_64` modes verify
-Mach-O object emission with a cross-capable Clang; they do not execute
-macOS code.
+The historical standalone C-ABI gates have been retired. Native emit and
+hosted-entry coverage lives in `tests/native_driver.zcr`,
+`tests/safe.zcr`, `tests/opt.zcr` and the acceptance fixtures. Manual C-ABI gates
+still require GNU binutils or Clang plus the platform C host and should verify
+global and undefined symbols, failure without the C definitions, argument order
+across the register/stack boundary, signed extremes, zero-argument calls,
+call-scoped pointer writes and null forwarding, and rejection of invalid
+declarations, calls and targets. For a seven-`i64` call, a test-only
+prologue-free SysV function verifies that entry `rsp % 16` is 8. Both output
+paths should run with and without Zincar optimization, and the scalar matrix
+should link with both C compilers while checking signed and unsigned limits,
+void calls, and deliberately unspecified high bits on register inputs, stack
+inputs, and returns. On macOS, compile and link native Mach-O objects with
+Clang and execute the C host on the running macOS architecture; cross-capable
+Clang can emit Mach-O objects for arm64 or x86_64 without executing macOS code.
 
 ## Windows x86-64
 

@@ -13,7 +13,7 @@ and lowers it to ARM64 COFF assembly. LLVM clang assembles that text and
 lld-link packages the PE. The assembler/linker are resolved from PATH or
 `ZINCAR_WINDOWS_ARM64_CLANG` / `ZINCAR_WINDOWS_ARM64_LLD`; no target SDK, CRT
 or bundled import binaries are required. Assembly-only output requires neither
-external tool. This is different from the Python seed target.
+external tool. This target is separate from the native seed bootstrap formats.
 
 The target supports integer-call ABI including stack arguments, guarded stack
 growth (using Windows stack probes, not Zincar's separate `--stack-guard`),

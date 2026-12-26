@@ -7,8 +7,8 @@ clang -O0 / -O2 on the same ruler.
 
 ## Corpus
 
-Each case is one `X.zcr` plus an identically behaving `X.c`. `run.py` discovers the `*.zcr`
-files in the directory automatically and errors when there is no matching `*.c`.
+Each case is one `X.zcr` plus an identically behaving `X.c`. `run.zcr` compiles
+the fixed case list; add a case to its `cases_text()` and provide the matching `*.c`.
 
 | case | shape | main stress |
 |---|---|---|
@@ -37,7 +37,7 @@ bin/zincar run experiments/bench/run.zcr --raw -- --rounds=15
 bin/zincar run experiments/bench/run.zcr --raw -- --rounds=15 --with-no-regalloc  # two extra columns for attribution
 ```
 
-What `run.py` does:
+What `run.zcr` does:
 
 1. Compile each `.zcr` with `.build/bootstrap/<target>/zincar1` + `zincar-as`, producing the default path
    and `--opt` (intra-block constant propagation/DCE constant propagation + leaf-function register allocation arm64 leaf-function regalloc); it also compiles an
@@ -57,7 +57,11 @@ of the `compiler/O2` for the small programs is a common base.
 
 ## Results
 
-The current snapshot of the default path is in [`RESULTS.txt`](RESULTS.txt) (with host/clang, the full table, and analysis).
+The historical measurement snapshots linked below were recorded with the
+earlier standalone harness and are retained as historical data; the native
+`run.zcr` runner above reproduces the current comparison.
+
+The default-path snapshot is in [`RESULTS.txt`](RESULTS.txt) (with host/clang, the full table, and analysis).
 In one line:
 
 - `arith`, `bits`, `branch`, `fib`, `matrix` are already on the same level as clang -O0
@@ -83,7 +87,7 @@ Follow the conventions of the existing files:
 - Must not depend on time, addresses, uninitialized memory, random numbers, or the filesystem;
 - Keep the size under < 1 s on a normal machine.
 
-`run.py` adds it to the table automatically.
+Add the case name to `cases_text()` in `run.zcr` so it joins the table.
 
 ## Limitations
 

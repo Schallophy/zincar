@@ -2,7 +2,7 @@
 
 > Status: **the multi-backend seam is landed, and the LLVM backend covers all 13 IR instructions** (macos-aarch64 / macos-x86_64, opt-in, native by default).
 > Date: 2026-12-14.
-> Related: `compiler/emit.zcr`, `compiler/backend_llvm.zcr`, `tests/backend.sh [4/4]`.
+> Related: `compiler/emit.zcr`, `compiler/backend_llvm.zcr`, `tests/backend.zcr [4/4]`.
 
 ---
 
@@ -173,10 +173,10 @@ Full records: `experiments/bench/RESULTS-llvm-2026-12-14.txt` (pure compute),
 
 ## 5. Tests
 
-`tests/backend.sh [4/4]` (needs macOS arm64 + clang, otherwise skipped):
+`tests/backend.zcr [4/4]` (needs macOS arm64 + clang, otherwise skipped):
 
 - `fib10.ir` / `sum10.ir` / `mem.ir` / `loopalloc.ir`: IR → `.ll` →
-  clang -O0/-O2, exit codes agree with the interpreter.
+  clang -O0/-O2, exit codes agree with the expected results.
 - `hello.ir`: string data + write syscall, stdout checked byte for byte.
 - macos-x86_64: the same IR/hello/source (including global variables) path, `clang -arch x86_64`,
   executed only with Rosetta/native x86 present.
@@ -200,7 +200,6 @@ Full records: `experiments/bench/RESULTS-llvm-2026-12-14.txt` (pure compute),
 ## 7. Reproduction
 
 ```sh
-export PATH="<python3.12>:$PATH"
 bin/zincar build examples/fib.zcr -o /tmp/fib   # refresh the toolchain first
 
 .build/zincar1.aarch64 app.zcr --backend=llvm --target=macos-aarch64 > app.ll

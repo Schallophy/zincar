@@ -49,7 +49,7 @@ and `vendor.lock` records an empty patch list.
   (`--backend=llvm`, Clang `-O0`) and LLVM `--opt` (`--backend=llvm --opt`,
   Clang `-O2`);
 - fixed portable vectors in `vendor/fastlz/tests/portable.zcr` exit 42 and are
-  also compiled by `tests/core_acceptance.py` on the core platforms.
+  also compiled by `tests/acceptance.zcr` on the core platforms.
 
 `vendor/fastlz/tests/check-lock.sh` validates the pinned URL, commit, license,
 upstream/baseline/src SHA-256 hashes, zero-patch state, module header, exported
@@ -244,13 +244,13 @@ FastLZ-specific codegen:
   byte-store and indexed `lea` encodings, `tests/opt.zcr` pins mask
   zero-extension/byte stores/IPA/unrolling, `tests/licm.zcr` pins the extended
   loop-body guard, and the optimized host pair produces `PE-OK` output under
-  `tests/pecheck_reference.py`;
+  `tools/pecheck.zcr`;
 - at `25d4fdb`, source formatting and budgets kept the compiler under the 1 MiB
   capacity gate with 10% headroom: **932,045 / 1,048,576 source bytes (88.9%
   used, 116,531 free)**, **444 total spills across 1,505 compiler functions**
   (`4440 <= 4515` for the strict `spills * 10 <= fns * 3` guardrail), and
-  `tools/capacity_gate.py`, `tools/stack_gate.py`, `tools/frame_gate.py` and
-  `tools/guard_gate.py` pass on the freshly bootstrapped pair.
+  `tools/capacity-gate.sh`, `tools/stack-gate.sh`, `tools/frame-gate.sh` and
+  `tools/guard-gate.sh` pass on the freshly bootstrapped pair.
 
 The pre-follow-up baseline was re-measured on the same host with
 `BENCH_REPS=5 BENCH_LLVM_EXTRA=0 vendor/fastlz/tests/bench.sh 500 65536`
@@ -294,8 +294,8 @@ bytes** (native default 33,442; LLVM default 38,424; LLVM `--opt` 25,296). The
 compiler budget at `f0962f3` is **942,392 / 1,048,576 source bytes (89.9%
 used, 106,184 free, keeping the 10% headroom gate)**, **442 spills across
 1,528 functions** (`4420 <= 4584` for `spills * 10 <= fns * 3`), and
-13,043,856 / 67,108,864 bytes of IR lowering arena; `tools/capacity_gate.py`,
-`tools/stack_gate.py`, `tools/frame_gate.py` and `tools/guard_gate.py` pass on
+13,043,856 / 67,108,864 bytes of IR lowering arena; `tools/capacity-gate.sh`,
+`tools/stack-gate.sh`, `tools/frame-gate.sh` and `tools/guard-gate.sh` pass on
 the freshly bootstrapped pair.
 
 Before/after native `--opt` medians:

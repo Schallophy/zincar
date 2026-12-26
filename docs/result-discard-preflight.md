@@ -31,21 +31,19 @@ not be interpreted as the standard Result.
 
 ## Reproduce
 
-From a source-built checkout, pass the checkout's compiler path (adjust the
-name for the installation/host):
+The historical standalone preflight harness has been retired. The current explicit
+discard regression lives in `tests/acceptance.zcr`: it builds
+`tests/fixtures/result-discard-explicit.zcr` in unoptimized and optimized
+checked modes and rejects both owning `Result<Text,E>` discard and discard of
+a non-Result value. Run it with:
 
 ```sh
-python3 -I -B tests/result_discard_preflight.py --compiler .build/zincar1
+./bin/zincar test acceptance
 ```
 
-The probe executes the exhaustive no-op on native and IR, with and without
-optimization, checking that both `Ok` and `Err` calls run exactly once. It
-also checks current acceptance, type-identity controls, exhaustiveness and
-the owned Text boundary. A future opt-in diagnostic can run the corresponding
-compiler binary with that policy enabled (pass its flag via
-`--compiler-flag=FLAG` if needed) and select
-`--expect-implicit=rejected --discard-diagnostic 'expected fragment'` to
-check the narrow policy without weakening compatibility controls.
+A future opt-in diagnostic can extend those native negative cases if a
+narrower migration policy is introduced; keep the compatibility boundary and
+owned-value restrictions pinned.
 
 Next: agree on readable explicit discard syntax with real repeated-discard
 semantics, then prototype a default-off diagnostic at the typed expression

@@ -57,7 +57,7 @@ Real `.s` and the estimate:
 For non-leaf functions "estimated" equals the real value (they do not enter the new path). The 0 added
 `ldur/stur` in `walk` shows: all 19 stack accesses in the loop come from names homed in registers.
 
-## 4. Ceiling of in-block promotion (`breakdown.py`)
+## 4. Ceiling of in-block promotion
 
 | case | hot region | stack accesses (model) | within block | across blocks |
 |---|---|---:|---:|---:|
@@ -73,7 +73,7 @@ For non-leaf functions "estimated" equals the real value (they do not enter the 
 * all functions, 10 callee-saved: name mode has **22 spills** (397 functions,
   an average of 0.055 per function); the two modes together 44. Peak 10.
 
-## 6. Analysis-layer self-check (`check.py`, 8 registers)
+## 6. Analysis-layer self-check (8 registers)
 
 9 IR files (8 bench + `zincar.ir`), 568 functions, 9030 values:
 

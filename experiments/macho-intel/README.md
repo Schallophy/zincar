@@ -40,8 +40,11 @@ The compiler option is orthogonal to the application driver: the normal
 ```sh
 .build/test/zincar1 --target=macos-x86_64 --emit=macho-intel-asm \
   tests/fixtures/macho-intel/argv.zcr > argv.s
-python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as
 ```
+
+The historical standalone Mach-O Intel gate has been retired. Current native
+coverage exercises the opt-in emitter through
+`tests/native_driver.zcr` and target-format suites.
 
 For the generated files, link independently with Apple clang and
 `-nostartfiles -Wl,-e,_zincar_dyld_start`. Zincar-as uses the first text
@@ -67,15 +70,10 @@ relocation. Both final binaries must run the same generated code. This is
 not separately compiling two Zincar modules or a general hosted C ABI.
 The bundled `--source` is static assembly composition, not an object linker.
 
-Linux CI cross-compiles the fixtures, checks the bundled Intel executable
-metadata and reads Clang's Mach-O branch relocation; it cannot run the
-binaries or check Apple linking. macOS ARM64 CI also runs the gate when
-Rosetta is already available, without installing it. To run the Linux check:
-
-```sh
-python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as \
-  --cross-assembly-only --cross-clang clang
-```
+The historical gate cross-compiled the fixtures on Linux and checked
+Rosetta execution when available; it has been retired. Local validation can
+cross-assemble the emitted `.s` with a cross-capable Clang or run the
+documented Apple clang recipe directly.
 
 Only opt-in output is covered: the option rejects `--stack-guard` rather
 than emitting its absolute references. Real Intel macOS execution, expanded

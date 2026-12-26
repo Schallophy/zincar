@@ -1,8 +1,8 @@
 // lex.zcr — the core of lexing (a library). No main; shared by lexer.zcr and parser.zcr.
 //
-// Byte-for-byte aligned with cc/front/lexer.py: the same source, two programs producing
+// Token dump format is byte-for-byte deterministic: the same source produces
 // the same token dump (format in tools/dumplex.zcr). The edge cases are not "close enough" —
-// even the error messages and positions match, otherwise the two frontends diverge here.
+// even the error messages and positions match, otherwise the frontends diverge here.
 //
 // Why it is split out: zincar has no module system, include is a text expansion, and a
 // file can have only one main. Splitting library from shell is the price of "a second
@@ -74,8 +74,8 @@ const LIT_FLAG_HEX = 1;
 const LIT_FLAG_MINUS = 2;         // decimal signed magnitude 2^(width-1), valid only under unary minus
 
 // ---------------------------------------------------------------------------
-// Byte classification. Not "character" classification: zincar only sees bytes, and
-// the Python side must hard-code ASCII too, or str.isdigit() would accept '²'.
+// Byte classification. Not "character" classification: zincar only sees bytes, so
+// ASCII digit ranges are hard-coded and non-ASCII digits like '²' are rejected.
 // ---------------------------------------------------------------------------
 
 fn lx_dig(b) {
@@ -139,7 +139,7 @@ fn lx_beyond(h, k) {
     return h_i(h) + k >= h_n(h);
 }
 
-// Advance one byte. A newline is only 0x0a — the same definition as the Python side.
+// Advance one byte. A newline is only 0x0a — the same definition as the spec.
 fn lx_bump(h) {
     if (lx_cur(h) == 10) {
         put64(h + 0, h_line(h) + 1);
@@ -720,7 +720,7 @@ fn lx_fstr(h) {
 }
 
 // ---------------------------------------------------------------------------
-// Main loop. The branch order matches the Python version strictly — the order is part of
+// Main loop. The branch order is fixed by the spec — the order is part of
 // the spec, e.g. `/` must test `//` first, then `/*`, and only then be a division.
 // ---------------------------------------------------------------------------
 

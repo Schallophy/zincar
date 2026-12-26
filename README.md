@@ -120,9 +120,8 @@ your host. The Windows implementation has its own
 | Work in my own project directory | [Working outside the checkout](docs/external-projects.md) |
 | Read the language rules or standard APIs | [Language specification](spec/v0.md) and [standard library](spec/stdlib.md) |
 | Work on the compiler, tests or a target | [Repository map and maintainer workflow](docs/repository-map.md), [architecture](ARCHITECTURE.md), and [platform notes](spec/platform.md) |
-| Measure startup, compilation or native execution | [Developer baseline](bench/developer-baseline.md) |
 | Format Zincar source safely and deterministically | [Formatting guide](docs/formatting.md) |
-| Compare single-file `zincar run`, the standalone driver, Node.js and Bun | [Single-file JIT benchmark](bench/jit.md) |
+| Inspect native benchmark workloads and generators | [Benchmarks](bench/README.md) |
 | Translate C libraries and maintain reproducible vendored sources | [C translation and vendored sources](docs/translation.md) |
 | Work toward a one-file native release | [Native distribution prerequisites](docs/native-distribution-plan.md) |
 | Understand how the native source bootstrap works | [Bootstrap specification](spec/bootstrap.md) |

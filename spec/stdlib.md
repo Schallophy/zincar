@@ -54,7 +54,7 @@ C's standard library is shared: `printf` lives in libc, a hundred programs link 
 zincar has no such thing — **`include` is textual expansion**, equivalent to full static linking, and with no
 dead code elimination and no conditional compilation.
 
-Measured (`tests/stdlib.sh` re-measures it):
+Measured (`tests/stdlib.zcr` checks the layering and size expectations):
 
 | Measure | Value |
 |---|---|
@@ -360,10 +360,9 @@ invalid address is undefined and may fault. Pass the `sp` that `main(hp, sp)` re
 
 ## 11. Slice I/O (`lib/sliceio.zcr`)
 
-This lives in its own file: `lib/io.zcr` is included by `examples/hello.zcr`, and the frozen
-Python seed compiler only parses the anchor-era syntax (no parameter annotations, no return
-types). The slice API needs typed byte view parameters, so it cannot share that file until the
-seed is rebaselined.
+This lives in its own file: `lib/io.zcr` is included by `examples/hello.zcr`, whose restricted
+seed-compatible subset uses anchor-era syntax (no parameter annotations, no return types). The
+slice API needs typed byte view parameters, so it stays in a separate module.
 
 `io_read(fd, buf: u8[])`, `io_write(fd, buf: readonly u8[])` and `io_write_all(fd, buf: scoped readonly u8[])` take the
 slice; the address is derived inside one `unsafe { ... }` block, so a `--safe` program never
@@ -727,15 +726,11 @@ using `O_APPEND` on Linux/macOS and `FILE_APPEND_DATA` on Windows — never a us
 seek-and-write pair. They return 0 or the first negative errno (a short write without an error
 is `-5`, EIO). There is deliberately no atomicity promise across multiple writes: a slice may
 be split by the write-all loop, and concurrent writers can interleave between separate write
-calls. The shared test `tests/fixtures/append.zcr` + `tests/append.py` (run by
-`tests/core_acceptance.py` on Linux, macOS and Windows) covers first creation, preserving
+calls. The shared fixture `tests/fixtures/append.zcr` driven by
+`tests/acceptance.zcr` on Linux, macOS and Windows covers first creation, preserving
 existing bytes, two processes appending short records, and I/O errors; `tests/file.zcr` checks
-two append handles on the same file and the safe facade. The IR interpreter implements the same
-primitive (`os.open(..., O_APPEND)` on POSIX; on Windows `CreateFileW(OPEN_ALWAYS,
-FILE_APPEND_DATA, ...)` wrapped with `msvcrt.open_osfhandle` in binary mode without CRT
-`_O_APPEND`, joining the normal fd lifecycle); `tests/fixtures/append_ir.ir` +
-`tests/append_ir.py` run two real interpreter processes concurrently and verify the original
-binary prefix and every record byte-for-byte, plus a missing-parent `-ENOENT` failure.
+two append handles on the same file and the safe facade. The historical standalone
+interpreter append tests were retired with the IR interpreter.
 
 `fl_get(path, buf)` is the read side: it fills `buf` and returns the byte count, and a file that
 does not fit returns `-34` (ERANGE) rather than a silently truncated read — a full buffer is
@@ -805,9 +800,8 @@ release. An append failure leaves the previous entries valid and can still
 have grown either mapping, so take new views even after a failed append.
 Release once through `pathlist_release`; the helper attempts both mappings,
 and a failed OS release leaves the failed mapping recorded for a retry.
-The mappings are demand-backed by the native OS; the tests' IR interpreter
-uses fixed linear memory. In particular, these are not allocations in a
-helper's stack frame or in the existing fixed `region` arena.
+The mappings are demand-backed by the native OS. In particular, these are not
+allocations in a helper's stack frame or in the existing fixed `region` arena.
 
 Treat the handle as unique storage, not as a copyable record to edit.
 The mapping/address operations therefore use explicit `unsafe` at
@@ -857,14 +851,12 @@ pub unsafe fn close(handle: i64) i64;  // legacy alias
   inherited across exec (POSIX `O_CLOEXEC`; Windows non-inheritable handle).
 - Shared locks, blocking waits/timeouts, retries, lock-file content, and cross-host/distributed
   locking are deliberately outside this contract. Callers that need retries use their own clock.
-- The shared two-process test `tests/fixtures/lock.zcr` + `tests/lock.py` (run by
-  `tests/core_acceptance.py` on Linux, macOS and Windows) verifies contention (`Busy`), explicit
+- The shared two-process fixture `tests/fixtures/lock.zcr` driven by
+  `tests/acceptance.zcr` on Linux, macOS and Windows verifies contention (`Busy`), explicit
   handle close and reacquire while the holder lives, clean single-process exit release,
   forced-termination release/reacquire with the lock file still present, and `Error` vs
-  `Busy` distinction. `tests/fixtures/lock_ir.ir` + `tests/lock_ir.py` run the same
-  contention/reacquire checks through the IR interpreter (including Windows), with the ctypes
-  `WinDLL(..., use_last_error=True)` path so `ERROR_LOCK_VIOLATION` maps to `Busy` rather than
-  `Error`. An isolated external application regression also checks that a worker
+  `Busy` distinction. The historical standalone interpreter lock tests were retired with the
+  IR interpreter. An isolated external application regression also checks that a worker
   does not keep the operation lock after exec when the descriptor uses `O_CLOEXEC`,
   while the parent holds the lock during startup and releases it afterward.
 
@@ -909,7 +901,7 @@ fn main() i64 {
 
 The wait primitive parks the thread with a bounded relative interval via
 `poll(NULL, 0, ms)` on Linux and Darwin or `Sleep(ms)` on Windows. The
-deadline policy is shared by native, LLVM and interpreter builds and works
+deadline policy is shared by native and LLVM builds and works
 with one-millisecond request granularity. The raw primitive's argument
 must be in 1–60,000 milliseconds. An out-of-range i64 returns -22 before entering the OS. An interrupted park (`-EINTR`) is
 retried against the original deadline.
@@ -918,8 +910,8 @@ Native Linux x86-64, macOS arm64 and Windows x64 are covered by core
 acceptance. Linux x86-64 and macOS arm64 also execute both default and
 optimized LLVM builds. Windows LLVM and hosted C ABI syscalls are not
 supported by the compiler. The same fixtures emit IR using the platform's
-compiler and run under the Python IR interpreter. Intel macOS is opt-in,
-subject to the compiler's existing target and CI support.
+compiler for structural checks. Intel macOS is opt-in, subject to the
+compiler's existing target and CI support.
 
 ### UTC timestamps and RFC 3339
 
@@ -1088,8 +1080,8 @@ call receives the output/scratch slice, `fd` and three independent
 `want`) explicitly. `pretty` is now the `flags` mask documented below
 (`0`/`1` remain compact/pretty), and `writer_string_verbatim` plus the
 `WRITER_FLAG_DOTNET` policy were added. Parser and read APIs are unchanged.
-The shared fixture and `tests/json_writer.py` exercise the new signatures and
-compare their output byte-for-byte with a frozen #83 reference.
+`tests/writer.zcr` and the shared fixture `tests/fixtures/json.zcr` exercise the new signatures;
+the historical standalone writer comparison was retired with the old toolchain.
 
 `WriterState` is a 32-byte cursor record (`used`, `depth`, `err`, `flags`).
 State carries no caller pointer, capacity, file descriptor or allocation; the
@@ -1199,16 +1191,14 @@ non-sticky `WRITER_ERROR_INVALID`; a malformed source span that fails while copy
 sticky `WRITER_ERROR_INVALID` after any bytes already written.
 
 
-The shared test `tests/fixtures/json.zcr` (built `--safe` by
-`tests/core_acceptance.py` on Linux, macOS and Windows) covers borrowed and
+The shared fixture `tests/fixtures/json.zcr` (built `--safe` by
+`tests/acceptance.zcr` on Linux, macOS and Windows) covers borrowed and
 decoded strings, Unicode and surrogate pairs, UTF-8 rejection positions,
 number boundaries, exact diagnostics, depth limits, traversal, buffer/stream
 writing, pretty output, sticky writer errors, malformed state/slices,
 swapped buffers, overlap rejection, bitmap aliasing and verbatim rejection.
-`tests/json_writer.py` compares the migrated writer byte-for-byte with the
-original #83 writer (including `write_value`, deep nesting, re-escaping, tiny
-scratch, buffer exhaustion and retry) and exercises supported disjoint and
-rejected overlapping layouts, bitmap aliasing and stream flush boundaries.
+`tests/writer.zcr` covers supported disjoint and rejected overlapping layouts,
+bitmap aliasing and stream flush boundaries.
 
 
 ## Checked decimal integers
@@ -1453,9 +1443,8 @@ On native Darwin x86-64 and arm64 the newly opened socket is configured
 before use. The Darwin socket-to-close-on-exec transition is not atomic
 with a concurrent fork/exec by foreign code; callers embedding the library
 in such a process must serialize this transition against foreign spawns.
-IR on POSIX uses a noninheritable Python socket. Native Windows x64,
-LLVM lowering, and Windows IR explicitly report unsupported. No native
-Linux arm64 or Windows arm64 support is promised.
+Native Windows x64 and LLVM lowering explicitly report unsupported. No
+native Linux arm64 or Windows arm64 support is promised.
 
 ### Copyable local byte values
 
@@ -1509,7 +1498,7 @@ modules, and the internal formatting/clock providers. `float_parse.zcr` and
   round-to-nearest-even and `fma` has one exact final round-to-nearest-even
   rounding. Parsing is exact round-to-nearest, ties-to-even with gradual
   underflow/overflow boundaries and byte-offset syntax errors. Results are
-  bit-identical across native, LLVM, and the IR interpreter.
+  bit-identical across native and LLVM builds.
 - **Selection and override rules.** Repeating a standard selection such as
   `use std.math` is idempotent. Selecting both a public `std.*` module and an
   explicit `--module-source` local module with the same declared module name is
@@ -1716,7 +1705,7 @@ support; explicit local source sets can still use `use transcend` with
 `--module-source lib/transcend.zcr`. Accuracy contract: 2 ULP for `sin`,
 `cos`, `exp`, `log` (binary64 and binary32); `pow` 4 ULP binary64 and 2 ULP
 binary32. Special values and `pow` negative/integer rules are exact; results
-are bit-identical across native, LLVM and IR interpreter. Both `std.math` and
+are bit-identical across native and LLVM builds. Both `std.math` and
 `std.transcend` include `float_bigint.zcr` relative to the selected standard
 root/embedded table; that include fragment is not a public `std.*` module.
 Full details and non-goals (no long double, no fenv/rounding modes, no implicit

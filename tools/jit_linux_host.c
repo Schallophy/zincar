@@ -1,9 +1,9 @@
 /* tools/jit_linux_host.c — native source-JIT execution host for Linux.
  *
- * This is the native replacement for the Python source-JIT launcher logic:
+ * This is the native implementation of the source-JIT launcher logic:
  * compile through the installed zincar1, assemble through zincar-as, seal the
  * ELF image in an anonymous memfd, validate its program headers and execute it
- * by descriptor. No checkout files, temporary files or Python runtime are
+ * by descriptor. No checkout files, temporary files or script runtime are
  * written or needed beyond the installed compiler, assembler and stdlib.
  */
 #ifndef __linux__

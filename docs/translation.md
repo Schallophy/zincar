@@ -23,8 +23,8 @@ maintainable as both the upstream library and the Zincar compiler evolve.
 | --- | --- | --- | --- |
 | Translator build and execution (`zincartr`) | Yes, Clang/LLVM 18.1.3 LibTooling | No | Development-host tool only |
 | Generated Zincar library (`vendor/*/src/*.zcr`) | **No** | **No** | Compiles with `./bin/zincar` and the Zincar assembler |
-| Zincar compiler, self-bootstrap and released artifacts | **No** | Bootstrap only | Clang never enters the compiler or bootstrap chain |
-| Differential test harnesses | Yes (`clang-18` builds the C reference) | Some | Test side only, never shipped as the library build |
+| Zincar compiler, self-bootstrap and released artifacts | **No** | **No** | Clang never enters the compiler or bootstrap chain |
+| Differential test harnesses | Yes (`clang-18` builds the C reference) | No | Shell harnesses under `vendor/*/tests/`; never shipped as the library build |
 
 The translator is a C++17 program that links `clang-cpp` and `LLVM` from a
 pinned Clang release (`18.1.3`). Clang only performs C preprocessing, parsing
@@ -642,7 +642,7 @@ all four configurations), patch/merge tests, xxHash lock/build + 768 differentia
 and two-revision update flow, FastLZ lock/build + 1298 differential/edge cases
 across native and LLVM default/`--opt` builds, plus small xxHash and FastLZ
 benchmark checksum smoke tests. The workflow pins the `clang` command used by
-`bin/zincar --backend=llvm` to `clang-18`; `tests/core_acceptance.py` also
+`bin/zincar --backend=llvm` to `clang-18`; `tests/acceptance.zcr` also
 compiles and runs the fixed `vendor/xxhash` and `vendor/fastlz` portable
 vectors on all core platforms. The main `Zincar CI` workflow remains
 responsible for the full strict/trust suite and other platforms.
@@ -667,8 +667,8 @@ are identical. The local `/tmp/clang18shim/clang` symlink pins the external
 matching the C reference; the host default `/usr/local/bin/clang` is 22.1.2).
 
 Measured at commit `25d4fdb` on this shared Linux x86-64 host (Ubuntu 26.04.1
-LTS, Linux `7.0.0-48-generic`, Intel Xeon E5-2650L v4 @ 1.70 GHz, 4 vCPUs,
-Python 3.14.4; 20000 iterations × 65536 bytes = 1250 MiB hashed per algorithm
+LTS, Linux `7.0.0-48-generic`, Intel Xeon E5-2650L v4 @ 1.70 GHz, 4 vCPUs;
+20000 iterations × 65536 bytes = 1250 MiB hashed per algorithm
 per process). Each Zincar row is the median of three rotated harness
 invocations, each itself the best of three repetitions (`BENCH_REPS=3`); the C
 row pools the 12 matching C runs, and the range of the invocation results is in
@@ -724,8 +724,8 @@ PATH="/tmp/clang18shim:$PATH" BENCH_REPS=5 vendor/fastlz/tests/bench.sh 500 6553
 ```
 
 Measured at commit `f0962f3` on this shared Linux x86-64 host (Ubuntu 26.04.1
-LTS, Linux `7.0.0-48-generic`, Intel Xeon E5-2650L v4 @ 1.70 GHz, 4 vCPUs,
-Python 3.14.4; C reference and LLVM backend both Clang 18.1.8 via the local
+LTS, Linux `7.0.0-48-generic`, Intel Xeon E5-2650L v4 @ 1.70 GHz, 4 vCPUs;
+C reference and LLVM backend both Clang 18.1.8 via the local
 shim; 500 iterations × 65536 bytes = 31.25 MiB per process, median of 5; the
 complete 32-row matrix and a second-matrix reproduction range are in
 [`vendor/fastlz/REPORT.md`](../vendor/fastlz/REPORT.md)):

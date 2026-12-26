@@ -191,11 +191,9 @@ is needed.
 ## 5. Where this is tested
 
 The checked-subset and frame rules are exercised by `tests/safe.zcr`,
-`tests/array_ownership.py`, `tests/safe_buffer.py`, `tests/borrow.py` and the
-core acceptance inventory (`tests/core_acceptance.py`). Owner, scoped-loan and
-file lifecycle behavior is covered by `tests/owned_bytes.py`,
-`tests/scoped_bytes.py`, `tests/text_value.py`, `tests/owned_file.py`,
-`tests/owned_file_write.py` and `tests/file_borrow.py`. Caller-owned handle
-revalidation and adversarial corrupt-handle traps are covered by
-`tests/data.zcr`; `tests/writer.zcr`, `tests/io.zcr` and `tests/path_bytes.py`
+`tests/bytes.zcr` and the fixture matrix in `tests/acceptance.zcr`. Owner,
+scoped-loan and file lifecycle behavior is covered by the fixtures driven by
+`tests/acceptance.zcr`. Caller-owned handle revalidation and adversarial
+corrupt-handle traps are covered by `tests/data.zcr`; `tests/writer.zcr`,
+`tests/io.zcr`, `tests/file.zcr`, `tests/fs.zcr` and the path-bytes fixture
 cover the corresponding library boundaries.

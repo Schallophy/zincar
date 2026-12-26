@@ -80,37 +80,32 @@ adding names are in `spec/v0.md §3.11`, and `tests/syscalls.zcr` keeps the spec
 The reason is hard: you cannot prove an interface is "enough" until a second implementation tries to use it.
 An interface with a single implementation always privatises, because nobody objects.
 
-> **Scope update:** the historical Python compiler/assembler and interpreter have been removed from
-> the repository. The records below document why the boundaries were shaped this way; current
-> acceptance uses inline expected values, structural assertions and native-to-native generation
-> checks. Independent restricted seeds and native test suites provide the second implementation.
+> **Scope update:** the historical Python compiler/assembler/interpreter and its comparison harness
+> have been removed. The two-implementation law is now expressed by independent native restricted
+> seeds, native-to-native generation fixed points, inline expected values and native contract suites.
 
-Landing table (pre-freeze):
+Current independent checks:
 
-| Boundary | Implementation A | Implementation B | What it proves |
-|---|---|---|---|
-| IR semantics | `ir/interp` interpreter | assembly generation in `cc/back/*` | IR semantics are neutral |
-| IR text | `ir/model.py` | `compiler/ir.zcr` (written in zincar) | the text format is unambiguous: agree + reject alike |
-| diagnostic coordinates | the line mapping in `cc/front/loader.py` | `compiler/diag.zcr` (shared by four layers) | after include expansion, errors must point back to the original file and line |
-| diagnostic bytes | `fail()` in `cc/main.py` | each layer's own `*_fail` in `zincar` | position + layer prefix + wording byte-identical (`cmp`, not grep keywords) — see `spec/v0.md §7` |
-| lexing | `cc/front/lexer.py` | `compiler/lexer.zcr` (written in zincar) | token dumps byte-identical: agree + reject alike |
-| parsing | `cc/front/parser.py` | `compiler/parser.zcr` (written in zincar) | AST dumps byte-identical: agree + reject alike |
-| lowering | `cc/front/codegen.py` | `compiler/codegen.zcr` (written in zincar) | IR text byte-identical: agree + reject alike |
-| constant evaluation | `ir/interp.apply_binop` (Python) | zincar's own `+ - * / % >>` | compile time and runtime use **the same integer semantics**: `0-7/2` is -3 on both sides |
-| backend | `cc/back/x86_64.py` | `compiler/backend.zcr` (written in zincar) | assembly text byte-identical: agree + reject alike |
-| loading | `cc/front/loader.py` | `compiler/loader.zcr` (written in zincar) | expanded text byte-identical: agree + reject alike |
-| driver | `cc/main.py` | `compiler/main.zcr` (written in zincar) | both the artifact and `--emit=ir` are byte-identical |
-| syscall allowlist | `SYS_NAMES` in `ir/model.py` + the implementation table in `ir/interp.py` | `sys_ok` in `compiler/ir.zcr` | closed set: anything outside the five names is rejected alike, with byte-identical diagnostics (`tests/syscalls.zcr`) |
-| syscall numbers | `SYS_NUM` in `cc/back/x86_64.py` | `sys_num` in `compiler/backend.zcr` | one table for name→number on both sides; a new platform changes only these two, the layers above stay put |
-| assembler | `asm0/zincaras.py` (Python) | `compiler/as.zcr` (written in zincar) | the same `.cas` gives a byte-identical ELF; the bootstrap chain no longer depends on Python |
-| output format | ELF | Mach-O / PE via the target port | the output layer is replaceable |
+| Boundary | Independent check | What it proves |
+|---|---|---|
+| IR text | `compiler/irprint.zcr` round-trip; hand-written `.ir` examples in `tests/backend.zcr` and `tests/asm.zcr` | the text format is unambiguous and lossless |
+| diagnostic coordinates | `compiler/diag.zcr` plus negative cases in `tests/lex.zcr`, `tests/parse.zcr` and `tests/front.zcr` | after include expansion, errors point back to the original file and line |
+| lexing / parsing / lowering | layer-specific contract suites under `tests/` | accept and reject behavior stays pinned |
+| constant evaluation | compiled fixtures and `tests/acceptance.zcr` | compile time and runtime use the same integer semantics |
+| backends | `compiler/backend.zcr` / `compiler/backend_arm64.zcr` plus `tests/backend.zcr`, `tests/asm.zcr`, `tests/macho.zcr`, `tests/windows.zcr` | emitted assembly and native execution agree |
+| loading | `compiler/loader.zcr` plus `tests/loader.zcr`, `tests/front.zcr` | include expansion and module resolution stay explicit |
+| syscall allowlist | `sys_ok` in `compiler/ir.zcr` plus `tests/syscalls.zcr` | closed allowlist with byte-exact diagnostics |
+| assembler | `compiler/as.zcr` plus `tests/zincaras.zcr` and `tests/asm.zcr` | the same `.cas` gives byte-identical images |
+| output format | target backends and format suites under `tests/` | the output layer is replaceable |
 
-**The IR interpreter is the cheapest second implementation, and it is itself a debugger.**
-For the same IR: interpreter right, assembly backend wrong → the bug is in the backend. Without it you can only guess with printf.
+**The historical IR interpreter was the cheapest second implementation and served as a debugger.**
+For the same IR, an independent reference right and an assembly backend wrong points at the backend;
+without it you can only guess with printf.
 
-It has already caught three real divergences, and none of them was "someone wrote it wrong" — each was **the spec not being clear**:
+It caught three real divergences, and none of them was "someone wrote it wrong" — each was
+**the spec not being clear**:
 
-| Divergence | Backend behaviour | Interpreter behaviour | Conclusion |
+| Divergence | Backend behaviour | Independent reference | Conclusion |
 |---|---|---|---|
 | function falls off the end | append `mov rax,0; ret` | report "reached the end without ret" | spec changed: every function must end with `ret`/`jmp`, checked while parsing |
 | `alloca` in a loop | the frame is decremented once, the same address is reused | sp is decremented every time, eating the stack until it crashes | spec changed: the same `alloca` site returns the same address within one call |
@@ -153,57 +148,42 @@ Still alive after deletion = a real boundary; dead after deletion = this is the 
 
 ### Trust Anchor
 
-> The native source bootstrap is now an independent four-host cold
+> The native source bootstrap is an independent four-host cold
 > verification path. Its trusted boundary is the annotated byte root,
 > declared host loader and OS execution/signing policy, not a historical
 > production compiler. See [bootstrap and source provenance](spec/bootstrap.md).
-> The historical trust model below remains relevant to the legacy installer
-> and its independent tests during migration.
 
 > **The bootstrap chain does not create trust, it only passes it on.** Every link only guarantees "faithful translation", not "translated correctly". So one link must be off the chain.
 
-The ground is `cc/` + `asm0/` + `seed/`: a reference implementation run directly by host Python,
-plus the one **frozen snapshot** it needs to compile. They do not go through bootstrap; they are the only place in the chain that can say
-"start here". Delete them and the system still runs, but loses the ability to **reset** — after contamination there is
-nowhere to fall back to.
+The executable root is the native annotated hex seed under `bootstrap/native/` plus the shared
+Zincar-authored scalar compiler and source bridge it builds. The historical Python compiler,
+assembler and interpreter have been removed, so no host Python or prebuilt compiler is part of
+the chain. `seed/` remains as a frozen non-Python restricted reference snapshot; the executable
+cold-recovery path is `tools/bootstrap.sh` / `tools/bootstrap.ps1` driving the native replays.
 
-The existence of `seed/` lets this ground **be frozen**. Without it, `cc/` would always have to compile the latest syntax of `compiler/`
-— every new language feature would need a second implementation on the Python side, a permanent second
-compiler. With it, `cc/` only needs to compile this snapshot, and new syntax is understood by "the compiler built by the previous zincar".
-**The Python side retreats from "the other half that must stay in sync" to "the snapshot used for offline reset".**
+The native replay verifies restricted seed source reproduction, the shared compiler fixed point,
+three byte-identical production compiler generations, assembler reproduction and sample execution.
+`tools/native-trust-gates.sh` adds an independent source-root pair comparison plus capacity,
+stack, frame and guard gates. New syntax and backends go only through the native source root and
+live compiler, never through a second implementation.
 
-> **Frozen from 2026-12**: `cc/` + `asm0/` only build `seed/` and are no longer maintained to compile the current
-> `compiler/`. This is deliberate: new syntax and new backends go only through zincar's syntax ladder and are never fed back into Python.
->
-> The cost must be stated: **"rebuild from the root" can now only reset to `seed/`, not to the current
-> zincar.** If the current zincar's codegen/backend has a bug, the bootstrap chain copies it along,
-> and three identical hashes will not raise an alarm. After the freeze at least one independent referee must remain:
->
-> - **the old `zincar1` binary**: for the same input, stdout/exit codes from old and new compiler artifacts must agree;
-> - **the frozen `ir/interp.py`**: for the same IR, interpreter and machine code behave alike;
-> - **golden expected output**: `.ir`/`.cas`/artifact hashes for fixed inputs, updated explicitly when behaviour changes;
-> - **periodic rebaseline**: copy the stable `compiler/*.zcr` into `seed/` so `cc/` regains
->   a newer reference point.
->
-> **Do not** use "the Python and zincar versions are byte-identical" as a current acceptance condition any more. It is a pre-freeze
-> historical referee and now holds only for `seed/` and the frozen snapshot.
+Independent referees for changes that could be self-replicated by the chain:
 
-The cost is two disciplines (details in [`seed/README.md`](seed/README.md) and
-[`spec/bootstrap.md`](spec/bootstrap.md)): new syntax goes up the syntax ladder (implement it in old syntax
-first, bootstrap one generation, then rewrite with the new syntax); the snapshot is rebaselined regularly. `seed/` must **implement**
-the current language but need not **use** the new syntax — the two can diverge incrementally per file and per construct.
-`tests/seed.zcr` guards exactly this — it checks "cc/ can still build seed/" and "tools built from seed
-can still build compiler/", the latter being non-trivial only when snapshot and current version diverge; plus artifact comparison between seed1 and zincar1,
-which catches behaviour drift between the two transcriptions.
+- **native cold replay and exact pair comparison**: `sh tools/bootstrap.sh --cold` and
+  `./bin/zincar test --trust`;
+- **native contract suites and hand-computed expected values**: `tests/*.zcr` and
+  `tests/acceptance.zcr`;
+- **explicit golden/hash changes**: `.ir`/`.cas`/artifact comparisons, updated intentionally;
+- **periodic restricted-seed rebaseline**: only when the small bootstrap subset itself changes.
 
 Two actions must be kept apart; their cost and credibility differ by an order of magnitude:
 
 | Action | Built with | Time | What it can fix |
 |---|---|---|---|
-| **recompile from source** | the existing `zincar1` | ~0.03 s | ordinary logic bugs (frontend, backend, libraries) |
-| **rebuild from the root** | `cc/` builds `seed/` (after the freeze it can only reset to the snapshot, not build current zincar) | ~0.6 s | all of the above + bugs in the lowering layer itself + binary contamination, but only up to the snapshot state |
+| **recompile from source** | the existing `zincar1` | seconds | ordinary logic bugs (frontend, backend, libraries) |
+| **rebuild from the root** | native restricted seeds under `bootstrap/native/` build the shared scalar compiler and production fixed points | tens of seconds | all of the above + bugs in the lowering layer itself + binary contamination, down to the native root |
 
-(The times are local magnitudes, they change with the implementation; do not treat them as assertions.)
+(The times are local magnitudes; they change with the implementation; do not treat them as assertions.)
 
 Disposition table:
 
@@ -222,7 +202,7 @@ A minimal form was measured: insert code into `codegen.zcr` that "when the input
 
 | Generation | Built by | Contains the injection itself | Next generation |
 |---|---|---|---|
-| `bd1` | `cc/` | no | injects (the logic is already in the binary) |
+| `bd1` | native source root | no | injects (the logic is already in the binary) |
 | `bd2` | `bd1` | yes | injects |
 | `bd3` | `bd2` | yes | same hash as `bd2` |
 
@@ -231,32 +211,32 @@ Then **delete that block completely** from the source (`grep` is 0) and build th
 | Built by | Injection in the artifact |
 |---|---|
 | contaminated `bd2` | **yes** |
-| `cc/` | no |
+| native source root | no |
 
 Conclusion: **"the source is clean" does not mean "recompiling gives a clean binary"; a stable hash only means it stops changing from the second generation on.** Only going off-chain clears it. This is the local form of Thompson's "Reflections on Trusting Trust", not a theoretical exercise.
 
-The same boundary limits the Two-Implementation Law as well: two implementations can find **divergence**, not **errors in the consensus**. If the Python and zincar versions give the same wrong answer for the same input, every comparison is green. The injection above was caught by `driver.zcr` only because it activated on the zincar side alone (`bd1 ≠ bd2`); adding it on both sides would be all green.
+The same boundary limits the Two-Implementation Law as well: two implementations can find **divergence**, not **errors in the consensus**. If two implementations share the same wrong assumption, every comparison is green. The injection above was caught by `driver.zcr` only because it activated on the compiler side alone (`bd1 ≠ bd2`); adding it on both sides would be all green.
 
 So trust is layered; the lower you go the cheaper and weaker it gets, and all three layers are needed:
 
 ```
-hand-calculated expected values / IR interpreter   the only thing that finds "both implementations wrong together"
+hand-calculated expected values / native contract fixtures   the only thing that finds "both implementations wrong together"
        ↑
-old zincar1 / golden / pre-freeze two implementations   can find divergence
+old zincar1 / golden / independent native checks   can find divergence
        ↑
 three identical hashes (bootstrap chain)   can only find "instability"
 ```
 
-**Operational discipline (2026-12 freeze version)**: for any change to `compiler/codegen.zcr`,
+**Operational discipline**: for any change to `compiler/codegen.zcr`,
 `compiler/backend.zcr`, or the libraries they include:
 
 1. first keep the previous generation `zincar1` as an A/B reference;
-2. stdout/exit codes the new compiler produces for the same input must match the old compiler and `ir/interp.py`;
+2. stdout/exit codes the new compiler produces for the same input must match hand-written expectations and the native contract suites;
 3. golden/assembly/artifact hash changes must be intentional; read the diff;
 4. still run the three-generation hash, but it only proves determinism, **not that this change is right**.
 
-If you suspect a bug in the lowering layer/backend itself, the Python side after the freeze can no longer build current zincar:
-you can only reset from `seed/` (or the most recent rebaselined snapshot) and rebuild with the reference implementation.
+If you suspect a bug in the lowering layer/backend itself, reset from the native source root
+(`sh tools/bootstrap.sh --cold` or the Windows equivalent) and rebuild with the native seed chain.
 **You cannot just self-compile with the `zincar1` in hand, and you cannot treat "hashes converged" as clean.**
 
 ---
@@ -355,10 +335,10 @@ From the repository root, using an installed toolchain:
 
 No arguments are required. The output is one signed decimal number followed
 by LF: wall-clock time in whole milliseconds since 1970-01-01 UTC, rounded
-down. Like the old host-clock helper it can move backward; use the monotonic
+down. Like the historical host-clock helper it can move backward; use the monotonic
 clock for elapsed time. This is a developer utility, not part of bootstrap.
-To verify the script via the installed launcher, run
-`python3 -I -B tests/now_ms.py`.
+The native acceptance suite exercises it in `tests/acceptance.zcr`
+(`./bin/zincar test acceptance`).
 
 `stat -c %Y || stat -f %m` was already written both ways; no change needed.
 
@@ -377,8 +357,8 @@ Two kinds of "cannot run" must also be distinguished:
 
 ### Why Mach-O x86-64 before aarch64
 
-The current x86-64 emitters (`cc/back/x86_64.py` 456 lines, `compiler/backend.zcr` 686 lines)
-can be reused as a whole; only three things change:
+The current x86-64 emitters (`compiler/backend.zcr`, plus the matching AArch64
+and target-format layers) can be reused as a whole; only three things change:
 
 1. **object file packaging**: ELF header + program headers → Mach-O header + `LC_SEGMENT_64` (`__TEXT`
    and `__LINKEDIT`) + `LC_UNIXTHREAD` + `LC_CODE_SIGNATURE`;
@@ -411,8 +391,8 @@ about 200 lines), computed on both sides, and the referee compares it against ha
 
 The signature item also produced a lesson worth writing down: in the round function `e` should update to `d + T1`
 (FIPS 180-4), and I wrote `e + T1`. It does not error and does not crash, it just makes the digest completely wrong — and
-**the zincar side and the Python reference implementation I compared against computed the same wrong value**, because both sides copied
-the same wrong line. "Byte-identical on both sides" fails completely as a ruler here; only comparing against hashlib's standard
+**the two implementations I compared computed the same wrong value**, because both sides copied
+the same wrong line. "Byte-identical on both sides" fails completely as a ruler here; only comparing against the standard
 vectors exposes it. What two-sided comparison proves is "the implementations agree", not "the implementation is right".
 
 ### The two things the Mach-O target port hit on landing
