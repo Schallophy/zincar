@@ -80,6 +80,20 @@ fn opt_count(p, n, needle) i64 {
     return c;
 }
 
+// Keep this affine-pass fixture independent of the general inliner. The
+// reversible additions make a callee expensive to clone while preserving the
+// precise original operation and result. They count toward the general
+// inliner's separate profitability decision before affine simplification.
+fn opt_affine_pad(out, pos) i64 {
+    var q = pos;
+    var i = 0;
+    while (i < 64) {
+        q = tst_append(out, q, "y+=1; y-=1;");
+        i = i + 1;
+    }
+    return q;
+}
+
 // Extract the body of `fn <name>(` (up to the next fn or end) into out; returns length.
 fn opt_fn_body(ir, n, name, out, cap) i64 {
     let m = zcr_strlen(name);
@@ -530,7 +544,17 @@ fn main(hp, sp) i64 {
 
     tst_out("[Affine calls] Proved dynamic scalar leaves replace calls without cloning\n");
     let leaf_text = alloc(131072);
-    var leaf_len = tst_append(leaf_text, 0, "var touched: i64 = 0;\nfn flip(x:i64) i64 {return 17-x;}\nfn double(x:i64) i64 {return x+x;}\nfn divide(x:i64) i64 {return 100/x;}\nfn branch(x:i64) i64 {if x>0 {return x+3;} return x-3;}\nfn touch(x:i64) i64 {touched=x;return x;}\nfn width(x:u8) u8 {var y=x; y+=250; y+=8; return y;}\nfn copyid(x:i64) i64 {return x;}\n");
+    var leaf_len = tst_append(leaf_text, 0, "var touched: i64 = 0;\nfn flip(x:i64) i64 {return 17-x;}\nfn double(x:i64) i64 {var y=x+x;");
+    leaf_len = opt_affine_pad(leaf_text, leaf_len);
+    leaf_len = tst_append(leaf_text, leaf_len, "return y;}\nfn divide(x:i64) i64 {var y=100/x;");
+    leaf_len = opt_affine_pad(leaf_text, leaf_len);
+    leaf_len = tst_append(leaf_text, leaf_len, "return y;}\nfn branch(x:i64) i64 {var y=x;");
+    leaf_len = opt_affine_pad(leaf_text, leaf_len);
+    leaf_len = tst_append(leaf_text, leaf_len, "if y>0 {return y+3;} return y-3;}\nfn touch(x:i64) i64 {touched=x;var y=x;");
+    leaf_len = opt_affine_pad(leaf_text, leaf_len);
+    leaf_len = tst_append(leaf_text, leaf_len, "return y;}\nfn width(x:u8) u8 {var y=x; y+=250; y+=8;");
+    leaf_len = opt_affine_pad(leaf_text, leaf_len);
+    leaf_len = tst_append(leaf_text, leaf_len, "return y;}\nfn copyid(x:i64) i64 {return x;}\n");
     var leaf_i = 1;
     while (leaf_i <= 1000) {
         leaf_len = tst_append(leaf_text, leaf_len, "fn leaf_");
