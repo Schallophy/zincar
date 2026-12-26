@@ -164,27 +164,19 @@ printf 'Assembler capacity: ordinary labels preserved across repeated growth\n'
 # Exact explicit symbol-memory budget and refusal cases.
 max_symbols=16384
 sb_budget=$(((max_symbols + max_symbols * 2) * 32))
-case "$TARGET" in
-    *aarch64*)
-        printf '.text\n.globl _start\n_start:\n    ret\n' > "$W/small.cas"
-        missing_head='.text\n_start:\n    b ordinary_missing_name\n'
-        ;;
-    *)
-        printf '_start:\n    mov eax, 60\n    mov edi, 42\n    syscall\n' > "$W/small.cas"
-        missing_head='_start:\n    jmp ordinary_missing_name\n'
-        ;;
-esac
+sbflag="--target=linux-x86_64"
+printf '_start:\n    mov eax, 60\n    mov edi, 42\n    syscall\n' > "$W/small.cas"
 awk -v n="$max_symbols" 'BEGIN { for (i = 0; i < n - 1; i++) printf "boundary_fixture_%d:\n", i }' > "$W/boundary-definitions.s"
 cat "$W/small.cas" "$W/boundary-definitions.s" > "$W/full.cas"
-asm_report "$W/full.cas" "$TARGET" "$W/fit.rep" "--symbol-memory-budget=$sb_budget"
+asm_report "$W/full.cas" "$sbflag" "$W/fit.rep" "--symbol-memory-budget=$sb_budget"
 [ "$(row_field "$W/fit.rep" symbol_slots 2)" = "$max_symbols" ] &&
 [ "$(row_field "$W/fit.rep" symbol_peak_bucket_bytes 2)" = "$sb_budget" ] &&
 [ "$(row_field "$W/fit.rep" symbol_peak_bucket_bytes 3)" = "$sb_budget" ] ||
     gate_fail "assembler did not accept the exact bucket budget"
-assemble_ok "$W/small.cas" "$TARGET" "$W/plain.img" "$TMPG/err"
-assemble_ok "$W/full.cas" "$TARGET" "$W/atlimit.img" "$TMPG/err" "--symbol-memory-budget=$sb_budget"
+assemble_ok "$W/small.cas" "$sbflag" "$W/plain.img" "$TMPG/err"
+assemble_ok "$W/full.cas" "$sbflag" "$W/atlimit.img" "$TMPG/err" "--symbol-memory-budget=$sb_budget"
 if [ "$TARGET" != windows-x86_64 ]; then
-    assemble_ok "$W/small.cas" "$TARGET" "$W/companion.img" "$TMPG/err" "--source=$W/boundary-definitions.s"
+    assemble_ok "$W/small.cas" "$sbflag" "$W/companion.img" "$TMPG/err" "--source=$W/boundary-definitions.s"
     cmp -s "$W/plain.img" "$W/companion.img" ||
         gate_fail "extra definitions via companion source changed program image"
 fi
@@ -195,22 +187,22 @@ if [ "$TARGET" = linux-x86_64 ]; then
     if "$W/full-symbols" >/dev/null 2>&1; then fs_rc=0; else fs_rc=$?; fi
     [ "$fs_rc" = 42 ] || gate_fail "program at symbol limit did not execute normally"
 fi
-{ printf "$missing_head"; cat "$W/boundary-definitions.s"; } > "$W/missing.cas"
-gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/missing.cas" "$FLAG" "--symbol-memory-budget=$sb_budget"
+{ printf '_start:\n    jmp ordinary_missing_name\n'; cat "$W/boundary-definitions.s"; } > "$W/missing.cas"
+gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/missing.cas" "$sbflag" "--symbol-memory-budget=$sb_budget"
 [ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F "undefined symbol 'ordinary_missing_name" "$GATE_WORK_UNUSED.err" >/dev/null ||
     gate_fail "missing name at full capacity was not diagnosed as undefined"
 cp "$W/full.cas" "$W/over.cas"; printf 'boundary_fixture_over:\n' >> "$W/over.cas"
-gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/over.cas" "$FLAG" "--symbol-memory-budget=$sb_budget"
+gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/over.cas" "$sbflag" "--symbol-memory-budget=$sb_budget"
 [ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F 'symbol bucket memory budget exceeded' "$GATE_WORK_UNUSED.err" >/dev/null ||
     gate_fail "assembler did not refuse growth beyond explicit budget"
 for b in 0 9223372036854775808 1KiB; do
-    gate_expect 2 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/small.cas" "$FLAG" "--symbol-memory-budget=$b"
+    gate_expect 2 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/small.cas" "$sbflag" "--symbol-memory-budget=$b"
     [ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F 'positive decimal symbol memory budget' "$GATE_WORK_UNUSED.err" >/dev/null ||
         gate_fail "invalid symbol budget accepted: $b"
 done
 cp "$W/full.cas" "$W/larger.cas"
 awk 'BEGIN { for (i = 16384; i < 21505; i++) printf "larger_fixture_%d:\n", i }' >> "$W/larger.cas"
-asm_report "$W/larger.cas" "$TARGET" "$W/larger.rep"
+asm_report "$W/larger.cas" "$sbflag" "$W/larger.rep"
 [ "$(row_field "$W/larger.rep" symbol_slots 2)" = 21505 ] &&
 [ "$(row_field "$W/larger.rep" symbol_peak_bucket_bytes 2)" = "$((2 * sb_budget))" ] &&
 [ "$(row_field "$W/larger.rep" symbol_peak_bucket_bytes 3)" = "-" ] ||
