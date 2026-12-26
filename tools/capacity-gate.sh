@@ -164,7 +164,8 @@ printf 'Assembler capacity: ordinary labels preserved across repeated growth\n'
 # Exact explicit symbol-memory budget and refusal cases.
 max_symbols=16384
 sb_budget=$(((max_symbols + max_symbols * 2) * 32))
-sbflag="--target=linux-x86_64"
+sbflag="linux-x86_64"
+sbflag_arg="--target=linux-x86_64"
 printf '_start:\n    mov eax, 60\n    mov edi, 42\n    syscall\n' > "$W/small.cas"
 awk -v n="$max_symbols" 'BEGIN { for (i = 0; i < n - 1; i++) printf "boundary_fixture_%d:\n", i }' > "$W/boundary-definitions.s"
 cat "$W/small.cas" "$W/boundary-definitions.s" > "$W/full.cas"
@@ -188,15 +189,15 @@ if [ "$TARGET" = linux-x86_64 ]; then
     [ "$fs_rc" = 42 ] || gate_fail "program at symbol limit did not execute normally"
 fi
 { printf '_start:\n    jmp ordinary_missing_name\n'; cat "$W/boundary-definitions.s"; } > "$W/missing.cas"
-gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/missing.cas" "$sbflag" "--symbol-memory-budget=$sb_budget"
+gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/missing.cas" "$sbflag_arg" "--symbol-memory-budget=$sb_budget"
 [ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F "undefined symbol 'ordinary_missing_name" "$GATE_WORK_UNUSED.err" >/dev/null ||
     gate_fail "missing name at full capacity was not diagnosed as undefined"
 cp "$W/full.cas" "$W/over.cas"; printf 'boundary_fixture_over:\n' >> "$W/over.cas"
-gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/over.cas" "$sbflag" "--symbol-memory-budget=$sb_budget"
+gate_expect 1 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/over.cas" "$sbflag_arg" "--symbol-memory-budget=$sb_budget"
 [ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F 'symbol bucket memory budget exceeded' "$GATE_WORK_UNUSED.err" >/dev/null ||
     gate_fail "assembler did not refuse growth beyond explicit budget"
 for b in 0 9223372036854775808 1KiB; do
-    gate_expect 2 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/small.cas" "$sbflag" "--symbol-memory-budget=$b"
+    gate_expect 2 "$GATE_WORK_UNUSED.out" "$GATE_WORK_UNUSED.err" "$ASSEMBLER" "$W/small.cas" "$sbflag_arg" "--symbol-memory-budget=$b"
     [ ! -s "$GATE_WORK_UNUSED.out" ] && grep -F 'positive decimal symbol memory budget' "$GATE_WORK_UNUSED.err" >/dev/null ||
         gate_fail "invalid symbol budget accepted: $b"
 done
