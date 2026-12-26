@@ -56,10 +56,21 @@ INTEL_DOWNSTREAM_TESTS = frozenset({
     b"tests/owned_file.py", b"tests/raw_handle_authority.py",
     b"tests/syscalls.zcr", b"tests/windows_dir.zcr",
 })
+# An optimized compiler is itself an optimizer input. A predecessor built
+# before an optimizer change can legitimately emit different compiler bytes
+# from the current compiler, even when the new compiler reaches a fixed point.
+# The fast verifier requires all first-generation bytes to agree, so require
+# independent source-root convergence for these changes instead of weakening
+# that equality or accepting an old optimized tool as the new fixed point.
+OPTIMIZER_SELF_HOST_INPUTS = frozenset({
+    b"compiler/main_core.zcr", b"compiler/opt.zcr", b"compiler/dce.zcr",
+    b"compiler/inline.zcr", b"compiler/licm.zcr", b"compiler/ind.zcr",
+    b"compiler/cfg.zcr", b"compiler/regalloc.zcr",
+})
 INTEL_PROTECTED_LIVE = frozenset({
     b"compiler/limits.zcr", b"lib/sha256.zcr", b"lib/source.zcr",
     b"tests/fixtures/macho-intel/seed-abi.zcr",
-})
+}) | OPTIMIZER_SELF_HOST_INPUTS
 
 # The frozen predecessor manifest hashes these source inputs, and the trusted
 # verifier runs the remaining bootstrap and policy gates from the checkout.
@@ -86,7 +97,7 @@ COLD_PATHS = frozenset({
     b"tools/native-trust-gates.sh", b"tools/checkout-bootstrap-cache.sh",
     b"tests/windows-native.cmd", b"tests/build.zcr", b"tests/lib/build_fixture.py",
     b"tests/runner.zcr", b"tests/lib/suite.zcr",
-})
+}) | OPTIMIZER_SELF_HOST_INPUTS
 
 
 def cold_path(path):
