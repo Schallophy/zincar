@@ -243,7 +243,9 @@ rename, open, create, append and exclusive create) live in
 `tools/windows_file_ops.zcr`. The formatter shares the same Win32 open call
 and dynamically sized conversion while retaining its error mapping. File
 attribute queries and normalization are also implemented in Zincar; only
-writing the existing caller-owned stat record remains in the C adapter.
+writing the existing caller-owned stat record remains in the C adapter. The
+shared two-pass current-directory query is also in Zincar; the wide and UTF-8
+allocations retain their original C ownership and conversion contract.
 Process ID, one-shot sleep, monotonic and realtime Win32 clock queries live
 in `tools/windows_host_clock.zcr`; only the existing raw realtime record
 copy remains in the C boundary.

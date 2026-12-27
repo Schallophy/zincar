@@ -5,9 +5,13 @@ module windows_file_ops
 use windows_io_policy
 
 extern "C" opaque WidePath;
+extern "C" opaque Utf8Path;
 extern "C" unsafe fn zc_host_win_path_acquire(path: i64) self::WidePath;
 extern "C" unsafe fn zc_host_win_path_acquire_text(path: cstr) self::WidePath;
 extern "C" unsafe fn zc_host_win_path_release(path: self::WidePath) void;
+extern "C" unsafe fn zc_host_win_alloc_wide(count: u32) self::WidePath;
+extern "C" unsafe fn zc_host_win_utf8_from_wide(path: self::WidePath) self::Utf8Path;
+extern "C" unsafe fn GetCurrentDirectoryW(count: u32, path: self::WidePath) u32;
 extern "C" unsafe fn DeleteFileW(path: self::WidePath) i32;
 extern "C" unsafe fn CreateDirectoryW(path: self::WidePath, security: i64) i32;
 extern "C" unsafe fn SetCurrentDirectoryW(path: self::WidePath) i32;
@@ -142,4 +146,22 @@ pub export "C" unsafe fn zc_host_stat(path: i64, out: i64) i64 {
         windows_io_policy::filetime_seconds(ticks),
         windows_io_policy::filetime_nanoseconds(ticks))
     return 0
+}
+
+// Keep both CLI and hosted getcwd on the same two-pass Win32 query.
+// The conversion adapter retains allocation ownership. On success the UTF-8
+// result follows the existing C caller contract; every wide token is released.
+pub export "C" unsafe fn zc_host_win_current_directory_utf8() self::Utf8Path {
+    let need: u32 = GetCurrentDirectoryW(0u32, 0)
+    if need == 0 { return 0; }
+    let wide = zc_host_win_alloc_wide(need)
+    if wide == 0 { return 0; }
+    let got: u32 = GetCurrentDirectoryW(need, wide)
+    if got == 0 || got >= need {
+        zc_host_win_path_release(wide)
+        return 0
+    }
+    let result = zc_host_win_utf8_from_wide(wide)
+    zc_host_win_path_release(wide)
+    return result
 }

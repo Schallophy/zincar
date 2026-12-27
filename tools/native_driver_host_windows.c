@@ -137,20 +137,16 @@ void zc_host_win_path_release(wchar_t *path) {
     free(path);
 }
 
-static char *nd_getcwd_utf8(void) {
-    DWORD need = GetCurrentDirectoryW(0, NULL);
-    if (need == 0) { return NULL; }
-    wchar_t *w = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
-    if (w == NULL) { return NULL; }
-    DWORD got = GetCurrentDirectoryW(need, w);
-    if (got == 0 || got >= need) {
-        free(w);
-        return NULL;
-    }
-    char *s = nd_utf8_from_wide(w);
-    free(w);
-    return s;
+wchar_t *zc_host_win_alloc_wide(uint32_t count) {
+    return (wchar_t *)malloc((size_t)count * sizeof(wchar_t));
 }
+
+char *zc_host_win_utf8_from_wide(const wchar_t *path) {
+    return nd_utf8_from_wide(path);
+}
+
+/* Win32 query in Zincar; returned UTF-8 remains owned by the C caller. */
+extern char *zc_host_win_current_directory_utf8(void);
 
 static char *nd_cat3(const char *a, const char *b, const char *c) {
     size_t na = strlen(a), nb = strlen(b), nc = c ? strlen(c) : 0;
@@ -296,7 +292,7 @@ void zc_host_win_stat_write(int64_t out, int64_t mode, int64_t size,
 int64_t zc_host_getcwd(int64_t buf, int64_t cap) {
     if (buf == 0) { return -14; }
     if (cap < 1024) { return -34; }
-    char *cwd = nd_getcwd_utf8();
+    char *cwd = zc_host_win_current_directory_utf8();
     if (cwd == NULL) { return -5; }
     size_t n = strlen(cwd);
     if (n + 1 > (size_t)cap) {
@@ -676,7 +672,7 @@ static int nd_build_command(int argc, char **argv) {
         }
     }
 
-    char *cwd = nd_getcwd_utf8();
+    char *cwd = zc_host_win_current_directory_utf8();
     if (cwd == NULL) {
         free(owned_out);
         nd_free_build_opts(&o);
@@ -1196,7 +1192,7 @@ static int nd_run_command(int argc, char **argv, wchar_t **wargv) {
                       "execute the artifact");
     }
 
-    char *cwd = nd_getcwd_utf8();
+    char *cwd = zc_host_win_current_directory_utf8();
     if (cwd == NULL) { return nd_fail("cannot determine current directory"); }
     char *cwd_flag = nd_cat3("--source-cwd=", cwd, NULL);
     if (cwd_flag == NULL) { return nd_fail("out of memory"); }

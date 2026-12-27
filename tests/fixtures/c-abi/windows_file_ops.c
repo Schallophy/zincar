@@ -14,6 +14,7 @@ extern int64_t z_test_create(int64_t, int64_t);
 extern int64_t z_test_append(int64_t, int64_t);
 extern int64_t z_test_exclusive(int64_t);
 extern int64_t z_test_stat(int64_t, int64_t);
+extern void *zc_host_win_current_directory_utf8(void);
 
 static int path_a, path_b;
 static unsigned acquired, released, called, bad;
@@ -30,6 +31,9 @@ _Static_assert(offsetof(FileAttributeData, size_high) == 28, "size offset");
 static FileAttributeData attributes;
 static int64_t stat_result[4];
 static unsigned stat_written;
+static uint32_t cwd_need, cwd_got;
+static unsigned cwd_calls, cwd_converted, cwd_alloc_ok, cwd_convert_ok;
+static char cwd_utf8;
 
 static void reset(uint32_t error) {
     acquired = released = called = bad = live_a = live_b = 0;
@@ -38,6 +42,8 @@ static void reset(uint32_t error) {
     expected_access = expected_disposition = stat_written = 0;
     memset(&attributes, 0, sizeof(attributes));
     memset(stat_result, 0, sizeof(stat_result));
+    cwd_need = cwd_got = cwd_calls = cwd_converted = 0;
+    cwd_alloc_ok = cwd_convert_ok = 1;
 }
 
 void *zc_host_win_path_acquire(int64_t path) {
@@ -108,6 +114,30 @@ void zc_host_win_stat_write(int64_t out, int64_t mode, int64_t size,
     stat_result[1] = size;
     stat_result[2] = seconds;
     stat_result[3] = nanoseconds;
+}
+
+uint32_t GetCurrentDirectoryW(uint32_t count, void *path) {
+    ++cwd_calls;
+    if (cwd_calls == 1) {
+        if (count || path) { ++bad; }
+        return cwd_need;
+    }
+    if (cwd_calls != 2 || count != cwd_need || path != &path_a || !live_a) { ++bad; }
+    return cwd_got;
+}
+
+void *zc_host_win_alloc_wide(uint32_t count) {
+    if (count != cwd_need || !count || live_a || cwd_calls != 1) { ++bad; }
+    ++acquired;
+    if (!cwd_alloc_ok) { return 0; }
+    live_a = 1;
+    return &path_a;
+}
+
+void *zc_host_win_utf8_from_wide(void *path) {
+    ++cwd_converted;
+    if (path != &path_a || !live_a || cwd_calls != 2 || cwd_converted != 1) { ++bad; }
+    return cwd_convert_ok ? &cwd_utf8 : 0;
 }
 
 uint32_t GetLastError(void) { return last_error; }
@@ -223,5 +253,27 @@ int main(void) {
     if (!checked(z_test_stat(1, 0), -22, 0, 0, 0) || stat_written) { return 39; }
     reset(0);
     if (!checked(z_test_stat(3, 10), -22, 1, 0, 0) || stat_written) { return 40; }
+    reset(0);
+    if (zc_host_win_current_directory_utf8() || cwd_calls != 1 || acquired ||
+        released || cwd_converted || bad) { return 41; }
+    reset(0); cwd_need = 10; cwd_alloc_ok = 0;
+    if (zc_host_win_current_directory_utf8() || cwd_calls != 1 || acquired != 1 ||
+        released || cwd_converted || bad) { return 42; }
+    reset(0); cwd_need = 10; cwd_got = 0;
+    if (zc_host_win_current_directory_utf8() || cwd_calls != 2 || acquired != 1 ||
+        released != 1 || cwd_converted || live_a || bad) { return 43; }
+    reset(0); cwd_need = 10; cwd_got = 10;
+    if (zc_host_win_current_directory_utf8() || cwd_calls != 2 || acquired != 1 ||
+        released != 1 || cwd_converted || live_a || bad) { return 44; }
+    reset(0); cwd_need = 10; cwd_got = 12;
+    if (zc_host_win_current_directory_utf8() || cwd_calls != 2 || acquired != 1 ||
+        released != 1 || cwd_converted || live_a || bad) { return 45; }
+    reset(0); cwd_need = 10; cwd_got = 9; cwd_convert_ok = 0;
+    if (zc_host_win_current_directory_utf8() || cwd_calls != 2 || acquired != 1 ||
+        released != 1 || cwd_converted != 1 || live_a || bad) { return 46; }
+    reset(0); cwd_need = 10000; cwd_got = 9999;
+    if (zc_host_win_current_directory_utf8() != &cwd_utf8 || cwd_calls != 2 || acquired != 1 ||
+        released != 1 || cwd_converted != 1 || live_a || bad) { return 47; }
+
     return 0;
 }
