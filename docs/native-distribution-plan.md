@@ -62,11 +62,13 @@ historical anchor. For direct source installation into an existing directory
 on PATH, use:
 
 ```sh
-sh tools/package-native.sh install --from-source <existing-PATH-directory>
+sh tools/bootstrap.sh --install-to <existing-PATH-directory>
 ```
 
 The command builds and verifies the same native source package in a private
 temporary directory, publishes only the executable, and discards that package.
+No separate `--cold` step is needed. Use `--verbose` with the bootstrap entry
+for the full build transcript and package fingerprints.
 To retain a reproducibility package instead, use the separate commands:
 
 ```sh

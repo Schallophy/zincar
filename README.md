@@ -11,19 +11,25 @@ For Linux x86-64, Apple Silicon and Windows x64 (Git Bash with PowerShell 7),
 build and install the standalone executable directly from the auditable native
 source root. Clang is required only to build and link the hosted driver at
 build time; Windows also needs lld and the Windows SDK. Neither Python nor
-a prior Zincar compiler is required. Choose an existing directory on PATH,
-or create one for the executable:
+a prior Zincar compiler is required. Clone the repository and choose a directory
+for the executable:
 
 ```sh
+git clone https://github.com/Schallophy/zincar.git
+cd zincar
 mkdir -p "$HOME/.local/bin"
-sh tools/package-native.sh install --from-source "$HOME/.local/bin"
+sh tools/bootstrap.sh --install-to "$HOME/.local/bin"
 ```
 
-The command verifies the native cold toolchain and package, installs only
-`zincar` (`zincar.exe` on Windows), and discards the temporary package. It
-never changes PATH or replaces a different file. Run `zincar check`,
-`zincar build` or `zincar run` if the chosen directory is on PATH; otherwise
-invoke the installed executable by its full path. See the
+This one command performs a full cold bootstrap, verifies the native package,
+installs only `zincar` (`zincar.exe` on Windows), and discards the temporary
+package. There is no need to run `--cold` first. Add `--verbose` for the full
+build transcript and fingerprints. The installer never changes PATH or replaces
+a different file. If the chosen directory is not on PATH, use the full path or
+add it to the current shell with `export PATH="$HOME/.local/bin:$PATH"`.
+Run `zincar check`, `zincar build` or `zincar run`. `zincar --version` reports the
+packaged version and host target; unversioned development binaries report
+`development`. See the
 [native distribution prerequisites](docs/native-distribution-plan.md) for
 packaging and supported commands.
 
@@ -152,7 +158,8 @@ and `--verbose` (`-VerboseOutput`) for detailed output. The exported checksum
 manifest covers both tools and the hash list of the exact staged text inputs.
 Cold verification does not install the multi-command CLI or JIT.
 
-The historical production snapshots and lock have been retired. To install
+The historical production snapshots and lock have been retired. For a standalone
+installation, use `--install-to DIRECTORY` as shown above. To install
 checkout-local development tools and JIT, use `sh tools/bootstrap.sh --install`
 on POSIX or `pwsh -NoProfile -File tools/bootstrap.ps1 -Install` on Windows.
 The installed toolchain is generated from verified current sources; the cold

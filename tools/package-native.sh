@@ -27,7 +27,7 @@
 set -eu
 
 usage() {
-    echo 'Usage: sh tools/package-native.sh build [--from-source] [OUT_DIR]' >&2
+    echo 'Usage: sh tools/package-native.sh [--verbose] build [--from-source] [OUT_DIR]' >&2
     echo '       sh tools/package-native.sh verify PACKAGE_DIR' >&2
     echo '       sh tools/package-native.sh install PACKAGE_DIR BIN_DIRECTORY' >&2
     echo '       sh tools/package-native.sh install --from-source BIN_DIRECTORY' >&2
@@ -39,6 +39,12 @@ fail() {
     exit 1
 }
 
+verbose=0
+brief=0
+case "${1-}" in
+    --verbose) verbose=1; shift ;;
+    --brief) brief=1; shift ;; # Internal ephemeral package presentation.
+esac
 case "${1-}" in
     build|verify|install) ;;
     -h|--help|'') usage ;;
@@ -66,16 +72,24 @@ esac
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
 cd "$root"
+package_self() {
+    if [ "$verbose" = 1 ]; then sh tools/package-native.sh --verbose "$@"
+    else sh tools/package-native.sh --brief "$@"
+    fi
+}
 if [ "$mode" = install ] && [ "$from_source" -eq 1 ]; then
+    start=$(date +%s)
     [ -d "$install_arg" ] && [ ! -L "$install_arg" ] || fail 'installation directory must already exist and must not be a symbolic link'
     install_dir=$(CDPATH= cd -- "$install_arg" && pwd -P)
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/zincar-source-install.XXXXXX")
     trap 'rm -rf -- "$scratch"' EXIT
     trap 'exit 1' HUP INT TERM
-    sh tools/package-native.sh build --from-source "$scratch/dist"
+    echo "Installing standalone Zincar from current sources..."
+    package_self build --from-source "$scratch/dist"
     set -- "$scratch"/dist/zincar-native-*
     [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || fail 'expected one newly built package'
-    sh tools/package-native.sh install "$1" "$install_dir"
+    package_self install "$1" "$install_dir"
+    printf 'Installation completed in %ss.\n' "$(($(date +%s) - start))"
     exit 0
 fi
 if [ "$mode" = build ] && [ ! -f compiler/main_core.zcr ]; then
@@ -519,9 +533,15 @@ if [ "$mode" = build ]; then
         tools_dir="$source_work/verified"
         if [ "$target" = windows-x86_64 ]; then
             select_package_pwsh
-            "$package_pwsh" -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" -Toolchain "$(cygpath -m "$tools_dir")"
+            if [ "$verbose" = 1 ]; then
+                "$package_pwsh" -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" -Toolchain "$(cygpath -m "$tools_dir")" -VerboseOutput
+            else
+                "$package_pwsh" -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" -Toolchain "$(cygpath -m "$tools_dir")"
+            fi
         else
-            sh tools/bootstrap.sh --toolchain "$tools_dir"
+            if [ "$verbose" = 1 ]; then sh tools/bootstrap.sh --toolchain "$tools_dir" --verbose
+            else sh tools/bootstrap.sh --toolchain "$tools_dir"
+            fi
         fi
         # Only the three known files belong in the export checksum manifest.
         expected=$(printf '%s\n' "zincar1$suffix" "zincar-as$suffix" SOURCE_SHA256SUMS | LC_ALL=C sort)
@@ -630,6 +650,7 @@ if [ "$mode" = build ]; then
     else
         cwd_arg="$root"
     fi
+    echo "  Building standalone CLI ($target)..."
     "$c1" "$entry" "--target=$target" "$emit" --c-abi $extra \
         "--source-cwd=$cwd_arg" \
         "--module-source=$core" \
@@ -644,13 +665,13 @@ if [ "$mode" = build ]; then
     out_exe="$stage/bin/$exe_name"
     case "$target" in
         linux-x86_64)
-            "$clang" -O2 -c "$host" -o "$stage/work/host.o"
+            "$clang" -O2 "-DND_BUILD_VERSION=\"$version\"" -c "$host" -o "$stage/work/host.o"
             "$clang" -c "$driver_s" -o "$stage/work/driver.o"
             "$clang" -static -Wl,-z,noexecstack -Wl,--build-id=none \
                 "$stage/work/host.o" "$stage/work/driver.o" -o "$out_exe"
             ;;
         macos-aarch64)
-            "$clang" -O2 -c "$host" -o "$stage/work/host.o"
+            "$clang" -O2 "-DND_BUILD_VERSION=\"$version\"" -c "$host" -o "$stage/work/host.o"
             "$clang" -c "$driver_s" -o "$stage/work/driver.o"
             "$clang" "$stage/work/host.o" "$stage/work/driver.o" -o "$out_exe"
             ;;
@@ -666,7 +687,7 @@ if [ "$mode" = build ]; then
                 TMPDIR=$(cygpath -u "$stage/work")
                 export TMP TEMP TMPDIR
             fi
-            package_windows_clang "$win_host" "$win_host_obj" -O2
+            package_windows_clang "$win_host" "$win_host_obj" -O2 "-DND_BUILD_VERSION=\"$version\""
             package_windows_clang "$win_driver" "$win_driver_obj"
             package_windows_link "$win_out" "$win_host_obj" "$win_driver_obj"
             ;;
@@ -723,10 +744,15 @@ if [ "$mode" = build ]; then
     mv "$stage" "$pkg"
     if [ -n "$source_work" ]; then rm -rf -- "$source_work"; fi
     trap - EXIT HUP INT TERM
-    echo "Packaged $pkg"
-    echo "  version=$version target=$target commit=$commit anchor=$anchor"
-    echo "  toolchain=$toolchain"
-    echo "  sha256=$exe_sha ($exe_rel)"
+    echo "  Standalone CLI built."
+    if [ "$brief" = 0 ]; then
+        echo "Packaged $pkg"
+        echo "  version=$version target=$target commit=$commit anchor=$anchor"
+        echo "  toolchain=$toolchain"
+        echo "  sha256=$exe_sha ($exe_rel)"
+    else
+        echo "  Temporary source package ready ($target)."
+    fi
     exit 0
 fi
 
@@ -781,9 +807,12 @@ fi
 expected_sha=$(awk -v f="$m_exec" '$2 == f { print $1 }' "$pkg/SHA256SUMS")
 actual_sha=$(sha256_file "$pkg/$m_exec")
 [ -n "$expected_sha" ] && [ "$expected_sha" = "$actual_sha" ] || fail 'manifest executable hash mismatch'
-echo "Verified package: $pkg"
-echo "  version=$m_version target=$m_target commit=$m_commit anchor=$m_anchor"
-echo "  sha256=$actual_sha ($m_exec)"
+echo "  Package checksums and provenance verified ($m_target)."
+if [ "$brief" = 0 ]; then
+    echo "Verified package: $pkg"
+    echo "  version=$m_version target=$m_target commit=$m_commit anchor=$m_anchor"
+    echo "  sha256=$actual_sha ($m_exec)"
+fi
 if [ "$m_target" != "$target" ]; then
     [ "$mode" != install ] || fail "package target $m_target does not match host $target"
     echo "Checksum verification only: package target $m_target does not match host $target"
@@ -803,6 +832,7 @@ if [ "$mode" = install ]; then
     fi
 fi
 
+echo "  Testing standalone CLI outside the checkout..."
 work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-native-verify.XXXXXX")
 cleanup_verify() {
     rm -rf -- "$work"
@@ -864,6 +894,12 @@ run_driver() {
 
 run_driver --help > "$work/out" || fail 'clean help failed'
 grep -F 'zincar fmt ' "$work/out" >/dev/null || fail 'clean help did not list fmt'
+grep -F 'zincar --version' "$work/out" >/dev/null || fail 'clean help did not list version'
+for version_flag in --version -V; do
+    run_driver "$version_flag" > "$work/out" 2> "$work/err" || fail 'clean version failed'
+    [ "$(cat "$work/out")" = "zincar $m_version ($m_target)" ] &&
+        [ ! -s "$work/err" ] || fail 'clean version did not match the package manifest'
+done
 printf 'fn f(){return 1;}\n' > "$work/work/format me.zcr"
 status=0
 run_driver fmt --check 'format me.zcr' > "$work/out" 2> "$work/err" || status=$?

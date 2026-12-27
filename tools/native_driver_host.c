@@ -142,6 +142,10 @@ __asm__(
     "  ret\n");
 #endif
 
+#ifndef ND_BUILD_VERSION
+#define ND_BUILD_VERSION "development"
+#endif
+
 /* ---------------------------------------------------------------- diagnostics */
 
 static void nd_eprintf(const char *fmt, ...) {
@@ -183,6 +187,7 @@ static int nd_usage(int success) {
 #ifndef ND_MACOS_INTEL
     fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
 #endif
+    fprintf(out, "       zincar --version\n");
     fprintf(out, "       --module-source PATH        register an explicit local module source\n");
     fprintf(out, "       --stack=NMiB|compiler|auto   native stack reserve\n");
     fprintf(out, "       --stack-guard                bound user program stack use\n");
@@ -1748,6 +1753,10 @@ static int nd_run_command(int argc, char **argv) {
 /* ---------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        puts("zincar " ND_BUILD_VERSION " (" ND_HOST_TARGET ")");
+        return 0;
+    }
     if (argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
         return nd_usage(1);
     }

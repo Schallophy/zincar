@@ -6,6 +6,9 @@
 
 ## Native source bootstrap
 
+Standalone installation on Linux x86-64, Apple Silicon and Windows x64 (Git
+Bash) is `sh tools/bootstrap.sh --install-to DIRECTORY`. This runs the same
+cold verification before packaging; `--cold` alone is verification only.
 The primary developer and installation entries are Python-free:
 `sh tools/bootstrap.sh --cold` / `sh tools/bootstrap.sh --install` on Linux
 x86-64, macOS arm64 and macOS x86-64, and

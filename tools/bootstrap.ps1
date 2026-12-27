@@ -464,26 +464,30 @@ try {
     }
     $native = Join-Path $staged 'bootstrap/native'
     $log = Join-Path $work 'build.log'
+    # Stream real milestones while retaining full output for failures and verbose mode.
+    $showProgress = { if ($VerboseOutput -or "$_" -match '^PASS:|^PRODUCTION SOURCE BRIDGE PASS:|^  Native root and restricted seed verified|^  Direct source bridge passed|^  Source rebuild passed:') { $_ } }
     try {
         if ($Audit) {
             Write-Output '  Replaying two independent cold roots...'
-            & (Join-Path $native 'tests/replay_seed0_windows_x64.ps1') *> $log
+            & (Join-Path $native 'tests/replay_seed0_windows_x64.ps1') *>&1 | Tee-Object -FilePath $log | ForEach-Object $showProgress
         } else {
             Write-Output '  Rebuilding and checking the native compiler and assembler...'
             if ($dest -eq '') { $dest = Join-Path $work 'verified' }
-            & (Join-Path $native 'build-native.ps1') -OutputDirectory $dest -InputManifest $sourceManifest *> $log
+            & (Join-Path $native 'build-native.ps1') -OutputDirectory $dest -InputManifest $sourceManifest *>&1 | Tee-Object -FilePath $log | ForEach-Object $showProgress
         }
     }
     catch {
         if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Write-Output }
         throw
     }
-    if ($VerboseOutput) { Get-Content -LiteralPath $log | Write-Output }
     if ($Install) {
         $release = Install-ZincarWindowsTools $dest $work $installTools
         Write-Output "Installed verified Windows tools in $release"
     }
-    elseif ($Toolchain -ne '') { Write-Output "  Verified tools: $dest" }
+    elseif ($Toolchain -ne '') {
+        Write-Output '  Verified compiler and assembler export.'
+        if ($VerboseOutput) { Write-Output "  Output: $dest" }
+    }
     else { Write-Output '  Compiler and assembler fixed points verified; no tools installed.' }
     Write-Output "  Finished in $([Math]::Round($clock.Elapsed.TotalSeconds,2))s."
 }
