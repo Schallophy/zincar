@@ -1,6 +1,6 @@
-/* Foreign adapter contract for the production Windows path operations.
- * No access to files: tokens represent converter-owned paths. Deliberately
- * overwrite last error upon release to verify it was captured beforehand. */
+/* Test production hosted Win32 file operations. Windows uses real scratch
+ * files and system calls; other hosts use deterministic foreign adapters
+ * below to check every success, error and conversion ownership path. */
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -16,6 +16,124 @@ extern int64_t z_test_exclusive(int64_t);
 extern int64_t z_test_stat(int64_t, int64_t);
 extern void *zc_host_win_current_directory_utf8(void);
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+// The fixture supplies the same conversion/ownership contract as the hosted
+// CLI, but leaves the actual Win32 operations to the linked Zincar module.
+void *zc_host_win_alloc_wide(uint32_t count) {
+    return malloc((size_t)count * sizeof(wchar_t));
+}
+void *zc_host_win_path_acquire_text(const char *path) {
+    if (!path) { return NULL; }
+    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (n <= 0) { return NULL; }
+    wchar_t *wide = zc_host_win_alloc_wide((uint32_t)n);
+    if (!wide) { return NULL; }
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, n) <= 0) {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+void *zc_host_win_path_acquire(int64_t path) {
+    return zc_host_win_path_acquire_text((const char *)(uintptr_t)path);
+}
+void zc_host_win_path_release(void *path) { free(path); }
+void *zc_host_win_utf8_from_wide(const wchar_t *path) {
+    if (!path) { return NULL; }
+    int n = WideCharToMultiByte(CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) { return NULL; }
+    char *text = malloc((size_t)n);
+    if (!text) { return NULL; }
+    if (WideCharToMultiByte(CP_UTF8, 0, path, -1, text, n, NULL, NULL) <= 0) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+void zc_host_win_stat_write(int64_t out, int64_t mode, int64_t size,
+                            int64_t seconds, int64_t nanoseconds) {
+    int64_t *record = (int64_t *)(uintptr_t)out;
+    record[0] = mode; record[1] = size; record[2] = seconds; record[3] = nanoseconds;
+}
+static int64_t path_arg(const char *path) { return (int64_t)(uintptr_t)path; }
+static int write_and_close(int64_t fd, char ch) {
+    if (fd < 0) { return 0; }
+    HANDLE h = (HANDLE)(uintptr_t)fd;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, &ch, 1, &written, NULL);
+    BOOL closed = CloseHandle(h);
+    return ok && written == 1 && closed;
+}
+
+int main(void) {
+    char *original = zc_host_win_current_directory_utf8();
+    if (!original) { return 1; }
+    char dir[80];
+    if (snprintf(dir, sizeof(dir), "out/host-ops-%lu", (unsigned long)GetCurrentProcessId()) < 0) {
+        free(original); return 2;
+    }
+    if (z_test_mkdir(path_arg(dir), 0755) != 0) { free(original); return 3; }
+    if (z_test_mkdir(path_arg(dir), 0755) != -17) { free(original); return 4; }
+    if (z_test_chdir(path_arg(dir)) != 0) { free(original); return 5; }
+    int status = 0;
+    const char *source = "source-\xE2\x98\x83.txt";
+    const char *target = "target.txt";
+    char *current = zc_host_win_current_directory_utf8();
+    if (!current || strcmp(original, current) == 0) { status = 6; }
+    free(current);
+    if (status) { goto done; }
+
+    if (!write_and_close(z_test_create(path_arg(source), 0600), 'a')) { status = 7; goto done; }
+    if (!write_and_close(z_test_append(path_arg(source), 0600), 'b')) { status = 8; goto done; }
+    if (!write_and_close(z_test_append(path_arg(source), 0600), 'c')) { status = 9; goto done; }
+    if (!write_and_close(z_test_create(path_arg(target), 0600), 'x')) { status = 10; goto done; }
+    if (z_test_rename(path_arg(source), path_arg(target)) != 0) { status = 11; goto done; }
+    if (z_test_open(path_arg(source), 0) != -2) { status = 12; goto done; }
+    if (z_test_open(path_arg(target), 3) != -22) { status = 13; goto done; }
+
+    int64_t fd = z_test_open(path_arg(target), 0);
+    if (fd < 0) { status = 14; goto done; }
+    char data[3]; DWORD got = 0;
+    HANDLE h = (HANDLE)(uintptr_t)fd;
+    BOOL read_ok = ReadFile(h, data, sizeof(data), &got, NULL);
+    BOOL close_ok = CloseHandle(h);
+    if (!read_ok || !close_ok || got != sizeof(data) || memcmp(data, "abc", 3) != 0) {
+        status = 15; goto done;
+    }
+    int64_t stat_record[4] = {0, 0, 0, 0};
+    if (z_test_stat(path_arg(target), (int64_t)(uintptr_t)stat_record) != 0 ||
+        stat_record[0] != 33188 || stat_record[1] != 3 ||
+        stat_record[2] <= 0 || stat_record[3] < 0 || stat_record[3] >= 1000000000) {
+        status = 16; goto done;
+    }
+    if (z_test_stat(path_arg(source), (int64_t)(uintptr_t)stat_record) != -2) {
+        status = 17; goto done;
+    }
+    if (z_test_exclusive(0) != -22) { status = 18; goto done; }
+    if (!write_and_close(z_test_exclusive(1), 'v')) { status = 19; goto done; }
+    if (z_test_exclusive(1) != -17) { status = 20; goto done; }
+    if (z_test_unlink(path_arg(target)) != 0 || z_test_unlink(path_arg(target)) != -2) {
+        status = 21; goto done;
+    }
+
+done:
+    (void)z_test_unlink(path_arg(source));
+    (void)z_test_unlink(path_arg(target));
+    (void)z_test_unlink(path_arg("valid path"));
+    if (z_test_chdir(path_arg(original)) != 0 && !status) { status = 22; }
+    wchar_t *wide_dir = zc_host_win_path_acquire_text(dir);
+    if ((!wide_dir || !RemoveDirectoryW(wide_dir)) && !status) { status = 23; }
+    free(wide_dir);
+    free(original);
+    return status;
+}
+#else
+// Deterministic mock branch: intentionally invalidate last-error on release.
 static int path_a, path_b;
 static unsigned acquired, released, called, bad;
 static unsigned live_a, live_b;
@@ -277,3 +395,5 @@ int main(void) {
 
     return 0;
 }
+
+#endif

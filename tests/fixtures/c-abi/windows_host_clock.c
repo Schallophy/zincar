@@ -1,5 +1,5 @@
-/* Test the production scalar and clock operations via deterministic foreign
- * functions. No sleep or system clock dependency in the acceptance cases. */
+/* Actual native Windows clock and process acceptance plus deterministic
+ * foreign-function mocks on other platforms. */
 #include <stdint.h>
 #include <stddef.h>
 
@@ -8,6 +8,40 @@ extern int64_t z_test_sleep(int64_t);
 extern int64_t z_test_monotonic(void);
 extern int64_t z_test_realtime(int64_t);
 
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <string.h>
+
+void zc_host_win_realtime_write(int64_t out, uint64_t value) {
+    memcpy((void *)(uintptr_t)out, &value, sizeof(value));
+}
+static uint64_t realtime(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    return ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+}
+
+int main(void) {
+    if (z_test_pid() != (int64_t)(uint32_t)GetCurrentProcessId()) { return 1; }
+    if (z_test_sleep(0) != -22 || z_test_sleep(-1) != -22 ||
+        z_test_sleep(60001) != -22) { return 2; }
+    int64_t before = z_test_monotonic();
+    if (before < 0 || z_test_sleep(1) != 0) { return 3; }
+    int64_t after = z_test_monotonic();
+    if (after < before) { return 4; }
+    if (z_test_realtime(0) != -14) { return 5; }
+    uint64_t lower = realtime(), value = 0;
+    if (z_test_realtime((int64_t)(uintptr_t)&value) != 8 || value == 0) { return 6; }
+    uint64_t upper = realtime();
+    // A wall-clock correction may reverse the surrounding sample interval.
+    if (lower <= upper && (value < lower || value > upper)) { return 7; }
+    return 0;
+}
+#else
 static uint32_t pid_value, slept;
 static unsigned pid_calls, sleep_calls, freq_calls, count_calls, realtime_calls, wrote, bad;
 static int64_t frequency, counter;
@@ -98,3 +132,5 @@ int main(void) {
         written_value != realtime_value || bad) { return 18; }
     return 0;
 }
+
+#endif
