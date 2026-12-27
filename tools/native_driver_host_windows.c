@@ -322,10 +322,6 @@ int64_t zc_host_mem_free(int64_t p, int64_t n) {
     return 0;
 }
 
-int64_t zc_host_getpid(void) {
-    return (int64_t)(uint32_t)GetCurrentProcessId();
-}
-
 int64_t zc_host_exit(int64_t code) {
     g_exit_code = code & 255;
     if (g_exit_armed) {
@@ -336,32 +332,12 @@ int64_t zc_host_exit(int64_t code) {
     return 0;
 }
 
-int64_t zc_host_monotonic_ns(void) {
-    LARGE_INTEGER freq, count;
-    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
-        !QueryPerformanceCounter(&count)) {
-        return -5;
-    }
-    uint64_t f = (uint64_t)freq.QuadPart;
-    uint64_t c = (uint64_t)count.QuadPart;
-    uint64_t q = c / f;
-    uint64_t r = c % f;
-    return (int64_t)(q * 1000000000ULL + (r * 1000000000ULL) / f);
-}
-
-int64_t zc_host_realtime(int64_t out) {
-    if (out == 0) { return -14; }
-    FILETIME ft;
-    GetSystemTimePreciseAsFileTime(&ft);
-    uint64_t v = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
-    memcpy((void *)(uintptr_t)out, &v, sizeof(v));
-    return 8;
-}
-
-int64_t zc_host_sleep_ms(int64_t ms) {
-    if (ms < 1 || ms > 60000) { return -22; }
-    Sleep((DWORD)ms);
-    return 0;
+/* The Win32 FILETIME query is in Zincar; preserve the original raw
+ * caller-output copy at the C adapter. */
+_Static_assert(sizeof(FILETIME) == 8, "Win32 FILETIME size");
+_Static_assert(offsetof(FILETIME, dwHighDateTime) == 4, "Win32 FILETIME high offset");
+void zc_host_win_realtime_write(int64_t out, uint64_t value) {
+    memcpy((void *)(uintptr_t)out, &value, sizeof(value));
 }
 
 /* The driver does not use directory iteration or local TCP in the hosted

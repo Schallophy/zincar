@@ -164,6 +164,7 @@ TOOLS=.build/windows-x86_64/$(tr -d '\r\n' < .build/windows-x86_64/current)
     --module-source=tools/native_cli_policy.zcr \
     --module-source=tools/windows_io_policy.zcr \
     --module-source=tools/windows_file_ops.zcr \
+    --module-source=tools/windows_host_clock.zcr \
     --module-source=compiler/stack_model.zcr \
     --module-source=compiler/stack.zcr \
     --module-source=compiler/as_arm64.zcr \
@@ -243,6 +244,9 @@ rename, open, create, append and exclusive create) live in
 and dynamically sized conversion while retaining its error mapping. File
 attribute queries and normalization are also implemented in Zincar; only
 writing the existing caller-owned stat record remains in the C adapter.
+Process ID, one-shot sleep, monotonic and realtime Win32 clock queries live
+in `tools/windows_host_clock.zcr`; only the existing raw realtime record
+copy remains in the C boundary.
 Their opaque UTF-16 conversion tokens are created and released by the C adapter;
 Zincar never dereferences them, and preserves the original Win32 error before
 releasing the allocation. `build` and `check` delegate to that core;
