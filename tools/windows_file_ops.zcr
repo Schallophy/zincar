@@ -14,6 +14,23 @@ extern "C" unsafe fn SetCurrentDirectoryW(path: self::WidePath) i32;
 extern "C" unsafe fn MoveFileExW(from: self::WidePath, to: self::WidePath, flags: u32) i32;
 extern "C" unsafe fn CreateFileW(name: self::WidePath, access: u32, share: u32,
     security: i64, disposition: u32, flags: u32, template: i64) i64;
+// WIN32_FILE_ATTRIBUTE_DATA: DWORD attributes; three FILETIME pairs;
+// DWORD file-size high then low. All fields have 4-byte C ABI alignment.
+extern "C" struct FileAttributeData {
+    attributes: u32;
+    creation_low: u32;
+    creation_high: u32;
+    access_low: u32;
+    access_high: u32;
+    write_low: u32;
+    write_high: u32;
+    size_high: u32;
+    size_low: u32;
+}
+extern "C" unsafe fn GetFileAttributesExW(path: self::WidePath, level: i32,
+    data: *self::FileAttributeData) i32;
+extern "C" unsafe fn zc_host_win_stat_write(out: i64, mode: i64, size: i64,
+    seconds: i64, nanoseconds: i64) void;
 extern "C" fn GetLastError() u32;
 
 unsafe fn finish(path: self::WidePath, success: i32) i64 {
@@ -102,4 +119,27 @@ pub unsafe fn create_exclusive(path: str) i64 {
     if path == 0 { return -22; }
     let wide = zc_host_win_path_acquire_text(path)
     return self::open_converted(wide, 1073741824u32, 1u32, true)
+}
+
+pub export "C" unsafe fn zc_host_stat(path: i64, out: i64) i64 {
+    if path == 0 || out == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    if wide == 0 { return -22; }
+    var data: self::FileAttributeData = self::FileAttributeData {
+        attributes: 0, creation_low: 0, creation_high: 0,
+        access_low: 0, access_high: 0, write_low: 0, write_high: 0,
+        size_high: 0, size_low: 0
+    }
+    let success = GetFileAttributesExW(wide, 0, &data) // GetFileExInfoStandard
+    let error = GetLastError()
+    zc_host_win_path_release(wide)
+    if success == 0 { return windows_io_policy::driver_error(error); }
+    // FileTimeToSystemTime rejects FILETIME values with the high bit set.
+    if data.write_high > 2147483647u32 { return -22; }
+    let ticks = windows_io_policy::file_size(data.write_high, data.write_low)
+    zc_host_win_stat_write(out, windows_io_policy::file_mode(data.attributes),
+        windows_io_policy::file_size(data.size_high, data.size_low),
+        windows_io_policy::filetime_seconds(ticks),
+        windows_io_policy::filetime_nanoseconds(ticks))
+    return 0
 }

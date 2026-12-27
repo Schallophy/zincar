@@ -240,7 +240,9 @@ stdlib entry points (`tools/native_driver_cabi.zcr` /
 implement the callable entries). The Windows hosted path operations (delete, create directory, change directory,
 rename, open, create, append and exclusive create) live in
 `tools/windows_file_ops.zcr`. The formatter shares the same Win32 open call
-and dynamically sized conversion while retaining its error mapping.
+and dynamically sized conversion while retaining its error mapping. File
+attribute queries and normalization are also implemented in Zincar; only
+writing the existing caller-owned stat record remains in the C adapter.
 Their opaque UTF-16 conversion tokens are created and released by the C adapter;
 Zincar never dereferences them, and preserves the original Win32 error before
 releasing the allocation. `build` and `check` delegate to that core;

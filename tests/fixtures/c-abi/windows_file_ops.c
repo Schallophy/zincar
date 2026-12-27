@@ -2,6 +2,7 @@
  * No access to files: tokens represent converter-owned paths. Deliberately
  * overwrite last error upon release to verify it was captured beforehand. */
 #include <stdint.h>
+#include <stddef.h>
 #include <string.h>
 
 extern int64_t z_test_unlink(int64_t);
@@ -12,18 +13,31 @@ extern int64_t z_test_open(int64_t, int64_t);
 extern int64_t z_test_create(int64_t, int64_t);
 extern int64_t z_test_append(int64_t, int64_t);
 extern int64_t z_test_exclusive(int64_t);
+extern int64_t z_test_stat(int64_t, int64_t);
 
 static int path_a, path_b;
 static unsigned acquired, released, called, bad;
 static unsigned live_a, live_b;
 static uint32_t error_code, last_error;
 static uint32_t expected_access, expected_disposition;
+typedef struct {
+    uint32_t attributes, creation_low, creation_high, access_low, access_high;
+    uint32_t write_low, write_high, size_high, size_low;
+} FileAttributeData;
+_Static_assert(sizeof(FileAttributeData) == 36, "attribute record size");
+_Static_assert(offsetof(FileAttributeData, write_low) == 20, "FILETIME offset");
+_Static_assert(offsetof(FileAttributeData, size_high) == 28, "size offset");
+static FileAttributeData attributes;
+static int64_t stat_result[4];
+static unsigned stat_written;
 
 static void reset(uint32_t error) {
     acquired = released = called = bad = live_a = live_b = 0;
     error_code = error;
     last_error = 0;
-    expected_access = expected_disposition = 0;
+    expected_access = expected_disposition = stat_written = 0;
+    memset(&attributes, 0, sizeof(attributes));
+    memset(stat_result, 0, sizeof(stat_result));
 }
 
 void *zc_host_win_path_acquire(int64_t path) {
@@ -77,6 +91,23 @@ int64_t CreateFileW(void *path, uint32_t access, uint32_t share, int64_t securit
         disposition != expected_disposition || share != 7 || security ||
         flags != 128 || template_handle) { ++bad; }
     return result(5) ? INT64_C(4294967297) : -1;
+}
+
+int32_t GetFileAttributesExW(void *path, int32_t level, FileAttributeData *data) {
+    if (path != &path_a || !live_a || level || !data) { ++bad; }
+    if (!result(6)) { return 0; }
+    *data = attributes;
+    return 1;
+}
+
+void zc_host_win_stat_write(int64_t out, int64_t mode, int64_t size,
+                            int64_t seconds, int64_t nanoseconds) {
+    if (out != 10 || stat_written || live_a || live_b) { ++bad; }
+    ++stat_written;
+    stat_result[0] = mode;
+    stat_result[1] = size;
+    stat_result[2] = seconds;
+    stat_result[3] = nanoseconds;
 }
 
 uint32_t GetLastError(void) { return last_error; }
@@ -164,5 +195,33 @@ int main(void) {
     if (!checked(z_test_exclusive(0), -22, 0, 0, 0)) { return 32; }
     reset(0);
     if (!checked(z_test_exclusive(2), -22, 1, 0, 0)) { return 33; }
+    reset(0);
+    attributes.attributes = 16;
+    attributes.size_high = 1;
+    attributes.size_low = 2;
+    attributes.write_high = (uint32_t)(UINT64_C(116444735999999999) >> 32);
+    attributes.write_low = (uint32_t)UINT64_C(116444735999999999);
+    if (!checked(z_test_stat(1, 10), 0, 1, 1, 6) || stat_written != 1 ||
+        stat_result[0] != 16877 || stat_result[1] != INT64_C(4294967298) ||
+        stat_result[2] != -1 || stat_result[3] != 999999900) { return 34; }
+    reset(0);
+    attributes.attributes = 128;
+    attributes.size_low = 42;
+    attributes.write_high = (uint32_t)(UINT64_C(116444736012345678) >> 32);
+    attributes.write_low = (uint32_t)UINT64_C(116444736012345678);
+    if (!checked(z_test_stat(1, 10), 0, 1, 1, 6) || stat_written != 1 ||
+        stat_result[0] != 33188 || stat_result[1] != 42 ||
+        stat_result[2] != 1 || stat_result[3] != 234567800) { return 35; }
+    reset(0);
+    attributes.write_high = UINT32_C(0x80000000);
+    if (!checked(z_test_stat(1, 10), -22, 1, 1, 6) || stat_written) { return 36; }
+    reset(2);
+    if (!checked(z_test_stat(1, 10), -2, 1, 1, 6) || stat_written) { return 37; }
+    reset(0);
+    if (!checked(z_test_stat(0, 10), -22, 0, 0, 0) || stat_written) { return 38; }
+    reset(0);
+    if (!checked(z_test_stat(1, 0), -22, 0, 0, 0) || stat_written) { return 39; }
+    reset(0);
+    if (!checked(z_test_stat(3, 10), -22, 1, 0, 0) || stat_written) { return 40; }
     return 0;
 }

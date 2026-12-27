@@ -28,6 +28,7 @@
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,10 +164,6 @@ static char *nd_cat3(const char *a, const char *b, const char *c) {
 }
 
 extern int64_t zc_host_win_errno(uint32_t code);
-extern int64_t zc_host_win_file_mode(uint32_t attributes);
-extern int64_t zc_host_win_file_size(uint32_t high, uint32_t low);
-extern int64_t zc_host_win_filetime_seconds(int64_t ticks);
-extern int64_t zc_host_win_filetime_nanoseconds(int64_t ticks);
 
 /* ---------------------------------------------------------------- buffers */
 
@@ -280,27 +277,20 @@ int64_t zc_host_read(int64_t fd, int64_t p, int64_t n) {
     return (int64_t)got;
 }
 
-int64_t zc_host_stat(int64_t path, int64_t out) {
-    if (path == 0 || out == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    WIN32_FILE_ATTRIBUTE_DATA data;
-    if (!GetFileAttributesExW(w, GetFileExInfoStandard, &data)) {
-        DWORD e = GetLastError();
-        free(w);
-        return zc_host_win_errno(e);
-    }
-    free(w);
-    uint64_t ticks = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) |
-                     (uint64_t)data.ftLastWriteTime.dwLowDateTime;
-    /* FileTimeToSystemTime rejects values with the high bit set. */
-    if (ticks > INT64_MAX) { return -22; }
+/* The Zincar FFI declaration uses this exact SDK record layout. */
+_Static_assert(sizeof(WIN32_FILE_ATTRIBUTE_DATA) == 36, "Win32 file attribute size");
+_Static_assert(offsetof(WIN32_FILE_ATTRIBUTE_DATA, ftLastWriteTime) == 20, "Win32 FILETIME offset");
+_Static_assert(offsetof(WIN32_FILE_ATTRIBUTE_DATA, nFileSizeHigh) == 28, "Win32 file size offset");
+
+/* Keep the legacy caller-owned 4-i64 output record at its original C
+ * boundary. The query and normalization are performed in Zincar. */
+void zc_host_win_stat_write(int64_t out, int64_t mode, int64_t size,
+                            int64_t seconds, int64_t nanoseconds) {
     int64_t *o = (int64_t *)(uintptr_t)out;
-    o[0] = zc_host_win_file_mode(data.dwFileAttributes);
-    o[1] = zc_host_win_file_size(data.nFileSizeHigh, data.nFileSizeLow);
-    o[2] = zc_host_win_filetime_seconds((int64_t)ticks);
-    o[3] = zc_host_win_filetime_nanoseconds((int64_t)ticks);
-    return 0;
+    o[0] = mode;
+    o[1] = size;
+    o[2] = seconds;
+    o[3] = nanoseconds;
 }
 
 int64_t zc_host_getcwd(int64_t buf, int64_t cap) {
