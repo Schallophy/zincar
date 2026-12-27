@@ -671,6 +671,14 @@ static void nd_free_build_opts(nd_build_opts *o) {
     }
 }
 
+/* Lexical option IDs from the shared Zincar CLI policy. */
+extern int64_t zc_cli_option_kind(const char *argument);
+enum {
+    CLI_HELP=1, CLI_OUTPUT, CLI_OPT, CLI_NO_OPT, CLI_SAFE, CLI_RAW,
+    CLI_MODULE_SOURCE, CLI_STDLIB_ROOT, CLI_STACK_GUARD, CLI_C_ENTRY,
+    CLI_BACKEND_NATIVE, CLI_BACKEND_LLVM
+};
+
 static int nd_build_command(int argc, char **argv) {
     nd_build_opts o;
     memset(&o, 0, sizeof(o));
@@ -685,24 +693,25 @@ static int nd_build_command(int argc, char **argv) {
     int rc = 0;
     while (ai < argc) {
         char *a = argv[ai];
-        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+        const int64_t kind = zc_cli_option_kind(a);
+        if (kind == CLI_HELP) {
             nd_free_build_opts(&o);
             return nd_usage(1);
         }
-        if (strcmp(a, "-o") == 0) {
+        if (kind == CLI_OUTPUT) {
             if (ai + 1 >= argc) { nd_free_build_opts(&o); return nd_usage(0); }
             o.out = argv[++ai];
-        } else if (strcmp(a, "--opt") == 0) {
+        } else if (kind == CLI_OPT) {
             o.opt = 1;
-        } else if (strcmp(a, "--no-opt") == 0) {
+        } else if (kind == CLI_NO_OPT) {
             o.opt = 0;
-        } else if (strcmp(a, "--safe") == 0) {
+        } else if (kind == CLI_SAFE) {
             if (o.safety == 2) {
                 nd_free_build_opts(&o);
                 return nd_bad("--safe and --raw are mutually exclusive");
             }
             o.safety = 1;
-        } else if (strcmp(a, "--raw") == 0) {
+        } else if (kind == CLI_RAW) {
             if (o.safety == 1) {
                 nd_free_build_opts(&o);
                 return nd_bad("--safe and --raw are mutually exclusive");
@@ -713,7 +722,7 @@ static int nd_build_command(int argc, char **argv) {
         } else if (strncmp(a, "--target=", 9) == 0) {
             nd_free_build_opts(&o);
             return nd_bad("standalone driver target is " ND_HOST_TARGET ": %s", a + 9);
-        } else if (strcmp(a, "--module-source") == 0) {
+        } else if (kind == CLI_MODULE_SOURCE) {
             if (ai + 1 >= argc || argv[ai + 1][0] == '\0') {
                 nd_free_build_opts(&o);
                 return nd_usage(0);
@@ -744,7 +753,7 @@ static int nd_build_command(int argc, char **argv) {
                 return nd_usage(0);
             }
             o.stdlib = a;
-        } else if (strcmp(a, "--stdlib-root") == 0) {
+        } else if (kind == CLI_STDLIB_ROOT) {
             if (ai + 1 >= argc || argv[ai + 1][0] == '\0') {
                 nd_free_build_opts(&o);
                 return nd_usage(0);
@@ -760,11 +769,11 @@ static int nd_build_command(int argc, char **argv) {
             if (a[8] == '\0') { nd_free_build_opts(&o); return nd_usage(0); }
             o.stack = a;
             saw_stack = 1;
-        } else if (strcmp(a, "--stack-guard") == 0) {
+        } else if (kind == CLI_STACK_GUARD) {
             o.guard = 1;
-        } else if (strcmp(a, "--backend=native") == 0) {
+        } else if (kind == CLI_BACKEND_NATIVE) {
             /* accepted for CLI parity */
-        } else if (strcmp(a, "--backend=llvm") == 0) {
+        } else if (kind == CLI_BACKEND_LLVM) {
             nd_free_build_opts(&o);
             return nd_bad("--backend=llvm requires external Clang and is outside the single-file native proof");
         } else if (strncmp(a, "--backend=", 10) == 0) {
