@@ -12,12 +12,12 @@ bootstrap, checkout installer, launcher, compiler, assembler or test suites.
 ## Bootstrap and checkout installation
 
 For a standalone installation on Apple Silicon, create a directory on PATH and
-run `sh tools/bootstrap.sh --install-to DIRECTORY`. That command already
-performs cold verification. The commands below are for independent source
+run `sh tools/bootstrap.sh --install-to DIRECTORY`. That command reuses a
+matching local cold export or performs cold verification if necessary. The commands below are for independent source
 verification and checkout-local development tools.
 
 ```sh
-sh tools/bootstrap.sh --cold       # source-only verification
+sh tools/bootstrap.sh --cold       # fresh source verification; retain local export
 sh tools/bootstrap.sh --install    # build checkout-local tools and JIT under .build/
 ./bin/zincar test --trust          # full strict suite plus independent source-root trust gates
 ```

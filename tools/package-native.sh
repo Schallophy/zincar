@@ -1,7 +1,7 @@
 #!/bin/sh
 # Package and verify the standalone native Zincar driver.
 #
-#   sh tools/package-native.sh build [--from-source] [OUT_DIR]
+#   sh tools/package-native.sh build [--from-source | --from-local] [OUT_DIR]
 #   sh tools/package-native.sh verify PACKAGE_DIR
 #   sh tools/package-native.sh install PACKAGE_DIR BIN_DIRECTORY
 #   sh tools/package-native.sh install --from-source BIN_DIRECTORY
@@ -21,16 +21,18 @@
 # fingerprinted rather than attributed to historical source. `verify` checks the
 # checksums and manifest. --from-source builds a fresh native toolchain and
 # records its source and actual tool fingerprints instead of a legacy anchor.
+# --from-local uses a matching verified local export (or rebuilds), and records
+# that distinct provenance. It is not an independent fresh cold replay.
 # verify then (on the matching host) copies only the executable
 # into a clean bin directory and runs embedded-stdlib build/check/run smoke
 # tests with no checkout, Python or Clang on PATH.
 set -eu
 
 usage() {
-    echo 'Usage: sh tools/package-native.sh [--verbose] build [--from-source] [OUT_DIR]' >&2
+    echo 'Usage: sh tools/package-native.sh [--verbose] build [--from-source | --from-local] [OUT_DIR]' >&2
     echo '       sh tools/package-native.sh verify PACKAGE_DIR' >&2
     echo '       sh tools/package-native.sh install PACKAGE_DIR BIN_DIRECTORY' >&2
-    echo '       sh tools/package-native.sh install --from-source BIN_DIRECTORY' >&2
+    echo '       sh tools/package-native.sh install (--from-source | --from-local) BIN_DIRECTORY' >&2
     exit 2
 }
 
@@ -53,9 +55,14 @@ esac
 mode=$1
 shift
 from_source=0
+source_flag=--from-source
+source_kind=native-source
 case "$mode" in
     build)
-        if [ "${1:-}" = --from-source ]; then from_source=1; shift; fi
+        case "${1:-}" in
+            --from-source) from_source=1; shift ;;
+            --from-local) from_source=1; source_flag=--from-local; source_kind=local-source-export; shift ;;
+        esac
         if [ "$#" -gt 1 ]; then usage; fi
         out_dir=${1:-dist}
         ;;
@@ -65,7 +72,11 @@ case "$mode" in
         ;;
     install)
         if [ "$#" -ne 2 ]; then usage; fi
-        if [ "$1" = --from-source ]; then from_source=1; else package_arg=$1; fi
+        case "$1" in
+            --from-source) from_source=1 ;;
+            --from-local) from_source=1; source_flag=--from-local; source_kind=local-source-export ;;
+            *) package_arg=$1 ;;
+        esac
         install_arg=$2
         ;;
 esac
@@ -85,7 +96,7 @@ if [ "$mode" = install ] && [ "$from_source" -eq 1 ]; then
     trap 'rm -rf -- "$scratch"' EXIT
     trap 'exit 1' HUP INT TERM
     echo "Installing standalone Zincar from current sources..."
-    package_self build --from-source "$scratch/dist"
+    package_self build "$source_flag" "$scratch/dist"
     set -- "$scratch"/dist/zincar-native-*
     [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || fail 'expected one newly built package'
     package_self install "$1" "$install_dir"
@@ -524,23 +535,29 @@ if [ "$mode" = build ]; then
     asm=${ZINCAR_AS:-}
     if [ "$from_source" -eq 1 ]; then
         if [ -n "${ZINCAR_TOOLS_DIR:-}${ZINCAR_C1:-}${ZINCAR_AS:-}" ]; then
-            fail '--from-source cannot be combined with installed tool overrides'
+            fail "$source_flag cannot be combined with installed tool overrides"
         fi
         select_package_clang
         source_work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-native-package-source.XXXXXX")
         trap 'rm -rf -- "$source_work"' EXIT
         trap 'exit 1' HUP INT TERM
         tools_dir="$source_work/verified"
+        posix_export=--toolchain
+        windows_export=-Toolchain
+        if [ "$source_flag" = --from-local ]; then
+            posix_export=--local-toolchain
+            windows_export=-LocalToolchain
+        fi
         if [ "$target" = windows-x86_64 ]; then
             select_package_pwsh
             if [ "$verbose" = 1 ]; then
-                "$package_pwsh" -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" -Toolchain "$(cygpath -m "$tools_dir")" -VerboseOutput
+                "$package_pwsh" -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" "$windows_export" "$(cygpath -m "$tools_dir")" -VerboseOutput
             else
-                "$package_pwsh" -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" -Toolchain "$(cygpath -m "$tools_dir")"
+                "$package_pwsh" -NoProfile -File "$(cygpath -m "$root/tools/bootstrap.ps1")" "$windows_export" "$(cygpath -m "$tools_dir")"
             fi
         else
-            if [ "$verbose" = 1 ]; then sh tools/bootstrap.sh --toolchain "$tools_dir" --verbose
-            else sh tools/bootstrap.sh --toolchain "$tools_dir"
+            if [ "$verbose" = 1 ]; then sh tools/bootstrap.sh "$posix_export" "$tools_dir" --verbose
+            else sh tools/bootstrap.sh "$posix_export" "$tools_dir"
             fi
         fi
         # Only the three known files belong in the export checksum manifest.
@@ -712,7 +729,7 @@ if [ "$mode" = build ]; then
         printf '  "commit": "%s",\n' "$(escape_json "$commit")"
         printf '  "compiler_anchor": "%s",\n' "$(escape_json "$anchor")"
         if [ "$from_source" -eq 1 ]; then
-            printf '  "bootstrap_kind": "native-source",\n'
+            printf '  "bootstrap_kind": "%s",\n' "$source_kind"
             printf '  "bootstrap_source_sha256": "%s",\n' "$source_digest"
         else
             printf '  "bootstrap_kind": "supplied-pair",\n'
@@ -773,13 +790,13 @@ valid_digest() {
     case "$1" in *[!0-9a-f]*) fail 'invalid bootstrap fingerprint' ;; esac
     [ "${#1}" -eq 64 ] || fail 'invalid bootstrap fingerprint'
 }
-if [ "$m_kind" = native-source ] || [ "$m_kind" = supplied-pair ]; then
+if [ "$m_kind" = native-source ] || [ "$m_kind" = local-source-export ] || [ "$m_kind" = supplied-pair ]; then
     source_c1=$(manifest_field "$manifest" bootstrap_compiler_sha256)
     source_as=$(manifest_field "$manifest" bootstrap_assembler_sha256)
     valid_digest "$source_c1"
     valid_digest "$source_as"
 fi
-if [ "$m_kind" = native-source ]; then
+if [ "$m_kind" = native-source ] || [ "$m_kind" = local-source-export ]; then
     source_digest=$(manifest_field "$manifest" bootstrap_source_sha256)
     valid_digest "$source_digest"
     [ "$m_anchor" = "native-source-$source_digest" ] || fail 'inconsistent native source provenance'

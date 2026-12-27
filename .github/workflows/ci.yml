@@ -84,8 +84,12 @@ jobs:
         run: bash tools/ci-native-route-test.sh
       - name: Cold source verification
         run: sh tools/bootstrap.sh --cold
-      - name: Install checkout tools
-        run: sh tools/bootstrap.sh --install
+      - name: Install checkout tools (reuse verified cold export)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/bootstrap.sh --install 2>&1 | tee "$RUNNER_TEMP/checkout-install.log"
+          grep -F 'Reused matching verified local compiler and assembler export' "$RUNNER_TEMP/checkout-install.log"
       - name: Full strict and trust suite
         run: ./bin/zincar test --trust -j 4
       - name: Native source package smoke test
@@ -163,7 +167,7 @@ jobs:
       - name: Install build tools
         run: bash tools/ci-native-linux-tools.sh
       - name: Cold source verification
-        run: sh tools/bootstrap.sh --cold
+        run: sh tools/bootstrap.sh --cold --no-cache
 
   linux_package:
     name: Linux x86-64 / source package
@@ -195,8 +199,12 @@ jobs:
           persist-credentials: false
       - name: Cold source verification
         run: sh tools/bootstrap.sh --cold
-      - name: Install checkout tools
-        run: sh tools/bootstrap.sh --install
+      - name: Install checkout tools (reuse verified cold export)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/bootstrap.sh --install 2>&1 | tee "$RUNNER_TEMP/checkout-install.log"
+          grep -F 'Reused matching verified local compiler and assembler export' "$RUNNER_TEMP/checkout-install.log"
       - name: Full strict and trust suite
         run: ./bin/zincar test --trust -j 4
       - name: Native source package smoke test
@@ -216,8 +224,12 @@ jobs:
           persist-credentials: false
       - name: Cold source verification
         run: sh tools/bootstrap.sh --cold
-      - name: Install checkout tools
-        run: sh tools/bootstrap.sh --install
+      - name: Install checkout tools (reuse verified cold export)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tools/bootstrap.sh --install 2>&1 | tee "$RUNNER_TEMP/checkout-install.log"
+          grep -F 'Reused matching verified local compiler and assembler export' "$RUNNER_TEMP/checkout-install.log"
       - name: Full strict and trust suite
         run: ./bin/zincar test --trust -j 4
 
@@ -237,9 +249,15 @@ jobs:
       - name: Cold source verification
         shell: pwsh
         run: pwsh -NoProfile -File tools/bootstrap.ps1 -Cold
-      - name: Install checkout tools
+      - name: Install checkout tools (reuse verified cold export)
         shell: pwsh
-        run: pwsh -NoProfile -File tools/bootstrap.ps1 -Install
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'checkout-install.log'
+          pwsh -NoProfile -File tools/bootstrap.ps1 -Install | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -LiteralPath $log -SimpleMatch 'Reused matching verified local compiler and assembler export')) {
+            throw 'Install did not reuse its matching cold export.'
+          }
       - name: Installed CLI and ABI acceptance
         shell: pwsh
         run: pwsh -NoProfile -File tests/windows-installed-acceptance.ps1

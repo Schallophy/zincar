@@ -30,7 +30,7 @@ case "$mode" in
         [[ -z $(find .build ! -type f ! -type d -print) ]]
         mkdir -p "$directory"
         printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$directory/revision"
-        tar -cf "$directory/prepared.tar" .build
+        tar --exclude=.build/cold-export -cf "$directory/prepared.tar" .build
         (cd "$directory"; sha256sum revision prepared.tar > SHA256SUMS)
         ;;
     restore)

@@ -67,8 +67,13 @@ sh tools/bootstrap.sh --install-to <existing-PATH-directory>
 
 The command builds and verifies the same native source package in a private
 temporary directory, publishes only the executable, and discards that package.
-No separate `--cold` step is needed. Use `--verbose` with the bootstrap entry
-for the full build transcript and package fingerprints.
+No separate `--cold` step is needed. If a matching local cold export is available,
+the installer validates the exact staged source manifest and tool checksums and
+reuses it. The package records `local-source-export` provenance; this is local
+installation convenience, not independent fresh cold evidence. Explicit
+`tools/package-native.sh build --from-source` and `install --from-source` always
+rebuild from hex and retain `native-source` provenance. Use `--verbose` with
+the bootstrap entry for the full build transcript and package fingerprints.
 To retain a reproducibility package instead, use the separate commands:
 
 ```sh

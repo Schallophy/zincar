@@ -9,9 +9,11 @@ help() {
     printf '%s\n' 'Usage: sh tools/bootstrap.sh [MODE] [--verbose]' \
         '  --install-to DIRECTORY      Build, verify and install standalone Zincar' \
         '  --install                   Install checkout-local development tools' \
-        '  --cold                      Verify from source only (default; no installation)' \
+        '  --cold                      Verify from hex and retain the verified local export' \
+        '  --no-cache                  Do not retain a cold export' \
         '  --audit                     Replay two independent source roots' \
-        '  --toolchain NEW_DIRECTORY   Export verified compiler and assembler' \
+        '  --toolchain NEW_DIRECTORY   Rebuild and export verified compiler and assembler' \
+        '  --local-toolchain DIRECTORY Reuse a matching local export or rebuild it' \
         '  --verify-sources MANIFEST    Check an exact source inventory' \
         '  --manifest-only             Print source inventory'
 }
@@ -21,6 +23,7 @@ usage() {
 }
 mode=${1:---cold}
 verbose=0
+retain=1
 case "$mode" in
     -h|--help) help; exit 0 ;;
     --install|--cold|--audit|--manifest-only) if [ "$#" -gt 0 ]; then shift; fi ;;
@@ -29,23 +32,28 @@ case "$mode" in
         [ "$#" -eq 2 ] || usage
         manifest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
         shift 2 ;;
-    --toolchain)
+    --toolchain|--local-toolchain)
         [ "$#" -ge 2 ] || usage
         dest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
         [ ! -e "$dest" ] && [ ! -L "$dest" ] || { echo 'Output already exists.' >&2; exit 2; }
         shift 2 ;;
     *) usage ;;
 esac
-if [ "${1:-}" = --verbose ]; then verbose=1; shift; fi
-[ "$#" -eq 0 ] || usage
+for option do
+    case "$option" in
+        --verbose) verbose=1 ;;
+        --no-cache) [ "$mode" = --cold ] || usage; retain=0 ;;
+        *) usage ;;
+    esac
+done
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 if [ "$mode" = --install-to ]; then
     # The distribution installer owns prerequisite checks and publication.
     # Windows Git Bash uses this same entry before the POSIX host dispatch.
     if [ "$verbose" = 1 ]; then
-        exec /bin/sh "$root/tools/package-native.sh" --verbose install --from-source "$install_dir"
+        exec /bin/sh "$root/tools/package-native.sh" --verbose install --from-local "$install_dir"
     fi
-    exec /bin/sh "$root/tools/package-native.sh" install --from-source "$install_dir"
+    exec /bin/sh "$root/tools/package-native.sh" install --from-local "$install_dir"
 fi
 case "$(uname -s):$(uname -m)" in
     Linux:x86_64) audit_script=tests/replay.sh; target=linux-x86_64 ;;
@@ -178,8 +186,85 @@ printf '%s\n' '  Checking and staging text sources...'
         done < "$staged/$file"
     done < "$work/sorted"
 )
-printf '  Staged %s text inputs; no cached tools.\n' "$(wc -l < "$work/sorted" | tr -d ' ')"
+printf '  Staged %s text inputs.\n' "$(wc -l < "$work/sorted" | tr -d ' ')"
 hash_inventory "$staged" > "$work/SOURCE_SHA256SUMS"
+
+# A local export is a convenience for installation, not an independent proof.
+# Cold/audit/explicit fresh exports never consume it. Its identity includes
+# the exact staged source manifest and the native host.
+export_manifest="$work/SOURCE_SHA256SUMS"
+cache_base="$root/.build/cold-export"
+cold_cache="$cache_base/$target"
+cache_parents() (
+    for directory in "$root/.build" "$cache_base"; do
+        [ ! -L "$directory" ] || exit 1
+        if [ ! -d "$directory" ]; then
+            [ "$1" = create ] && mkdir -m 700 "$directory" || exit 1
+        fi
+    done
+)
+# Compare the exact expected checksum rows, never follow paths from a cached
+# checksum list. The copied source inventory must equal today's staged input.
+valid_export() (
+    directory=$1
+    [ -d "$directory" ] && [ ! -L "$directory" ] || exit 1
+    for name in zincar1 zincar-as SOURCE_SHA256SUMS SHA256SUMS; do
+        [ -f "$directory/$name" ] && [ ! -L "$directory/$name" ] || exit 1
+    done
+    [ -x "$directory/zincar1" ] && [ -x "$directory/zincar-as" ] || exit 1
+    cmp -s "$export_manifest" "$directory/SOURCE_SHA256SUMS" || exit 1
+    cd "$directory"
+    case "$target" in
+        linux-*) rows=$(sha256sum zincar1 zincar-as SOURCE_SHA256SUMS) || exit 1 ;;
+        *) rows=$(shasum -a 256 zincar1 zincar-as SOURCE_SHA256SUMS) || exit 1 ;;
+    esac
+    printf '%s\n' "$rows" | cmp -s - SHA256SUMS
+)
+copy_export() (
+    source=$1
+    output=$2
+    [ -d "$source" ] && [ ! -L "$source" ] || exit 1
+    mkdir -m 700 "$output" || exit 1
+    success=0
+    trap 'if [ "$success" = 0 ]; then
+        rm -f "$output/SHA256SUMS" "$output/zincar1" "$output/zincar-as" "$output/SOURCE_SHA256SUMS"
+        rmdir "$output" 2>/dev/null || :
+    fi' EXIT
+    for name in zincar1 zincar-as SOURCE_SHA256SUMS SHA256SUMS; do
+        [ -f "$source/$name" ] && [ ! -L "$source/$name" ] || exit 1
+        cp -p "$source/$name" "$output/$name" || exit 1
+    done
+    valid_export "$output" || exit 1
+    success=1
+)
+retain_export() (
+    cache_parents create || exit 1
+    if valid_export "$cold_cache" && cmp -s "$1/SHA256SUMS" "$cold_cache/SHA256SUMS"; then exit 0; fi
+    # Replace only the four files owned by the per-host cache entry. Unknown
+    # directory contents are preserved; a cache failure cannot fail a cold run.
+    if [ -d "$cold_cache" ] && [ ! -L "$cold_cache" ]; then
+        for entry in "$cold_cache"/* "$cold_cache"/.[!.]* "$cold_cache"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            case "${entry##*/}" in zincar1|zincar-as|SOURCE_SHA256SUMS|SHA256SUMS) ;; *) exit 1 ;; esac
+        done
+        for name in zincar1 zincar-as SOURCE_SHA256SUMS SHA256SUMS; do
+            [ ! -L "$cold_cache/$name" ] || exit 1
+            [ ! -e "$cold_cache/$name" ] || [ -f "$cold_cache/$name" ] || exit 1
+        done
+        rm -f "$cold_cache/SHA256SUMS" "$cold_cache/zincar1" "$cold_cache/zincar-as" "$cold_cache/SOURCE_SHA256SUMS" || exit 1
+        rmdir "$cold_cache" || exit 1
+    fi
+    copy_export "$1" "$cold_cache"
+)
+if [ "$mode" = --local-toolchain ]; then
+    if cache_parents read && copy_export "$cold_cache" "$work/reused"; then
+        copy_export "$work/reused" "$dest" || { echo 'Could not publish local export.' >&2; exit 1; }
+        printf '%s\n' '  Reused matching verified local compiler and assembler export (not a fresh cold replay).'
+        printf '  Finished in %ss.\n' "$(($(date +%s) - start))"
+        exit 0
+    fi
+    printf '%s\n' '  No matching verified local export; building from hex.'
+fi
 if [ "$verbose" = 1 ]; then
     printf '%s\n' '  Staged source manifest fingerprint:'
     case "$target" in
@@ -212,7 +297,7 @@ if [ "$mode" = --audit ]; then
         exit 1
     fi
 else
-    printf '%s\n' '  Rebuilding and checking the native compiler and assembler...'
+    printf '%s\n' '  Rebuilding and checking the native compiler and assembler from hex (no cached tools)...'
     if [ "$mode" = --cold ]; then dest="$work/verified"; fi
     if ! run_logged env ZINCAR_NATIVE_INPUT_MANIFEST="$work/SOURCE_SHA256SUMS" sh "$native/build-native.sh" "$dest"; then
         cat "$work/build.log" >&2
@@ -220,7 +305,14 @@ else
         exit 1
     fi
 fi
-if [ "$mode" = --toolchain ]; then
+if { [ "$mode" = --cold ] && [ "$retain" = 1 ]; } || [ "$mode" = --local-toolchain ]; then
+    if retain_export "$dest"; then
+        printf '%s\n' '  Retained verified local export for installation.'
+    else
+        printf '%s\n' '  Verified successfully; local export could not be retained.' >&2
+    fi
+fi
+if [ "$mode" = --toolchain ] || [ "$mode" = --local-toolchain ]; then
     printf '%s\n' '  Verified compiler and assembler export.'
     if [ "$verbose" = 1 ]; then printf '  Output: %s\n' "$dest"; fi
 else

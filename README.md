@@ -21,10 +21,11 @@ mkdir -p "$HOME/.local/bin"
 sh tools/bootstrap.sh --install-to "$HOME/.local/bin"
 ```
 
-This one command performs a full cold bootstrap, verifies the native package,
-installs only `zincar` (`zincar.exe` on Windows), and discards the temporary
-package. There is no need to run `--cold` first. Add `--verbose` for the full
-build transcript and fingerprints. The installer never changes PATH or replaces
+This one command uses a matching verified local export, or performs a full cold
+bootstrap if none is available. It verifies the native package, installs only
+`zincar` (`zincar.exe` on Windows), and discards the temporary package. There is no need to run `--cold` first. If you already ran it, the
+installer reuses the verified result without repeating the cold build. Add
+`--verbose` for the full build transcript and fingerprints. The installer never changes PATH or replaces
 a different file. If the chosen directory is not on PATH, use the full path or
 add it to the current shell with `export PATH="$HOME/.local/bin:$PATH"`.
 Run `zincar check`, `zincar build` or `zincar run`. `zincar --version` reports the
@@ -156,14 +157,20 @@ the two-independent-root audit, `--toolchain NEW_DIRECTORY`
 source inventory, `--manifest-only` (`-ManifestOnly`) to print that inventory,
 and `--verbose` (`-VerboseOutput`) for detailed output. The exported checksum
 manifest covers both tools and the hash list of the exact staged text inputs.
-Cold verification does not install the multi-command CLI or JIT.
+Cold verification always rebuilds from hex, never reads cached tools, and does
+not install the multi-command CLI or JIT. A successful cold run retains one
+compiler/assembler export per host in `.build/cold-export/` for local installation.
+Use `--cold --no-cache` (Windows `-Cold -NoCache`) to verify without retaining it.
+The local installer checks the exact current staged source manifest and export
+checksums; a missing, stale or damaged export causes a fresh rebuild.
 
 The historical production snapshots and lock have been retired. For a standalone
 installation, use `--install-to DIRECTORY` as shown above. To install
 checkout-local development tools and JIT, use `sh tools/bootstrap.sh --install`
 on POSIX or `pwsh -NoProfile -File tools/bootstrap.ps1 -Install` on Windows.
 The installed toolchain is generated from verified current sources; the cold
-verification itself leaves no installed executable behind. The checkout
+verification itself leaves no installed CLI behind. Local export reuse is not
+a fresh independent audit. The checkout
 launcher itself is POSIX shell.
 
 For ordinary checkout development on the three native POSIX hosts,

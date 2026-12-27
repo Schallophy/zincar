@@ -288,9 +288,9 @@ mkdir -p "$cache/test"
 # tools exactly as the historical installer did: fixed-point test tools,
 # release assembler, base compiler and optimized compiler.
 if [ "$verbose" = 1 ]; then
-    with_host_path /bin/sh "$root/tools/bootstrap.sh" --toolchain "$work/verified" --verbose >&2
+    with_host_path /bin/sh "$root/tools/bootstrap.sh" --local-toolchain "$work/verified" --verbose >&2
 else
-    with_host_path /bin/sh "$root/tools/bootstrap.sh" --toolchain "$work/verified" >&2
+    with_host_path /bin/sh "$root/tools/bootstrap.sh" --local-toolchain "$work/verified" >&2
 fi
 pair_c1="$work/verified/zincar1"
 pair_asm="$work/verified/zincar-as"

@@ -18,9 +18,11 @@ mkdir -p "$HOME/.local/bin"
 sh tools/bootstrap.sh --install-to "$HOME/.local/bin"
 ```
 
-This performs cold verification and publishes one verified executable without
+This uses a matching, previously verified local cold export or performs cold
+verification, then publishes one verified executable without
 changing PATH or overwriting a different file. There is no need to run
-`--cold` beforehand. Add `--verbose` for detailed build output. Use
+`--cold` beforehand; if you already ran it, installation can reuse the verified
+result. Add `--verbose` for detailed build output. Use
 `zincar check`, `zincar build` and `zincar run` when its directory is on PATH.
 Otherwise invoke the executable by its full path, or add the directory to the
 current shell with `export PATH="$HOME/.local/bin:$PATH"`.

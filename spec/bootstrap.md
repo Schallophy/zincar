@@ -7,8 +7,9 @@
 ## Native source bootstrap
 
 Standalone installation on Linux x86-64, Apple Silicon and Windows x64 (Git
-Bash) is `sh tools/bootstrap.sh --install-to DIRECTORY`. This runs the same
-cold verification before packaging; `--cold` alone is verification only.
+Bash) is `sh tools/bootstrap.sh --install-to DIRECTORY`. This reuses a matching
+local verified export or performs cold verification before packaging; `--cold`
+alone always verifies from hex and retains the verified export without installing.
 The primary developer and installation entries are Python-free:
 `sh tools/bootstrap.sh --cold` / `sh tools/bootstrap.sh --install` on Linux
 x86-64, macOS arm64 and macOS x86-64, and
@@ -16,11 +17,12 @@ x86-64, macOS arm64 and macOS x86-64, and
 on Windows x64. Both native roots share the option surface `--cold`
 (`-Cold`), `--install` (`-Install`), `--audit` (`-Audit`),
 `--toolchain NEW_DIRECTORY` (`-Toolchain NEW_DIRECTORY`),
+`--local-toolchain NEW_DIRECTORY` (`-LocalToolchain NEW_DIRECTORY`),
 `--verify-sources MANIFEST` (`-VerifySources MANIFEST`), `--manifest-only`
 (`-ManifestOnly`) and `--verbose` (`-VerboseOutput`). The checkout launcher is POSIX
-shell. They take only the text sources
-from the current checkout into an isolated directory. The native roots do
-not consult installed Zincar, Python, historical production anchors, a host
+shell. Cold verification, audit and explicit fresh toolchain export take only
+the text sources from the current checkout into an isolated directory. The
+native roots do not consult installed Zincar, Python, historical production anchors, a host
 compiler, a host assembler, or a cached toolchain. The initial annotated hex image is materialized with a small host
 byte loader; normal operating system execution and, on Darwin, system code
 signing remain part of the declared trust boundary.
@@ -76,6 +78,14 @@ missing or damaged receipt triggers regeneration. The cache accelerates
 development; it is not independent cold evidence. The explicit
 `--bootstrap=native` mode forces regeneration. Historical `self` and
 `anchor` modes are unavailable without the historical lock.
+
+A successful cold run retains one local export per host at `.build/cold-export/`.
+`--cold --no-cache` (`-Cold -NoCache`) omits retention. Local installation checks
+an isolated snapshot against the exact staged source inventory and the expected
+checksum list; absent, stale or damaged results cause a new cold rebuild. Local
+checksums detect accidental changes, not hostile modification by a party with
+write access to the checkout. Cold verification, independent audit, explicit
+fresh exports and `package-native.sh --from-source` never read this cache.
 
 The native roots share the same verified export on all hosts and publish checkout-local
 development, JIT and standalone-driver tools. Windows publishes a complete generation
