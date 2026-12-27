@@ -46,6 +46,10 @@ extern int64_t zc_compiler_main(int64_t h, int64_t sp, int64_t unused);
 extern int64_t zc_assembler_main(int64_t h, int64_t sp, int64_t unused);
 extern int64_t zc_fmt_main(int64_t h, int64_t sp, int64_t unused);
 
+#ifndef ND_BUILD_VERSION
+#define ND_BUILD_VERSION "development"
+#endif
+
 /* ---------------------------------------------------------------- diagnostics */
 
 static void nd_eprintf(const char *fmt, ...) {
@@ -84,6 +88,7 @@ static int nd_usage(int success) {
     fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--no-opt]\n");
     fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
     fprintf(out, "       zincar fmt [--check|--write|--diff] [--backup] [--eol=auto|lf|crlf] [PATH...]\n");
+    fprintf(out, "       zincar --version\n");
     fprintf(out, "       --module-source PATH        register an explicit local module source\n");
     fprintf(out, "       --stack=NMiB|compiler|auto   native stack reserve\n");
     fprintf(out, "       --stack-guard                bound user program stack use\n");
@@ -1414,6 +1419,8 @@ int wmain(int argc, wchar_t **wargv) {
         rc = nd_run_command(argc, argv, wargv);
     } else if (argc >= 2 && (strcmp(argv[1], "build") == 0 || strcmp(argv[1], "check") == 0)) {
         rc = nd_build_command(argc, argv);
+    } else if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        puts("zincar " ND_BUILD_VERSION " (" ND_HOST_TARGET ")");
     } else if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
         rc = nd_usage(argc == 2);
     } else {

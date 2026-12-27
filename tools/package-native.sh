@@ -665,13 +665,13 @@ if [ "$mode" = build ]; then
     out_exe="$stage/bin/$exe_name"
     case "$target" in
         linux-x86_64)
-            "$clang" -O2 -c "$host" -o "$stage/work/host.o"
+            "$clang" -O2 "-DND_BUILD_VERSION=\"$version\"" -c "$host" -o "$stage/work/host.o"
             "$clang" -c "$driver_s" -o "$stage/work/driver.o"
             "$clang" -static -Wl,-z,noexecstack -Wl,--build-id=none \
                 "$stage/work/host.o" "$stage/work/driver.o" -o "$out_exe"
             ;;
         macos-aarch64)
-            "$clang" -O2 -c "$host" -o "$stage/work/host.o"
+            "$clang" -O2 "-DND_BUILD_VERSION=\"$version\"" -c "$host" -o "$stage/work/host.o"
             "$clang" -c "$driver_s" -o "$stage/work/driver.o"
             "$clang" "$stage/work/host.o" "$stage/work/driver.o" -o "$out_exe"
             ;;
@@ -687,7 +687,7 @@ if [ "$mode" = build ]; then
                 TMPDIR=$(cygpath -u "$stage/work")
                 export TMP TEMP TMPDIR
             fi
-            package_windows_clang "$win_host" "$win_host_obj" -O2
+            package_windows_clang "$win_host" "$win_host_obj" -O2 "-DND_BUILD_VERSION=\"$version\""
             package_windows_clang "$win_driver" "$win_driver_obj"
             package_windows_link "$win_out" "$win_host_obj" "$win_driver_obj"
             ;;
@@ -894,6 +894,12 @@ run_driver() {
 
 run_driver --help > "$work/out" || fail 'clean help failed'
 grep -F 'zincar fmt ' "$work/out" >/dev/null || fail 'clean help did not list fmt'
+grep -F 'zincar --version' "$work/out" >/dev/null || fail 'clean help did not list version'
+for version_flag in --version -V; do
+    run_driver "$version_flag" > "$work/out" 2> "$work/err" || fail 'clean version failed'
+    [ "$(cat "$work/out")" = "zincar $m_version ($m_target)" ] &&
+        [ ! -s "$work/err" ] || fail 'clean version did not match the package manifest'
+done
 printf 'fn f(){return 1;}\n' > "$work/work/format me.zcr"
 status=0
 run_driver fmt --check 'format me.zcr' > "$work/out" 2> "$work/err" || status=$?
