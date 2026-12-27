@@ -1,19 +1,30 @@
 #!/bin/sh
-# Source-only bootstrap entry. Full distribution packaging is separate.
+# Source bootstrap and installation entry.
 set -eu
 export LC_ALL=C
 # Do not let developer replay overrides change the source-only entry's
 # verification or publication destinations.
 unset ZINCAR_NATIVE_EXPORT ZINCAR_NATIVE_INPUT_MANIFEST ZINCAR_BOOTSTRAP_A64_OUTPUT ZINCAR_BOOTSTRAP_INTEL_OUTPUT ZINCAR_BOOTSTRAP_WIN_OUTPUT
+help() {
+    printf '%s\n' 'Usage: sh tools/bootstrap.sh [MODE] [--verbose]' \
+        '  --install-to DIRECTORY      Build, verify and install standalone Zincar' \
+        '  --install                   Install checkout-local development tools' \
+        '  --cold                      Verify from source only (default; no installation)' \
+        '  --audit                     Replay two independent source roots' \
+        '  --toolchain NEW_DIRECTORY   Export verified compiler and assembler' \
+        '  --verify-sources MANIFEST    Check an exact source inventory' \
+        '  --manifest-only             Print source inventory'
+}
 usage() {
-    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--install | --cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]' >&2
+    help >&2
     exit 2
 }
 mode=${1:---cold}
 verbose=0
 case "$mode" in
-    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--install | --cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]'; exit 0 ;;
+    -h|--help) help; exit 0 ;;
     --install|--cold|--audit|--manifest-only) if [ "$#" -gt 0 ]; then shift; fi ;;
+    --install-to) [ "$#" -ge 2 ] || usage; install_dir=$2; shift 2 ;;
     --verify-sources)
         [ "$#" -eq 2 ] || usage
         manifest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
@@ -27,13 +38,21 @@ case "$mode" in
 esac
 if [ "${1:-}" = --verbose ]; then verbose=1; shift; fi
 [ "$#" -eq 0 ] || usage
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [ "$mode" = --install-to ]; then
+    # The distribution installer owns prerequisite checks and publication.
+    # Windows Git Bash uses this same entry before the POSIX host dispatch.
+    if [ "$verbose" = 1 ]; then
+        exec /bin/sh "$root/tools/package-native.sh" --verbose install --from-source "$install_dir"
+    fi
+    exec /bin/sh "$root/tools/package-native.sh" install --from-source "$install_dir"
+fi
 case "$(uname -s):$(uname -m)" in
     Linux:x86_64) audit_script=tests/replay.sh; target=linux-x86_64 ;;
     Darwin:arm64) audit_script=tests/replay_seed0_macos_arm64.sh; target=macos-aarch64 ;;
     Darwin:x86_64) audit_script=tests/replay_seed0_macos_x86_64.sh; target=macos-x86_64 ;;
     *) printf '%s\n' 'This host does not have a native source bootstrap.' >&2; exit 2 ;;
 esac
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 if [ "$mode" = --install ]; then
     if [ "$verbose" = 1 ]; then
         exec /bin/sh "$root/tools/install-posix.sh" --verbose
@@ -169,9 +188,25 @@ if [ "$verbose" = 1 ]; then
     esac
 fi
 native="$staged/bootstrap/native"
+# Stream milestones from the real replay while retaining the entire diagnostic
+# log. The independent exit receipt preserves the replay status across the
+# POSIX pipeline; the presentation filter cannot turn a failure into a pass.
+run_logged() {
+    (
+        rc=0
+        "$@" || rc=$?
+        printf '%s\n' "$rc" > "$work/build.status"
+    ) 2>&1 | tee "$work/build.log" | awk -v verbose="$verbose" '
+        verbose == 1 || /^PASS:/ || /^PRODUCTION SOURCE BRIDGE PASS:/ ||
+        /^  Native root and restricted seed verified/ ||
+        /^  Direct source bridge passed/ || /^  Source rebuild passed:/ {
+            print; fflush()
+        }'
+    [ "$(cat "$work/build.status")" = 0 ]
+}
 if [ "$mode" = --audit ]; then
     printf '%s\n' '  Replaying two independent cold roots...'
-    if ! sh "$native/$audit_script" > "$work/build.log" 2>&1; then
+    if ! run_logged sh "$native/$audit_script"; then
         cat "$work/build.log" >&2
         echo '  Cold audit failed.' >&2
         exit 1
@@ -179,15 +214,15 @@ if [ "$mode" = --audit ]; then
 else
     printf '%s\n' '  Rebuilding and checking the native compiler and assembler...'
     if [ "$mode" = --cold ]; then dest="$work/verified"; fi
-    if ! ZINCAR_NATIVE_INPUT_MANIFEST="$work/SOURCE_SHA256SUMS" sh "$native/build-native.sh" "$dest" > "$work/build.log" 2>&1; then
+    if ! run_logged env ZINCAR_NATIVE_INPUT_MANIFEST="$work/SOURCE_SHA256SUMS" sh "$native/build-native.sh" "$dest"; then
         cat "$work/build.log" >&2
         echo '  Native bootstrap failed.' >&2
         exit 1
     fi
 fi
-if [ "$verbose" = 1 ]; then cat "$work/build.log"; fi
 if [ "$mode" = --toolchain ]; then
-    printf '  Verified tools: %s\n' "$dest"
+    printf '%s\n' '  Verified compiler and assembler export.'
+    if [ "$verbose" = 1 ]; then printf '  Output: %s\n' "$dest"; fi
 else
     printf '%s\n' '  Compiler and assembler fixed points verified; no tools installed.'
 fi

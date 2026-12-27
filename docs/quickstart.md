@@ -15,11 +15,12 @@ hosted driver build (Windows also needs lld and the Windows SDK):
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-sh tools/package-native.sh install --from-source "$HOME/.local/bin"
+sh tools/bootstrap.sh --install-to "$HOME/.local/bin"
 ```
 
-This publishes one verified executable without changing PATH or overwriting a
-different file. Use `zincar check`, `zincar build` and `zincar run` when its
+This performs cold verification and publishes one verified executable without
+changing PATH or overwriting a different file. There is no need to run
+`--cold` beforehand. Add `--verbose` for detailed build output. Use `zincar check`, `zincar build` and `zincar run` when its
 directory is on PATH. Otherwise invoke the executable by its full path.
 The examples below also describe the checkout launcher, which is needed
 for development commands and Intel Mac installation. Checkout tooling needs
@@ -53,6 +54,7 @@ and returns exit status 0.
 With the verified standalone executable on PATH:
 
 ```sh
+zincar --version
 zincar run first.zcr
 zincar check first.zcr
 zincar build first.zcr -o first
