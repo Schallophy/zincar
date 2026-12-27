@@ -20,3 +20,27 @@ pub fn formatter_error(code: u32) i64 {
     if code == 112 { return -28; }
     return self::common(code)
 }
+
+// Normalize ordinary file metadata to the portable stat record.
+// FILETIME counts 100 ns intervals since 1601; the host validates the
+// Win32 calendar range before passing a nonnegative signed value.
+pub fn file_mode(attributes: u32) i64 {
+    if ((attributes & 16u32) != 0) { return 16877; }
+    return 33188
+}
+
+pub fn file_size(high: u32, low: u32) i64 {
+    let upper: u64 = high
+    let lower: u64 = low
+    return ((upper << 32) | lower).trunc_i64()
+}
+
+pub fn filetime_seconds(ticks: i64) i64 {
+    // Divide before subtracting the epoch to avoid overflowing at the
+    // limits of the supported FILETIME range and preserve the floor for pre-1970 timestamps.
+    return ticks / 10000000 - 11644473600
+}
+
+pub fn filetime_nanoseconds(ticks: i64) i64 {
+    return (ticks % 10000000) * 100
+}

@@ -150,6 +150,10 @@ static char *nd_cat3(const char *a, const char *b, const char *c) {
 }
 
 extern int64_t zc_host_win_errno(uint32_t code);
+extern int64_t zc_host_win_file_mode(uint32_t attributes);
+extern int64_t zc_host_win_file_size(uint32_t high, uint32_t low);
+extern int64_t zc_host_win_filetime_seconds(int64_t ticks);
+extern int64_t zc_host_win_filetime_nanoseconds(int64_t ticks);
 
 /* ---------------------------------------------------------------- buffers */
 
@@ -323,22 +327,15 @@ int64_t zc_host_stat(int64_t path, int64_t out) {
         return zc_host_win_errno(e);
     }
     free(w);
-    int64_t *o = (int64_t *)(uintptr_t)out;
-    o[0] = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 16877 : 33188;
-    uint64_t size = ((uint64_t)data.nFileSizeHigh << 32) | (uint64_t)data.nFileSizeLow;
-    o[1] = (int64_t)size;
     uint64_t ticks = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) |
                      (uint64_t)data.ftLastWriteTime.dwLowDateTime;
-    const int64_t epoch = 116444736000000000LL;
-    int64_t delta = (int64_t)ticks - epoch;
-    int64_t sec = delta / 10000000LL;
-    int64_t rem = delta % 10000000LL;
-    if (rem < 0) {
-        sec -= 1;
-        rem += 10000000LL;
-    }
-    o[2] = sec;
-    o[3] = rem * 100;
+    /* FileTimeToSystemTime rejects values with the high bit set. */
+    if (ticks > INT64_MAX) { return -22; }
+    int64_t *o = (int64_t *)(uintptr_t)out;
+    o[0] = zc_host_win_file_mode(data.dwFileAttributes);
+    o[1] = zc_host_win_file_size(data.nFileSizeHigh, data.nFileSizeLow);
+    o[2] = zc_host_win_filetime_seconds((int64_t)ticks);
+    o[3] = zc_host_win_filetime_nanoseconds((int64_t)ticks);
     return 0;
 }
 
