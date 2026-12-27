@@ -150,6 +150,7 @@ static char *nd_cat3(const char *a, const char *b, const char *c) {
 }
 
 extern int64_t zc_host_win_errno(uint32_t code);
+extern int64_t zc_host_win_open_access(int64_t flags);
 extern int64_t zc_host_win_file_mode(uint32_t attributes);
 extern int64_t zc_host_win_file_size(uint32_t high, uint32_t low);
 extern int64_t zc_host_win_filetime_seconds(int64_t ticks);
@@ -281,12 +282,9 @@ static int64_t nd_open_common(const char *path, DWORD access, DWORD disposition)
 
 int64_t zc_host_open(int64_t path, int64_t flags) {
     if (path == 0) { return -22; }
-    DWORD access;
-    if (flags == 0) { access = GENERIC_READ; }
-    else if (flags == 1) { access = GENERIC_WRITE; }
-    else if (flags == 2) { access = GENERIC_READ | GENERIC_WRITE; }
-    else { return -22; }
-    return nd_open_common((const char *)(uintptr_t)path, access, OPEN_EXISTING);
+    int64_t access = zc_host_win_open_access(flags);
+    if (access < 0) { return access; }
+    return nd_open_common((const char *)(uintptr_t)path, (DWORD)access, OPEN_EXISTING);
 }
 
 int64_t zc_host_create(int64_t path, int64_t mode) {
@@ -298,22 +296,7 @@ int64_t zc_host_create(int64_t path, int64_t mode) {
 int64_t zc_host_open_append(int64_t path, int64_t mode) {
     (void)mode;
     if (path == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    HANDLE h = CreateFileW(w, FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    DWORD e = GetLastError();
-    free(w);
-    if (h == INVALID_HANDLE_VALUE) { return zc_host_win_errno(e); }
-    return (int64_t)(uintptr_t)h;
-}
-
-int64_t zc_host_close(int64_t fd) {
-    if (fd < 0) { return -9; }
-    if (fd <= 2) { return 0; }
-    if (!CloseHandle((HANDLE)(uintptr_t)fd)) { return zc_host_win_errno(GetLastError()); }
-    return 0;
+    return nd_open_common((const char *)(uintptr_t)path, FILE_APPEND_DATA, OPEN_ALWAYS);
 }
 
 int64_t zc_host_stat(int64_t path, int64_t out) {
