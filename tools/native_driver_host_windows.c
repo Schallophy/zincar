@@ -82,17 +82,15 @@ static int nd_fail(const char *fmt, ...) {
     return 1;
 }
 
+extern int64_t zc_cli_help_count(void);
+extern const char *zc_cli_help_part(int64_t platform, int64_t part);
+
 static int nd_usage(int success) {
     FILE *out = success ? stdout : stderr;
-    fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--no-opt] [--safe|--raw]\n");
-    fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--no-opt]\n");
-    fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--no-opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
-    fprintf(out, "       zincar fmt [--check|--write|--diff] [--backup] [--eol=auto|lf|crlf] [PATH...]\n");
-    fprintf(out, "       zincar --version\n");
-    fprintf(out, "       --module-source PATH        register an explicit local module source\n");
-    fprintf(out, "       --stack=NMiB|compiler|auto   native stack reserve\n");
-    fprintf(out, "       --stack-guard                bound user program stack use\n");
-    fprintf(out, "       --stdlib-root=PATH           debug: use filesystem stdlib instead of embedded std\n");
+    const int64_t count = zc_cli_help_count();
+    for (int64_t i = 0; i < count; ++i) {
+        fputs(zc_cli_help_part(3, i), out);
+    }
     fflush(out);
     return success ? 0 : 2;
 }

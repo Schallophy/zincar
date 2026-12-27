@@ -44,6 +44,7 @@ err_file="$work/emit.err"
 set -- "$c1" "$root/tools/native_driver_cabi.zcr" "--target=$target" "$emit_flag" --c-abi \
     "--source-cwd=$root" "--stdlib-root=$root/lib" \
     --module-source=tools/native_driver_core.zcr \
+    --module-source=tools/native_cli_help.zcr \
     --module-source=compiler/stack_model.zcr \
     --module-source=compiler/stack.zcr \
     --module-source=compiler/as_arm64.zcr \

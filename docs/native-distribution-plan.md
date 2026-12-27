@@ -129,6 +129,7 @@ The equivalent manual steps from the checkout root are below. On Linux x86-64:
 sh tools/bootstrap.sh --install
 ./bin/zincar emit-c-abi tools/native_driver_cabi.zcr --raw --target=linux-x86_64 \
     --module-source tools/native_driver_core.zcr \
+    --module-source tools/native_cli_help.zcr \
     --module-source compiler/stack_model.zcr \
     --module-source compiler/stack.zcr \
     --module-source compiler/as_arm64.zcr \
@@ -160,6 +161,7 @@ TOOLS=.build/windows-x86_64/$(tr -d '\r\n' < .build/windows-x86_64/current)
     --target=windows-x86_64 --emit=coff-asm --c-abi --c-host-runtime \
     --source-cwd="$(cygpath -m "$PWD")" \
     --module-source=tools/native_driver_windows_core.zcr \
+    --module-source=tools/native_cli_help.zcr \
     --module-source=compiler/stack_model.zcr \
     --module-source=compiler/stack.zcr \
     --module-source=compiler/as_arm64.zcr \
@@ -423,3 +425,22 @@ with the gap instead of faking a build:
 - **Opt-in LLVM:** remains an external-Clang path through the source launcher;
   the single binary intentionally has no bundled LLVM or system assembler
   dependency.
+
+## Host-source migration
+
+Keep one Zincar CLI model rather than translating each platform host separately.
+The first shared component is `tools/native_cli_help.zcr`: native CLI hosts
+use its static command descriptions, while preserving platform-specific command
+availability. The native drivers still use the existing host layer.
+
+The next migration targets command options and ordinary filesystem, environment,
+and process interfaces. Reuse the existing standard modules where their contracts
+match; cover portable behaviors on all supported hosts before replacing C calls.
+The execution runtime remains an explicit, independently verified boundary; ordinary
+safe code must not acquire the ability to execute arbitrary memory as a side effect
+of the migration.
+
+Completion means the installed CLI builds without compiling a C host on each
+supported native target, preserves build/check/fmt/run behavior, and continues to
+pass independent cold bootstrap and platform acceptance. Removing C source is
+not the same as removing operating-system library dependencies.
