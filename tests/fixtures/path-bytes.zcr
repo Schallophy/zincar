@@ -123,6 +123,56 @@ fn joins(posix: path_bytes::Style, win: path_bytes::Style) i64 {
     return 0;
 }
 
+fn extensions(posix: path_bytes::Style, win: path_bytes::Style) i64 {
+    if !matches("dir/archive.tar.gz", path_bytes::stem(posix, "dir/archive.tar.gz"), "archive.tar") ||
+       !matches(".env", path_bytes::stem(posix, ".env"), ".env") ||
+       !matches("C:note.txt", path_bytes::stem(win, "C:note.txt"), "note") ||
+       !missing(path_bytes::stem(win, "C:")) {
+        return 14
+    }
+    var out: [32]u8 = []
+    out[31] = 255
+    let n = path_bytes::replace_extension(posix, out, "dir/archive.tar.gz", "zip")
+    if n != 19 || !equal(out[0..n], "dir/archive.tar.zip") || out[31] != 255 {
+        return 15
+    }
+    let w = path_bytes::replace_extension(win, out, "C:note.txt", "exe")
+    if w != 10 || !equal(out[0..w], "C:note.exe") {
+        return 16
+    }
+    let d = path_bytes::replace_extension(posix, out, ".env", "")
+    if d != 4 || !equal(out[0..d], ".env") {
+        return 17
+    }
+    let e = path_bytes::replace_extension(posix, out, "file.", "")
+    if e != 4 || !equal(out[0..e], "file") {
+        return 18
+    }
+    if path_bytes::replace_extension(posix, out, "dir/", "exe") != -22 ||
+       path_bytes::replace_extension(win, out, "C:", "exe") != -22 ||
+       path_bytes::replace_extension(win, out, "a", "b:c") != -22 ||
+       path_bytes::replace_extension(posix, out, "a", ".exe") != -22 ||
+       path_bytes::replace_extension(posix, out, "a", "b/c") != -22 ||
+       path_bytes::replace_extension(posix, out[0..2], "file", "exe") != -34 ||
+       path_bytes::replace_extension(posix, out, "..", "exe") != -22 ||
+       path_bytes::replace_extension(posix, out, "a\0b", "exe") != -22 ||
+       path_bytes::replace_extension(win, out, "a", "b\0c") != -22 ||
+       !equal(out[0..4], "file") {
+        return 19
+    }
+    let exact = path_bytes::replace_extension(win, out[0..5], "a", "exe")
+    if exact != 5 || !equal(out[0..5], "a.exe") || out[31] != 255 {
+        return 20
+    }
+    let dst = out[0..len(out)]
+    if path_bytes::replace_extension(posix, dst, out[0..5], "txt") != -22 ||
+       path_bytes::replace_extension(posix, dst, "a", out[0..1]) != -22 ||
+       !equal(out[0..5], "a.exe") {
+        return 21
+    }
+    return 0
+}
+
 fn cli(left: scoped readonly u8[], right: scoped readonly u8[]) i64 {
     var result: [8192]u8 = [];
     let n = path_bytes::join(path_bytes::Style.Windows(), result, left, right);
@@ -142,5 +192,7 @@ fn main() i64 {
     if (scan != 0) { return scan; }
     let join = joins(posix, win);
     if (join != 0) { return join; }
+    let replaced = extensions(posix, win)
+    if replaced != 0 { return replaced; }
     return 42;
 }

@@ -632,14 +632,20 @@ and `Text` views; they add no new lifetime model and require no `unsafe`.
 
 Use `use path_bytes` with `--module-source lib/path_bytes.zcr` for
 [`lib/path_bytes.zcr`](../lib/path_bytes.zcr). Its
-`basename(style, input)` and `extension(style, input)` return a scalar
+`basename(style, input)`, `stem(style, input)` and `extension(style, input)` return a scalar
 `Part.Span(offset, length)` into the input, `Part.None()` if absent, or
 `Part.Invalid()` for rejected bytes/prefixes. No view escapes. The
 `join(style, out, left, right)` API writes only path bytes (no NUL
 terminator) into a caller-owned writable buffer and returns their count.
+`replace_extension(style, out, input, suffix)` similarly writes only path
+bytes, preserving the original directory spelling. The suffix excludes
+the leading dot; an empty suffix removes the final extension. Leading
+dots in a basename are retained. Roots, dot-directory names, trailing separators, structurally invalid
+suffixes, overlapping inputs, and insufficient output capacity are
+rejected without modifying the destination.
 The caller can pass a scoped text view such as `str_view(args::get(i))`
 as input. No function opens files, allocates, changes working directory,
-or converts path bytes into a `str`. All three operations reject embedded NUL in the supplied bytes.
+or converts path bytes into a `str`. All operations reject embedded NUL in the supplied bytes.
 
 | Rule | `Style.Posix()` | `Style.Windows()` |
 | --- | --- | --- |
