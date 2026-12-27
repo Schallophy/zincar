@@ -1,14 +1,17 @@
-param([switch]$Cold, [switch]$Audit, [switch]$Install, [string]$Toolchain = '', [switch]$VerboseOutput, [string]$VerifySources = '', [switch]$ManifestOnly)
+param([switch]$Cold, [switch]$Audit, [switch]$Install, [string]$Toolchain = '', [switch]$VerboseOutput, [string]$VerifySources = '', [switch]$ManifestOnly, [string]$LocalToolchain = '', [switch]$NoCache)
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
     [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'This host does not have a native source bootstrap.'
 }
-if (([int]$Cold.IsPresent + [int]$Audit.IsPresent + [int]$Install.IsPresent + [int]($Toolchain -ne '') + [int]($VerifySources -ne '') + [int]$ManifestOnly.IsPresent) -gt 1) {
-    throw 'Choose one of -Cold, -Audit, -Install, -Toolchain NEW_DIRECTORY, -VerifySources MANIFEST or -ManifestOnly.'
+if (([int]$Cold.IsPresent + [int]$Audit.IsPresent + [int]$Install.IsPresent + [int]($Toolchain -ne '') + [int]($LocalToolchain -ne '') + [int]($VerifySources -ne '') + [int]$ManifestOnly.IsPresent) -gt 1) {
+    throw 'Choose one of -Cold, -Audit, -Install, -Toolchain NEW_DIRECTORY, -LocalToolchain NEW_DIRECTORY, -VerifySources MANIFEST or -ManifestOnly.'
 }
-$dest = if ($Toolchain -ne '') { [IO.Path]::GetFullPath($Toolchain) } elseif ($Install) { '' } else { '' }
+if ($NoCache -and ($Audit -or $Install -or $Toolchain -ne '' -or $LocalToolchain -ne '' -or $VerifySources -ne '' -or $ManifestOnly)) {
+    throw '-NoCache applies only to cold verification.'
+}
+$dest = if ($Toolchain -ne '') { [IO.Path]::GetFullPath($Toolchain) } elseif ($LocalToolchain -ne '') { [IO.Path]::GetFullPath($LocalToolchain) } else { '' }
 if ($dest -ne '' -and (Test-Path -LiteralPath $dest)) { throw 'Output already exists.' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) ('zincar-cold-' + [Guid]::NewGuid().ToString('N'))
@@ -16,6 +19,85 @@ $staged = Join-Path $work 'source'
 [void][IO.Directory]::CreateDirectory($staged)
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
+# Local exports are installation conveniences, not independent cold evidence.
+$exportNames = @('zincar1.exe','zincar-as.exe','SOURCE_SHA256SUMS','SHA256SUMS')
+function Test-ZincarLocalExport([string]$Directory, [string]$Manifest) {
+    try {
+        $dir = Get-Item -LiteralPath $Directory -Force -ErrorAction Stop
+        if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        foreach ($name in $exportNames) {
+            $file = Get-Item -LiteralPath (Join-Path $Directory $name) -Force -ErrorAction Stop
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        }
+        if ((Get-FileHash -LiteralPath (Join-Path $Directory 'SOURCE_SHA256SUMS')).Hash -ne
+            (Get-FileHash -LiteralPath $Manifest).Hash) { return $false }
+        $rows = foreach ($name in $exportNames[0..2]) {
+            "$((Get-FileHash -LiteralPath (Join-Path $Directory $name)).Hash.ToLowerInvariant())  $name"
+        }
+        return [IO.File]::ReadAllText((Join-Path $Directory 'SHA256SUMS'), $utf8) -ceq (($rows -join "`n") + "`n")
+    } catch { return $false }
+}
+function Get-ZincarCacheBase([bool]$Create) {
+    try {
+        $directory = $root
+        foreach ($component in @('.build','cold-export')) {
+            $directory = Join-Path $directory $component
+            if (-not (Test-Path -LiteralPath $directory)) {
+                if (-not $Create) { return $null }
+                [void][IO.Directory]::CreateDirectory($directory)
+            }
+            $item = Get-Item -LiteralPath $directory -Force
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+        }
+        return $directory
+    } catch { return $null }
+}
+function Copy-ZincarLocalExport([string]$Source, [string]$Output, [string]$Manifest) {
+    $created = $false
+    $success = $false
+    try {
+        if (-not (Test-ZincarLocalExport $Source $Manifest) -or (Test-Path -LiteralPath $Output)) { return $false }
+        [void][IO.Directory]::CreateDirectory($Output)
+        $created = $true
+        foreach ($name in $exportNames) {
+            $file = Get-Item -LiteralPath (Join-Path $Source $name) -Force
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+            [IO.File]::Copy($file.FullName, (Join-Path $Output $name))
+        }
+        $success = Test-ZincarLocalExport $Output $Manifest
+        return $success
+    } catch { return $false }
+    finally {
+        if ($created -and -not $success) {
+            foreach ($name in $exportNames) {
+                $file = Join-Path $Output $name
+                if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+            }
+            try { [IO.Directory]::Delete($Output) } catch { }
+        }
+    }
+}
+function Save-ZincarLocalExport([string]$Source, [string]$Manifest) {
+    try {
+        $base = Get-ZincarCacheBase $true
+        if (-not $base) { return $false }
+        $cache = Join-Path $base 'windows-x86_64'
+        if ((Test-ZincarLocalExport $cache $Manifest) -and
+            (Get-FileHash -LiteralPath (Join-Path $Source 'SHA256SUMS')).Hash -eq
+            (Get-FileHash -LiteralPath (Join-Path $cache 'SHA256SUMS')).Hash) { return $true }
+        if (Test-Path -LiteralPath $cache) {
+            $item = Get-Item -LiteralPath $cache -Force
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+            $children = @(Get-ChildItem -LiteralPath $cache -Force)
+            foreach ($child in $children) {
+                if ($child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $child.Name -cnotin $exportNames) { return $false }
+            }
+            foreach ($child in $children) { Remove-Item -LiteralPath $child.FullName -Force }
+            [IO.Directory]::Delete($cache)
+        }
+        return (Copy-ZincarLocalExport $Source $cache $Manifest)
+    } catch { return $false }
+}
 function Copy-TextFile($file) {
     if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Expected a regular source file: $($file.FullName)"
@@ -426,7 +508,7 @@ try {
             }
         }
     }
-    if (-not $ManifestOnly) { Write-Output "  Staged $count text inputs; no cached tools." }
+    if (-not $ManifestOnly) { Write-Output "  Staged $count text inputs." }
     $paths = [string[]]@(Get-ChildItem -LiteralPath $staged -Recurse -File | ForEach-Object {
         [IO.Path]::GetRelativePath($staged, $_.FullName).Replace('\','/')
     })
@@ -462,6 +544,21 @@ try {
     if ($VerboseOutput) {
         Write-Output "  Staged source manifest fingerprint: $((Get-FileHash -LiteralPath $sourceManifest).Hash.ToLowerInvariant())"
     }
+    $local = $Install -or $LocalToolchain -ne ''
+    $usedLocal = $false
+    if ($local) {
+        if ($dest -eq '') { $dest = Join-Path $work 'verified' }
+        $base = Get-ZincarCacheBase $false
+        if ($base) {
+            $snapshot = Join-Path $work 'reused'
+            if (Copy-ZincarLocalExport (Join-Path $base 'windows-x86_64') $snapshot $sourceManifest) {
+                if (-not (Copy-ZincarLocalExport $snapshot $dest $sourceManifest)) { throw 'Could not publish local export.' }
+                $usedLocal = $true
+                Write-Output '  Reused matching verified local compiler and assembler export (not a fresh cold replay).'
+            }
+        }
+        if (-not $usedLocal) { Write-Output '  No matching verified local export; building from hex.' }
+    }
     $native = Join-Path $staged 'bootstrap/native'
     $log = Join-Path $work 'build.log'
     # Stream real milestones while retaining full output for failures and verbose mode.
@@ -470,8 +567,8 @@ try {
         if ($Audit) {
             Write-Output '  Replaying two independent cold roots...'
             & (Join-Path $native 'tests/replay_seed0_windows_x64.ps1') *>&1 | Tee-Object -FilePath $log | ForEach-Object $showProgress
-        } else {
-            Write-Output '  Rebuilding and checking the native compiler and assembler...'
+        } elseif (-not $usedLocal) {
+            Write-Output '  Rebuilding and checking the native compiler and assembler from hex (no cached tools)...'
             if ($dest -eq '') { $dest = Join-Path $work 'verified' }
             & (Join-Path $native 'build-native.ps1') -OutputDirectory $dest -InputManifest $sourceManifest *>&1 | Tee-Object -FilePath $log | ForEach-Object $showProgress
         }
@@ -480,11 +577,18 @@ try {
         if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Write-Output }
         throw
     }
+    if (-not $Audit -and $Toolchain -eq '' -and -not $NoCache -and -not $usedLocal) {
+        if (Save-ZincarLocalExport $dest $sourceManifest) {
+            Write-Output '  Retained verified local export for installation.'
+        } else {
+            Write-Output '  Verified successfully; local export could not be retained.'
+        }
+    }
     if ($Install) {
         $release = Install-ZincarWindowsTools $dest $work $installTools
         Write-Output "Installed verified Windows tools in $release"
     }
-    elseif ($Toolchain -ne '') {
+    elseif ($Toolchain -ne '' -or $LocalToolchain -ne '') {
         Write-Output '  Verified compiler and assembler export.'
         if ($VerboseOutput) { Write-Output "  Output: $dest" }
     }
