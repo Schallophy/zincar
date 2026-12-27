@@ -671,7 +671,7 @@ if [ "$mode" = build ]; then
     "$c1" "$entry" "--target=$target" "$emit" --c-abi $extra \
         "--source-cwd=$cwd_arg" \
         "--module-source=$core" \
-        --module-source=tools/native_cli_help.zcr \
+        --module-source=tools/native_cli_policy.zcr \
         --module-source=compiler/stack_model.zcr \
         --module-source=compiler/stack.zcr \
         --module-source=compiler/as_arm64.zcr \
@@ -949,6 +949,15 @@ status=0
 run_driver check trivial.zcr > "$work/out" 2> "$work/err" || status=$?
 [ "$status" = 0 ] || fail 'clean check failed'
 [ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'clean check produced output'
+
+run_driver check trivial.zcr --opt --safe > "$work/out" 2> "$work/err" || fail 'clean exact-option check failed'
+[ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'clean exact-option check produced output'
+status=0
+run_driver check trivial.zcr --safe --raw > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 2 ] && grep -F 'mutually exclusive' "$work/err" >/dev/null || fail 'clean contradictory safety options were not rejected'
+status=0
+run_driver check trivial.zcr --rawx > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 2 ] && grep -F 'usage:' "$work/err" >/dev/null || fail 'clean unknown option was not rejected'
 
 status=0
 built_name=stdapp

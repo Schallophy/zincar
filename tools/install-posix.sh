@@ -425,7 +425,7 @@ write_native_driver_manifest() {
             tools/native_driver_host.c \
             tools/native_driver_cabi.zcr \
             tools/native_driver_core.zcr \
-            tools/native_cli_help.zcr \
+            tools/native_cli_policy.zcr \
             tools/fmt_cli.zcr \
             tools/fmt_cli_core.zcr \
             tools/fmt_io_posix.zcr \
@@ -468,7 +468,7 @@ install_native_driver() {
     set -- "$c1" "tools/native_driver_cabi.zcr" "--target=$target" "$ind_emit" --c-abi \
         "--source-cwd=$root" "--stdlib-root=$root/lib" \
         --module-source=tools/native_driver_core.zcr \
-        --module-source=tools/native_cli_help.zcr \
+        --module-source=tools/native_cli_policy.zcr \
         --module-source=compiler/stack_model.zcr \
         --module-source=compiler/stack.zcr \
         --module-source=compiler/as_arm64.zcr \
