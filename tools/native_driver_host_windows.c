@@ -123,6 +123,15 @@ static wchar_t *nd_wide_from_utf8(const char *s) {
     return w;
 }
 
+/* Opaque UTF-16 path storage remains owned by this conversion adapter. */
+wchar_t *zc_host_win_path_acquire(int64_t path) {
+    return nd_wide_from_utf8((const char *)(uintptr_t)path);
+}
+
+void zc_host_win_path_release(wchar_t *path) {
+    free(path);
+}
+
 static char *nd_getcwd_utf8(void) {
     DWORD need = GetCurrentDirectoryW(0, NULL);
     if (need == 0) { return NULL; }
@@ -322,40 +331,6 @@ int64_t zc_host_stat(int64_t path, int64_t out) {
     return 0;
 }
 
-int64_t zc_host_unlink(int64_t path) {
-    if (path == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    BOOL ok = DeleteFileW(w);
-    DWORD e = GetLastError();
-    free(w);
-    if (!ok) { return zc_host_win_errno(e); }
-    return 0;
-}
-
-int64_t zc_host_mkdir(int64_t path, int64_t mode) {
-    (void)mode;
-    if (path == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    BOOL ok = CreateDirectoryW(w, NULL);
-    DWORD e = GetLastError();
-    free(w);
-    if (!ok) { return zc_host_win_errno(e); }
-    return 0;
-}
-
-int64_t zc_host_chdir(int64_t path) {
-    if (path == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    BOOL ok = SetCurrentDirectoryW(w);
-    DWORD e = GetLastError();
-    free(w);
-    if (!ok) { return zc_host_win_errno(e); }
-    return 0;
-}
-
 int64_t zc_host_getcwd(int64_t buf, int64_t cap) {
     if (buf == 0) { return -14; }
     if (cap < 1024) { return -34; }
@@ -368,19 +343,6 @@ int64_t zc_host_getcwd(int64_t buf, int64_t cap) {
     }
     memcpy((char *)(uintptr_t)buf, cwd, n + 1);
     free(cwd);
-    return 0;
-}
-
-int64_t zc_host_rename(int64_t from, int64_t to) {
-    if (from == 0 || to == 0) { return -22; }
-    wchar_t *a = nd_wide_from_utf8((const char *)(uintptr_t)from);
-    wchar_t *b = nd_wide_from_utf8((const char *)(uintptr_t)to);
-    if (a == NULL || b == NULL) { free(a); free(b); return -22; }
-    BOOL ok = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
-    DWORD e = GetLastError();
-    free(a);
-    free(b);
-    if (!ok) { return zc_host_win_errno(e); }
     return 0;
 }
 

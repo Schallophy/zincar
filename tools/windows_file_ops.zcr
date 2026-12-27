@@ -1,0 +1,59 @@
+// Hosted Windows path operations. The C conversion adapter owns the UTF-16
+// allocation; Zincar receives only a nullable opaque token and never accesses
+// its storage. Release the token on every path after capturing the Win32 error.
+module windows_file_ops
+use windows_io_policy
+
+extern "C" opaque WidePath;
+extern "C" unsafe fn zc_host_win_path_acquire(path: i64) self::WidePath;
+extern "C" unsafe fn zc_host_win_path_release(path: self::WidePath) void;
+extern "C" unsafe fn DeleteFileW(path: self::WidePath) i32;
+extern "C" unsafe fn CreateDirectoryW(path: self::WidePath, security: i64) i32;
+extern "C" unsafe fn SetCurrentDirectoryW(path: self::WidePath) i32;
+extern "C" unsafe fn MoveFileExW(from: self::WidePath, to: self::WidePath, flags: u32) i32;
+extern "C" fn GetLastError() u32;
+
+unsafe fn finish(path: self::WidePath, success: i32) i64 {
+    let error = GetLastError()
+    zc_host_win_path_release(path)
+    if success == 0 { return windows_io_policy::driver_error(error); }
+    return 0
+}
+
+pub export "C" unsafe fn zc_host_unlink(path: i64) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    if wide == 0 { return -22; }
+    return self::finish(wide, DeleteFileW(wide))
+}
+
+pub export "C" unsafe fn zc_host_mkdir(path: i64, mode: i64) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    if wide == 0 { return -22; }
+    return self::finish(wide, CreateDirectoryW(wide, 0))
+}
+
+pub export "C" unsafe fn zc_host_chdir(path: i64) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    if wide == 0 { return -22; }
+    return self::finish(wide, SetCurrentDirectoryW(wide))
+}
+
+pub export "C" unsafe fn zc_host_rename(from: i64, to: i64) i64 {
+    if from == 0 || to == 0 { return -22; }
+    let a = zc_host_win_path_acquire(from)
+    let b = zc_host_win_path_acquire(to)
+    if a == 0 || b == 0 {
+        zc_host_win_path_release(a)
+        zc_host_win_path_release(b)
+        return -22
+    }
+    let success = MoveFileExW(a, b, 1u32) // MOVEFILE_REPLACE_EXISTING
+    let error = GetLastError()
+    zc_host_win_path_release(a)
+    zc_host_win_path_release(b)
+    if success == 0 { return windows_io_policy::driver_error(error); }
+    return 0
+}

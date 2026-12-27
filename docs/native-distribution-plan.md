@@ -163,6 +163,7 @@ TOOLS=.build/windows-x86_64/$(tr -d '\r\n' < .build/windows-x86_64/current)
     --module-source=tools/native_driver_windows_core.zcr \
     --module-source=tools/native_cli_policy.zcr \
     --module-source=tools/windows_io_policy.zcr \
+    --module-source=tools/windows_file_ops.zcr \
     --module-source=compiler/stack_model.zcr \
     --module-source=compiler/stack.zcr \
     --module-source=compiler/as_arm64.zcr \
@@ -236,7 +237,11 @@ The native executable contains the live compiler, assembler and embedded
 stdlib entry points (`tools/native_driver_cabi.zcr` /
 `tools/native_driver_windows_cabi.zcr` export them through the C ABI;
 `tools/native_driver_core.zcr` and `tools/native_driver_windows_core.zcr`
-implement the callable entries). `build` and `check` delegate to that core;
+implement the callable entries). The Windows hosted path operations (delete,
+create directory, change directory and rename) live in `tools/windows_file_ops.zcr`.
+Their opaque UTF-16 conversion tokens are created and released by the C adapter;
+Zincar never dereferences them, and preserves the original Win32 error before
+releasing the allocation. `build` and `check` delegate to that core;
 `run` compiles and assembles the script in memory and executes it without
 touching the filesystem.
 

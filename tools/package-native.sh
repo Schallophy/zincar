@@ -645,7 +645,7 @@ if [ "$mode" = build ]; then
             core=tools/native_driver_windows_core.zcr
             host=tools/native_driver_host_windows.c
             emit=--emit=coff-asm
-            extra="--c-host-runtime --module-source=tools/windows_io_policy.zcr"
+            extra="--c-host-runtime --module-source=tools/windows_io_policy.zcr --module-source=tools/windows_file_ops.zcr"
             exe_name=zincar.exe
             ;;
     esac
