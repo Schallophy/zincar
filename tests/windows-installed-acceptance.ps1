@@ -139,6 +139,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $work -Recurse
     }
     Copy-Item -LiteralPath (Join-Path $root 'tests/fixtures/c-abi') -Destination $work -Recurse
+    Copy-Item -LiteralPath (Join-Path $root "tests/fixtures/windows-io-policy.zcr") -Destination $work
     [void][IO.Directory]::CreateDirectory((Join-Path $work 'out'))
     $tag = Get-Generation $root
     $cache = Join-Path $work '.build/windows-x86_64'
@@ -190,6 +191,12 @@ try {
         Require-Bytes $result.Stdout ($utf8.GetBytes("hello, zincar`n")) "run $runFlags"
     }
     Write-Host 'Windows installed build/run: native and LLVM, checked plain/opt, JIT and native run PASS'
+
+    foreach ($opt in @("--no-opt","--opt")) {
+        Require-Status (Invoke-Driver @("build","windows-io-policy.zcr","--safe",$opt,"--module-source","tools/windows_io_policy.zcr","-o","out/windows-io-policy.exe")) 0 "build Windows I/O policy $opt"
+        Require-Status (Invoke-Program (Join-Path $work "out/windows-io-policy.exe") @()) 0 "Windows I/O policy $opt"
+    }
+    Write-Host "Windows I/O policy: error mappings and file metadata PASS"
 
     foreach ($name in @('windows_positions','pointers','fncast','cstructs','aggregates','extended','float_bridge','ffi_smoke','ffi_out','strings')) {
         Verify-CAbi "c-abi/$name.zcr" "c-abi/$name.c" $name
