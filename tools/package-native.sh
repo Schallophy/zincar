@@ -645,7 +645,7 @@ if [ "$mode" = build ]; then
             core=tools/native_driver_windows_core.zcr
             host=tools/native_driver_host_windows.c
             emit=--emit=coff-asm
-            extra=--c-host-runtime
+            extra="--c-host-runtime --module-source=tools/windows_io_policy.zcr"
             exe_name=zincar.exe
             ;;
     esac
@@ -949,6 +949,11 @@ status=0
 run_driver check trivial.zcr > "$work/out" 2> "$work/err" || status=$?
 [ "$status" = 0 ] || fail 'clean check failed'
 [ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'clean check produced output'
+
+status=0
+run_driver check absent-source.zcr > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 1 ] && [ ! -s "$work/out" ] &&
+    grep -F "cannot read file" "$work/err" >/dev/null || fail "missing source diagnostic mismatch"
 
 run_driver check trivial.zcr --opt --safe > "$work/out" 2> "$work/err" || fail 'clean exact-option check failed'
 [ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'clean exact-option check produced output'

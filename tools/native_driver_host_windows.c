@@ -149,27 +149,7 @@ static char *nd_cat3(const char *a, const char *b, const char *c) {
     return out;
 }
 
-static int64_t nd_win_errno(DWORD e) {
-    switch (e) {
-        case ERROR_FILE_NOT_FOUND:
-        case ERROR_PATH_NOT_FOUND:
-            return -2;
-        case ERROR_ACCESS_DENIED:
-            return -13;
-        case ERROR_INVALID_HANDLE:
-            return -9;
-        case ERROR_ALREADY_EXISTS:
-        case ERROR_FILE_EXISTS:
-            return -17;
-        case ERROR_INVALID_PARAMETER:
-            return -22;
-        case ERROR_NOT_ENOUGH_MEMORY:
-        case ERROR_OUTOFMEMORY:
-            return -12;
-        default:
-            return -5;
-    }
-}
+extern int64_t zc_host_win_errno(uint32_t code);
 
 /* ---------------------------------------------------------------- buffers */
 
@@ -227,7 +207,7 @@ static int64_t nd_write_handle(HANDLE h, const unsigned char *p, size_t n) {
         DWORD chunk = left > 1073741824U ? 1073741824U : (DWORD)left;
         DWORD wrote = 0;
         if (!WriteFile(h, p + done, chunk, &wrote, NULL)) {
-            return nd_win_errno(GetLastError());
+            return zc_host_win_errno(GetLastError());
         }
         if (wrote == 0) { return -5; }
         done += wrote;
@@ -278,7 +258,7 @@ int64_t zc_host_read(int64_t fd, int64_t p, int64_t n) {
     if (!ReadFile(h, buf, (DWORD)n, &got, NULL)) {
         DWORD e = GetLastError();
         if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) { return 0; }
-        return nd_win_errno(e);
+        return zc_host_win_errno(e);
     }
     return (int64_t)got;
 }
@@ -291,7 +271,7 @@ static int64_t nd_open_common(const char *path, DWORD access, DWORD disposition)
                            NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD e = GetLastError();
     free(w);
-    if (h == INVALID_HANDLE_VALUE) { return nd_win_errno(e); }
+    if (h == INVALID_HANDLE_VALUE) { return zc_host_win_errno(e); }
     return (int64_t)(uintptr_t)h;
 }
 
@@ -321,14 +301,14 @@ int64_t zc_host_open_append(int64_t path, int64_t mode) {
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD e = GetLastError();
     free(w);
-    if (h == INVALID_HANDLE_VALUE) { return nd_win_errno(e); }
+    if (h == INVALID_HANDLE_VALUE) { return zc_host_win_errno(e); }
     return (int64_t)(uintptr_t)h;
 }
 
 int64_t zc_host_close(int64_t fd) {
     if (fd < 0) { return -9; }
     if (fd <= 2) { return 0; }
-    if (!CloseHandle((HANDLE)(uintptr_t)fd)) { return nd_win_errno(GetLastError()); }
+    if (!CloseHandle((HANDLE)(uintptr_t)fd)) { return zc_host_win_errno(GetLastError()); }
     return 0;
 }
 
@@ -340,7 +320,7 @@ int64_t zc_host_stat(int64_t path, int64_t out) {
     if (!GetFileAttributesExW(w, GetFileExInfoStandard, &data)) {
         DWORD e = GetLastError();
         free(w);
-        return nd_win_errno(e);
+        return zc_host_win_errno(e);
     }
     free(w);
     int64_t *o = (int64_t *)(uintptr_t)out;
@@ -369,7 +349,7 @@ int64_t zc_host_unlink(int64_t path) {
     BOOL ok = DeleteFileW(w);
     DWORD e = GetLastError();
     free(w);
-    if (!ok) { return nd_win_errno(e); }
+    if (!ok) { return zc_host_win_errno(e); }
     return 0;
 }
 
@@ -381,7 +361,7 @@ int64_t zc_host_mkdir(int64_t path, int64_t mode) {
     BOOL ok = CreateDirectoryW(w, NULL);
     DWORD e = GetLastError();
     free(w);
-    if (!ok) { return nd_win_errno(e); }
+    if (!ok) { return zc_host_win_errno(e); }
     return 0;
 }
 
@@ -392,7 +372,7 @@ int64_t zc_host_chdir(int64_t path) {
     BOOL ok = SetCurrentDirectoryW(w);
     DWORD e = GetLastError();
     free(w);
-    if (!ok) { return nd_win_errno(e); }
+    if (!ok) { return zc_host_win_errno(e); }
     return 0;
 }
 
@@ -420,7 +400,7 @@ int64_t zc_host_rename(int64_t from, int64_t to) {
     DWORD e = GetLastError();
     free(a);
     free(b);
-    if (!ok) { return nd_win_errno(e); }
+    if (!ok) { return zc_host_win_errno(e); }
     return 0;
 }
 

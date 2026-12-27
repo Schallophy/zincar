@@ -162,6 +162,7 @@ TOOLS=.build/windows-x86_64/$(tr -d '\r\n' < .build/windows-x86_64/current)
     --source-cwd="$(cygpath -m "$PWD")" \
     --module-source=tools/native_driver_windows_core.zcr \
     --module-source=tools/native_cli_policy.zcr \
+    --module-source=tools/windows_io_policy.zcr \
     --module-source=compiler/stack_model.zcr \
     --module-source=compiler/stack.zcr \
     --module-source=compiler/as_arm64.zcr \
