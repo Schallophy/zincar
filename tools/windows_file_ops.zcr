@@ -1,0 +1,209 @@
+// Hosted Windows path operations. The C conversion adapter owns the UTF-16
+// allocation; Zincar receives only a nullable opaque token and never accesses
+// its storage. Release the token on every path after capturing the Win32 error.
+module windows_file_ops
+use windows_io_policy
+
+extern "C" opaque WidePath;
+extern "C" opaque Utf8Path;
+extern "C" unsafe fn zc_host_win_path_acquire(path: i64) self::WidePath;
+extern "C" unsafe fn zc_host_win_path_acquire_text(path: cstr) self::WidePath;
+extern "C" unsafe fn zc_host_win_path_release(path: self::WidePath) void;
+extern "C" unsafe fn zc_host_win_alloc_wide(count: u32) self::WidePath;
+extern "C" unsafe fn zc_host_win_utf8_from_wide(path: self::WidePath) self::Utf8Path;
+extern "C" unsafe fn GetCurrentDirectoryW(count: u32, path: self::WidePath) u32;
+extern "C" unsafe fn GetFullPathNameW(path: self::WidePath, count: u32, full: self::WidePath, file_part: i64) u32;
+extern "C" unsafe fn zc_host_win_path_compare(a: self::WidePath, b: self::WidePath) i32;
+extern "C" unsafe fn DeleteFileW(path: self::WidePath) i32;
+extern "C" unsafe fn CreateDirectoryW(path: self::WidePath, security: i64) i32;
+extern "C" unsafe fn SetCurrentDirectoryW(path: self::WidePath) i32;
+extern "C" unsafe fn MoveFileExW(from: self::WidePath, to: self::WidePath, flags: u32) i32;
+extern "C" unsafe fn CreateFileW(name: self::WidePath, access: u32, share: u32,
+    security: i64, disposition: u32, flags: u32, template: i64) i64;
+// WIN32_FILE_ATTRIBUTE_DATA: DWORD attributes; three FILETIME pairs;
+// DWORD file-size high then low. All fields have 4-byte C ABI alignment.
+extern "C" struct FileAttributeData {
+    attributes: u32;
+    creation_low: u32;
+    creation_high: u32;
+    access_low: u32;
+    access_high: u32;
+    write_low: u32;
+    write_high: u32;
+    size_high: u32;
+    size_low: u32;
+}
+extern "C" unsafe fn GetFileAttributesExW(path: self::WidePath, level: i32,
+    data: *self::FileAttributeData) i32;
+extern "C" unsafe fn zc_host_win_stat_write(out: i64, mode: i64, size: i64,
+    seconds: i64, nanoseconds: i64) void;
+extern "C" fn GetLastError() u32;
+
+unsafe fn finish(path: self::WidePath, success: i32) i64 {
+    let error = GetLastError()
+    zc_host_win_path_release(path)
+    if success == 0 { return windows_io_policy::driver_error(error); }
+    return 0
+}
+
+pub export "C" unsafe fn zc_host_unlink(path: i64) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    if wide == 0 { return -22; }
+    return self::finish(wide, DeleteFileW(wide))
+}
+
+pub export "C" unsafe fn zc_host_mkdir(path: i64, mode: i64) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    if wide == 0 { return -22; }
+    return self::finish(wide, CreateDirectoryW(wide, 0))
+}
+
+pub export "C" unsafe fn zc_host_chdir(path: i64) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    if wide == 0 { return -22; }
+    return self::finish(wide, SetCurrentDirectoryW(wide))
+}
+
+pub export "C" unsafe fn zc_host_rename(from: i64, to: i64) i64 {
+    if from == 0 || to == 0 { return -22; }
+    let a = zc_host_win_path_acquire(from)
+    let b = zc_host_win_path_acquire(to)
+    if a == 0 || b == 0 {
+        zc_host_win_path_release(a)
+        zc_host_win_path_release(b)
+        return -22
+    }
+    let success = MoveFileExW(a, b, 1u32) // MOVEFILE_REPLACE_EXISTING
+    let error = GetLastError()
+    zc_host_win_path_release(a)
+    zc_host_win_path_release(b)
+    if success == 0 { return windows_io_policy::driver_error(error); }
+    return 0
+}
+
+// Preserve the existing Win32 open contract: share read/write/delete,
+// ordinary file attributes, no security attributes or template handle.
+unsafe fn open_converted(wide: self::WidePath, access: u32, disposition: u32, formatter: bool) i64 {
+    if wide == 0 { return -22; }
+    let handle = CreateFileW(wide, access, 7u32, 0, disposition, 128u32, 0)
+    let error = GetLastError()
+    zc_host_win_path_release(wide)
+    if handle == -1 {
+        if formatter { return windows_io_policy::formatter_error(error); }
+        return windows_io_policy::driver_error(error)
+    }
+    return handle
+}
+
+unsafe fn open_common(path: i64, access: u32, disposition: u32) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    return self::open_converted(wide, access, disposition, false)
+}
+
+pub export "C" unsafe fn zc_host_open(path: i64, flags: i64) i64 {
+    if path == 0 { return -22; }
+    let access = windows_io_policy::open_access(flags)
+    if access < 0 { return access; }
+    return self::open_common(path, access.trunc_u32(), 3u32) // OPEN_EXISTING
+}
+
+pub export "C" unsafe fn zc_host_create(path: i64, mode: i64) i64 {
+    return self::open_common(path, 1073741824u32, 2u32) // GENERIC_WRITE, CREATE_ALWAYS
+}
+
+pub export "C" unsafe fn zc_host_open_append(path: i64, mode: i64) i64 {
+    return self::open_common(path, 4u32, 4u32) // FILE_APPEND_DATA, OPEN_ALWAYS
+}
+
+// The formatter uses the same owned conversion and CreateFileW call, but
+// retains its historical error contract (including disk-full).
+pub unsafe fn create_exclusive(path: str) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire_text(path)
+    return self::open_converted(wide, 1073741824u32, 1u32, true)
+}
+
+pub export "C" unsafe fn zc_host_stat(path: i64, out: i64) i64 {
+    if path == 0 || out == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    if wide == 0 { return -22; }
+    var data: self::FileAttributeData = self::FileAttributeData {
+        attributes: 0, creation_low: 0, creation_high: 0,
+        access_low: 0, access_high: 0, write_low: 0, write_high: 0,
+        size_high: 0, size_low: 0
+    }
+    let success = GetFileAttributesExW(wide, 0, &data) // GetFileExInfoStandard
+    let error = GetLastError()
+    zc_host_win_path_release(wide)
+    if success == 0 { return windows_io_policy::driver_error(error); }
+    // FileTimeToSystemTime rejects FILETIME values with the high bit set.
+    if data.write_high > 2147483647u32 { return -22; }
+    let ticks = windows_io_policy::file_size(data.write_high, data.write_low)
+    zc_host_win_stat_write(out, windows_io_policy::file_mode(data.attributes),
+        windows_io_policy::file_size(data.size_high, data.size_low),
+        windows_io_policy::filetime_seconds(ticks),
+        windows_io_policy::filetime_nanoseconds(ticks))
+    return 0
+}
+
+// Keep both CLI and hosted getcwd on the same two-pass Win32 query.
+// The conversion adapter retains allocation ownership. On success the UTF-8
+// result follows the existing C caller contract; every wide token is released.
+pub export "C" unsafe fn zc_host_win_current_directory_utf8() self::Utf8Path {
+    let need: u32 = GetCurrentDirectoryW(0u32, 0)
+    if need == 0 { return 0; }
+    let wide = zc_host_win_alloc_wide(need)
+    if wide == 0 { return 0; }
+    let got: u32 = GetCurrentDirectoryW(need, wide)
+    if got == 0 || got >= need {
+        zc_host_win_path_release(wide)
+        return 0
+    }
+    let result = zc_host_win_utf8_from_wide(wide)
+    zc_host_win_path_release(wide)
+    return result
+}
+
+// Compare the same normalized path spelling as the legacy output guard.
+// An incomplete second query cannot establish that the paths are different.
+unsafe fn full_path(path: self::WidePath) self::WidePath {
+    let need = GetFullPathNameW(path, 0u32, 0, 0)
+    if need == 0 { return 0; }
+    let full = zc_host_win_alloc_wide(need)
+    if full == 0 { return 0; }
+    let got = GetFullPathNameW(path, need, full, 0)
+    if got == 0 || got >= need {
+        zc_host_win_path_release(full)
+        return 0
+    }
+    return full
+}
+
+// 1: same path spelling; 0: different spelling; -1: unable to compare.
+// This is a lexical Win32 path guard, not a file identity/alias check.
+pub export "C" unsafe fn zc_host_win_same_path(a: cstr, b: cstr) i32 {
+    if a == 0 || b == 0 { return -1; }
+    let wa = zc_host_win_path_acquire_text(a)
+    let wb = zc_host_win_path_acquire_text(b)
+    if wa == 0 || wb == 0 {
+        zc_host_win_path_release(wa)
+        zc_host_win_path_release(wb)
+        return -1
+    }
+    let fa = self::full_path(wa)
+    let fb = self::full_path(wb)
+    var same: i32 = -1
+    if fa != 0 && fb != 0 {
+        same = 0
+        if zc_host_win_path_compare(fa, fb) == 0 { same = 1; }
+    }
+    zc_host_win_path_release(fa)
+    zc_host_win_path_release(fb)
+    zc_host_win_path_release(wa)
+    zc_host_win_path_release(wb)
+    return same
+}

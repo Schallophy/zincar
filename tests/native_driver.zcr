@@ -379,6 +379,91 @@ fn nd_file_contains(path, needle) i64 {
     return tst_find(buf, n, needle) >= 0;
 }
 
+// Host-independent boundary cases for the production Windows FFI modules.
+// Run only on Linux x86-64: the C fixtures select their deterministic mock
+// branch here, and native Windows acceptance uses the real system calls.
+fn nd_windows_host_abi(st, scratch, clang, env) i64 {
+    let assembly = alloc(1024);
+    let ir = alloc(1024);
+    let exe = alloc(1024);
+    tst_path(assembly, scratch, "windows-host-abi.s");
+    tst_path(ir, scratch, "windows-host-abi.ll");
+    tst_path(exe, scratch, "windows-host-abi");
+    let emit_args = alloc(12 * 8);
+    let cc_args = alloc(12 * 8);
+    let run_args = alloc(16);
+    let description = alloc(128);
+    put64(run_args, exe);
+    put64(run_args + 8, 0);
+    for (var module = 0; module < 3; module = module + 1) {
+        var source = "tests/fixtures/c-abi/windows_file_ops.zcr";
+        var fixture = "tests/fixtures/c-abi/windows_file_ops.c";
+        var modarg = "--module-source=tools/windows_file_ops.zcr";
+        var label = "Windows file ABI";
+        if (module == 1) {
+            source = "tests/fixtures/c-abi/windows_host_clock.zcr";
+            fixture = "tests/fixtures/c-abi/windows_host_clock.c";
+            modarg = "--module-source=tools/windows_host_clock.zcr";
+            label = "Windows clock ABI";
+        } else if (module == 2) {
+            source = "tests/fixtures/c-abi/windows_host_io.zcr";
+            fixture = "tests/fixtures/c-abi/windows_host_io.c";
+            modarg = "--module-source=tools/windows_host_io.zcr";
+            label = "Windows read/write ABI";
+        }
+        for (var backend = 0; backend < 2; backend = backend + 1) {
+            var output = assembly;
+            var backarg = "--backend=native";
+            var backlabel = " native ";
+            if (backend != 0) {
+                output = ir;
+                backarg = "--backend=llvm";
+                backlabel = " LLVM ";
+            }
+            for (var opt = 0; opt < 2; opt = opt + 1) {
+                var optarg = "--no-opt";
+                var level = "-O0";
+                if (opt != 0) { optarg = "--opt"; level = "-O2"; }
+                zcr_str_concat3(description, 128, label, backlabel, optarg);
+                put64(emit_args, "./bin/zincar");
+                put64(emit_args + 8, "emit-c-abi");
+                put64(emit_args + 16, source);
+                put64(emit_args + 24, "--target=linux-x86_64");
+                put64(emit_args + 32, backarg);
+                put64(emit_args + 40, "--safe");
+                put64(emit_args + 48, optarg);
+                put64(emit_args + 56, modarg);
+                if (module != 1) {
+                    put64(emit_args + 64, "--module-source=tools/windows_io_policy.zcr");
+                    put64(emit_args + 72, 0);
+                } else { put64(emit_args + 64, 0); }
+                put64(cc_args, clang);
+                put64(cc_args + 8, level);
+                put64(cc_args + 16, "-no-pie");
+                put64(cc_args + 24, "-Wall");
+                put64(cc_args + 32, "-Wextra");
+                put64(cc_args + 40, "-Werror");
+                put64(cc_args + 48, "-Wno-override-module");
+                put64(cc_args + 56, fixture);
+                put64(cc_args + 64, output);
+                put64(cc_args + 72, "-o");
+                put64(cc_args + 80, exe);
+                put64(cc_args + 88, 0);
+                if (tst_output(emit_args, env, output) == 0 &&
+                    tst_run(cc_args, env) == 0 && tst_run(run_args, env) == 0) {
+                    tst_ok(st, description);
+                } else {
+                    tst_bad(st, description);
+                }
+            }
+        }
+    }
+    sys_unlink(assembly);
+    sys_unlink(ir);
+    sys_unlink(exe);
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -426,6 +511,7 @@ fn main(hp, sp) i64 {
         tst_bad(st, "clang not found in PATH for the build-time link");
         return tst_summary(st, "native_driver");
     }
+    if (mac == 0) { nd_windows_host_abi(st, scratch, clang, build_env); }
     let out = alloc(ND_OUT_CAP);
     let errbuf = alloc(65536);
     let elenp = alloc(8);

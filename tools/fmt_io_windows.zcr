@@ -2,12 +2,11 @@
 // The driver's existing C runtime supplies ordinary open/read/write/stat/rename
 // calls; operations absent there are implemented here with Win32 FFI.
 use windows_io_policy
+use windows_file_ops
 extern "C" unsafe fn MultiByteToWideChar(cp: u32, flags: u32, src: cstr,
     srclen: i32, dst: *u16, dstlen: i32) i32;
 extern "C" unsafe fn WideCharToMultiByte(cp: u32, flags: u32, src: i64,
     srclen: i32, dst: *u8, dstlen: i32, def: cstr, used: i64) i32;
-extern "C" unsafe fn CreateFileW(name: *u16, access: u32, share: u32,
-    sa: i64, disposition: u32, flags: u32, tmpl: i64) i64;
 extern "C" unsafe fn FindFirstFileW(name: *u16, data: i64) i64;
 extern "C" unsafe fn FindNextFileW(handle: i64, data: i64) i32;
 extern "C" unsafe fn FindClose(handle: i64) i32;
@@ -18,12 +17,7 @@ fn fio_win_errno(code: u32) i64 {
 }
 
 unsafe fn fio_create_exclusive(path: str, mode: i64) i64 {
-    var wide: [4096]u16 = [];
-    let n = MultiByteToWideChar(65001u32, 0u32, path, -1, ptr(wide), 4096);
-    if (n <= 0) { return -22; }
-    let h = CreateFileW(ptr(wide), 1073741824u32, 7u32, 0, 1u32, 128u32, 0);
-    if (h == -1) { return fio_win_errno(GetLastError()); }
-    return h;
+    return windows_file_ops::create_exclusive(path);
 }
 
 unsafe fn fio_chmod(path: str, mode: i64) i64 {

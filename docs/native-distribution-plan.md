@@ -163,6 +163,9 @@ TOOLS=.build/windows-x86_64/$(tr -d '\r\n' < .build/windows-x86_64/current)
     --module-source=tools/native_driver_windows_core.zcr \
     --module-source=tools/native_cli_policy.zcr \
     --module-source=tools/windows_io_policy.zcr \
+    --module-source=tools/windows_file_ops.zcr \
+    --module-source=tools/windows_host_clock.zcr \
+    --module-source=tools/windows_host_io.zcr \
     --module-source=compiler/stack_model.zcr \
     --module-source=compiler/stack.zcr \
     --module-source=compiler/as_arm64.zcr \
@@ -236,7 +239,26 @@ The native executable contains the live compiler, assembler and embedded
 stdlib entry points (`tools/native_driver_cabi.zcr` /
 `tools/native_driver_windows_cabi.zcr` export them through the C ABI;
 `tools/native_driver_core.zcr` and `tools/native_driver_windows_core.zcr`
-implement the callable entries). `build` and `check` delegate to that core;
+implement the callable entries). The Windows hosted path operations (delete, create directory, change directory,
+rename, open, create, append and exclusive create) live in
+`tools/windows_file_ops.zcr`. The formatter shares the same Win32 open call
+and dynamically sized conversion while retaining its error mapping. File
+attribute queries and normalization are also implemented in Zincar; only
+writing the existing caller-owned stat record remains in the C adapter. The
+shared two-pass current-directory query is also in Zincar; the wide and UTF-8
+allocations retain their original C ownership and conversion contract. The
+Windows output-path guard resolves and compares full path spellings in Zincar;
+failed or incomplete resolution refuses the build instead of assuming paths
+are different. The guard is lexical and does not establish filesystem identity.
+Process ID, one-shot sleep, monotonic and realtime Win32 clock queries live
+in `tools/windows_host_clock.zcr`; only the existing raw realtime record
+copy remains in the C boundary. Ordinary Win32 read/write calls, standard-handle
+resolution and partial-write progress now live in `tools/windows_host_io.zcr`.
+The C host still owns the capture buffers and checks the original raw buffer
+subrange before lending an opaque synchronous token to the host I/O module.
+Their opaque UTF-16 conversion tokens are created and released by the C adapter;
+Zincar never dereferences them, and preserves the original Win32 error before
+releasing the allocation. `build` and `check` delegate to that core;
 `run` compiles and assembles the script in memory and executes it without
 touching the filesystem.
 

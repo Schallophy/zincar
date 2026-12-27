@@ -645,7 +645,7 @@ if [ "$mode" = build ]; then
             core=tools/native_driver_windows_core.zcr
             host=tools/native_driver_host_windows.c
             emit=--emit=coff-asm
-            extra="--c-host-runtime --module-source=tools/windows_io_policy.zcr"
+            extra="--c-host-runtime --module-source=tools/windows_io_policy.zcr --module-source=tools/windows_file_ops.zcr --module-source=tools/windows_host_clock.zcr --module-source=tools/windows_host_io.zcr"
             exe_name=zincar.exe
             ;;
     esac
@@ -945,6 +945,34 @@ printf 'fn f() {\n    return 1;\n}\n' > "$work/expected"
 cmp -s "$work/expected" "$work/work/format me.zcr" || fail 'clean fmt output mismatch'
 run_driver fmt --check 'format me.zcr' || fail 'clean fmt --check rejected formatted output'
 
+if [ "$m_target" = windows-x86_64 ]; then
+    cp "$work/work/trivial.zcr" "$work/source-before"
+    status=0
+    run_driver build trivial.zcr -o './trivial.zcr' > "$work/out" 2> "$work/err" || status=$?
+    [ "$status" = 2 ] && grep -F 'points at the source file itself' "$work/err" >/dev/null &&
+        cmp -s "$work/source-before" "$work/work/trivial.zcr" || fail 'source output guard did not preserve the input'
+    # Cross the former 512-option/576-forwarded-argument limits through the
+    # actual Windows CLI, with short paths below the OS command limit.
+    (
+        set --
+        i=0
+        : > "$work/work/many-modules.zcr"
+        while [ "$i" -lt 601 ]; do
+            printf 'module many%s\npub fn value() i64 { return %s; }\n' "$i" "$i" > "$work/work/m$i.zcr"
+            printf 'use many%s\n' "$i" >> "$work/work/many-modules.zcr"
+            if [ "$((i % 2))" = 0 ]; then
+                set -- "$@" "--module-source=m$i.zcr"
+            else
+                set -- "$@" --module-source "m$i.zcr"
+            fi
+            i=$((i + 1))
+        done
+        printf 'fn main() i64 { return many600::value(); }\n' >> "$work/work/many-modules.zcr"
+        run_driver check many-modules.zcr "$@" > "$work/out" 2> "$work/err" || fail '601 module options rejected'
+        [ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'large module check produced output'
+    ) || fail 'Windows module argument growth check failed'
+fi
+
 status=0
 run_driver check trivial.zcr > "$work/out" 2> "$work/err" || status=$?
 [ "$status" = 0 ] || fail 'clean check failed'
@@ -963,6 +991,25 @@ run_driver check trivial.zcr --safe --raw > "$work/out" 2> "$work/err" || status
 status=0
 run_driver check trivial.zcr --rawx > "$work/out" 2> "$work/err" || status=$?
 [ "$status" = 2 ] && grep -F 'usage:' "$work/err" >/dev/null || fail 'clean unknown option was not rejected'
+
+for missing in --module-source= --stdlib-root= --stack=; do
+    status=0
+    run_driver check trivial.zcr "$missing" > "$work/out" 2> "$work/err" || status=$?
+    [ "$status" = 2 ] && grep -F 'usage:' "$work/err" >/dev/null || fail "empty option value was not rejected: $missing"
+done
+
+# Default naming: POSIX uses the basename; Windows retains the supplied path
+# and appends .exe. Verify the actual public CLI, not only the lexical policy.
+mkdir "$work/work/nested"
+cp "$work/work/trivial.zcr" "$work/work/nested/default-name.zcr"
+run_driver build nested/default-name.zcr > "$work/out" 2> "$work/err" || fail 'default-output build failed'
+[ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'default-output build produced output'
+default_name=default-name
+if [ "$m_target" = windows-x86_64 ]; then default_name=nested/default-name.exe; fi
+[ -f "$work/work/$default_name" ] || fail 'default-output build used an unexpected name'
+status=0
+clean_run "$work/work/$default_name" > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 42 ] && [ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'default-output executable mismatch'
 
 status=0
 built_name=stdapp

@@ -201,6 +201,9 @@ try {
     foreach ($name in @('windows_positions','pointers','fncast','cstructs','aggregates','extended','float_bridge','ffi_smoke','ffi_out','strings')) {
         Verify-CAbi "c-abi/$name.zcr" "c-abi/$name.c" $name
     }
+    Verify-CAbi "c-abi/windows_file_ops.zcr" "c-abi/windows_file_ops.c" "windows-file-ops" @('--module-source',"tools/windows_file_ops.zcr",'--module-source',"tools/windows_io_policy.zcr")
+    Verify-CAbi "c-abi/windows_host_clock.zcr" "c-abi/windows_host_clock.c" "windows-host-clock" @('--module-source',"tools/windows_host_clock.zcr")
+    Verify-CAbi "c-abi/windows_host_io.zcr" "c-abi/windows_host_io.c" "windows-host-io" @('--module-source',"tools/windows_host_io.zcr",'--module-source',"tools/windows_io_policy.zcr")
     # strings.c compares final linked bytes, including terminating NULs and
     # Unicode followed by hex digits, quotes, and backslashes.
     $modules = @()

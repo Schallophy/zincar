@@ -5,6 +5,9 @@
 use native_driver_windows_core
 use native_cli_policy
 use windows_io_policy
+use windows_file_ops
+use windows_host_clock
+use windows_host_io
 include "fmt_io_windows.zcr";
 include "fmt_cli_core.zcr";
 
@@ -20,12 +23,8 @@ export "C" unsafe fn zc_cli_option_kind(argument: str) i64 {
     return native_cli_policy::option_kind(argument)
 }
 
-export "C" fn zc_host_win_errno(code: u32) i64 {
-    return windows_io_policy::driver_error(code)
-}
-
-export "C" fn zc_host_win_open_access(flags: i64) i64 {
-    return windows_io_policy::open_access(flags)
+export "C" unsafe fn zc_cli_windows_output_stem(source: str) i64 {
+    return native_cli_policy::output_stem_length(source, 0)
 }
 
 // The existing raw close primitive retains its ownership contract.
@@ -37,22 +36,6 @@ export "C" unsafe fn zc_host_close(fd: i64) i64 {
     if fd <= 2 { return 0; }
     if CloseHandle(fd) == 0 { return windows_io_policy::driver_error(GetLastError()); }
     return 0
-}
-
-export "C" fn zc_host_win_file_mode(attributes: u32) i64 {
-    return windows_io_policy::file_mode(attributes)
-}
-
-export "C" fn zc_host_win_file_size(high: u32, low: u32) i64 {
-    return windows_io_policy::file_size(high, low)
-}
-
-export "C" fn zc_host_win_filetime_seconds(ticks: i64) i64 {
-    return windows_io_policy::filetime_seconds(ticks)
-}
-
-export "C" fn zc_host_win_filetime_nanoseconds(ticks: i64) i64 {
-    return windows_io_policy::filetime_nanoseconds(ticks)
 }
 
 export "C" fn zc_fmt_main(h: i64, sp: i64, unused: i64) i64 {

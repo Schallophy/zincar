@@ -1,0 +1,54 @@
+// Scalar OS queries and time primitives for the hosted Windows driver.
+// Foreign outputs live in typed local storage, except for the existing
+// caller-owned realtime record written by its unchanged C boundary.
+module windows_host_clock
+
+extern "C" unsafe fn GetCurrentProcessId() u32;
+extern "C" unsafe fn Sleep(milliseconds: u32) void;
+extern "C" unsafe fn QueryPerformanceFrequency(value: *i64) i32;
+extern "C" unsafe fn QueryPerformanceCounter(value: *i64) i32;
+
+extern "C" struct FileTime {
+    low: u32;
+    high: u32;
+}
+extern "C" unsafe fn GetSystemTimePreciseAsFileTime(value: *self::FileTime) void;
+extern "C" unsafe fn zc_host_win_realtime_write(out: i64, value: u64) void;
+
+pub export "C" unsafe fn zc_host_getpid() i64 {
+    let pid: u32 = GetCurrentProcessId()
+    return pid
+}
+
+pub export "C" unsafe fn zc_host_sleep_ms(ms: i64) i64 {
+    // Preserve the documented single sleep-call interval.
+    if ms < 1 || ms > 60000 { return -22; }
+    Sleep(ms.trunc_u32())
+    return 0
+}
+
+pub export "C" unsafe fn zc_host_monotonic_ns() i64 {
+    var frequency: i64 = 0
+    var counter: i64 = 0
+    if QueryPerformanceFrequency(&frequency) == 0 || frequency <= 0 {
+        return -5
+    }
+    if QueryPerformanceCounter(&counter) == 0 { return -5; }
+    let f: u64 = frequency.trunc_u64()
+    let c: u64 = counter.trunc_u64()
+    // Explicit unsigned division preserves the C counter arithmetic even
+    // when a wrapped product has its high bit set.
+    let q = udiv64(c, f)
+    let r = urem64(c, f)
+    return (q * 1000000000u64 + udiv64(r * 1000000000u64, f)).trunc_i64()
+}
+
+pub export "C" unsafe fn zc_host_realtime(out: i64) i64 {
+    if out == 0 { return -14; }
+    var ft: self::FileTime = self::FileTime { low: 0, high: 0 }
+    GetSystemTimePreciseAsFileTime(&ft)
+    let high: u64 = ft.high
+    let low: u64 = ft.low
+    zc_host_win_realtime_write(out, (high << 32) | low)
+    return 8
+}

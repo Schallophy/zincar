@@ -28,6 +28,7 @@
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -123,20 +124,29 @@ static wchar_t *nd_wide_from_utf8(const char *s) {
     return w;
 }
 
-static char *nd_getcwd_utf8(void) {
-    DWORD need = GetCurrentDirectoryW(0, NULL);
-    if (need == 0) { return NULL; }
-    wchar_t *w = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
-    if (w == NULL) { return NULL; }
-    DWORD got = GetCurrentDirectoryW(need, w);
-    if (got == 0 || got >= need) {
-        free(w);
-        return NULL;
-    }
-    char *s = nd_utf8_from_wide(w);
-    free(w);
-    return s;
+/* Opaque UTF-16 path storage remains owned by this conversion adapter. */
+wchar_t *zc_host_win_path_acquire(int64_t path) {
+    return nd_wide_from_utf8((const char *)(uintptr_t)path);
 }
+
+wchar_t *zc_host_win_path_acquire_text(const char *path) {
+    return nd_wide_from_utf8(path);
+}
+
+void zc_host_win_path_release(wchar_t *path) {
+    free(path);
+}
+
+wchar_t *zc_host_win_alloc_wide(uint32_t count) {
+    return (wchar_t *)malloc((size_t)count * sizeof(wchar_t));
+}
+
+char *zc_host_win_utf8_from_wide(const wchar_t *path) {
+    return nd_utf8_from_wide(path);
+}
+
+/* Win32 query in Zincar; returned UTF-8 remains owned by the C caller. */
+extern char *zc_host_win_current_directory_utf8(void);
 
 static char *nd_cat3(const char *a, const char *b, const char *c) {
     size_t na = strlen(a), nb = strlen(b), nc = c ? strlen(c) : 0;
@@ -148,13 +158,6 @@ static char *nd_cat3(const char *a, const char *b, const char *c) {
     out[na + nb + nc] = '\0';
     return out;
 }
-
-extern int64_t zc_host_win_errno(uint32_t code);
-extern int64_t zc_host_win_open_access(int64_t flags);
-extern int64_t zc_host_win_file_mode(uint32_t attributes);
-extern int64_t zc_host_win_file_size(uint32_t high, uint32_t low);
-extern int64_t zc_host_win_filetime_seconds(int64_t ticks);
-extern int64_t zc_host_win_filetime_nanoseconds(int64_t ticks);
 
 /* ---------------------------------------------------------------- buffers */
 
@@ -204,20 +207,23 @@ static int g_exit_armed = 0;
 static jmp_buf g_exit_jmp;
 static int64_t g_exit_code = 0;
 
+extern int64_t zc_host_win_write_handle(int64_t handle, int64_t raw, int64_t n);
+extern int64_t zc_host_win_write_fd(int64_t fd, int64_t raw, int64_t n);
+extern int64_t zc_host_win_read_fd(int64_t fd, int64_t raw, int64_t n);
+
+/* Only the original caller owns the raw buffer. Retain checked subrange
+ * formation at the C adapter; Zincar receives a synchronous opaque token. */
+void *zc_host_win_borrow_buffer(int64_t raw, int64_t capacity,
+                                int64_t offset, int64_t count) {
+    if (capacity < 0 || offset < 0 || offset > capacity ||
+        count < 0 || count > capacity - offset || raw == 0) { return NULL; }
+    return (unsigned char *)(uintptr_t)raw + (size_t)offset;
+}
+
 static int64_t nd_write_handle(HANDLE h, const unsigned char *p, size_t n) {
-    if (h == NULL || h == INVALID_HANDLE_VALUE) { return -9; }
-    size_t done = 0;
-    while (done < n) {
-        size_t left = n - done;
-        DWORD chunk = left > 1073741824U ? 1073741824U : (DWORD)left;
-        DWORD wrote = 0;
-        if (!WriteFile(h, p + done, chunk, &wrote, NULL)) {
-            return zc_host_win_errno(GetLastError());
-        }
-        if (wrote == 0) { return -5; }
-        done += wrote;
-    }
-    return (int64_t)n;
+    if (n > INT64_MAX) { return -22; }
+    return zc_host_win_write_handle((int64_t)(uintptr_t)h,
+                                     (int64_t)(uintptr_t)p, (int64_t)n);
 }
 
 int64_t zc_host_write(int64_t fd, int64_t p, int64_t n) {
@@ -229,14 +235,7 @@ int64_t zc_host_write(int64_t fd, int64_t p, int64_t n) {
         if (nd_buf_append(&g_capture, buf, (size_t)n) != 0) { return -12; }
         return n;
     }
-    HANDLE h;
-    if (fd <= 2) {
-        h = GetStdHandle(fd == 0 ? STD_INPUT_HANDLE :
-                         (fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE));
-    } else {
-        h = (HANDLE)(uintptr_t)fd;
-    }
-    return nd_write_handle(h, buf, (size_t)n);
+    return zc_host_win_write_fd(fd, p, n);
 }
 
 int64_t zc_host_read(int64_t fd, int64_t p, int64_t n) {
@@ -251,115 +250,29 @@ int64_t zc_host_read(int64_t fd, int64_t p, int64_t n) {
         g_stdin_pos += take;
         return (int64_t)take;
     }
-    HANDLE h;
-    if (fd <= 2) {
-        h = GetStdHandle(fd == 0 ? STD_INPUT_HANDLE :
-                         (fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE));
-    } else {
-        h = (HANDLE)(uintptr_t)fd;
-    }
-    if (h == NULL || h == INVALID_HANDLE_VALUE) { return -9; }
-    DWORD got = 0;
-    if (!ReadFile(h, buf, (DWORD)n, &got, NULL)) {
-        DWORD e = GetLastError();
-        if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) { return 0; }
-        return zc_host_win_errno(e);
-    }
-    return (int64_t)got;
+    return zc_host_win_read_fd(fd, p, n);
 }
 
-static int64_t nd_open_common(const char *path, DWORD access, DWORD disposition) {
-    if (path == NULL) { return -22; }
-    wchar_t *w = nd_wide_from_utf8(path);
-    if (w == NULL) { return -22; }
-    HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
-    DWORD e = GetLastError();
-    free(w);
-    if (h == INVALID_HANDLE_VALUE) { return zc_host_win_errno(e); }
-    return (int64_t)(uintptr_t)h;
-}
+/* The Zincar FFI declaration uses this exact SDK record layout. */
+_Static_assert(sizeof(WIN32_FILE_ATTRIBUTE_DATA) == 36, "Win32 file attribute size");
+_Static_assert(offsetof(WIN32_FILE_ATTRIBUTE_DATA, ftLastWriteTime) == 20, "Win32 FILETIME offset");
+_Static_assert(offsetof(WIN32_FILE_ATTRIBUTE_DATA, nFileSizeHigh) == 28, "Win32 file size offset");
 
-int64_t zc_host_open(int64_t path, int64_t flags) {
-    if (path == 0) { return -22; }
-    int64_t access = zc_host_win_open_access(flags);
-    if (access < 0) { return access; }
-    return nd_open_common((const char *)(uintptr_t)path, (DWORD)access, OPEN_EXISTING);
-}
-
-int64_t zc_host_create(int64_t path, int64_t mode) {
-    (void)mode;
-    if (path == 0) { return -22; }
-    return nd_open_common((const char *)(uintptr_t)path, GENERIC_WRITE, CREATE_ALWAYS);
-}
-
-int64_t zc_host_open_append(int64_t path, int64_t mode) {
-    (void)mode;
-    if (path == 0) { return -22; }
-    return nd_open_common((const char *)(uintptr_t)path, FILE_APPEND_DATA, OPEN_ALWAYS);
-}
-
-int64_t zc_host_stat(int64_t path, int64_t out) {
-    if (path == 0 || out == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    WIN32_FILE_ATTRIBUTE_DATA data;
-    if (!GetFileAttributesExW(w, GetFileExInfoStandard, &data)) {
-        DWORD e = GetLastError();
-        free(w);
-        return zc_host_win_errno(e);
-    }
-    free(w);
-    uint64_t ticks = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) |
-                     (uint64_t)data.ftLastWriteTime.dwLowDateTime;
-    /* FileTimeToSystemTime rejects values with the high bit set. */
-    if (ticks > INT64_MAX) { return -22; }
+/* Keep the legacy caller-owned 4-i64 output record at its original C
+ * boundary. The query and normalization are performed in Zincar. */
+void zc_host_win_stat_write(int64_t out, int64_t mode, int64_t size,
+                            int64_t seconds, int64_t nanoseconds) {
     int64_t *o = (int64_t *)(uintptr_t)out;
-    o[0] = zc_host_win_file_mode(data.dwFileAttributes);
-    o[1] = zc_host_win_file_size(data.nFileSizeHigh, data.nFileSizeLow);
-    o[2] = zc_host_win_filetime_seconds((int64_t)ticks);
-    o[3] = zc_host_win_filetime_nanoseconds((int64_t)ticks);
-    return 0;
-}
-
-int64_t zc_host_unlink(int64_t path) {
-    if (path == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    BOOL ok = DeleteFileW(w);
-    DWORD e = GetLastError();
-    free(w);
-    if (!ok) { return zc_host_win_errno(e); }
-    return 0;
-}
-
-int64_t zc_host_mkdir(int64_t path, int64_t mode) {
-    (void)mode;
-    if (path == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    BOOL ok = CreateDirectoryW(w, NULL);
-    DWORD e = GetLastError();
-    free(w);
-    if (!ok) { return zc_host_win_errno(e); }
-    return 0;
-}
-
-int64_t zc_host_chdir(int64_t path) {
-    if (path == 0) { return -22; }
-    wchar_t *w = nd_wide_from_utf8((const char *)(uintptr_t)path);
-    if (w == NULL) { return -22; }
-    BOOL ok = SetCurrentDirectoryW(w);
-    DWORD e = GetLastError();
-    free(w);
-    if (!ok) { return zc_host_win_errno(e); }
-    return 0;
+    o[0] = mode;
+    o[1] = size;
+    o[2] = seconds;
+    o[3] = nanoseconds;
 }
 
 int64_t zc_host_getcwd(int64_t buf, int64_t cap) {
     if (buf == 0) { return -14; }
     if (cap < 1024) { return -34; }
-    char *cwd = nd_getcwd_utf8();
+    char *cwd = zc_host_win_current_directory_utf8();
     if (cwd == NULL) { return -5; }
     size_t n = strlen(cwd);
     if (n + 1 > (size_t)cap) {
@@ -368,19 +281,6 @@ int64_t zc_host_getcwd(int64_t buf, int64_t cap) {
     }
     memcpy((char *)(uintptr_t)buf, cwd, n + 1);
     free(cwd);
-    return 0;
-}
-
-int64_t zc_host_rename(int64_t from, int64_t to) {
-    if (from == 0 || to == 0) { return -22; }
-    wchar_t *a = nd_wide_from_utf8((const char *)(uintptr_t)from);
-    wchar_t *b = nd_wide_from_utf8((const char *)(uintptr_t)to);
-    if (a == NULL || b == NULL) { free(a); free(b); return -22; }
-    BOOL ok = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
-    DWORD e = GetLastError();
-    free(a);
-    free(b);
-    if (!ok) { return zc_host_win_errno(e); }
     return 0;
 }
 
@@ -398,10 +298,6 @@ int64_t zc_host_mem_free(int64_t p, int64_t n) {
     return 0;
 }
 
-int64_t zc_host_getpid(void) {
-    return (int64_t)(uint32_t)GetCurrentProcessId();
-}
-
 int64_t zc_host_exit(int64_t code) {
     g_exit_code = code & 255;
     if (g_exit_armed) {
@@ -412,32 +308,12 @@ int64_t zc_host_exit(int64_t code) {
     return 0;
 }
 
-int64_t zc_host_monotonic_ns(void) {
-    LARGE_INTEGER freq, count;
-    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
-        !QueryPerformanceCounter(&count)) {
-        return -5;
-    }
-    uint64_t f = (uint64_t)freq.QuadPart;
-    uint64_t c = (uint64_t)count.QuadPart;
-    uint64_t q = c / f;
-    uint64_t r = c % f;
-    return (int64_t)(q * 1000000000ULL + (r * 1000000000ULL) / f);
-}
-
-int64_t zc_host_realtime(int64_t out) {
-    if (out == 0) { return -14; }
-    FILETIME ft;
-    GetSystemTimePreciseAsFileTime(&ft);
-    uint64_t v = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
-    memcpy((void *)(uintptr_t)out, &v, sizeof(v));
-    return 8;
-}
-
-int64_t zc_host_sleep_ms(int64_t ms) {
-    if (ms < 1 || ms > 60000) { return -22; }
-    Sleep((DWORD)ms);
-    return 0;
+/* The Win32 FILETIME query is in Zincar; preserve the original raw
+ * caller-output copy at the C adapter. */
+_Static_assert(sizeof(FILETIME) == 8, "Win32 FILETIME size");
+_Static_assert(offsetof(FILETIME, dwHighDateTime) == 4, "Win32 FILETIME high offset");
+void zc_host_win_realtime_write(int64_t out, uint64_t value) {
+    memcpy((void *)(uintptr_t)out, &value, sizeof(value));
 }
 
 /* The driver does not use directory iteration or local TCP in the hosted
@@ -569,47 +445,25 @@ static int nd_run_fmt(int argc, char **argv) {
 
 /* ---------------------------------------------------------------- paths/options */
 
-static char *nd_default_output(const char *src, int windows_ext) {
-    size_t n = strlen(src);
-    if (windows_ext && n >= 4 && strcmp(src + n - 4, ".zcr") == 0) { n -= 4; }
-    char *out;
-    if (windows_ext) {
-        out = (char *)malloc(n + 5);
-        if (out == NULL) { return NULL; }
-        memcpy(out, src, n);
-        memcpy(out + n, ".exe", 5);
-    } else {
-        out = (char *)malloc(n + 1);
-        if (out == NULL) { return NULL; }
-        memcpy(out, src, n);
-        out[n] = '\0';
-    }
+extern int64_t zc_cli_windows_output_stem(const char *source);
+
+static char *nd_default_output(const char *src) {
+    int64_t stem = zc_cli_windows_output_stem(src);
+    if (stem < 0 || (uint64_t)stem > SIZE_MAX - 5) { return NULL; }
+    size_t n = (size_t)stem;
+    char *out = (char *)malloc(n + 5);
+    if (out == NULL) { return NULL; }
+    memcpy(out, src, n);
+    memcpy(out + n, ".exe", 5);
     return out;
 }
 
-static int nd_same_path(const char *a, const char *b) {
-    if (a == NULL || b == NULL) { return 0; }
-    wchar_t *wa = nd_wide_from_utf8(a);
-    wchar_t *wb = nd_wide_from_utf8(b);
-    if (wa == NULL || wb == NULL) { free(wa); free(wb); return 0; }
-    DWORD ca = GetFullPathNameW(wa, 0, NULL, NULL);
-    DWORD cb = GetFullPathNameW(wb, 0, NULL, NULL);
-    int same = 0;
-    if (ca != 0 && cb != 0) {
-        wchar_t *fa = (wchar_t *)malloc((size_t)ca * sizeof(wchar_t));
-        wchar_t *fb = (wchar_t *)malloc((size_t)cb * sizeof(wchar_t));
-        if (fa != NULL && fb != NULL &&
-            GetFullPathNameW(wa, ca, fa, NULL) != 0 &&
-            GetFullPathNameW(wb, cb, fb, NULL) != 0) {
-            same = _wcsicmp(fa, fb) == 0;
-        }
-        free(fa);
-        free(fb);
-    }
-    free(wa);
-    free(wb);
-    return same;
+/* Preserve the original CRT case comparison on completed wide paths. */
+int32_t zc_host_win_path_compare(const wchar_t *a, const wchar_t *b) {
+    return _wcsicmp(a, b);
 }
+
+extern int32_t zc_host_win_same_path(const char *a, const char *b);
 
 typedef struct {
     int cmd;                    /* 0 build, 1 check */
@@ -636,7 +490,8 @@ extern int64_t zc_cli_option_kind(const char *argument);
 enum {
     CLI_HELP=1, CLI_OUTPUT, CLI_OPT, CLI_NO_OPT, CLI_SAFE, CLI_RAW,
     CLI_MODULE_SOURCE, CLI_STDLIB_ROOT, CLI_STACK_GUARD, CLI_C_ENTRY,
-    CLI_BACKEND_NATIVE, CLI_BACKEND_LLVM
+    CLI_BACKEND_NATIVE, CLI_BACKEND_LLVM, CLI_TARGET_VALUE, CLI_MODULE_SOURCE_VALUE,
+    CLI_STDLIB_ROOT_VALUE, CLI_STACK_VALUE, CLI_BACKEND_VALUE, CLI_UNKNOWN_LONG
 };
 
 static int nd_build_command(int argc, char **argv) {
@@ -645,7 +500,9 @@ static int nd_build_command(int argc, char **argv) {
     o.cmd = strcmp(argv[1], "check") == 0 ? 1 : 0;
     o.opt = 1;
     o.out = NULL;
-    o.mods = (char **)calloc(512U + 1U, sizeof(char *));
+    /* Each module option consumes at least one argv entry. Allocate from the
+     * actual command line, plus its terminating pointer, not a fixed cap. */
+    o.mods = (char **)calloc((size_t)argc + 1U, sizeof(*o.mods));
     if (o.mods == NULL) { return nd_fail("out of memory"); }
     int ai = 2;
     int saw_stack = 0;
@@ -679,7 +536,7 @@ static int nd_build_command(int argc, char **argv) {
             o.safety = 2;
         } else if (strcmp(a, ND_TARGET_STR) == 0) {
             /* default and only supported host target */
-        } else if (strncmp(a, "--target=", 9) == 0) {
+        } else if (kind == CLI_TARGET_VALUE) {
             nd_free_build_opts(&o);
             return nd_bad("standalone driver target is " ND_HOST_TARGET ": %s", a + 9);
         } else if (kind == CLI_MODULE_SOURCE) {
@@ -688,26 +545,26 @@ static int nd_build_command(int argc, char **argv) {
                 return nd_usage(0);
             }
             const char *v = argv[++ai];
-            if (o.nmods >= 512) {
+            if (o.nmods >= argc) {
                 nd_free_build_opts(&o);
-                return nd_bad("too many --module-source options");
+                return nd_bad("module option storage overflow");
             }
             o.mods[o.nmods] = nd_cat3("--module-source=", v, NULL);
             if (o.mods[o.nmods] == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
             o.nmods++;
-        } else if (strncmp(a, "--module-source=", 16) == 0) {
+        } else if (kind == CLI_MODULE_SOURCE_VALUE) {
             if (a[16] == '\0') {
                 nd_free_build_opts(&o);
                 return nd_usage(0);
             }
-            if (o.nmods >= 512) {
+            if (o.nmods >= argc) {
                 nd_free_build_opts(&o);
-                return nd_bad("too many --module-source options");
+                return nd_bad("module option storage overflow");
             }
             o.mods[o.nmods] = nd_cat3(a, "", NULL);
             if (o.mods[o.nmods] == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
             o.nmods++;
-        } else if (strncmp(a, "--stdlib-root=", 14) == 0) {
+        } else if (kind == CLI_STDLIB_ROOT_VALUE) {
             if (a[14] == '\0') {
                 nd_free_build_opts(&o);
                 return nd_usage(0);
@@ -721,7 +578,7 @@ static int nd_build_command(int argc, char **argv) {
             char *flag = nd_cat3("--stdlib-root=", argv[++ai], NULL);
             if (flag == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
             o.stdlib = flag;
-        } else if (strncmp(a, "--stack=", 8) == 0) {
+        } else if (kind == CLI_STACK_VALUE) {
             if (saw_stack != 0) {
                 nd_free_build_opts(&o);
                 return nd_bad("--stack may be specified only once");
@@ -736,10 +593,10 @@ static int nd_build_command(int argc, char **argv) {
         } else if (kind == CLI_BACKEND_LLVM) {
             nd_free_build_opts(&o);
             return nd_bad("--backend=llvm requires external Clang and is outside the single-file native proof");
-        } else if (strncmp(a, "--backend=", 10) == 0) {
+        } else if (kind == CLI_BACKEND_VALUE) {
             nd_free_build_opts(&o);
             return nd_bad("unknown --backend (expected native): %s", a + 10);
-        } else if (strncmp(a, "--", 2) == 0) {
+        } else if (kind == CLI_UNKNOWN_LONG) {
             nd_free_build_opts(&o);
             return nd_usage(0);
         } else if (!seen_src) {
@@ -755,20 +612,24 @@ static int nd_build_command(int argc, char **argv) {
 
     char *owned_out = NULL;
     if (o.out == NULL) {
-        owned_out = nd_default_output(o.src, 1);
+        owned_out = nd_default_output(o.src);
         if (owned_out == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
         o.out = owned_out;
     }
     if (o.cmd == 0 && strcmp(o.out, "-") != 0) {
-        if (nd_same_path(o.src, o.out) != 0) {
-            rc = nd_bad("-o points at the source file itself: %s", o.out);
+        int32_t source_path = zc_host_win_same_path(o.src, o.out);
+        if (source_path != 0) {
+            rc = nd_bad(source_path < 0 ? "cannot safely compare -o with source: %s" :
+                        "-o points at the source file itself: %s", o.out);
             free(owned_out);
             nd_free_build_opts(&o);
             return rc;
         }
         for (int i = 0; i < o.nmods; ++i) {
-            if (nd_same_path(o.mods[i] + 16, o.out) != 0) {
-                rc = nd_bad("-o points at a listed module source: %s", o.out);
+            int32_t module_path = zc_host_win_same_path(o.mods[i] + 16, o.out);
+            if (module_path != 0) {
+                rc = nd_bad(module_path < 0 ? "cannot safely compare -o with listed module source: %s" :
+                            "-o points at a listed module source: %s", o.out);
                 free(owned_out);
                 nd_free_build_opts(&o);
                 return rc;
@@ -776,7 +637,7 @@ static int nd_build_command(int argc, char **argv) {
         }
     }
 
-    char *cwd = nd_getcwd_utf8();
+    char *cwd = zc_host_win_current_directory_utf8();
     if (cwd == NULL) {
         free(owned_out);
         nd_free_build_opts(&o);
@@ -788,7 +649,17 @@ static int nd_build_command(int argc, char **argv) {
         return nd_fail("out of memory");
     }
 
-    char *cc[576];
+    /* Ten fixed compiler arguments plus the module arguments and NUL. The
+     * tool call also adds four slots; keep that signed count representable. */
+    if (o.nmods > INT_MAX - 14) {
+        free(cwd_flag); free(cwd); free(owned_out); nd_free_build_opts(&o);
+        return nd_bad("compiler argument count exceeds its representation");
+    }
+    char **cc = (char **)calloc((size_t)o.nmods + 11U, sizeof(*cc));
+    if (cc == NULL) {
+        free(cwd_flag); free(cwd); free(owned_out); nd_free_build_opts(&o);
+        return nd_fail("out of memory");
+    }
     int cn = 0;
     cc[cn++] = argv[0];
     cc[cn++] = (char *)o.src;
@@ -805,6 +676,7 @@ static int nd_build_command(int argc, char **argv) {
 
     nd_buf asm_buf = {NULL, 0, 0};
     int ccode = nd_run_tool(zc_compiler_main, cn, cc, NULL, 0, &asm_buf);
+    free(cc);
     if (ccode != 0) {
         free(asm_buf.data);
         free(cwd_flag);
@@ -1296,7 +1168,7 @@ static int nd_run_command(int argc, char **argv, wchar_t **wargv) {
                       "execute the artifact");
     }
 
-    char *cwd = nd_getcwd_utf8();
+    char *cwd = zc_host_win_current_directory_utf8();
     if (cwd == NULL) { return nd_fail("cannot determine current directory"); }
     char *cwd_flag = nd_cat3("--source-cwd=", cwd, NULL);
     if (cwd_flag == NULL) { return nd_fail("out of memory"); }
