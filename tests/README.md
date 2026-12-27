@@ -24,7 +24,15 @@ On Windows, install the checkout tools first:
 pwsh -NoProfile -File tools\bootstrap.ps1 -Install
 .\bin\zincar.cmd build examples\hello-checked.zcr -o hello.exe
 .\hello.exe
+pwsh -NoProfile -File tests\windows-installed-acceptance.ps1
 ```
+
+The installed Windows acceptance script runs the real checkout CLI in an isolated
+copy of its verified tool generation. It exercises native and LLVM builds with
+optimization on and off, both run modes, hosted C ABI fixtures (including exact
+linked string bytes and named modules), and recovery after a rejected source
+rebuild. The C ABI checks require Clang, lld, and the Windows SDK; missing tools
+fail the check rather than skip it.
 
 The native source bootstrap itself is verified with `sh tools/bootstrap.sh --cold`
 on Linux/macOS and `pwsh -NoProfile -File tools/bootstrap.ps1 -Cold` on Windows.
