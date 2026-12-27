@@ -12,32 +12,76 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == 1 }}
 
 jobs:
+  scope:
+    name: CI scope (auxiliary)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+    steps:
+      - name: Check out the trusted base
+        id: base
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Classify the exact event tree
+        id: route
+        if: ${{ always() && !cancelled() }}
+        shell: bash
+        env:
+          BASE_RESULT: ${{ steps.base.outcome }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
+          REPO_ID: ${{ github.repository_id }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mode=full
+          event_ok=no
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_BASE_REF" == main && "$PR_BASE_REPO_ID" == "$REPO_ID" ]]; then
+            event_ok=yes
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            event_ok=yes
+          fi
+          if [[ "$event_ok" == yes && "$BASE_RESULT" == success &&
+                "$BASE" =~ ^[0-9a-f]{40}$ && "$REVISION" =~ ^[0-9a-f]{40}$ &&
+                -f tools/ci-native-route.sh && ! -L tools/ci-native-route.sh ]] &&
+              git fetch --quiet --no-tags --depth=1 origin "$REVISION" &&
+              [[ "$(git rev-parse FETCH_HEAD)" == "$REVISION" ]]; then
+            candidate=$(bash tools/ci-native-route.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD_SHA" "$REVISION") || candidate=full
+            [[ "$candidate" != daily ]] || mode=daily
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          if [[ "$mode" == daily ]]; then
+            echo 'Daily: split Linux suite, independent cold/trust and packaging checks; macOS and Windows not scheduled.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Full: all four native platforms scheduled (critical, unknown or expressly requested).' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   linux:
     name: Linux x86-64 / full
+    needs: scope
+    if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.mode != 'daily') }}
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Install build tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          missing=()
-          for tool in clang file as ld readelf objdump; do
-            command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang binutils file
-          fi
+        run: bash tools/ci-native-linux-tools.sh
+      - name: Verify native CI routing
+        run: bash tools/ci-native-route-test.sh
       - name: Cold source verification
         run: sh tools/bootstrap.sh --cold
       - name: Install checkout tools
@@ -45,16 +89,105 @@ jobs:
       - name: Full strict and trust suite
         run: ./bin/zincar test --trust -j 4
       - name: Native source package smoke test
-        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/zincar-bin"
+          sh tools/package-native.sh install --from-source "$RUNNER_TEMP/zincar-bin"
+
+  linux_prepare:
+    name: Linux x86-64 / prepare current tools
+    needs: scope
+    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode == 'daily' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install build tools
+        run: bash tools/ci-native-linux-tools.sh
+      - name: Verify native CI routing
+        run: bash tools/ci-native-route-test.sh
+      - name: Install exact current tools from source
+        run: sh tools/bootstrap.sh --install
+      - name: Check that partitions cover every suite entry
+        run: bash tools/ci-native-daily.sh inventory
+      - name: Export prepared tools for this run only
+        run: bash tools/ci-native-daily.sh pack "$RUNNER_TEMP/zincar-ci-tools"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-ci-tools-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zincar-ci-tools/
+          if-no-files-found: error
+          retention-days: 1
+
+  linux_daily:
+    name: Linux x86-64 / ${{ matrix.lane }}
+    needs: linux_prepare
+    if: ${{ needs.linux_prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [core, compiler, build, trust]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install build tools
+        run: bash tools/ci-native-linux-tools.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-ci-tools-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zincar-ci-tools
+      - name: Verify exact revision and tool receipt
+        run: bash tools/ci-native-daily.sh restore "$RUNNER_TEMP/zincar-ci-tools"
+      - name: Run assigned native suite
+        env:
+          LANE: ${{ matrix.lane }}
+        run: bash tools/ci-native-daily.sh run "$LANE"
+
+  linux_cold:
+    name: Linux x86-64 / cold source
+    needs: scope
+    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode == 'daily' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install build tools
+        run: bash tools/ci-native-linux-tools.sh
+      - name: Cold source verification
+        run: sh tools/bootstrap.sh --cold
+
+  linux_package:
+    name: Linux x86-64 / source package
+    needs: scope
+    if: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode == 'daily' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install build tools
+        run: bash tools/ci-native-linux-tools.sh
+      - name: Native source package smoke test
         run: |
           mkdir -p "$RUNNER_TEMP/zincar-bin"
           sh tools/package-native.sh install --from-source "$RUNNER_TEMP/zincar-bin"
 
   macos_arm64:
     name: macOS arm64
+    needs: scope
+    if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.mode != 'daily') }}
     runs-on: macos-15
-    permissions:
-      contents: read
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
@@ -69,9 +202,9 @@ jobs:
 
   macos_x64:
     name: macOS x86-64
+    needs: scope
+    if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.mode != 'daily') }}
     runs-on: macos-15-intel
-    permissions:
-      contents: read
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
@@ -86,9 +219,9 @@ jobs:
 
   windows:
     name: Windows x64
+    needs: scope
+    if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.mode != 'daily') }}
     runs-on: windows-2025
-    permissions:
-      contents: read
     timeout-minutes: 65
     steps:
       - name: Preserve source line endings
@@ -103,28 +236,55 @@ jobs:
       - name: Install checkout tools
         shell: pwsh
         run: pwsh -NoProfile -File tools/bootstrap.ps1 -Install
-      - name: Installed CLI smoke test
+      - name: Installed CLI and ABI acceptance
         shell: pwsh
-        run: |
-          & .\bin\zincar.cmd build examples\hello-checked.zcr -o hello.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\hello.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: pwsh -NoProfile -File tests/windows-installed-acceptance.ps1
 
   linux_result:
     name: Linux x86-64
-    needs: [linux]
+    needs: [scope, linux, linux_prepare, linux_daily, linux_cold, linux_package, macos_arm64, macos_x64, windows]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
     timeout-minutes: 5
     steps:
-      - name: Require the Linux lane
+      - name: Require every scheduled native check
         shell: bash
         env:
-          LINUX_RESULT: ${{ needs.linux.result }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          MODE: ${{ needs.scope.outputs.mode }}
+          LINUX: ${{ needs.linux.result }}
+          PREPARE: ${{ needs.linux_prepare.result }}
+          DAILY: ${{ needs.linux_daily.result }}
+          COLD: ${{ needs.linux_cold.result }}
+          PACKAGE: ${{ needs.linux_package.result }}
+          MAC_ARM: ${{ needs.macos_arm64.result }}
+          MAC_X64: ${{ needs.macos_x64.result }}
+          WIN: ${{ needs.windows.result }}
         run: |
           set -euo pipefail
-          test "$LINUX_RESULT" = success
-          printf 'Linux x86-64 native checks passed.\n' >> "$GITHUB_STEP_SUMMARY"
+          test "$SCOPE_RESULT" = success
+          case "$MODE" in
+            daily)
+              test "$PREPARE" = success
+              test "$DAILY" = success
+              test "$COLD" = success
+              test "$PACKAGE" = success
+              test "$LINUX" = skipped
+              test "$MAC_ARM" = skipped
+              test "$MAC_X64" = skipped
+              test "$WIN" = skipped
+              echo 'Daily Linux checks passed; macOS and Windows not run.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            full)
+              test "$LINUX" = success
+              test "$MAC_ARM" = success
+              test "$MAC_X64" = success
+              test "$WIN" = success
+              test "$PREPARE" = skipped
+              test "$DAILY" = skipped
+              test "$COLD" = skipped
+              test "$PACKAGE" = skipped
+              echo 'All four native platform checks passed.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *) exit 1 ;;
+          esac
