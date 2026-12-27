@@ -109,3 +109,81 @@ pub fn join(style: self::Style, out: u8[], left: scoped readonly u8[], right: sc
     slice_copy(out, na + extra, right, 0, nb);
     return na + extra + nb;
 }
+
+// Basename without its final extension. Leading dots alone are name bytes.
+pub fn stem(style: self::Style, src: scoped readonly u8[]) self::Part {
+    let b = self::bounds(src, self::windows(style))
+    if b.first < 0 {
+        return self::Part.Invalid()
+    }
+    if b.first == b.last {
+        return self::Part.None()
+    }
+    match (self::extension(style, src)) {
+        case Span(offset, _) {
+            return self::Part.Span(b.first, offset - 1 - b.first)
+        }
+        case None() {
+            return self::Part.Span(b.first, b.last - b.first)
+        }
+        case Invalid() {
+            return self::Part.Invalid()
+        }
+    }
+    return self::Part.Invalid()
+}
+
+// Replace the final filename extension, without resolving the path.
+// A nonempty suffix excludes the dot; an empty suffix removes the extension.
+// Trailing separators and roots have no file to rename. No NUL is appended.
+pub fn replace_extension(style: self::Style, out: u8[], src: scoped readonly u8[], suffix: scoped readonly u8[]) i64 {
+    let win = self::windows(style)
+    let n = len(src)
+    let m = len(suffix)
+    if n == 0 || self::separator(src[n - 1], win) {
+        return -22
+    }
+    for (var i = 0; i < m; i = i + 1) {
+        if suffix[i] == 0 || self::separator(suffix[i], win) || (win && suffix[i] == 58) {
+            return -22
+        }
+    }
+    if m > 0 && suffix[0] == 46 {
+        return -22
+    }
+    var end = 0
+    match (self::stem(style, src)) {
+        case Span(offset, count) {
+            if offset + count == n && count == 1 && src[offset] == 46 {
+                return -22
+            }
+            if offset + count == n && count == 2 && src[offset] == 46 && src[offset + 1] == 46 {
+                return -22
+            }
+            end = offset + count
+        }
+        case None() {
+            return -22
+        }
+        case Invalid() {
+            return -22
+        }
+    }
+    var extra = 0
+    if m != 0 {
+        extra = 1
+    }
+    let cap = len(out)
+    if end > cap || extra > cap - end || m > cap - end - extra {
+        return -34
+    }
+    if slice_overlaps(out, src) || slice_overlaps(out, suffix) {
+        return -22
+    }
+    slice_copy(out, 0, src, 0, end)
+    if extra != 0 {
+        out[end] = 46
+        slice_copy(out, end + 1, suffix, 0, m)
+    }
+    return end + extra + m
+}
