@@ -245,7 +245,10 @@ and dynamically sized conversion while retaining its error mapping. File
 attribute queries and normalization are also implemented in Zincar; only
 writing the existing caller-owned stat record remains in the C adapter. The
 shared two-pass current-directory query is also in Zincar; the wide and UTF-8
-allocations retain their original C ownership and conversion contract.
+allocations retain their original C ownership and conversion contract. The
+Windows output-path guard resolves and compares full path spellings in Zincar;
+failed or incomplete resolution refuses the build instead of assuming paths
+are different. The guard is lexical and does not establish filesystem identity.
 Process ID, one-shot sleep, monotonic and realtime Win32 clock queries live
 in `tools/windows_host_clock.zcr`; only the existing raw realtime record
 copy remains in the C boundary.

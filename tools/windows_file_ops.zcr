@@ -12,6 +12,8 @@ extern "C" unsafe fn zc_host_win_path_release(path: self::WidePath) void;
 extern "C" unsafe fn zc_host_win_alloc_wide(count: u32) self::WidePath;
 extern "C" unsafe fn zc_host_win_utf8_from_wide(path: self::WidePath) self::Utf8Path;
 extern "C" unsafe fn GetCurrentDirectoryW(count: u32, path: self::WidePath) u32;
+extern "C" unsafe fn GetFullPathNameW(path: self::WidePath, count: u32, full: self::WidePath, file_part: i64) u32;
+extern "C" unsafe fn zc_host_win_path_compare(a: self::WidePath, b: self::WidePath) i32;
 extern "C" unsafe fn DeleteFileW(path: self::WidePath) i32;
 extern "C" unsafe fn CreateDirectoryW(path: self::WidePath, security: i64) i32;
 extern "C" unsafe fn SetCurrentDirectoryW(path: self::WidePath) i32;
@@ -164,4 +166,44 @@ pub export "C" unsafe fn zc_host_win_current_directory_utf8() self::Utf8Path {
     let result = zc_host_win_utf8_from_wide(wide)
     zc_host_win_path_release(wide)
     return result
+}
+
+// Compare the same normalized path spelling as the legacy output guard.
+// An incomplete second query cannot establish that the paths are different.
+unsafe fn full_path(path: self::WidePath) self::WidePath {
+    let need = GetFullPathNameW(path, 0u32, 0, 0)
+    if need == 0 { return 0; }
+    let full = zc_host_win_alloc_wide(need)
+    if full == 0 { return 0; }
+    let got = GetFullPathNameW(path, need, full, 0)
+    if got == 0 || got >= need {
+        zc_host_win_path_release(full)
+        return 0
+    }
+    return full
+}
+
+// 1: same path spelling; 0: different spelling; -1: unable to compare.
+// This is a lexical Win32 path guard, not a file identity/alias check.
+pub export "C" unsafe fn zc_host_win_same_path(a: cstr, b: cstr) i32 {
+    if a == 0 || b == 0 { return -1; }
+    let wa = zc_host_win_path_acquire_text(a)
+    let wb = zc_host_win_path_acquire_text(b)
+    if wa == 0 || wb == 0 {
+        zc_host_win_path_release(wa)
+        zc_host_win_path_release(wb)
+        return -1
+    }
+    let fa = self::full_path(wa)
+    let fb = self::full_path(wb)
+    var same: i32 = -1
+    if fa != 0 && fb != 0 {
+        same = 0
+        if zc_host_win_path_compare(fa, fb) == 0 { same = 1; }
+    }
+    zc_host_win_path_release(fa)
+    zc_host_win_path_release(fb)
+    zc_host_win_path_release(wa)
+    zc_host_win_path_release(wb)
+    return same
 }

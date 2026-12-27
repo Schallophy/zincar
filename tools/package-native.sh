@@ -945,6 +945,14 @@ printf 'fn f() {\n    return 1;\n}\n' > "$work/expected"
 cmp -s "$work/expected" "$work/work/format me.zcr" || fail 'clean fmt output mismatch'
 run_driver fmt --check 'format me.zcr' || fail 'clean fmt --check rejected formatted output'
 
+if [ "$m_target" = windows-x86_64 ]; then
+    cp "$work/work/trivial.zcr" "$work/source-before"
+    status=0
+    run_driver build trivial.zcr -o './trivial.zcr' > "$work/out" 2> "$work/err" || status=$?
+    [ "$status" = 2 ] && grep -F 'points at the source file itself' "$work/err" >/dev/null &&
+        cmp -s "$work/source-before" "$work/work/trivial.zcr" || fail 'source output guard did not preserve the input'
+fi
+
 status=0
 run_driver check trivial.zcr > "$work/out" 2> "$work/err" || status=$?
 [ "$status" = 0 ] || fail 'clean check failed'

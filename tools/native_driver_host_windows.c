@@ -483,29 +483,12 @@ static char *nd_default_output(const char *src, int windows_ext) {
     return out;
 }
 
-static int nd_same_path(const char *a, const char *b) {
-    if (a == NULL || b == NULL) { return 0; }
-    wchar_t *wa = nd_wide_from_utf8(a);
-    wchar_t *wb = nd_wide_from_utf8(b);
-    if (wa == NULL || wb == NULL) { free(wa); free(wb); return 0; }
-    DWORD ca = GetFullPathNameW(wa, 0, NULL, NULL);
-    DWORD cb = GetFullPathNameW(wb, 0, NULL, NULL);
-    int same = 0;
-    if (ca != 0 && cb != 0) {
-        wchar_t *fa = (wchar_t *)malloc((size_t)ca * sizeof(wchar_t));
-        wchar_t *fb = (wchar_t *)malloc((size_t)cb * sizeof(wchar_t));
-        if (fa != NULL && fb != NULL &&
-            GetFullPathNameW(wa, ca, fa, NULL) != 0 &&
-            GetFullPathNameW(wb, cb, fb, NULL) != 0) {
-            same = _wcsicmp(fa, fb) == 0;
-        }
-        free(fa);
-        free(fb);
-    }
-    free(wa);
-    free(wb);
-    return same;
+/* Preserve the original CRT case comparison on completed wide paths. */
+int32_t zc_host_win_path_compare(const wchar_t *a, const wchar_t *b) {
+    return _wcsicmp(a, b);
 }
+
+extern int32_t zc_host_win_same_path(const char *a, const char *b);
 
 typedef struct {
     int cmd;                    /* 0 build, 1 check */
@@ -656,15 +639,19 @@ static int nd_build_command(int argc, char **argv) {
         o.out = owned_out;
     }
     if (o.cmd == 0 && strcmp(o.out, "-") != 0) {
-        if (nd_same_path(o.src, o.out) != 0) {
-            rc = nd_bad("-o points at the source file itself: %s", o.out);
+        int32_t source_path = zc_host_win_same_path(o.src, o.out);
+        if (source_path != 0) {
+            rc = nd_bad(source_path < 0 ? "cannot safely compare -o with source: %s" :
+                        "-o points at the source file itself: %s", o.out);
             free(owned_out);
             nd_free_build_opts(&o);
             return rc;
         }
         for (int i = 0; i < o.nmods; ++i) {
-            if (nd_same_path(o.mods[i] + 16, o.out) != 0) {
-                rc = nd_bad("-o points at a listed module source: %s", o.out);
+            int32_t module_path = zc_host_win_same_path(o.mods[i] + 16, o.out);
+            if (module_path != 0) {
+                rc = nd_bad(module_path < 0 ? "cannot safely compare -o with listed module source: %s" :
+                            "-o points at a listed module source: %s", o.out);
                 free(owned_out);
                 nd_free_build_opts(&o);
                 return rc;

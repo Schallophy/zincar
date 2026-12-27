@@ -15,12 +15,14 @@ extern int64_t z_test_append(int64_t, int64_t);
 extern int64_t z_test_exclusive(int64_t);
 extern int64_t z_test_stat(int64_t, int64_t);
 extern void *zc_host_win_current_directory_utf8(void);
+extern int32_t zc_host_win_same_path(const char *, const char *);
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <wchar.h>
 
 // The fixture supplies the same conversion/ownership contract as the hosted
 // CLI, but leaves the actual Win32 operations to the linked Zincar module.
@@ -43,6 +45,9 @@ void *zc_host_win_path_acquire(int64_t path) {
     return zc_host_win_path_acquire_text((const char *)(uintptr_t)path);
 }
 void zc_host_win_path_release(void *path) { free(path); }
+int32_t zc_host_win_path_compare(const wchar_t *a, const wchar_t *b) {
+    return _wcsicmp(a, b);
+}
 void *zc_host_win_utf8_from_wide(const wchar_t *path) {
     if (!path) { return NULL; }
     int n = WideCharToMultiByte(CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL);
@@ -87,6 +92,10 @@ int main(void) {
     if (!current || strcmp(original, current) == 0) { status = 6; }
     free(current);
     if (status) { goto done; }
+    if (zc_host_win_same_path("target.txt", "TARGET.TXT") != 1 ||
+        zc_host_win_same_path("target.txt", ".\\target.txt") != 1 ||
+        zc_host_win_same_path("target.txt", "other.txt") != 0 ||
+        zc_host_win_same_path(NULL, "target.txt") != -1) { status = 24; goto done; }
 
     if (!write_and_close(z_test_create(path_arg(source), 0600), 'a')) { status = 7; goto done; }
     if (!write_and_close(z_test_append(path_arg(source), 0600), 'b')) { status = 8; goto done; }
@@ -152,6 +161,10 @@ static unsigned stat_written;
 static uint32_t cwd_need, cwd_got;
 static unsigned cwd_calls, cwd_converted, cwd_alloc_ok, cwd_convert_ok;
 static char cwd_utf8;
+static int full_a, full_b;
+static unsigned compare_mode, full_calls, full_allocated, full_live_a, full_live_b, compared;
+static unsigned full_fail_query, full_fail_alloc, full_fail_fill;
+static int32_t compare_value;
 
 static void reset(uint32_t error) {
     acquired = released = called = bad = live_a = live_b = 0;
@@ -162,6 +175,9 @@ static void reset(uint32_t error) {
     memset(stat_result, 0, sizeof(stat_result));
     cwd_need = cwd_got = cwd_calls = cwd_converted = 0;
     cwd_alloc_ok = cwd_convert_ok = 1;
+    compare_mode = full_calls = full_allocated = full_live_a = full_live_b = compared = 0;
+    full_fail_query = full_fail_alloc = full_fail_fill = 0;
+    compare_value = 0;
 }
 
 void *zc_host_win_path_acquire(int64_t path) {
@@ -172,12 +188,19 @@ void *zc_host_win_path_acquire(int64_t path) {
 }
 
 void *zc_host_win_path_acquire_text(const char *path) {
+    if (compare_mode) {
+        if (path && strcmp(path, "path a") == 0) { return zc_host_win_path_acquire(1); }
+        if (path && strcmp(path, "path b") == 0) { return zc_host_win_path_acquire(2); }
+        return zc_host_win_path_acquire(3);
+    }
     return zc_host_win_path_acquire(path && strcmp(path, "valid path") == 0 ? 1 : 3);
 }
 
 void zc_host_win_path_release(void *path) {
     if (path == &path_a && live_a) { live_a = 0; ++released; }
     else if (path == &path_b && live_b) { live_b = 0; ++released; }
+    else if (path == &full_a && full_live_a) { full_live_a = 0; ++released; }
+    else if (path == &full_b && full_live_b) { full_live_b = 0; ++released; }
     else if (path) { ++bad; }
     last_error = 87;
 }
@@ -245,11 +268,37 @@ uint32_t GetCurrentDirectoryW(uint32_t count, void *path) {
 }
 
 void *zc_host_win_alloc_wide(uint32_t count) {
+    if (compare_mode) {
+        ++acquired;
+        ++full_allocated;
+        if (count != 8 || full_allocated > 2) { ++bad; }
+        if (full_allocated == full_fail_alloc) { return 0; }
+        if (full_allocated == 1) { full_live_a = 1; return &full_a; }
+        full_live_b = 1; return &full_b;
+    }
     if (count != cwd_need || !count || live_a || cwd_calls != 1) { ++bad; }
     ++acquired;
     if (!cwd_alloc_ok) { return 0; }
     live_a = 1;
     return &path_a;
+}
+
+uint32_t GetFullPathNameW(void *path, uint32_t count, void *full, int64_t file_part) {
+    ++full_calls;
+    if (!compare_mode || (path != &path_a && path != &path_b) || !live_a || !live_b || file_part) { ++bad; }
+    if (!count) {
+        if (full) { ++bad; }
+        return full_calls == full_fail_query ? 0 : 8;
+    }
+    if (count != 8 || (full != &full_a && full != &full_b) ||
+        !(full_live_a || full_live_b)) { ++bad; }
+    return full_calls == full_fail_fill ? 8 : 7;
+}
+
+int32_t zc_host_win_path_compare(void *a, void *b) {
+    ++compared;
+    if (a != &full_a || b != &full_b || !full_live_a || !full_live_b || compared != 1) { ++bad; }
+    return compare_value;
 }
 
 void *zc_host_win_utf8_from_wide(void *path) {
@@ -392,6 +441,26 @@ int main(void) {
     reset(0); cwd_need = 10000; cwd_got = 9999;
     if (zc_host_win_current_directory_utf8() != &cwd_utf8 || cwd_calls != 2 || acquired != 1 ||
         released != 1 || cwd_converted != 1 || live_a || bad) { return 47; }
+    reset(0); compare_mode = 1;
+    if (zc_host_win_same_path("path a", "path b") != 1 || full_calls != 4 || compared != 1 ||
+        acquired != 4 || released != 4 || live_a || live_b || full_live_a || full_live_b || bad) { return 48; }
+    reset(0); compare_mode = 1; compare_value = -1;
+    if (zc_host_win_same_path("path a", "path b") != 0 || full_calls != 4 || compared != 1 ||
+        acquired != 4 || released != 4 || live_a || live_b || full_live_a || full_live_b || bad) { return 49; }
+    reset(0); compare_mode = 1;
+    if (zc_host_win_same_path(NULL, "path b") != -1 || full_calls || acquired || released || compared || bad) { return 50; }
+    reset(0); compare_mode = 1;
+    if (zc_host_win_same_path("path a", "invalid path") != -1 || full_calls || acquired != 2 ||
+        released != 1 || compared || live_a || live_b || bad) { return 51; }
+    reset(0); compare_mode = 1; full_fail_query = 1;
+    if (zc_host_win_same_path("path a", "path b") != -1 || full_calls != 3 || compared ||
+        acquired != 3 || released != 3 || live_a || live_b || full_live_a || full_live_b || bad) { return 52; }
+    reset(0); compare_mode = 1; full_fail_alloc = 2;
+    if (zc_host_win_same_path("path a", "path b") != -1 || full_calls != 3 || compared ||
+        acquired != 4 || released != 3 || live_a || live_b || full_live_a || full_live_b || bad) { return 53; }
+    reset(0); compare_mode = 1; full_fail_fill = 2;
+    if (zc_host_win_same_path("path a", "path b") != -1 || full_calls != 4 || compared ||
+        acquired != 4 || released != 4 || live_a || live_b || full_live_a || full_live_b || bad) { return 54; }
 
     return 0;
 }
