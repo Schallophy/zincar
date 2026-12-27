@@ -972,6 +972,25 @@ status=0
 run_driver check trivial.zcr --rawx > "$work/out" 2> "$work/err" || status=$?
 [ "$status" = 2 ] && grep -F 'usage:' "$work/err" >/dev/null || fail 'clean unknown option was not rejected'
 
+for missing in --module-source= --stdlib-root= --stack=; do
+    status=0
+    run_driver check trivial.zcr "$missing" > "$work/out" 2> "$work/err" || status=$?
+    [ "$status" = 2 ] && grep -F 'usage:' "$work/err" >/dev/null || fail "empty option value was not rejected: $missing"
+done
+
+# Default naming: POSIX uses the basename; Windows retains the supplied path
+# and appends .exe. Verify the actual public CLI, not only the lexical policy.
+mkdir "$work/work/nested"
+cp "$work/work/trivial.zcr" "$work/work/nested/default-name.zcr"
+run_driver build nested/default-name.zcr > "$work/out" 2> "$work/err" || fail 'default-output build failed'
+[ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'default-output build produced output'
+default_name=default-name
+if [ "$m_target" = windows-x86_64 ]; then default_name=nested/default-name.exe; fi
+[ -f "$work/work/$default_name" ] || fail 'default-output build used an unexpected name'
+status=0
+clean_run "$work/work/$default_name" > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 42 ] && [ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'default-output executable mismatch'
+
 status=0
 built_name=stdapp
 if [ "$m_target" = windows-x86_64 ]; then built_name=stdapp.exe; fi

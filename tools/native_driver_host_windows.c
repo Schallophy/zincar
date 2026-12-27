@@ -465,21 +465,16 @@ static int nd_run_fmt(int argc, char **argv) {
 
 /* ---------------------------------------------------------------- paths/options */
 
-static char *nd_default_output(const char *src, int windows_ext) {
-    size_t n = strlen(src);
-    if (windows_ext && n >= 4 && strcmp(src + n - 4, ".zcr") == 0) { n -= 4; }
-    char *out;
-    if (windows_ext) {
-        out = (char *)malloc(n + 5);
-        if (out == NULL) { return NULL; }
-        memcpy(out, src, n);
-        memcpy(out + n, ".exe", 5);
-    } else {
-        out = (char *)malloc(n + 1);
-        if (out == NULL) { return NULL; }
-        memcpy(out, src, n);
-        out[n] = '\0';
-    }
+extern int64_t zc_cli_windows_output_stem(const char *source);
+
+static char *nd_default_output(const char *src) {
+    int64_t stem = zc_cli_windows_output_stem(src);
+    if (stem < 0 || (uint64_t)stem > SIZE_MAX - 5) { return NULL; }
+    size_t n = (size_t)stem;
+    char *out = (char *)malloc(n + 5);
+    if (out == NULL) { return NULL; }
+    memcpy(out, src, n);
+    memcpy(out + n, ".exe", 5);
     return out;
 }
 
@@ -515,7 +510,8 @@ extern int64_t zc_cli_option_kind(const char *argument);
 enum {
     CLI_HELP=1, CLI_OUTPUT, CLI_OPT, CLI_NO_OPT, CLI_SAFE, CLI_RAW,
     CLI_MODULE_SOURCE, CLI_STDLIB_ROOT, CLI_STACK_GUARD, CLI_C_ENTRY,
-    CLI_BACKEND_NATIVE, CLI_BACKEND_LLVM
+    CLI_BACKEND_NATIVE, CLI_BACKEND_LLVM, CLI_TARGET_VALUE, CLI_MODULE_SOURCE_VALUE,
+    CLI_STDLIB_ROOT_VALUE, CLI_STACK_VALUE, CLI_BACKEND_VALUE, CLI_UNKNOWN_LONG
 };
 
 static int nd_build_command(int argc, char **argv) {
@@ -558,7 +554,7 @@ static int nd_build_command(int argc, char **argv) {
             o.safety = 2;
         } else if (strcmp(a, ND_TARGET_STR) == 0) {
             /* default and only supported host target */
-        } else if (strncmp(a, "--target=", 9) == 0) {
+        } else if (kind == CLI_TARGET_VALUE) {
             nd_free_build_opts(&o);
             return nd_bad("standalone driver target is " ND_HOST_TARGET ": %s", a + 9);
         } else if (kind == CLI_MODULE_SOURCE) {
@@ -574,7 +570,7 @@ static int nd_build_command(int argc, char **argv) {
             o.mods[o.nmods] = nd_cat3("--module-source=", v, NULL);
             if (o.mods[o.nmods] == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
             o.nmods++;
-        } else if (strncmp(a, "--module-source=", 16) == 0) {
+        } else if (kind == CLI_MODULE_SOURCE_VALUE) {
             if (a[16] == '\0') {
                 nd_free_build_opts(&o);
                 return nd_usage(0);
@@ -586,7 +582,7 @@ static int nd_build_command(int argc, char **argv) {
             o.mods[o.nmods] = nd_cat3(a, "", NULL);
             if (o.mods[o.nmods] == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
             o.nmods++;
-        } else if (strncmp(a, "--stdlib-root=", 14) == 0) {
+        } else if (kind == CLI_STDLIB_ROOT_VALUE) {
             if (a[14] == '\0') {
                 nd_free_build_opts(&o);
                 return nd_usage(0);
@@ -600,7 +596,7 @@ static int nd_build_command(int argc, char **argv) {
             char *flag = nd_cat3("--stdlib-root=", argv[++ai], NULL);
             if (flag == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
             o.stdlib = flag;
-        } else if (strncmp(a, "--stack=", 8) == 0) {
+        } else if (kind == CLI_STACK_VALUE) {
             if (saw_stack != 0) {
                 nd_free_build_opts(&o);
                 return nd_bad("--stack may be specified only once");
@@ -615,10 +611,10 @@ static int nd_build_command(int argc, char **argv) {
         } else if (kind == CLI_BACKEND_LLVM) {
             nd_free_build_opts(&o);
             return nd_bad("--backend=llvm requires external Clang and is outside the single-file native proof");
-        } else if (strncmp(a, "--backend=", 10) == 0) {
+        } else if (kind == CLI_BACKEND_VALUE) {
             nd_free_build_opts(&o);
             return nd_bad("unknown --backend (expected native): %s", a + 10);
-        } else if (strncmp(a, "--", 2) == 0) {
+        } else if (kind == CLI_UNKNOWN_LONG) {
             nd_free_build_opts(&o);
             return nd_usage(0);
         } else if (!seen_src) {
@@ -634,7 +630,7 @@ static int nd_build_command(int argc, char **argv) {
 
     char *owned_out = NULL;
     if (o.out == NULL) {
-        owned_out = nd_default_output(o.src, 1);
+        owned_out = nd_default_output(o.src);
         if (owned_out == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
         o.out = owned_out;
     }

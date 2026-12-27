@@ -48,9 +48,10 @@ pub fn part(platform: i64, index: i64) str {
 }
 
  
-// Exact command-line option IDs shared by the ordinary build/check parsers.
-// The C ABI caller supplies a valid immutable argument string. Prefix and
-// value parsing stay with existing callers until both use proven text views.
+// Command-line option IDs shared by the ordinary build/check parsers.
+// The C ABI caller supplies a valid immutable NUL-terminated argument.
+// Classification includes value-bearing prefixes; consumers preserve their
+// existing option-specific validation and borrow the argument during parsing.
 pub const OTHER = 0
 pub const HELP = 1
 pub const OUTPUT = 2
@@ -64,6 +65,25 @@ pub const STACK_GUARD = 9
 pub const C_ENTRY = 10
 pub const BACKEND_NATIVE = 11
 pub const BACKEND_LLVM = 12
+pub const TARGET_VALUE = 13
+pub const MODULE_SOURCE_VALUE = 14
+pub const STDLIB_ROOT_VALUE = 15
+pub const STACK_VALUE = 16
+pub const BACKEND_VALUE = 17
+pub const UNKNOWN_LONG = 18
+
+// The length was obtained from the same immutable NUL-terminated str.
+// Only read within that length and within the literal prefix length.
+fn starts(a: str, n: i64, prefix: str) bool {
+    let m = len(prefix)
+    if n < m { return false; }
+    var i = 0
+    while i < m {
+        unsafe { if a[i] != prefix[i] { return false; } }
+        i += 1
+    }
+    return true
+}
 
 pub fn option_kind(a: str) i64 {
     if a == "-h" || a == "--help" {
@@ -102,5 +122,46 @@ pub fn option_kind(a: str) i64 {
     if a == "--backend=llvm" {
         return self::BACKEND_LLVM
     }
+    if a == 0 { return self::OTHER; }
+    let n = len(a)
+    if self::starts(a, n, "--target=") { return self::TARGET_VALUE; }
+    if self::starts(a, n, "--module-source=") { return self::MODULE_SOURCE_VALUE; }
+    if self::starts(a, n, "--stdlib-root=") { return self::STDLIB_ROOT_VALUE; }
+    if self::starts(a, n, "--stack=") { return self::STACK_VALUE; }
+    if self::starts(a, n, "--backend=") { return self::BACKEND_VALUE; }
+    if self::starts(a, n, "--") { return self::UNKNOWN_LONG; }
     return self::OTHER
+}
+
+// Default output naming retains the historical host spelling:
+// POSIX uses the basename and falls back to a.out for an empty stem;
+// Windows keeps the supplied path and appends .exe after the stem.
+// These functions only select byte spans; callers own the output storage.
+pub fn output_offset(src: str, windows: bool) i64 {
+    if src == 0 { return -22; }
+    if windows { return 0; }
+    let n = len(src)
+    var offset = 0
+    var i = 0
+    while i < n {
+        unsafe { if src[i] == 47 { offset = i + 1; } }
+        i += 1
+    }
+    return offset
+}
+
+pub fn output_stem_length(src: str, offset: i64) i64 {
+    if src == 0 || offset < 0 { return -22; }
+    let n = len(src)
+    if offset > n { return -22; }
+    let stem = n - offset
+    if stem >= 4 {
+        unsafe {
+            if src[n - 4] == 46 && src[n - 3] == 122 &&
+                src[n - 2] == 99 && src[n - 1] == 114 {
+                return stem - 4
+            }
+        }
+    }
+    return stem
 }

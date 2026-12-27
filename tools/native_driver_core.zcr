@@ -345,23 +345,12 @@ fn nd_getcwd() i64 {
     return out;
 }
 
-fn nd_basename(s) i64 {
-    var i = 0;
-    var k = 0;
-    while (get8(s + i) != 0) {
-        if (get8(s + i) == 47) { k = i + 1; }
-        i = i + 1;
-    }
-    return s + k;
-}
-
 fn nd_default_out(src) i64 {
-    let base = self::nd_basename(src);
-    var n = zcr_strlen(base);
-    if (n >= 4 && zcr_strncmp(base + n - 4, ".zcr", 4) == 0) { n = n - 4; }
-    if (n == 0) { return self::nd_dup("a.out"); }
+    let first = native_cli_policy::output_offset(src, false);
+    let n = native_cli_policy::output_stem_length(src, first);
+    if (n <= 0) { return self::nd_dup("a.out"); }
     let out = self::nd_alloc(n + 1);
-    zcr_memcpy(out, base, n);
+    zcr_memcpy(out, src + first, n);
     put8(out + n, 0);
     return out;
 }
@@ -563,11 +552,11 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
         } else if (kind == native_cli_policy::RAW) {
             if (safety_mode == 1) { return self::nd_bad("--safe and --raw are mutually exclusive", 0); }
             safety_mode = 2;
-        } else if (cmd == 2 && zcr_strncmp(a, "--target=", 9) == 0) {
+        } else if (cmd == 2 && kind == native_cli_policy::TARGET_VALUE) {
             emit_target = a;
         } else if (zcr_strcmp(a, target) == 0) {
             // default and only supported host target for build/check
-        } else if (zcr_strncmp(a, "--target=", 9) == 0) {
+        } else if (kind == native_cli_policy::TARGET_VALUE) {
             return self::nd_bad(self::nd_cat("standalone driver target is ", target + 9), a + 9);
         } else if (kind == native_cli_policy::MODULE_SOURCE) {
             ai = ai + 1;
@@ -575,19 +564,19 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
             let n = get64(opt + self::ND_ST_NMODS);
             put64(mods + n * 8, self::nd_cat("--module-source=", zcr_argv(sp, ai)));
             put64(opt + self::ND_ST_NMODS, n + 1);
-        } else if (zcr_strncmp(a, "--module-source=", 16) == 0) {
+        } else if (kind == native_cli_policy::MODULE_SOURCE_VALUE) {
             if (get8(a + 16) == 0) { return self::nd_usage(0, target); }
             let n = get64(opt + self::ND_ST_NMODS);
             put64(mods + n * 8, a);
             put64(opt + self::ND_ST_NMODS, n + 1);
-        } else if (zcr_strncmp(a, "--stdlib-root=", 14) == 0) {
+        } else if (kind == native_cli_policy::STDLIB_ROOT_VALUE) {
             if (get8(a + 14) == 0) { return self::nd_usage(0, target); }
             put64(opt + self::ND_ST_STDLIB, a);
         } else if (kind == native_cli_policy::STDLIB_ROOT) {
             ai = ai + 1;
             if (ai >= argc || get8(zcr_argv(sp, ai)) == 0) { return self::nd_usage(0, target); }
             put64(opt + self::ND_ST_STDLIB, self::nd_cat("--stdlib-root=", zcr_argv(sp, ai)));
-        } else if (zcr_strncmp(a, "--stack=", 8) == 0) {
+        } else if (kind == native_cli_policy::STACK_VALUE) {
             if (saw_stack != 0) { return self::nd_bad("--stack may be specified only once", 0); }
             if (get8(a + 8) == 0) { return self::nd_usage(0, target); }
             put64(opt + self::ND_ST_STACK, a);
@@ -602,9 +591,9 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
         } else if (kind == native_cli_policy::BACKEND_LLVM) {
             if (cmd != 2) { return self::nd_bad("--backend=llvm requires external Clang and is outside the single-file native proof", 0); }
             llvm = 1;
-        } else if (zcr_strncmp(a, "--backend=", 10) == 0) {
+        } else if (kind == native_cli_policy::BACKEND_VALUE) {
             return self::nd_bad("unknown --backend (expected native)", a + 10);
-        } else if (zcr_strncmp(a, "--", 2) == 0) {
+        } else if (kind == native_cli_policy::UNKNOWN_LONG) {
             return self::nd_usage(0, target);
         } else if (src == 0) {
             src = a;
