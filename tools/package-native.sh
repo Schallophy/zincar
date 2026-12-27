@@ -671,6 +671,7 @@ if [ "$mode" = build ]; then
     "$c1" "$entry" "--target=$target" "$emit" --c-abi $extra \
         "--source-cwd=$cwd_arg" \
         "--module-source=$core" \
+        --module-source=tools/native_cli_help.zcr \
         --module-source=compiler/stack_model.zcr \
         --module-source=compiler/stack.zcr \
         --module-source=compiler/as_arm64.zcr \
@@ -912,6 +913,14 @@ run_driver() {
 run_driver --help > "$work/out" || fail 'clean help failed'
 grep -F 'zincar fmt ' "$work/out" >/dev/null || fail 'clean help did not list fmt'
 grep -F 'zincar --version' "$work/out" >/dev/null || fail 'clean help did not list version'
+grep -F 'zincar build FILE' "$work/out" >/dev/null || fail 'clean help did not list build'
+grep -F 'zincar check FILE' "$work/out" >/dev/null || fail 'clean help did not list check'
+grep -F 'zincar run FILE' "$work/out" >/dev/null || fail 'clean help did not list run'
+if [ "$m_target" = windows-x86_64 ]; then
+    if grep -F 'zincar emit-c-abi FILE' "$work/out" >/dev/null; then fail 'clean Windows help advertised unsupported emit-c-abi'; fi
+else
+    grep -F 'zincar emit-c-abi FILE' "$work/out" >/dev/null || fail 'clean POSIX help did not list emit-c-abi'
+fi
 for version_flag in --version -V; do
     run_driver "$version_flag" > "$work/out" 2> "$work/err" || fail 'clean version failed'
     [ "$(cat "$work/out")" = "zincar $m_version ($m_target)" ] &&

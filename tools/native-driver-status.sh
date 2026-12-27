@@ -56,6 +56,7 @@ native_source_version() {
             tools/native_driver_host.c \
             tools/native_driver_cabi.zcr \
             tools/native_driver_core.zcr \
+            tools/native_cli_help.zcr \
             tools/fmt_cli.zcr \
             tools/fmt_cli_core.zcr \
             tools/fmt_io_posix.zcr \
