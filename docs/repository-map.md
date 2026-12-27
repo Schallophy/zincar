@@ -35,11 +35,33 @@ sh tools/bootstrap.sh --cold
 ./bin/zincar test --trust
 ```
 
-On Windows, run `pwsh -NoProfile -File tools/bootstrap.ps1 -Install` and
-`.\bin\zincar.cmd build examples\hello-checked.zcr -o hello.exe`. Use `-Cold`
-through the same native entry for source-only verification. The
-[test guide](../tests/README.md) lists suite names and local quick, cached and
-full testing options.
+On Windows x64, use the same native entry for source-only verification and
+checkout installation, then run the installed CLI acceptance suite:
+
+```powershell
+pwsh -NoProfile -File tools/bootstrap.ps1 -Cold
+pwsh -NoProfile -File tools/bootstrap.ps1 -Install
+pwsh -NoProfile -File tests/windows-installed-acceptance.ps1
+```
+
+The installed suite requires Clang and the Windows SDK, exercises native and
+LLVM backends, validates C ABI results and module resolution, and verifies
+installation recovery in a disposable checkout. The [test guide](../tests/README.md)
+lists suite names and local quick, cached and full testing options.
+
+### CI checks
+
+The `Linux x86-64` aggregate check requires every job selected by the CI
+scope classifier. Explicitly allowlisted documentation, example and high-level
+test changes run the Linux daily lanes; unknown paths, compiler, runtime,
+bootstrap, ABI or workflow changes, scheduled runs and manual runs require all
+four native platforms. A skipped lane is not a platform acceptance result.
+
+Daily lanes share tools built from the exact current revision within the same
+run, require all selected suite entries exactly once, and retain independent
+cold source, trust and source-package verification. The classifier is read
+from the event's base revision; incompatible event history falls back to the
+full route. See the [CI workflow](../.github/workflows/ci.yml).
 
 On Linux x86-64 and either native macOS architecture, the POSIX shell
 checkout launcher can explicitly use the native source root to prepare its
