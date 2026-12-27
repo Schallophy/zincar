@@ -24,6 +24,21 @@ export "C" fn zc_host_win_errno(code: u32) i64 {
     return windows_io_policy::driver_error(code)
 }
 
+export "C" fn zc_host_win_open_access(flags: i64) i64 {
+    return windows_io_policy::open_access(flags)
+}
+
+// The existing raw close primitive retains its ownership contract.
+// Standard process descriptors remain borrowed, not closed here.
+extern "C" unsafe fn CloseHandle(handle: i64) i32;
+
+export "C" unsafe fn zc_host_close(fd: i64) i64 {
+    if fd < 0 { return -9; }
+    if fd <= 2 { return 0; }
+    if CloseHandle(fd) == 0 { return windows_io_policy::driver_error(GetLastError()); }
+    return 0
+}
+
 export "C" fn zc_host_win_file_mode(attributes: u32) i64 {
     return windows_io_policy::file_mode(attributes)
 }
