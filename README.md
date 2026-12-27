@@ -11,10 +11,12 @@ For Linux x86-64, Apple Silicon and Windows x64 (Git Bash with PowerShell 7),
 build and install the standalone executable directly from the auditable native
 source root. Clang is required only to build and link the hosted driver at
 build time; Windows also needs lld and the Windows SDK. Neither Python nor
-a prior Zincar compiler is required. Choose an existing directory on PATH,
-or create one for the executable:
+a prior Zincar compiler is required. Clone the repository and choose a directory
+for the executable:
 
 ```sh
+git clone https://github.com/Schallophy/zincar.git
+cd zincar
 mkdir -p "$HOME/.local/bin"
 sh tools/bootstrap.sh --install-to "$HOME/.local/bin"
 ```
@@ -22,10 +24,10 @@ sh tools/bootstrap.sh --install-to "$HOME/.local/bin"
 This one command performs a full cold bootstrap, verifies the native package,
 installs only `zincar` (`zincar.exe` on Windows), and discards the temporary
 package. There is no need to run `--cold` first. Add `--verbose` for the full
-build transcript and fingerprints. It
-never changes PATH or replaces a different file. Run `zincar check`,
-`zincar build` or `zincar run` if the chosen directory is on PATH; otherwise
-invoke the installed executable by its full path. `zincar --version` reports the
+build transcript and fingerprints. The installer never changes PATH or replaces
+a different file. If the chosen directory is not on PATH, use the full path or
+add it to the current shell with `export PATH="$HOME/.local/bin:$PATH"`.
+Run `zincar check`, `zincar build` or `zincar run`. `zincar --version` reports the
 packaged version and host target; unversioned development binaries report
 `development`. See the
 [native distribution prerequisites](docs/native-distribution-plan.md) for
