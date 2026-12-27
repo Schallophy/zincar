@@ -500,7 +500,9 @@ static int nd_build_command(int argc, char **argv) {
     o.cmd = strcmp(argv[1], "check") == 0 ? 1 : 0;
     o.opt = 1;
     o.out = NULL;
-    o.mods = (char **)calloc(512U + 1U, sizeof(char *));
+    /* Each module option consumes at least one argv entry. Allocate from the
+     * actual command line, plus its terminating pointer, not a fixed cap. */
+    o.mods = (char **)calloc((size_t)argc + 1U, sizeof(*o.mods));
     if (o.mods == NULL) { return nd_fail("out of memory"); }
     int ai = 2;
     int saw_stack = 0;
@@ -543,9 +545,9 @@ static int nd_build_command(int argc, char **argv) {
                 return nd_usage(0);
             }
             const char *v = argv[++ai];
-            if (o.nmods >= 512) {
+            if (o.nmods >= argc) {
                 nd_free_build_opts(&o);
-                return nd_bad("too many --module-source options");
+                return nd_bad("module option storage overflow");
             }
             o.mods[o.nmods] = nd_cat3("--module-source=", v, NULL);
             if (o.mods[o.nmods] == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
@@ -555,9 +557,9 @@ static int nd_build_command(int argc, char **argv) {
                 nd_free_build_opts(&o);
                 return nd_usage(0);
             }
-            if (o.nmods >= 512) {
+            if (o.nmods >= argc) {
                 nd_free_build_opts(&o);
-                return nd_bad("too many --module-source options");
+                return nd_bad("module option storage overflow");
             }
             o.mods[o.nmods] = nd_cat3(a, "", NULL);
             if (o.mods[o.nmods] == NULL) { nd_free_build_opts(&o); return nd_fail("out of memory"); }
@@ -647,7 +649,17 @@ static int nd_build_command(int argc, char **argv) {
         return nd_fail("out of memory");
     }
 
-    char *cc[576];
+    /* Ten fixed compiler arguments plus the module arguments and NUL. The
+     * tool call also adds four slots; keep that signed count representable. */
+    if (o.nmods > INT_MAX - 14) {
+        free(cwd_flag); free(cwd); free(owned_out); nd_free_build_opts(&o);
+        return nd_bad("compiler argument count exceeds its representation");
+    }
+    char **cc = (char **)calloc((size_t)o.nmods + 11U, sizeof(*cc));
+    if (cc == NULL) {
+        free(cwd_flag); free(cwd); free(owned_out); nd_free_build_opts(&o);
+        return nd_fail("out of memory");
+    }
     int cn = 0;
     cc[cn++] = argv[0];
     cc[cn++] = (char *)o.src;
@@ -664,6 +676,7 @@ static int nd_build_command(int argc, char **argv) {
 
     nd_buf asm_buf = {NULL, 0, 0};
     int ccode = nd_run_tool(zc_compiler_main, cn, cc, NULL, 0, &asm_buf);
+    free(cc);
     if (ccode != 0) {
         free(asm_buf.data);
         free(cwd_flag);

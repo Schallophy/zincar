@@ -951,6 +951,26 @@ if [ "$m_target" = windows-x86_64 ]; then
     run_driver build trivial.zcr -o './trivial.zcr' > "$work/out" 2> "$work/err" || status=$?
     [ "$status" = 2 ] && grep -F 'points at the source file itself' "$work/err" >/dev/null &&
         cmp -s "$work/source-before" "$work/work/trivial.zcr" || fail 'source output guard did not preserve the input'
+    # Cross the former 512-option/576-forwarded-argument limits through the
+    # actual Windows CLI, with short paths below the OS command limit.
+    (
+        set --
+        i=0
+        : > "$work/work/many-modules.zcr"
+        while [ "$i" -lt 601 ]; do
+            printf 'module many%s\npub fn value() i64 { return %s; }\n' "$i" "$i" > "$work/work/m$i.zcr"
+            printf 'use many%s\n' "$i" >> "$work/work/many-modules.zcr"
+            if [ "$((i % 2))" = 0 ]; then
+                set -- "$@" "--module-source=m$i.zcr"
+            else
+                set -- "$@" --module-source "m$i.zcr"
+            fi
+            i=$((i + 1))
+        done
+        printf 'fn main() i64 { return many600::value(); }\n' >> "$work/work/many-modules.zcr"
+        run_driver check many-modules.zcr "$@" > "$work/out" 2> "$work/err" || fail '601 module options rejected'
+        [ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'large module check produced output'
+    ) || fail 'Windows module argument growth check failed'
 fi
 
 status=0
