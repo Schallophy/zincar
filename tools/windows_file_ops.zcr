@@ -6,11 +6,14 @@ use windows_io_policy
 
 extern "C" opaque WidePath;
 extern "C" unsafe fn zc_host_win_path_acquire(path: i64) self::WidePath;
+extern "C" unsafe fn zc_host_win_path_acquire_text(path: cstr) self::WidePath;
 extern "C" unsafe fn zc_host_win_path_release(path: self::WidePath) void;
 extern "C" unsafe fn DeleteFileW(path: self::WidePath) i32;
 extern "C" unsafe fn CreateDirectoryW(path: self::WidePath, security: i64) i32;
 extern "C" unsafe fn SetCurrentDirectoryW(path: self::WidePath) i32;
 extern "C" unsafe fn MoveFileExW(from: self::WidePath, to: self::WidePath, flags: u32) i32;
+extern "C" unsafe fn CreateFileW(name: self::WidePath, access: u32, share: u32,
+    security: i64, disposition: u32, flags: u32, template: i64) i64;
 extern "C" fn GetLastError() u32;
 
 unsafe fn finish(path: self::WidePath, success: i32) i64 {
@@ -56,4 +59,47 @@ pub export "C" unsafe fn zc_host_rename(from: i64, to: i64) i64 {
     zc_host_win_path_release(b)
     if success == 0 { return windows_io_policy::driver_error(error); }
     return 0
+}
+
+// Preserve the existing Win32 open contract: share read/write/delete,
+// ordinary file attributes, no security attributes or template handle.
+unsafe fn open_converted(wide: self::WidePath, access: u32, disposition: u32, formatter: bool) i64 {
+    if wide == 0 { return -22; }
+    let handle = CreateFileW(wide, access, 7u32, 0, disposition, 128u32, 0)
+    let error = GetLastError()
+    zc_host_win_path_release(wide)
+    if handle == -1 {
+        if formatter { return windows_io_policy::formatter_error(error); }
+        return windows_io_policy::driver_error(error)
+    }
+    return handle
+}
+
+unsafe fn open_common(path: i64, access: u32, disposition: u32) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire(path)
+    return self::open_converted(wide, access, disposition, false)
+}
+
+pub export "C" unsafe fn zc_host_open(path: i64, flags: i64) i64 {
+    if path == 0 { return -22; }
+    let access = windows_io_policy::open_access(flags)
+    if access < 0 { return access; }
+    return self::open_common(path, access.trunc_u32(), 3u32) // OPEN_EXISTING
+}
+
+pub export "C" unsafe fn zc_host_create(path: i64, mode: i64) i64 {
+    return self::open_common(path, 1073741824u32, 2u32) // GENERIC_WRITE, CREATE_ALWAYS
+}
+
+pub export "C" unsafe fn zc_host_open_append(path: i64, mode: i64) i64 {
+    return self::open_common(path, 4u32, 4u32) // FILE_APPEND_DATA, OPEN_ALWAYS
+}
+
+// The formatter uses the same owned conversion and CreateFileW call, but
+// retains its historical error contract (including disk-full).
+pub unsafe fn create_exclusive(path: str) i64 {
+    if path == 0 { return -22; }
+    let wide = zc_host_win_path_acquire_text(path)
+    return self::open_converted(wide, 1073741824u32, 1u32, true)
 }

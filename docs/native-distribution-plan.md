@@ -237,8 +237,10 @@ The native executable contains the live compiler, assembler and embedded
 stdlib entry points (`tools/native_driver_cabi.zcr` /
 `tools/native_driver_windows_cabi.zcr` export them through the C ABI;
 `tools/native_driver_core.zcr` and `tools/native_driver_windows_core.zcr`
-implement the callable entries). The Windows hosted path operations (delete,
-create directory, change directory and rename) live in `tools/windows_file_ops.zcr`.
+implement the callable entries). The Windows hosted path operations (delete, create directory, change directory,
+rename, open, create, append and exclusive create) live in
+`tools/windows_file_ops.zcr`. The formatter shares the same Win32 open call
+and dynamically sized conversion while retaining its error mapping.
 Their opaque UTF-16 conversion tokens are created and released by the C adapter;
 Zincar never dereferences them, and preserves the original Win32 error before
 releasing the allocation. `build` and `check` delegate to that core;
