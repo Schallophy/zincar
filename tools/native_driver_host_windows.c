@@ -159,8 +159,6 @@ static char *nd_cat3(const char *a, const char *b, const char *c) {
     return out;
 }
 
-extern int64_t zc_host_win_errno(uint32_t code);
-
 /* ---------------------------------------------------------------- buffers */
 
 typedef struct {
@@ -209,20 +207,23 @@ static int g_exit_armed = 0;
 static jmp_buf g_exit_jmp;
 static int64_t g_exit_code = 0;
 
+extern int64_t zc_host_win_write_handle(int64_t handle, int64_t raw, int64_t n);
+extern int64_t zc_host_win_write_fd(int64_t fd, int64_t raw, int64_t n);
+extern int64_t zc_host_win_read_fd(int64_t fd, int64_t raw, int64_t n);
+
+/* Only the original caller owns the raw buffer. Retain checked subrange
+ * formation at the C adapter; Zincar receives a synchronous opaque token. */
+void *zc_host_win_borrow_buffer(int64_t raw, int64_t capacity,
+                                int64_t offset, int64_t count) {
+    if (capacity < 0 || offset < 0 || offset > capacity ||
+        count < 0 || count > capacity - offset || raw == 0) { return NULL; }
+    return (unsigned char *)(uintptr_t)raw + (size_t)offset;
+}
+
 static int64_t nd_write_handle(HANDLE h, const unsigned char *p, size_t n) {
-    if (h == NULL || h == INVALID_HANDLE_VALUE) { return -9; }
-    size_t done = 0;
-    while (done < n) {
-        size_t left = n - done;
-        DWORD chunk = left > 1073741824U ? 1073741824U : (DWORD)left;
-        DWORD wrote = 0;
-        if (!WriteFile(h, p + done, chunk, &wrote, NULL)) {
-            return zc_host_win_errno(GetLastError());
-        }
-        if (wrote == 0) { return -5; }
-        done += wrote;
-    }
-    return (int64_t)n;
+    if (n > INT64_MAX) { return -22; }
+    return zc_host_win_write_handle((int64_t)(uintptr_t)h,
+                                     (int64_t)(uintptr_t)p, (int64_t)n);
 }
 
 int64_t zc_host_write(int64_t fd, int64_t p, int64_t n) {
@@ -234,14 +235,7 @@ int64_t zc_host_write(int64_t fd, int64_t p, int64_t n) {
         if (nd_buf_append(&g_capture, buf, (size_t)n) != 0) { return -12; }
         return n;
     }
-    HANDLE h;
-    if (fd <= 2) {
-        h = GetStdHandle(fd == 0 ? STD_INPUT_HANDLE :
-                         (fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE));
-    } else {
-        h = (HANDLE)(uintptr_t)fd;
-    }
-    return nd_write_handle(h, buf, (size_t)n);
+    return zc_host_win_write_fd(fd, p, n);
 }
 
 int64_t zc_host_read(int64_t fd, int64_t p, int64_t n) {
@@ -256,21 +250,7 @@ int64_t zc_host_read(int64_t fd, int64_t p, int64_t n) {
         g_stdin_pos += take;
         return (int64_t)take;
     }
-    HANDLE h;
-    if (fd <= 2) {
-        h = GetStdHandle(fd == 0 ? STD_INPUT_HANDLE :
-                         (fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE));
-    } else {
-        h = (HANDLE)(uintptr_t)fd;
-    }
-    if (h == NULL || h == INVALID_HANDLE_VALUE) { return -9; }
-    DWORD got = 0;
-    if (!ReadFile(h, buf, (DWORD)n, &got, NULL)) {
-        DWORD e = GetLastError();
-        if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) { return 0; }
-        return zc_host_win_errno(e);
-    }
-    return (int64_t)got;
+    return zc_host_win_read_fd(fd, p, n);
 }
 
 /* The Zincar FFI declaration uses this exact SDK record layout. */

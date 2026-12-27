@@ -33,8 +33,8 @@ optimization on and off, both run modes, hosted C ABI fixtures (including exact
 linked string bytes and named modules), and recovery after a rejected source
 rebuild. The C ABI checks require Clang, lld, and the Windows SDK; missing tools
 fail the check rather than skip it. Hosted file and clock acceptance calls the
-production Windows FFI exports with real scratch files, UTF-8 paths, clocks
-and process IDs. The Linux `native_driver` suite additionally exercises deterministic mock
+production Windows FFI exports with real scratch files, UTF-8 paths, clocks,
+process IDs and handle reads/writes. The Linux `native_driver` suite additionally exercises deterministic mock
 foreign adapters to verify error capture, release paths and integer boundary
 cases in both native and LLVM modes.
 

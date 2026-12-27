@@ -165,6 +165,7 @@ TOOLS=.build/windows-x86_64/$(tr -d '\r\n' < .build/windows-x86_64/current)
     --module-source=tools/windows_io_policy.zcr \
     --module-source=tools/windows_file_ops.zcr \
     --module-source=tools/windows_host_clock.zcr \
+    --module-source=tools/windows_host_io.zcr \
     --module-source=compiler/stack_model.zcr \
     --module-source=compiler/stack.zcr \
     --module-source=compiler/as_arm64.zcr \
@@ -251,7 +252,10 @@ failed or incomplete resolution refuses the build instead of assuming paths
 are different. The guard is lexical and does not establish filesystem identity.
 Process ID, one-shot sleep, monotonic and realtime Win32 clock queries live
 in `tools/windows_host_clock.zcr`; only the existing raw realtime record
-copy remains in the C boundary.
+copy remains in the C boundary. Ordinary Win32 read/write calls, standard-handle
+resolution and partial-write progress now live in `tools/windows_host_io.zcr`.
+The C host still owns the capture buffers and checks the original raw buffer
+subrange before lending an opaque synchronous token to the host I/O module.
 Their opaque UTF-16 conversion tokens are created and released by the C adapter;
 Zincar never dereferences them, and preserves the original Win32 error before
 releasing the allocation. `build` and `check` delegate to that core;
