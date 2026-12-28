@@ -1,4 +1,5 @@
 // Exercise the public CLI with the documented multi-module program.
+use std.json
 include "lib/suite.zcr";
 
 fn inspect_matches(out, result, code, needle) {
@@ -8,6 +9,34 @@ fn inspect_matches(out, result, code, needle) {
 fn inspect_expect(st, out, result, code, needle, desc) {
     if (inspect_matches(out, result, code, needle)) { tst_ok(st, desc); }
     else { tst_bad(st, desc); tst_outn(out, tst_len(result)); }
+}
+
+fn inspect_json_object(out, n) {
+    if (n <= 0 || n > 8192) { return 0; }
+    var bytes: [8192]u8 = [];
+    zcr_memcpy(ptr(bytes), out, n);
+    return json::parse(bytes[0..n]).kind == json::TYPE_OBJECT;
+}
+
+fn inspect_utf8(st, argv, env, scratch, out) {
+    // Preserve valid two-, three- and four-byte scalars and string escapes.
+    // Replace stray, overlong, surrogate, out-of-range and truncated bytes.
+    put64(argv + 40, "--symbol=é猫😀\"\\\xff\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\xe2\x82");
+    let query = tst_capture(argv, env, out, 8192);
+    let expected = "\"name\":\"é猫😀\\u0022\\u005c\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\"";
+    if (inspect_matches(out, query, 0, expected) && inspect_json_object(out, tst_len(query))) {
+        tst_ok(st, "unknown symbol remains valid JSON with malformed UTF-8");
+    } else { tst_bad(st, "unknown symbol produced invalid or altered JSON"); }
+
+    let bad_path = alloc(4096);
+    tst_path(bad_path, scratch, "missing-\xff.zcr");
+    put64(argv + 16, bad_path);
+    put64(argv + 24, 0);
+    let diagnostic = tst_capture(argv, env, out, 8192);
+    if (inspect_matches(out, diagnostic, 1, "/missing-\\ufffd.zcr\"") &&
+        inspect_json_object(out, tst_len(diagnostic))) {
+        tst_ok(st, "missing path diagnostic remains valid JSON with malformed UTF-8");
+    } else { tst_bad(st, "missing path diagnostic produced invalid or altered JSON"); }
 }
 
 fn main(h, sp) i64 {
@@ -56,6 +85,9 @@ fn main(h, sp) i64 {
     put64(argv + 40, "--callers=reader::missing");
     let missing = tst_capture(argv, env, out, 8192);
     inspect_expect(st, out, missing, 0, "\"status\":\"not_found\"", "unknown function");
+
+    inspect_utf8(st, argv, env, zcr_argv(sp, 2), out);
+    put64(argv + 16, "examples/inspect/app.zcr");
 
     // Replace just the reader module. Keep the entry and other module identical.
     let bad = alloc(4096);
