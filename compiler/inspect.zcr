@@ -1,0 +1,116 @@
+// Source-level queries over the current frontend invocation. A recorded edge
+// points only to parsed nodes, which outlive generic checking transactions.
+fn inspect_source_fn(f) {
+    if (n_kind(f) == FN_INSTANCE) { return get64(n_sib(f)); }
+    return f;
+}
+
+fn inspect_qualified(f) {
+    return n_namelen(f) > 4 && zcr_strncmp(n_name(f), "mod.", 4) == 0;
+}
+
+fn inspect_name_matches(request, f) {
+    var p = n_name(f);
+    var n = n_namelen(f);
+    let q = get64(request + 8);
+    let len = zcr_strlen(q);
+    if (!inspect_qualified(f)) {
+        return n == len && zcr_strncmp(p, q, len) == 0;
+    }
+    p = p + 4;
+    n = n - 4;
+    if (len != n + 1) { return 0; }
+    var i = 0;
+    while (i < n && get8(p + i) != 46) { i = i + 1; }
+    return i < n && get8(q + i) == 58 && get8(q + i + 1) == 58 &&
+        zcr_strncmp(p, q, i) == 0 &&
+        zcr_strncmp(p + i + 1, q + i + 2, n - i - 1) == 0;
+}
+
+fn inspect_print_name(f) {
+    let p = n_name(f);
+    let n = n_namelen(f);
+    if (!inspect_qualified(f)) { dg_json_string(p, n); return 0; }
+    var i = 4;
+    while (i < n && get8(p + i) != 46) { i = i + 1; }
+    zcr_print("\"");
+    dg_json_bytes(p + 4, i - 4);
+    zcr_print("::");
+    dg_json_bytes(p + i + 1, n - i - 1);
+    zcr_print("\"");
+}
+
+fn inspect_record_call(request, e, sig) {
+    if (get64(request) != 3 || !get64(request + 32) || !sig) { return 0; }
+    let target = inspect_source_fn(get64(sig + 48));
+    if (!inspect_name_matches(request, target)) { return 0; }
+    // Lowering can synthesize call nodes. Only parsed calls have source sites.
+    if (ast_find_index(get64(request + 24), e) < 0 || get64(e + 64) == 0 ||
+        get64(e + 80) != 0) { return 0; }
+    put64(e + 80, get64(request + 32));
+    if (get64(request + 48)) { put64(get64(request + 48) + 72, e); }
+    else { put64(request + 40, e); }
+    put64(request + 48, e);
+}
+
+fn inspect_find_function(request, prog) {
+    var f = n_child(prog);
+    while (f) {
+        let kind = n_kind(f);
+        if ((kind == 2 || kind == FN_TEMPLATE || kind == AST_C_IMPORT ||
+             kind == AST_C_EXPORT) && inspect_name_matches(request, f)) { return f; }
+        f = n_sib(f);
+    }
+    return 0;
+}
+
+fn inspect_print_function(f, map, path) {
+    let column = get64(f + 64);
+    let start = get64(f + 72);
+    var end = get64(f + 80);
+    while (end > start && get8(end - 1) <= 32) { end = end - 1; }
+    zcr_print("{\"name\":");
+    inspect_print_name(f);
+    zcr_print(",\"definition\":");
+    dg_json_location(map, path, n_line(f), column & 0xFFFFFFFF);
+    zcr_print(",\"signature\":");
+    dg_json_string(start, end - start);
+    zcr_print(",\"public\":");
+    if (column >> 32) { zcr_print("true"); } else { zcr_print("false"); }
+    zcr_print(",\"arity\":");
+    zcr_putn(n_kids(f));
+    zcr_print(",\"unsafe\":");
+    if (fn_is_unsafe(f)) { zcr_print("true"); } else { zcr_print("false"); }
+    zcr_print("}");
+}
+
+fn inspect_emit(request, prog, map, path) {
+    if (get64(request) == 1) {
+        zcr_print("{\"schema_version\":1,\"status\":\"ok\",\"diagnostics\":[]}\n");
+        return 0;
+    }
+    let f = inspect_find_function(request, prog);
+    if (!f || !get64(f + 72)) {
+        zcr_print("{\"schema_version\":1,\"status\":\"not_found\",\"name\":");
+        dg_json_cstr(get64(request + 8));
+        zcr_print("}\n");
+        return 0;
+    }
+    zcr_print("{\"schema_version\":1,\"status\":\"ok\",\"symbol\":");
+    inspect_print_function(f, map, path);
+    if (get64(request) == 3) {
+        zcr_print(",\"coverage\":\"direct_source_calls\",\"callers\":[");
+        var site = get64(request + 40);
+        while (site) {
+            zcr_print("{\"caller\":");
+            inspect_print_name(get64(site + 80));
+            zcr_print(",\"location\":");
+            dg_json_location(map, path, n_line(site), get64(site + 64));
+            zcr_print("}");
+            site = get64(site + 72);
+            if (site) { zcr_print(","); }
+        }
+        zcr_print("]");
+    }
+    zcr_print("}\n");
+}

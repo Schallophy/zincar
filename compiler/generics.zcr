@@ -77,6 +77,35 @@ fn stable_generic_note(h, cur) {
     return get64(cur + 32);
 }
 
+fn generic_json_notes(g) {
+    let map = get64(g + 184);
+    let path = get64(g + 168);
+    var note = get64(g + 296);
+    if (!note) { return 0; }
+    zcr_print(",\"related\":[");
+    while (note) {
+        let template = get64(note);
+        let item = get64(note + 8);
+        let line = get64(note + 16);
+        zcr_print("{\"kind\":");
+        if (!line) { dg_json_cstr("checking"); }
+        else if (item) { dg_json_cstr("instantiating"); }
+        else { dg_json_cstr("inferring"); }
+        zcr_print(",\"symbol\":");
+        dg_json_string(n_name(template), n_namelen(template));
+        if (item) {
+            zcr_print(",\"type\":");
+            dg_json_cstr(type_name_of(item));
+        }
+        zcr_print(",\"location\":");
+        dg_json_location(map, path, b2(line != 0, line, n_line(template)), 0);
+        zcr_print("}");
+        note = get64(note + 24);
+        if (note) { zcr_print(","); }
+    }
+    zcr_print("]");
+}
+
 fn generic_notes(g) {
     var at = get64(g + 296);
     while (at) {
@@ -98,7 +127,7 @@ fn generic_notes(g) {
         zcr_write_n(2, n_name(f), n_namelen(f));
         if (item) {
             zcr_eprint("<");
-            g_type(item);
+            g_type(g, item);
             zcr_eprint(">");
         }
         if (line) {
@@ -138,13 +167,13 @@ fn unify_generic_item(g, actual, idx, item, ty) {
     }
     if (item && item != ty) {
         g_pre(g, n_line(actual));
-        zcr_eprint("conflicting T at argument ");
-        zcr_eputn(idx);
-        zcr_eprint(": expected ");
-        g_type(item);
-        zcr_eprint(", got ");
-        g_type(ty);
-        g_done(".");
+        g_msg(g, "conflicting T at argument ");
+        g_msg_num(g, idx);
+        g_msg(g, ": expected ");
+        g_type(g, item);
+        g_msg(g, ", got ");
+        g_type(g, ty);
+        g_done(g, ".");
     }
     return ty;
 }
@@ -154,13 +183,13 @@ fn unify_generic_item(g, actual, idx, item, ty) {
 fn infer_generic(g, e, f) {
     if (n_kids(e) != n_kids(f)) {
         g_pre(g, n_line(e));
-        zcr_eprint("generic function ");
-        zcr_write_n(2, n_name(e), n_namelen(e));
-        zcr_eprint(" requires ");
-        zcr_eputn(n_kids(f));
-        zcr_eprint(" arguments, but ");
-        zcr_eputn(n_kids(e));
-        g_done(" were provided");
+        g_msg(g, "generic function ");
+        g_msg_bytes(g, n_name(e), n_namelen(e));
+        g_msg(g, " requires ");
+        g_msg_num(g, n_kids(f));
+        g_msg(g, " arguments, but ");
+        g_msg_num(g, n_kids(e));
+        g_done(g, " were provided");
     }
     var item = 0;
     var has_literal = 0;

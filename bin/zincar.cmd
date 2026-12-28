@@ -6,11 +6,17 @@ if /i "%~1"=="-h" goto global_help
 if /i "%~1"=="run" goto run
 set "report="
 set "checking="
+set "inspecting="
+set "query="
 set "cabi="
 set "abimode=--emit=coff-asm"
 if /i "%~1"=="emit-c-abi" set "cabi=1"
 if /i "%~1"=="stack-report" set "report=--stack-report"
 if /i "%~1"=="check" set "checking=1"
+if /i "%~1"=="inspect" (
+    set "checking=1"
+    set "inspecting=1"
+)
 if /i not "%~1"=="build" if not defined checking if not defined report if not defined cabi goto usage
 if /i "%~2"=="--help" goto command_help
 if /i "%~2"=="-h" goto command_help
@@ -29,6 +35,11 @@ shift /1
 shift /1
 :options
 if "%~1"=="" goto build
+if defined inspecting (
+    set "inspectarg=%~1"
+    goto inspect_option
+)
+:ordinary_option
 if /i "%~1"=="-o" if not defined cabi goto output
 if /i "%~1"=="--opt" goto opt
 if /i "%~1"=="--no-opt" goto no_opt
@@ -49,6 +60,24 @@ if /i "%~1"=="--target" goto target_value
 if /i "%~1"=="--stack-guard" goto guard
 if /i "%~1"=="--stack" goto stack
 goto usage
+:inspect_option
+if /i "%inspectarg%"=="--symbol" goto inspect_query_value
+if /i "%inspectarg%"=="--callers" goto inspect_query_value
+if /i "%inspectarg:~0,9%"=="--symbol=" goto inspect_query
+if /i "%inspectarg:~0,10%"=="--callers=" goto inspect_query
+goto ordinary_option
+:inspect_query_value
+if defined query goto usage
+if "%~2"=="" goto usage
+set query="%inspectarg%=%~2"
+shift /1
+shift /1
+goto options
+:inspect_query
+if defined query goto usage
+set query="%~1"
+shift /1
+goto options
 :abi_backend_value
 if /i "%~2"=="llvm" set "abimode=--emit=llvm"
 if /i "%~2"=="native" set "abimode=--emit=coff-asm"
@@ -217,7 +246,12 @@ goto compile
 echo zincar: -o points at a listed module source 1>&2
 exit /b 2
 :check_selected
+if defined inspecting goto inspect_selected
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=ir "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %flags% %listed_flags% >nul
+exit /b %errorlevel%
+:inspect_selected
+if defined use_llvm goto usage
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --inspect "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %flags% %listed_flags% %query%
 exit /b %errorlevel%
 :cabi_emit
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" --c-abi %flags% %listed_flags%
@@ -354,6 +388,7 @@ exit /b 2
 :print_usage
 echo Usage: zincar.cmd run [--native] source.zcr [--no-opt] [--safe^|--raw] -- [script args...]
 echo Usage: zincar.cmd stack-report source.zcr [--no-opt] [--safe^|--raw] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd inspect source.zcr [--symbol=NAME ^| --callers=NAME] [--module-source PATH ...]
 echo Usage: zincar.cmd check source.zcr [--no-opt] [--safe^|--raw] [--module-source PATH ...]
 echo Usage: zincar.cmd build source.zcr [--module-source PATH ...] [-o program.exe] [--backend native or llvm] [--target=windows-x86_64] [--no-opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--no-opt] [--safe^|--raw]

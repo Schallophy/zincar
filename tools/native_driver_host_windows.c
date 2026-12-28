@@ -466,8 +466,9 @@ int32_t zc_host_win_path_compare(const wchar_t *a, const wchar_t *b) {
 extern int32_t zc_host_win_same_path(const char *a, const char *b);
 
 typedef struct {
-    int cmd;                    /* 0 build, 1 check */
+    int cmd;                    /* 0 build, 1 check, 2 inspect */
     const char *src;
+    const char *query;
     const char *out;
     int safety;                 /* 0 default, 1 --safe, 2 --raw */
     int opt;
@@ -497,7 +498,7 @@ enum {
 static int nd_build_command(int argc, char **argv) {
     nd_build_opts o;
     memset(&o, 0, sizeof(o));
-    o.cmd = strcmp(argv[1], "check") == 0 ? 1 : 0;
+    o.cmd = strcmp(argv[1], "inspect") == 0 ? 2 : strcmp(argv[1], "check") == 0;
     o.opt = 1;
     o.out = NULL;
     /* Each module option consumes at least one argv entry. Allocate from the
@@ -515,7 +516,15 @@ static int nd_build_command(int argc, char **argv) {
             nd_free_build_opts(&o);
             return nd_usage(1);
         }
-        if (kind == CLI_OUTPUT) {
+        if (o.cmd == 2 &&
+            (strncmp(a, "--symbol=", 9) == 0 || strncmp(a, "--callers=", 10) == 0)) {
+            if (o.query != NULL) {
+                nd_free_build_opts(&o);
+                return nd_bad("inspect accepts one query");
+            }
+            o.query = a;
+        } else if (kind == CLI_OUTPUT) {
+            if (o.cmd == 2) { nd_free_build_opts(&o); return nd_bad("inspect writes to stdout"); }
             if (ai + 1 >= argc) { nd_free_build_opts(&o); return nd_usage(0); }
             o.out = argv[++ai];
         } else if (kind == CLI_OPT) {
@@ -609,6 +618,10 @@ static int nd_build_command(int argc, char **argv) {
         ++ai;
     }
     if (o.src == NULL) { nd_free_build_opts(&o); return nd_usage(0); }
+    if (o.cmd == 2 && (o.stack != NULL || o.guard)) {
+        nd_free_build_opts(&o);
+        return nd_bad("inspect accepts frontend options only");
+    }
 
     char *owned_out = NULL;
     if (o.out == NULL) {
@@ -664,7 +677,8 @@ static int nd_build_command(int argc, char **argv) {
     cc[cn++] = argv[0];
     cc[cn++] = (char *)o.src;
     cc[cn++] = (char *)ND_TARGET_STR;
-    cc[cn++] = (char *)(o.cmd == 1 ? "--emit=ir" : ND_EMIT_STR);
+    cc[cn++] = (char *)(o.cmd == 2 ? "--inspect" : o.cmd == 1 ? "--emit=ir" : ND_EMIT_STR);
+    if (o.query != NULL) { cc[cn++] = (char *)o.query; }
     cc[cn++] = cwd_flag;
     cc[cn++] = (char *)(o.stdlib != NULL ? o.stdlib : "--embedded-std");
     if (o.safety != 2) { cc[cn++] = (char *)"--safe"; }
@@ -677,6 +691,16 @@ static int nd_build_command(int argc, char **argv) {
     nd_buf asm_buf = {NULL, 0, 0};
     int ccode = nd_run_tool(zc_compiler_main, cn, cc, NULL, 0, &asm_buf);
     free(cc);
+    if (o.cmd == 2) {
+        int64_t written = asm_buf.len ?
+            nd_write_handle(GetStdHandle(STD_OUTPUT_HANDLE), asm_buf.data, asm_buf.len) : 0;
+        free(asm_buf.data);
+        free(cwd_flag);
+        free(cwd);
+        free(owned_out);
+        nd_free_build_opts(&o);
+        return written < 0 ? nd_fail("cannot write inspect output to stdout") : ccode;
+    }
     if (ccode != 0) {
         free(asm_buf.data);
         free(cwd_flag);
@@ -1256,7 +1280,7 @@ int wmain(int argc, wchar_t **wargv) {
         argv[1] = saved;
     } else if (argc >= 2 && strcmp(argv[1], "run") == 0) {
         rc = nd_run_command(argc, argv, wargv);
-    } else if (argc >= 2 && (strcmp(argv[1], "build") == 0 || strcmp(argv[1], "check") == 0)) {
+    } else if (argc >= 2 && (strcmp(argv[1], "build") == 0 || strcmp(argv[1], "check") == 0 || strcmp(argv[1], "inspect") == 0)) {
         rc = nd_build_command(argc, argv);
     } else if (argc == 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
         puts("zincar " ND_BUILD_VERSION " (" ND_HOST_TARGET ")");

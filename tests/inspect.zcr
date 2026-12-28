@@ -1,0 +1,116 @@
+// Exercise the public CLI with the documented multi-module program.
+use std.json
+include "lib/suite.zcr";
+
+fn inspect_matches(out, result, code, needle) {
+    return tst_code(result) == code && tst_find(out, tst_len(result), needle) >= 0;
+}
+
+fn inspect_expect(st, out, result, code, needle, desc) {
+    if (inspect_matches(out, result, code, needle)) { tst_ok(st, desc); }
+    else { tst_bad(st, desc); tst_outn(out, tst_len(result)); }
+}
+
+fn inspect_json_object(out, n) {
+    if (n <= 0 || n > 8192) { return 0; }
+    var bytes: [8192]u8 = [];
+    zcr_memcpy(ptr(bytes), out, n);
+    return json::parse(bytes[0..n]).kind == json::TYPE_OBJECT;
+}
+
+fn inspect_utf8(st, argv, env, scratch, out) {
+    // Preserve valid two-, three- and four-byte scalars and string escapes.
+    // Replace stray, overlong, surrogate, out-of-range and truncated bytes.
+    put64(argv + 40, "--symbol=é猫😀\"\\\xff\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\xe2\x82");
+    let query = tst_capture(argv, env, out, 8192);
+    let expected = "\"name\":\"é猫😀\\u0022\\u005c\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd\"";
+    if (inspect_matches(out, query, 0, expected) && inspect_json_object(out, tst_len(query))) {
+        tst_ok(st, "unknown symbol remains valid JSON with malformed UTF-8");
+    } else { tst_bad(st, "unknown symbol produced invalid or altered JSON"); }
+
+    let bad_path = alloc(4096);
+    tst_path(bad_path, scratch, "missing-\xff.zcr");
+    put64(argv + 16, bad_path);
+    put64(argv + 24, 0);
+    let diagnostic = tst_capture(argv, env, out, 8192);
+    if (inspect_matches(out, diagnostic, 1, "/missing-\\ufffd.zcr\"") &&
+        inspect_json_object(out, tst_len(diagnostic))) {
+        tst_ok(st, "missing path diagnostic remains valid JSON with malformed UTF-8");
+    } else { tst_bad(st, "missing path diagnostic produced invalid or altered JSON"); }
+}
+
+fn main(h, sp) i64 {
+    let envbuf = alloc(16384);
+    let env = alloc(64);
+    tst_env(envbuf, env, zcr_argv(sp, 4));
+    let st = alloc(16);
+    tst_reset(st);
+    let out = alloc(8192);
+    let argv = alloc(64);
+    put64(argv, "./bin/zincar");
+    put64(argv + 8, "inspect");
+    put64(argv + 16, "examples/inspect/app.zcr");
+    put64(argv + 24, "--module-source=examples/inspect/reader.zcr");
+    put64(argv + 32, "--module-source=examples/inspect/fallback.zcr");
+    put64(argv + 40, 0);
+    put64(argv + 48, 0);
+    let checked = tst_capture(argv, env, out, 8192);
+    inspect_expect(st, out, checked, 0, "\"schema_version\":1,\"status\":\"ok\",\"diagnostics\":[]", "clean frontend inspection");
+
+    put64(argv + 40, "--symbol=reader::next");
+    let symbol = tst_capture(argv, env, out, 8192);
+    inspect_expect(st, out, symbol, 0, "\"name\":\"reader::next\",\"definition\":{\"file\":\"examples/inspect/reader.zcr\",\"line\":3,\"column\":5}", "qualified definition coordinates");
+    inspect_expect(st, out, symbol, 0, "\"signature\":\"fn next(value: i64) i64\"", "source-level signature");
+
+    put64(argv + 40, "--callers=reader::next");
+    let callers = tst_capture(argv, env, out, 8192);
+    inspect_expect(st, out, callers, 0, "\"caller\":\"main\",\"location\":{\"file\":\"examples/inspect/app.zcr\",\"line\":5,\"column\":12}", "first same-line call");
+    inspect_expect(st, out, callers, 0, "\"caller\":\"main\",\"location\":{\"file\":\"examples/inspect/app.zcr\",\"line\":5,\"column\":30}", "second same-line call");
+    inspect_expect(st, out, callers, 0, "\"caller\":\"reader::relay\"", "uninstantiated generic body");
+    inspect_expect(st, out, callers, 0, "\"caller\":\"reader::via_method\"", "qualified method call");
+    let n = tst_len(callers);
+    let relay = tst_find(out, n, "\"caller\":\"reader::relay\"");
+    if (relay >= 0 && tst_find_from(out, relay + 1, n, "\"caller\":\"reader::relay\"") < 0 &&
+        tst_find(out, n, "\"column\":48") < 0) {
+        tst_ok(st, "generic deduplication and exclusion of the other module's next");
+    } else { tst_bad(st, "unexpected extra callers"); }
+
+    put64(argv + 40, "--callers=reader::cleanup");
+    let deferred = tst_capture(argv, env, out, 8192);
+    inspect_expect(st, out, deferred, 0, "\"caller\":\"reader::via_defer\"", "explicit deferred call");
+
+    put64(argv + 40, "--callers=reader::unused");
+    let empty = tst_capture(argv, env, out, 8192);
+    inspect_expect(st, out, empty, 0, "\"callers\":[]", "known function with no callers");
+    put64(argv + 40, "--callers=reader::missing");
+    let missing = tst_capture(argv, env, out, 8192);
+    inspect_expect(st, out, missing, 0, "\"status\":\"not_found\"", "unknown function");
+
+    inspect_utf8(st, argv, env, zcr_argv(sp, 2), out);
+    put64(argv + 16, "examples/inspect/app.zcr");
+
+    // Replace just the reader module. Keep the entry and other module identical.
+    let bad = alloc(4096);
+    tst_path(bad, zcr_argv(sp, 2), "broken reader.zcr");
+    let listed = alloc(4128);
+    tst_cat(listed, "--module-source=", bad);
+    put64(argv + 24, listed);
+    put64(argv + 40, 0);
+    let invalid = "module reader;\npub fn next(value: i64) i64 {\n    return missing(value);\n}\n";
+    if (tst_write_str(bad, invalid, env) != 0) { return 2; }
+    let error = tst_capture(argv, env, out, 8192);
+    inspect_expect(st, out, error, 1, "\"phase\":\"semantic\",\"code\":\"undefined_function\"", "structured error code");
+    inspect_expect(st, out, error, 1, "/broken reader.zcr\",\"line\":3,\"column\":12}", "error points into the imported module");
+    put64(argv + 8, "check");
+    let plain = tst_capture_all(argv, env, out, 8192);
+    inspect_expect(st, out, plain, 1, "broken reader.zcr:3: semantic error: Undefined function missing", "ordinary check retains text diagnostics");
+
+    let syntax = "module reader;\npub fn next(value: i64) i64 {\n    return );\n}\n";
+    if (tst_write_str(bad, syntax, env) != 0) { return 2; }
+    put64(argv + 8, "inspect");
+    let parse_error = tst_capture(argv, env, out, 8192);
+    inspect_expect(st, out, parse_error, 1, "\"phase\":\"parse\",\"code\":\"syntax_error\"", "structured parser diagnostic");
+    inspect_expect(st, out, parse_error, 1, "/broken reader.zcr\",\"line\":3,\"column\":12}", "parser diagnostic has the original byte column");
+
+    return tst_summary(st, "inspect");
+}
