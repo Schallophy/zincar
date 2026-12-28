@@ -21,9 +21,11 @@ fn mod_path(map, t) {
 }
 
 fn mod_error(p, t, msg) {
+    let request = p_inspect(p);
+    if (request && !get64(request + 16)) { dg_set_code(request, "module_error"); }
     perr_begin(p, tk_line(t), tk_col(t));
-    w(msg);
-    perr_end();
+    w(p, msg);
+    perr_end(p);
 }
 
 fn mod_edge(map, from, to) {
@@ -221,6 +223,15 @@ fn mod_headers(h, p, map, count) {
         let m = mod_by_path(head, get64(e + 8));
         let source = get64(e + 16);
         if (m == 0) {
+            let request = dg_request(map);
+            if (request) {
+                dg_json_error(request, "resolve", "missing_module_declaration", map,
+                              get64(e), source & 0xFFFFFFFF, 0);
+                dg_message_begin();
+                dg_message(request, "imported file requires a module declaration: ");
+                dg_message(request, get64(e + 8));
+                dg_message_end(request);
+            }
             dg_pos(map, get64(e), source & 0xFFFFFFFF);
             zcr_eprint(": error: imported file requires a module declaration: ");
             zcr_eprintln(get64(e + 8));
@@ -312,6 +323,13 @@ fn mod_declarations(h, p, map, count, head) {
     var m = head;
     while (m != 0) {
         if ((get64(m + 40) == 1 || get64(m + 40) == 2) && get64(m + 48) == 0) {
+            let request = dg_request(map);
+            if (request) {
+                dg_json_error(request, "resolve", "missing_carrier_enum", 0, get64(m + 8), 1, 0);
+                dg_message_begin();
+                dg_message(request, "standard module is missing its public carrier enum");
+                dg_message_end(request);
+            }
             zcr_eprint(get64(m + 8));
             zcr_eprintln(": error: standard module is missing its public carrier enum");
             zcr_exit(1);
@@ -345,6 +363,7 @@ fn mod_resolve(h, p, map) {
             let s = mod_symbol(m, name);
             if (s == 0) { mod_error(p, name, "unknown module symbol"); }
             if (m != own && get64(s + 40) == 0) {
+                dg_set_code(p_inspect(p), "private_symbol");
                 mod_error(p, name, "module symbol is private");
             }
             mod_rename(t, s);

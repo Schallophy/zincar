@@ -99,6 +99,9 @@ fn compiler_main(h,sp){
   put64(h+216,0);
   put64(h+224,0);
   var do_ir=0;
+  var inspect=0;
+  var query=0;
+  var selector=0;
   var do_opt=1;
   var do_regalloc=1;
   var do_inline=1;
@@ -132,7 +135,14 @@ fn compiler_main(h,sp){
     let ind=zcr_strcmp(t,"--no-ind")==0;
     let cf=zcr_strcmp(t,"--no-cfg")==0;
     let dc=zcr_strcmp(t,"--no-dce")==0;
-    if(zcr_strcmp(t,"--emit=elf-asm")==0){
+    if(zcr_strcmp(t,"--inspect")==0){
+      inspect=1;
+    }else if(zcr_strncmp(t,"--symbol=",9)==0||zcr_strncmp(t,"--callers=",10)==0){
+      if(query){zcr_eprintln("zincar inspect: choose one query");return 2;}
+      query=b2(get8(t+2)==115,2,3);
+      selector=t+7+query;
+      if(get8(selector)==0){zcr_eprintln("zincar inspect: expected a function name");return 2;}
+    }else if(zcr_strcmp(t,"--emit=elf-asm")==0){
       do_ir=0;
       put64(h+168,1);
     }else if(zcr_strcmp(t,"--emit=coff-asm")==0){
@@ -310,6 +320,13 @@ fn compiler_main(h,sp){
     zcr_eprintln("zincar1: --c-host-runtime requires --c-abi with native windows-x86_64");
     return 2;
   }
+  if(query&&!inspect){zcr_eprintln("zincar: symbol and caller queries require inspect");return 2;}
+  if(inspect){
+    if(do_ir||hosted||measure||stack||stack_guard||stack_report||get64(h+160)!=BACKEND_NATIVE){
+      zcr_eprintln("zincar inspect: use frontend options only");
+      return 2;
+    }
+  }
   // IR module state. The arena is allocated in main's frame: cc_front and be_emit both
   // use it, and it is still printed afterwards, so it must live until the process exits.
   let arena=alloc(IR_ARENA);
@@ -336,6 +353,13 @@ fn compiler_main(h,sp){
   // Keep final expanded text alive through lowering, optimization and emission.
   let l=alloc(LD_STATE);
   ld_init(l);
+  if(inspect){
+    let request=alloc(56);
+    zcr_memset(request,0,56);
+    put64(request,b2(query!=0,query,1));
+    put64(request+8,selector);
+    put64(ld_map(l)+(LD_STATE - 112 - 8),request);
+  }
   let cwd=get64(h+192);
   put64(l+160,cwd);
   // Native syntax is determined by a host launch path, not --target.
@@ -358,6 +382,7 @@ fn compiler_main(h,sp){
   put64(h+IR_HEADER_LINE_MAP,map);// the IR layer (--emit=ir parsing) needs the map too
   cc_front(h,text,n,file,map,safe,measure);
   startup_args_check(h);
+  if(inspect){ld_free(l,file,1);return 0;}
   if(measure==2){
     // halloc only advances its aligned cursor, so this is the exact peak
     // for source lowering, not a count of user-visible objects.

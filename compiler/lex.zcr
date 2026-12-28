@@ -158,6 +158,14 @@ fn lx_bump(h) {
 // ---------------------------------------------------------------------------
 
 fn lx_fail(h, line, col, msg, extra_p, extra_n) {
+    let request = dg_request(get64(h + 80));
+    if (request) {
+        dg_json_error(request, "lex", "lexical_error", get64(h + 80), get64(h + 24), line, col);
+        dg_message_begin();
+        dg_message(request, msg);
+        if (extra_n > 0) { dg_message_bytes(request, extra_p, extra_n); }
+        dg_message_end(request);
+    }
     // +80 is the line map (0 = nothing was expanded). See diag.zcr.
     dg_pos(get64(h + 80), get64(h + 24), line);
     zcr_write_n(2, ":", 1);

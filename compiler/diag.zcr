@@ -93,3 +93,96 @@ fn dg_pos(map, path, line) {
     zcr_eputn(line);
     return 0;
 }
+
+// The optional request belongs to the loader's source map and is private
+// to this compiler invocation. The request holds the operation, selector,
+// optional error code, parser, current caller and first/last recorded site
+// in consecutive eight-byte slots. A zero map or request selects plain text.
+
+fn dg_request(map) {
+    if (!map) { return 0; }
+    return get64(map + (LD_STATE - 112 - 8));
+}
+
+fn dg_set_code(request, code) {
+    if (request) { put64(request + 16, code); }
+}
+
+fn dg_json_bytes(p, n) {
+    let escape = alloc(6);
+    zcr_memcpy(escape, "\\u0000", 6);
+    let hex = "0123456789abcdef";
+    var start = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        let b = get8(p + i);
+        if (b < 32 || b == 34 || b == 92) {
+            if (i > start) { zcr_write_n(1, p + start, i - start); }
+            put8(escape + 4, get8(hex + b / 16));
+            put8(escape + 5, get8(hex + b % 16));
+            zcr_write_n(1, escape, 6);
+            start = i + 1;
+        }
+    }
+    if (n > start) { zcr_write_n(1, p + start, n - start); }
+}
+
+fn dg_json_string(p, n) {
+    zcr_print("\"");
+    dg_json_bytes(p, n);
+    zcr_print("\"");
+}
+
+fn dg_json_cstr(p) { dg_json_string(p, zcr_strlen(p)); }
+
+fn dg_json_location(map, input_path, input_line, col) {
+    var path = input_path;
+    var line = input_line;
+    zcr_print("{\"file\":");
+    if (map != 0) {
+        var original = 0;
+        if (line >= 1 && line <= get64(map + 16)) {
+            original = get64(get64(map + 8) + (line - 1) * 8);
+        }
+        if (original > 0) {
+            path = get64(get64(map) + (line - 1) * 8);
+            line = original;
+        } else {
+            path = "<expanded>";
+        }
+    }
+    dg_json_cstr(path);
+    zcr_print(",\"line\":");
+    zcr_putn(line);
+    zcr_print(",\"column\":");
+    if (col > 0) { zcr_putn(col); } else { zcr_print("null"); }
+    zcr_print("}");
+}
+
+fn dg_json_error(request, phase, code, map, path, line, col) {
+    zcr_print("{\"schema_version\":1,\"status\":\"error\",\"diagnostics\":[{\"phase\":");
+    dg_json_cstr(phase);
+    zcr_print(",\"code\":");
+    let specific = get64(request + 16);
+    if (specific) { dg_json_cstr(specific); } else { dg_json_cstr(code); }
+    zcr_print(",\"location\":");
+    dg_json_location(map, path, line, col);
+}
+
+fn dg_message_bytes(request, p, n) {
+    if (request) { dg_json_bytes(p, n); }
+    else { zcr_write_n(2, p, n); }
+}
+
+fn dg_message(request, s) { dg_message_bytes(request, s, zcr_strlen(s)); }
+
+fn dg_message_number(request, n) {
+    if (request) { zcr_putn(n); } else { zcr_eputn(n); }
+}
+
+fn dg_message_begin() { zcr_print(",\"message\":\""); }
+
+fn dg_message_end(request) {
+    if (request) { zcr_print("\"}]}\n"); }
+    else { zcr_eprintln(""); }
+    zcr_exit(1);
+}

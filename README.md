@@ -28,7 +28,7 @@ installer reuses the verified result without repeating the cold build. Add
 `--verbose` for the full build transcript and fingerprints. The installer never changes PATH or replaces
 a different file. If the chosen directory is not on PATH, use the full path or
 add it to the current shell with `export PATH="$HOME/.local/bin:$PATH"`.
-Run `zincar check`, `zincar build` or `zincar run`. `zincar --version` reports the
+Run `zincar check`, `zincar build` or `zincar run`. For JSON diagnostics and source queries, use [`zincar inspect`](docs/quickstart.md#query-the-compiler). `zincar --version` reports the
 packaged version and host target; unversioned development binaries report
 `development`. See the
 [native distribution prerequisites](docs/native-distribution-plan.md) for

@@ -10,6 +10,7 @@ include "defer.zcr";
 include "owned_bytes.zcr";
 include "owned_file.zcr";
 include "propagate.zcr";
+include "inspect.zcr";
 // State block g: +0 h, +8 fn, +16 ntmp, +24 nlab, +32 owned, +40 vars, +48 nvar,
 // +56 depth, +64 sb, +72 loops, +80 nloop, +88 sigs, +96 nsig, +104 syms,
 // +112 sigmask, +120 sigcap, +128 nlabels, +136 exported, +144 vbuf, +152 vbump,
@@ -46,7 +47,19 @@ fn fp_norm(tc) {
 // +32 IR symbol (or template's instance table), +40 unsafe, +48 live declaration.
 // Symbol entry (32 bytes): +0 next, +8 length, +16 bytes, +24 IR symbol
 // Error prefix: <file>:<line>: semantic error: <explanation> (contract, not a log).
+fn g_inspect(g) { return dg_request(get64(g + 184)); }
+fn g_msg(g, s) { dg_message(g_inspect(g), s); }
+fn g_msg_bytes(g, p, n) { dg_message_bytes(g_inspect(g), p, n); }
+fn g_msg_num(g, n) { dg_message_number(g_inspect(g), n); }
+
 fn g_pre_at(g, line, col) {
+    let request = g_inspect(g);
+    if (request) {
+        dg_json_error(request, "semantic", "semantic_error", get64(g + 184), get64(g + 168), line, col);
+        generic_json_notes(g);
+        dg_message_begin();
+        return 0;
+    }
     generic_notes(g);
     dg_pos(get64(g + 184), get64(g + 168), line);
     if (col > 0) {
@@ -57,39 +70,39 @@ fn g_pre_at(g, line, col) {
     return 0;
 }
 fn g_pre(g, line) { return g_pre_at(g, line, 0); }
-fn g_done(msg) {
-    zcr_eprintln(msg);
-    zcr_exit(1);
+fn g_done(g, msg) {
+    g_msg(g, msg);
+    dg_message_end(g_inspect(g));
     return 0;
 }
 fn g_fail(g, line, msg) {
     g_pre(g, line);
-    g_done(msg);
+    g_done(g, msg);
 }
 fn g_fail_name(g, line, m1, p, n, m2) {
     g_pre(g, line);
-    zcr_eprint(m1);
-    zcr_write_n(2, p, n);
-    g_done(m2);
+    g_msg(g, m1);
+    g_msg_bytes(g, p, n);
+    g_done(g, m2);
 }
 // safe mode (--safe): raw operations may only appear in an unsafe context.
 // The default mode does not check; the compiler itself and existing programs behave as before.
 fn require_unsafe(g, line, what) {
     if (get64(g + 224) != 0 && get64(g + 232) == 0) {
         g_pre(g, line);
-        zcr_eprint(what);
-        zcr_eprint(" requires an unsafe context");
-        if (get64(g + 288)) { g_done(" (not available in generic functions)"); }
-        g_done(" (put inside unsafe { ... } or declare unsafe fn)");
+        g_msg(g, what);
+        g_msg(g, " requires an unsafe context");
+        if (get64(g + 288)) { g_done(g, " (not available in generic functions)"); }
+        g_done(g, " (put inside unsafe { ... } or declare unsafe fn)");
     }
     return 0;
 }
 fn require_unsafe_str_index(g, line) {
     if (get64(g + 224) != 0 && get64(g + 232) == 0) {
         g_pre(g, line);
-        zcr_eprint("raw pointer subscript requires an unsafe context");
-        if (get64(g + 288)) { g_done(" (not available in generic functions)"); }
-        g_done(" (put inside unsafe { ... } or declare unsafe fn; for checked string bytes use str_view(text) with a scoped readonly u8[] parameter)");
+        g_msg(g, "raw pointer subscript requires an unsafe context");
+        if (get64(g + 288)) { g_done(g, " (not available in generic functions)"); }
+        g_done(g, " (put inside unsafe { ... } or declare unsafe fn; for checked string bytes use str_view(text) with a scoped readonly u8[] parameter)");
     }
     return 0;
 }
@@ -323,11 +336,11 @@ fn tc_conditional_unify(g, e) i64 {
     if (tf == 0) { return tc_conditional_result_checked(g, line, tt); }
     if (tt != tf) {
         g_pre(g, line);
-        zcr_eprint("conditional expression branches have different types: ");
-        g_type(tt);
-        zcr_eprint(" and ");
-        g_type(tf);
-        g_done(" (both branches must have the same static type)");
+        g_msg(g, "conditional expression branches have different types: ");
+        g_type(g, tt);
+        g_msg(g, " and ");
+        g_type(g, tf);
+        g_done(g, " (both branches must have the same static type)");
         return 0;
     }
     return tc_conditional_result_checked(g, line, tt);
@@ -398,106 +411,105 @@ fn tc_check_lit(g, line, dst, e) i64 {
     let v = get64(cell);
     if (tc_range_ok(dst, v) != 0) { return 0; }
     g_pre(g, line);
-    zcr_eprint("integer literal ");
-    zcr_eputn(v);
-    zcr_eprint(" does not fit ");
-    g_type(dst);
-    if (get64(g + 288)) { g_done(" (the template must typecheck for every supported T)"); }
+    g_msg(g, "integer literal ");
+    g_msg_num(g, v);
+    g_msg(g, " does not fit ");
+    g_type(g, dst);
+    if (get64(g + 288)) { g_done(g, " (the template must typecheck for every supported T)"); }
     if (tc_base(dst) == 9) {
-        g_done(" (use 0/1, true or false, or an explicit comparison such as != 0)");
+        g_done(g, " (use 0/1, true or false, or an explicit comparison such as != 0)");
     }
-    zcr_eprint(" (use a value that fits or a wider type; or use .trunc_");
-    zcr_eprint(type_name_of(tc_base(dst)));
-    zcr_eprint("() / .checked_");
-    zcr_eprint(type_name_of(tc_base(dst)));
-    g_done("() for an explicit conversion)");
+    g_msg(g, " (use a value that fits or a wider type; or use .trunc_");
+    g_msg(g, type_name_of(tc_base(dst)));
+    g_msg(g, "() / .checked_");
+    g_msg(g, type_name_of(tc_base(dst)));
+    g_done(g, "() for an explicit conversion)");
     return 0;
 }
-fn g_type_base(b) {
-    if (b == 10) { zcr_eprint("struct"); return 0; }
-    if (b == 11) { zcr_eprint("enum"); return 0; }
-    zcr_eprint(type_name_of(b));
+fn g_type_base(g, b) {
+    if (b == 10) { g_msg(g, "struct"); return 0; }
+    if (b == 11) { g_msg(g, "enum"); return 0; }
+    g_msg(g, type_name_of(b));
     return 0;
 }
-fn g_type(c) {
-    if (c == LANG_F32) { zcr_eprint("f32"); return 0; }
-    if (c == LANG_F64) { zcr_eprint("f64"); return 0; }
-    if (c == C_F32) { zcr_eprint("f32"); return 0; }
-    if (c == C_F64) { zcr_eprint("f64"); return 0; }
-    if (c_cft(c)) { zcr_eprint("C array field"); return 0; }
+fn g_type(g, c) {
+    if (c == LANG_F32) { g_msg(g, "f32"); return 0; }
+    if (c == LANG_F64) { g_msg(g, "f64"); return 0; }
+    if (c == C_F32) { g_msg(g, "f32"); return 0; }
+    if (c == C_F64) { g_msg(g, "f64"); return 0; }
+    if (c_cft(c)) { g_msg(g, "C array field"); return 0; }
     if (c_out_handle(c)) {
-        zcr_eprint("out ");
-        return g_type(c & (0 - 1 - C_SLOT_FLAG));
+        g_msg(g, "out ");
+        return g_type(g, c & (0 - 1 - C_SLOT_FLAG));
     }
-    if (c_opaque(c)) { zcr_eprint("opaque handle"); return 0; }
-    if (c_fnptr(c)) { zcr_eprint("C function pointer"); return 0; }
-    if (c_cstr(c)) { zcr_eprint("cstr"); return 0; }
-    if (c_cbytes(c)) { zcr_eprint("cbytes"); return 0; }
-    if (c_bytes_mut(c)) { zcr_eprint("mut cbytes"); return 0; }
-    if (c_cstrs(c)) { zcr_eprint("cstrs"); return 0; }
+    if (c_opaque(c)) { g_msg(g, "opaque handle"); return 0; }
+    if (c_fnptr(c)) { g_msg(g, "C function pointer"); return 0; }
+    if (c_cstr(c)) { g_msg(g, "cstr"); return 0; }
+    if (c_cbytes(c)) { g_msg(g, "cbytes"); return 0; }
+    if (c_bytes_mut(c)) { g_msg(g, "mut cbytes"); return 0; }
+    if (c_cstrs(c)) { g_msg(g, "cstrs"); return 0; }
     if (tc_is_slice(c) != 0) {
-        if (tc_rw_view(c) == 0) { zcr_eprint("readonly "); }
+        if (tc_rw_view(c) == 0) { g_msg(g, "readonly "); }
         if ((c & 15) == 14) {
-            if ((c & C_F64_ELEM_FLAG) != 0) { zcr_eprint("f64"); } else { zcr_eprint("f32"); }
-        } else { g_type_base(c & 15); }
-        zcr_eprint("[]");
+            if ((c & C_F64_ELEM_FLAG) != 0) { g_msg(g, "f64"); } else { g_msg(g, "f32"); }
+        } else { g_type_base(g, c & 15); }
+        g_msg(g, "[]");
         return 0;
     }
     if (tc_is_arr(c) != 0) {
-        zcr_eprint("[");
-        zcr_eputn(tc_arr_len(c));
-        zcr_eprint("]");
-        if ((c & 15) == 14) { if ((c & C_F64_ELEM_FLAG) != 0) { zcr_eprint("f64"); } else { zcr_eprint("f32"); } return 0; }
-        g_type_base(c & 15);
+        g_msg(g, "[");
+        g_msg_num(g, tc_arr_len(c));
+        g_msg(g, "]");
+        if ((c & 15) == 14) { if ((c & C_F64_ELEM_FLAG) != 0) { g_msg(g, "f64"); } else { g_msg(g, "f32"); } return 0; }
+        g_type_base(g, c & 15);
         return 0;
     }
     var d = tc_depth(c);
     while (d > 0) {
-        zcr_eprint("*");
+        g_msg(g, "*");
         d = d - 1;
     }
     if ((c & 15) == 14 && tc_depth(c) >= 1) {
-        if (c_float_ptr64(c)) { zcr_eprint("f64"); } else { zcr_eprint("f32"); }
+        if (c_float_ptr64(c)) { g_msg(g, "f64"); } else { g_msg(g, "f32"); }
         return 0;
     }
-    g_type_base(c & 15);
+    g_type_base(g, c & 15);
     return 0;
 }
 fn tc_done(g, dst, src) i64 {
-    if (get64(g + 288)) { g_done(" (the template must typecheck for every supported T)"); }
+    if (get64(g + 288)) { g_done(g, " (the template must typecheck for every supported T)"); }
     if (c_handle(dst) || c_handle(src)) {
-        g_done(" (C handle types do not convert implicitly; use the same handle type or 0)");
+        g_done(g, " (C handle types do not convert implicitly; use the same handle type or 0)");
     }
     if (tc_numeric_mismatch(dst, src) != 0) {
         if (dst == 9) {
-            g_done(" (integer values do not convert implicitly to bool; compare with != 0)");
+            g_done(g, " (integer values do not convert implicitly to bool; compare with != 0)");
         }
         let nm = type_name_of(tc_base(dst));
-        zcr_eprint(" (lossy or signedness-changing implicit conversion; use .trunc_");
-        zcr_eprint(nm);
-        zcr_eprint("() for the low bits or .checked_");
-        zcr_eprint(nm);
-        zcr_eprintln("() to check the range)");
-        zcr_exit(1);
+        g_msg(g, " (lossy or signedness-changing implicit conversion; use .trunc_");
+        g_msg(g, nm);
+        g_msg(g, "() for the low bits or .checked_");
+        g_msg(g, nm);
+        g_done(g, "() to check the range)");
         return 0;
     }
-    g_done(" (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+    g_done(g, " (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
     return 0;
 }
 fn tc_fail_init(g, line, dst, src) i64 {
     g_pre(g, line);
-    zcr_eprint("cannot initialize ");
-    g_type(dst);
-    zcr_eprint(" with ");
-    g_type(src);
+    g_msg(g, "cannot initialize ");
+    g_type(g, dst);
+    g_msg(g, " with ");
+    g_type(g, src);
     return tc_done(g, dst, src);
 }
 fn tc_fail_ret(g, line, dst, src) i64 {
     g_pre(g, line);
-    zcr_eprint("cannot return ");
-    g_type(src);
-    zcr_eprint(" from a function returning ");
-    g_type(dst);
+    g_msg(g, "cannot return ");
+    g_type(g, src);
+    g_msg(g, " from a function returning ");
+    g_type(g, dst);
     return tc_done(g, dst, src);
 }
 // str is a read-only byte sequence: its bytes may live in the read-only segment, so
@@ -529,22 +541,22 @@ fn tc_check_store(g, line, dst, val) i64 {
 }
 fn tc_fail_assign(g, line, dst, src) i64 {
     g_pre(g, line);
-    zcr_eprint("cannot assign ");
-    g_type(src);
-    zcr_eprint(" to ");
-    g_type(dst);
+    g_msg(g, "cannot assign ");
+    g_type(g, src);
+    g_msg(g, " to ");
+    g_type(g, dst);
     return tc_done(g, dst, src);
 }
 fn tc_fail_arg(g, line, p, n, idx, dst, src) i64 {
     g_pre(g, line);
-    zcr_eprint("argument ");
-    zcr_eputn(idx + 1);
-    zcr_eprint(" of ");
-    zcr_write_n(2, p, n);
-    zcr_eprint(" expects ");
-    g_type(dst);
-    zcr_eprint(", got ");
-    g_type(src);
+    g_msg(g, "argument ");
+    g_msg_num(g, idx + 1);
+    g_msg(g, " of ");
+    g_msg_bytes(g, p, n);
+    g_msg(g, " expects ");
+    g_type(g, dst);
+    g_msg(g, ", got ");
+    g_type(g, src);
     return tc_done(g, dst, src);
 }
 // Drop one level of pointer/array to get the element type. Returns 0 when it cannot be derived.
@@ -681,9 +693,9 @@ fn ensure_cft(g, tc, line) {
         len = get64(box);
         if (len < 1 || len > ARRAY_LENGTH_MAX) {
             g_pre(g, line);
-            zcr_eprint("C array field length must be between 1 and ");
-            zcr_eputn(ARRAY_LENGTH_MAX);
-            g_done(" inclusive");
+            g_msg(g, "C array field length must be between 1 and ");
+            g_msg_num(g, ARRAY_LENGTH_MAX);
+            g_done(g, " inclusive");
         }
     }
     if (es <= 0 || len > C_TYPE_MAX_BYTES / es) {
@@ -1664,9 +1676,9 @@ fn vbump(g, n) {
     let e = p + n;
     if (e > get64(g + 160)) {
         g_pre(g, get64(g + 176));
-        zcr_eprint("expression too complex (value record region ");
-        zcr_eputn(VBUF_BYTES / 1024);
-        g_done(" KiB exhausted)");
+        g_msg(g, "expression too complex (value record region ");
+        g_msg_num(g, VBUF_BYTES / 1024);
+        g_done(g, " KiB exhausted)");
     }
     put64(g + 152, (e + 7) / 8 * 8);
     return p;
@@ -2027,9 +2039,9 @@ fn resolve_bound(g, raw) {
     let n = get64(box);
     if (n < 1 || n > ARRAY_LENGTH_MAX) {
         g_pre(g, n_line(x));
-        zcr_eprint("array length must be between 1 and ");
-        zcr_eputn(ARRAY_LENGTH_MAX);
-        g_done(" inclusive");
+        g_msg(g, "array length must be between 1 and ");
+        g_msg_num(g, ARRAY_LENGTH_MAX);
+        g_done(g, " inclusive");
     }
     // The element tag for f32/f64 fixed arrays is C_F32 plus C_F64_ELEM_FLAG;
     // keep that flag when replacing an expression length with its value.
@@ -2062,10 +2074,10 @@ fn c_add(g, c) {
     let box = alloc(8);
     if (c_try(g, init, box) == 0) {
         g_pre(g, line);
-        zcr_eprint("constant ");
-        zcr_write_n(2, nm, nl);
-        zcr_eprint(" value must be a constant expression: an integer literal, a defined constant, or an operation between them");
-        g_done("");
+        g_msg(g, "constant ");
+        g_msg_bytes(g, nm, nl);
+        g_msg(g, " value must be a constant expression: an integer literal, a defined constant, or an operation between them");
+        g_done(g, "");
     }
     let ann = n_extra(c);
     let et = expr_type(g, init);
@@ -2166,9 +2178,9 @@ fn gv_find(g, p, n) {
 }
 fn gv_fail_fit(g, line, tc) {
     g_pre(g, line);
-    zcr_eprint("global initializer does not fit ");
-    g_type(tc);
-    g_done(" (choose an in-range constant, or truncate at runtime)");
+    g_msg(g, "global initializer does not fit ");
+    g_type(g, tc);
+    g_done(g, " (choose an in-range constant, or truncate at runtime)");
     return 0;
 }
 fn gv_float_const(g, e, line) i64 {
@@ -2244,9 +2256,9 @@ fn gv_add(g, v) {
     }
     if (GNGV(g) >= GLOBALS_MAX) {
         g_pre(g, line);
-        zcr_eprint("too many global variables (limit ");
-        zcr_eputn(GLOBALS_MAX);
-        g_done(")");
+        g_msg(g, "too many global variables (limit ");
+        g_msg_num(g, GLOBALS_MAX);
+        g_done(g, ")");
     }
     // Scalars are stored at their natural width: i8/u8/bool 1B, i16/u16 2B, i32/u32 4B, i64/u64 8B.
     // The initial value is truncated/extended to the type at compile time and written into the data segment.
@@ -2675,11 +2687,11 @@ fn c_handle_arg(g, a, pt, line) {
     let at = expr_type(g, a);
     if (at != pt) {
         g_pre(g, line);
-        zcr_eprint("C argument expects ");
-        g_type(pt);
-        zcr_eprint(", got ");
-        g_type(at);
-        g_done("");
+        g_msg(g, "C argument expects ");
+        g_type(g, pt);
+        g_msg(g, ", got ");
+        g_type(g, at);
+        g_done(g, "");
     }
     return gen_expr(g, a);
 }
@@ -2887,11 +2899,11 @@ fn gen_cfnptr_variadic_call_agg(g, e, fb, desc, slot) {
     let argc = n_kids(e);
     if (argc < fixed) {
         g_pre(g, line);
-        zcr_eprint("C function pointer requires at least ");
-        zcr_eputn(fixed);
-        zcr_eprint(" arguments, but ");
-        zcr_eputn(argc);
-        g_done(" were provided");
+        g_msg(g, "C function pointer requires at least ");
+        g_msg_num(g, fixed);
+        g_msg(g, " arguments, but ");
+        g_msg_num(g, argc);
+        g_done(g, " were provided");
     }
     let rt = cfn_ret(desc);
     let h = GH(g);
@@ -2917,11 +2929,11 @@ fn gen_cfnptr_call_agg(g, e, fb, slot) {
     let argc = n_kids(e);
     if (argc != want) {
         g_pre(g, line);
-        zcr_eprint("C function pointer requires ");
-        zcr_eputn(want);
-        zcr_eprint(" arguments, but ");
-        zcr_eputn(argc);
-        g_done(" were provided");
+        g_msg(g, "C function pointer requires ");
+        g_msg_num(g, want);
+        g_msg(g, " arguments, but ");
+        g_msg_num(g, argc);
+        g_done(g, " were provided");
     }
     let nslots = want + 2;
     let base = vbump(g, nslots * 8);
@@ -2990,11 +3002,11 @@ fn gen_cfnptr_variadic_call(g, e, fb, desc, want_dst) {
     let argc = n_kids(e);
     if (argc < fixed) {
         g_pre(g, line);
-        zcr_eprint("C function pointer requires at least ");
-        zcr_eputn(fixed);
-        zcr_eprint(" arguments, but ");
-        zcr_eputn(argc);
-        g_done(" were provided");
+        g_msg(g, "C function pointer requires at least ");
+        g_msg_num(g, fixed);
+        g_msg(g, " arguments, but ");
+        g_msg_num(g, argc);
+        g_done(g, " were provided");
     }
     let rt = cfn_ret(desc);
     if (rt == C_VOID && want_dst != 0) {
@@ -3026,11 +3038,11 @@ fn gen_cfnptr_call(g, e, fb, want_dst, tail_float) {
     let argc = n_kids(e);
     if (argc != want) {
         g_pre(g, line);
-        zcr_eprint("C function pointer requires ");
-        zcr_eputn(want);
-        zcr_eprint(" arguments, but ");
-        zcr_eputn(argc);
-        g_done(" were provided");
+        g_msg(g, "C function pointer requires ");
+        g_msg_num(g, want);
+        g_msg(g, " arguments, but ");
+        g_msg_num(g, argc);
+        g_done(g, " were provided");
     }
     let nslots = want + 1;
     let base = vbump(g, nslots * 8);
@@ -4156,6 +4168,20 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
 }
 // Slices and enums use the same calling convention: p0 is caller-owned
 // storage, and the callee writes every word before it returns.
+fn g_call_column(g, e) {
+    let request = g_inspect(g);
+    if (!request || ast_find_index(get64(request + 24), e) < 0) { return 0; }
+    return get64(e + 64);
+}
+
+fn g_undefined_call(g, e) {
+    dg_set_code(g_inspect(g), "undefined_function");
+    g_pre_at(g, n_line(e), g_call_column(g, e));
+    g_msg(g, "Undefined function ");
+    g_msg_bytes(g, n_name(e), n_namelen(e));
+    g_done(g, "");
+}
+
 fn gen_call_sret(g, e, line, size) {
     let slot = new_tmp(g);
     emit_alloca(g, slot, (size + 7) / 8 * 8);
@@ -4169,8 +4195,9 @@ fn gen_call_sret_at(g, e, line, slot) {
     if (fb0) { return gen_cfnptr_call_agg(g, e, fb0, slot); }
     check_borrow_call_raw(g, e, line);
     let sig = call_sig(g, e);
+    if (g_inspect(g)) { inspect_record_call(g_inspect(g), e, sig); }
     if (sig == 0) {
-        g_fail_name(g, line, "Undefined function ", p, n, "");
+        g_undefined_call(g, e);
     }
     if (get64(sig + 40) != 0) {
         require_unsafe(g, line, "calling an unsafe function");
@@ -4182,13 +4209,13 @@ fn gen_call_sret_at(g, e, line, slot) {
     }
     if (n_kids(e) != want) {
         g_pre(g, line);
-        zcr_eprint("function ");
-        zcr_write_n(2, p, n);
-        zcr_eprint(" requires ");
-        zcr_eputn(want);
-        zcr_eprint(" arguments, but ");
-        zcr_eputn(n_kids(e));
-        g_done(" were provided");
+        g_msg(g, "function ");
+        g_msg_bytes(g, p, n);
+        g_msg(g, " requires ");
+        g_msg_num(g, want);
+        g_msg(g, " arguments, but ");
+        g_msg_num(g, n_kids(e));
+        g_done(g, " were provided");
     }
     if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
         g_fail(g, line, "external C calls require unsafe");
@@ -4246,9 +4273,9 @@ fn alloc_size(g, e, line) {
     let size = get64(box);
     if (size <= 0) {
         g_pre(g, line);
-        zcr_eprint("alloc size must be positive, here is ");
-        zcr_eputn(size);
-        g_done("");
+        g_msg(g, "alloc size must be positive, here is ");
+        g_msg_num(g, size);
+        g_done(g, "");
     }
     return size;
 }
@@ -4309,11 +4336,11 @@ fn gen_slice_checked(g, e, line, dst, scoped) {
         // Keep the more specific stride errors below, even inside unsafe.
         if (elem != 0 && elem != tc_elem_type(dst) && sizeof_base(elem) == width) {
             g_pre(g, line);
-            zcr_eprint("cannot view ");
-            g_type(elem);
-            zcr_eprint(" elements as ");
-            g_type(dst);
-            g_done(" (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+            g_msg(g, "cannot view ");
+            g_type(g, elem);
+            g_msg(g, " elements as ");
+            g_type(g, dst);
+            g_done(g, " (copy and convert elements or explicitly reinterpret in unsafe { ... })");
         }
     }
     if (scoped) { return gen_read_slice(g, e, line, width); }
@@ -5197,10 +5224,10 @@ fn fstr_kind(tc) i64 {
 }
 fn fstr_type_fail(g, line, tc) i64 {
     g_pre(g, line);
-    zcr_eprint("f-string cannot format ");
-    if (tc == 0) { zcr_eprint("an untyped expression"); }
-    else { zcr_eprint("type "); g_type(tc); }
-    g_done(" (supported types: i8, i16, i32, i64, u8, u16, u32, u64, bool, str, f32, f64)");
+    g_msg(g, "f-string cannot format ");
+    if (tc == 0) { g_msg(g, "an untyped expression"); }
+    else { g_msg(g, "type "); g_type(g, tc); }
+    g_done(g, " (supported types: i8, i16, i32, i64, u8, u16, u32, u64, bool, str, f32, f64)");
     return 0;
 }
 fn fstr_call(g, dst, name, a, b) i64 {
@@ -5427,13 +5454,13 @@ fn gen_c_variadic_call_sret(g, e, fnode, line, slot) {
     let argc = n_kids(e);
     if (argc < fixed) {
         g_pre(g, line);
-        zcr_eprint("function ");
-        zcr_write_n(2, n_name(e), n_namelen(e));
-        zcr_eprint(" requires at least ");
-        zcr_eputn(fixed);
-        zcr_eprint(" arguments, but ");
-        zcr_eputn(argc);
-        g_done(" were provided");
+        g_msg(g, "function ");
+        g_msg_bytes(g, n_name(e), n_namelen(e));
+        g_msg(g, " requires at least ");
+        g_msg_num(g, fixed);
+        g_msg(g, " arguments, but ");
+        g_msg_num(g, argc);
+        g_done(g, " were provided");
     }
     if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
         g_fail(g, line, "external C calls require unsafe");
@@ -5506,12 +5533,12 @@ fn gen_call(g, e, want_dst) {
 		let want = bi_nargs(p, n);
 		if (n_kids(e) != want) {
 			g_pre(g, line);
-			zcr_write_n(2, p, n);
-			zcr_eprint(" requires ");
-			zcr_eputn(want);
-			zcr_eprint(" arguments, but ");
-			zcr_eputn(n_kids(e));
-			g_done(" were provided");
+			g_msg_bytes(g, p, n);
+			g_msg(g, " requires ");
+			g_msg_num(g, want);
+			g_msg(g, " arguments, but ");
+			g_msg_num(g, n_kids(e));
+			g_done(g, " were provided");
 		}
 		if (bi_has_ret(p, n) == 0 && want_dst != 0) {
 			g_fail_name(g, line, "", p, n, " has no return value, cannot be used in an expression");
@@ -5585,8 +5612,9 @@ fn gen_call(g, e, want_dst) {
 	if (fb) { return gen_cfnptr_call(g, e, fb, want_dst, 0); }
 	check_borrow_call_raw(g, e, line);
 	let sig = call_sig(g, e);
+    if (g_inspect(g)) { inspect_record_call(g_inspect(g), e, sig); }
 	if (sig == 0) {
-		g_fail_name(g, line, "Undefined function ", p, n, "");
+		g_undefined_call(g, e);
 	}
 	if (get64(sig + 40) != 0) {
 		require_unsafe(g, line, "calling an unsafe function");
@@ -5597,23 +5625,24 @@ fn gen_call(g, e, want_dst) {
 	if (c_variadic_decl(fnode)) {
 		if (argc < want) {
 			g_pre(g, line);
-			zcr_eprint("function ");
-			zcr_write_n(2, p, n);
-			zcr_eprint(" requires at least ");
-			zcr_eputn(want);
-			zcr_eprint(" arguments, but ");
-			zcr_eputn(argc);
-			g_done(" were provided");
+			g_msg(g, "function ");
+			g_msg_bytes(g, p, n);
+			g_msg(g, " requires at least ");
+			g_msg_num(g, want);
+			g_msg(g, " arguments, but ");
+			g_msg_num(g, argc);
+			g_done(g, " were provided");
 		}
 	} else if (argc != want) {
-		g_pre(g, line);
-		zcr_eprint("function ");
-		zcr_write_n(2, p, n);
-		zcr_eprint(" requires ");
-		zcr_eputn(want);
-		zcr_eprint(" arguments, but ");
-		zcr_eputn(argc);
-		g_done(" were provided");
+		dg_set_code(g_inspect(g), "argument_count");
+		g_pre_at(g, line, g_call_column(g, e));
+		g_msg(g, "function ");
+		g_msg_bytes(g, p, n);
+		g_msg(g, " requires ");
+		g_msg_num(g, want);
+		g_msg(g, " arguments, but ");
+		g_msg_num(g, argc);
+		g_done(g, " were provided");
 	}
 	let nslots = get64(sig + 24);
 	let sink = fstr_sink_kind(fnode);
@@ -6018,9 +6047,9 @@ fn gen_index_addr(g, e, w) {
 // The index of (expr)[i]: the base is an arbitrary expression (member chain, variable), and the width is fixed by its static type.
 fn undefined_var(g, e) {
     g_pre_at(g, n_line(e), n_varref_col(e));
-    zcr_eprint("undefined variable ");
-    zcr_write_n(2, n_name(e), n_namelen(e));
-    g_done("");
+    g_msg(g, "undefined variable ");
+    g_msg_bytes(g, n_name(e), n_namelen(e));
+    g_done(g, "");
 }
 fn index_width_e(g, e) {
     let base = n_kid(e, 0);
@@ -6525,11 +6554,11 @@ fn gen_array_init(g, init, ann) {
     let n = n_kids(init);
     if (n != 0 && n != count) {
         g_pre(g, n_line(init));
-        zcr_eprint("array initializer expects ");
-        zcr_eputn(count);
-        zcr_eprint(" elements, got ");
-        zcr_eputn(n);
-        g_done(" (use [] to zero-initialize)");
+        g_msg(g, "array initializer expects ");
+        g_msg_num(g, count);
+        g_msg(g, " elements, got ");
+        g_msg_num(g, n);
+        g_done(g, " (use [] to zero-initialize)");
     }
     let width = tc_elem_width(ann);
     let elem = tc_elem_type(ann);
@@ -6774,17 +6803,17 @@ fn gen_assign(g, s) {
 	if (get64(b + 32) <= 0) {
 		if (get64(b + 32) < 0) {
 			g_pre(g, line);
-			zcr_eprint("parameter ");
-			zcr_write_n(2, n_name(s), n_namelen(s));
-			zcr_eprint(" is read-only: first let m = ");
-			zcr_write_n(2, n_name(s), n_namelen(s));
-			g_done("; modify m again");
+			g_msg(g, "parameter ");
+			g_msg_bytes(g, n_name(s), n_namelen(s));
+			g_msg(g, " is read-only: first let m = ");
+			g_msg_bytes(g, n_name(s), n_namelen(s));
+			g_done(g, "; modify m again");
 		}
 		g_pre(g, line);
-		zcr_write_n(2, n_name(s), n_namelen(s));
-		zcr_eprint(" is a let binding and cannot be reassigned (use var to change ");
-		zcr_write_n(2, n_name(s), n_namelen(s));
-		g_done(" = ...）");
+		g_msg_bytes(g, n_name(s), n_namelen(s));
+		g_msg(g, " is a let binding and cannot be reassigned (use var to change ");
+		g_msg_bytes(g, n_name(s), n_namelen(s));
+		g_done(g, " = ...）");
 	}
 	let e = n_kid(s, 0);
 	// The same annotation check as gen_binding, for reassignment.
@@ -7406,11 +7435,11 @@ fn c_agg_store_cft_lit(g, base, off, ft, expr) {
     let n = n_kids(expr);
     if (n != 0 && n != len) {
         g_pre(g, n_line(expr));
-        zcr_eprint("array initializer expects ");
-        zcr_eputn(len);
-        zcr_eprint(" elements, got ");
-        zcr_eputn(n);
-        g_done(" (use [] to zero-initialize)");
+        g_msg(g, "array initializer expects ");
+        g_msg_num(g, len);
+        g_msg(g, " elements, got ");
+        g_msg_num(g, n);
+        g_done(g, " (use [] to zero-initialize)");
     }
     if (n == 0) {
         return zero_c_agg(g, record_addr_offset(g, base, off), len * es);
@@ -7801,49 +7830,49 @@ fn gen_index_store(g, lhs, rhs, line) {
 }
 fn comp_dest_fail(g, line, tc) i64 {
     g_pre(g, line);
-    zcr_eprint("compound assignment requires an integer scalar destination, got ");
-    if (tc == 0) { zcr_eprint("unknown type"); }
-    else if (tc == 9) { zcr_eprint("bool (bool is excluded; use = with an explicit comparison such as != 0)"); }
-    else { g_type(tc); }
-    g_done(" (expected i8/i16/i32/i64/u8/u16/u32/u64)");
+    g_msg(g, "compound assignment requires an integer scalar destination, got ");
+    if (tc == 0) { g_msg(g, "unknown type"); }
+    else if (tc == 9) { g_msg(g, "bool (bool is excluded; use = with an explicit comparison such as != 0)"); }
+    else { g_type(g, tc); }
+    g_done(g, " (expected i8/i16/i32/i64/u8/u16/u32/u64)");
     return 0;
 }
 fn comp_rhs_fail(g, line, rt) i64 {
     g_pre(g, line);
-    zcr_eprint("compound assignment right operand must be an integer or bool scalar, got ");
-    if (rt == 0) { zcr_eprint("unknown type"); }
-    else { g_type(rt); }
-    g_done("");
+    g_msg(g, "compound assignment right operand must be an integer or bool scalar, got ");
+    if (rt == 0) { g_msg(g, "unknown type"); }
+    else { g_type(g, rt); }
+    g_done(g, "");
     return 0;
 }
 fn comp_convert_fail(g, line, dst, src) i64 {
     g_pre(g, line);
-    zcr_eprint("compound assignment cannot convert ");
-    g_type(src);
-    zcr_eprint(" to ");
-    g_type(dst);
-    zcr_eprint(" (lossy or signedness-changing implicit conversion; use .trunc_");
-    zcr_eprint(type_name_of(tc_base(dst)));
-    zcr_eprint("() / .checked_");
-    zcr_eprint(type_name_of(tc_base(dst)));
-    g_done("() or write an explicit assignment)");
+    g_msg(g, "compound assignment cannot convert ");
+    g_type(g, src);
+    g_msg(g, " to ");
+    g_type(g, dst);
+    g_msg(g, " (lossy or signedness-changing implicit conversion; use .trunc_");
+    g_msg(g, type_name_of(tc_base(dst)));
+    g_msg(g, "() / .checked_");
+    g_msg(g, type_name_of(tc_base(dst)));
+    g_done(g, "() or write an explicit assignment)");
     return 0;
 }
 fn comp_mut_fail(g, line, p, n, mut) i64 {
     g_pre(g, line);
-    zcr_eprint("compound assignment requires a mutable binding");
+    g_msg(g, "compound assignment requires a mutable binding");
     if (mut < 0) {
-        zcr_eprint(": parameter ");
-        zcr_write_n(2, p, n);
-        zcr_eprint(" is read-only: first let m = ");
-        zcr_write_n(2, p, n);
-        g_done("; modify m again");
+        g_msg(g, ": parameter ");
+        g_msg_bytes(g, p, n);
+        g_msg(g, " is read-only: first let m = ");
+        g_msg_bytes(g, p, n);
+        g_done(g, "; modify m again");
     }
-    zcr_eprint(": ");
-    zcr_write_n(2, p, n);
-    zcr_eprint(" is a let binding and cannot be reassigned (use var to change ");
-    zcr_write_n(2, p, n);
-    g_done(" = ...)");
+    g_msg(g, ": ");
+    g_msg_bytes(g, p, n);
+    g_msg(g, " is a let binding and cannot be reassigned (use var to change ");
+    g_msg_bytes(g, p, n);
+    g_done(g, " = ...)");
     return 0;
 }
 // Validate an assignable integer destination and return its scalar type T.
@@ -8050,10 +8079,10 @@ fn gen_stmt(g, s) {
 			}
 			if (get64(b + 32) <= 0) {
 				g_pre(g, line);
-				zcr_write_n(2, n_name(lhs), n_namelen(lhs));
-				zcr_eprint(" is a let binding and cannot be reassigned (use var to change ");
-				zcr_write_n(2, n_name(lhs), n_namelen(lhs));
-				g_done(" = ...）");
+				g_msg_bytes(g, n_name(lhs), n_namelen(lhs));
+				g_msg(g, " is a let binding and cannot be reassigned (use var to change ");
+				g_msg_bytes(g, n_name(lhs), n_namelen(lhs));
+				g_done(g, " = ...）");
 			}
 			if (expr_frame_any(g, n_kid(s, 1)) != 0) { frame_mark(g, b); }
 			if (expr_content_any(g, n_kid(s, 1)) != 0) { frame_mark_content(g, b); }
@@ -8245,6 +8274,7 @@ fn fn_has_text_param(fnode) {
 fn gen_concrete_fn(g, sig) {
     let value_mark = get64(g + 152);
     let fnode = get64(sig + 48);
+    if (g_inspect(g)) { put64(g_inspect(g) + 32, inspect_source_fn(fnode)); }
     let f = fn_new(GH(g), get64(sig + 32));
     put64(f + 40, fn_has_text_param(fnode));
     put64(g + 272, get64(g + 272) + 1);
@@ -8411,9 +8441,9 @@ fn safe_check_params(g, f) {
     }
     if (raw) {
         g_pre(g, n_line(raw));
-        zcr_eprint("parameter of safe function ");
-        zcr_write_n(2, n_name(raw), n_namelen(raw));
-        g_done(" is a raw pointer/array; declare unsafe fn or use T[] instead");
+        g_msg(g, "parameter of safe function ");
+        g_msg_bytes(g, n_name(raw), n_namelen(raw));
+        g_done(g, " is a raw pointer/array; declare unsafe fn or use T[] instead");
     }
     return 0;
 }
@@ -8467,20 +8497,20 @@ fn c_check_decl(g, f) {
 // target and check arity once for every parsed node before lowering starts.
 fn method_arity_error(g, line, p, nl, want, got) i64 {
     g_pre(g, line);
-    zcr_eprint("method ");
-    zcr_write_n(2, p, nl);
-    zcr_eprint(" requires ");
-    zcr_eputn(want);
-    zcr_eprint(" arguments including the receiver, but ");
-    zcr_eputn(got);
-    g_done(" were provided");
+    g_msg(g, "method ");
+    g_msg_bytes(g, p, nl);
+    g_msg(g, " requires ");
+    g_msg_num(g, want);
+    g_msg(g, " arguments including the receiver, but ");
+    g_msg_num(g, got);
+    g_done(g, " were provided");
     return 0;
 }
 fn method_no_receiver(g, line, p, nl) i64 {
     g_pre(g, line);
-    zcr_eprint("function ");
-    zcr_write_n(2, p, nl);
-    g_done(" takes no parameters and cannot be called as a method");
+    g_msg(g, "function ");
+    g_msg_bytes(g, p, nl);
+    g_done(g, " takes no parameters and cannot be called as a method");
     return 0;
 }
 fn resolve_method_node(g, n) {
@@ -8709,8 +8739,8 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(p + 8, get64(lh + 16));
     put64(p + 16, 0);
     put64(p + 24, file);
-    ast_init_growing(p);
     put64(p + 56, map);
+    ast_init_growing(p);
     if (map != 0 && get64(map + 40) != 0) {
         mod_resolve(h, p, map);
     }
@@ -8753,7 +8783,10 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 288, 0);
     put64(g + 296, 0);
     put64(g + BORROW_ENTRY, 0);
+    let request = dg_request(map);
+    if (request) { put64(request + 24, p); }
     gen_program(g, prog);
+    if (request) { inspect_emit(request, prog, map, file); }
     // Measure on the real lowering path, after every label has been reserved.
     // Do not print partial results if any earlier capacity/semantic check failed.
     if (measure == 1) {

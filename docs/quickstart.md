@@ -401,6 +401,29 @@ when writing a single-line function body, as above.
 On Linux and macOS you can use `./bin/zincar check file.zcr` to check a
 program without writing an executable.
 
+## Query the compiler
+
+Use `zincar inspect ENTRY` to check a source entry and get its result as JSON.
+Add `--symbol=MODULE::FUNCTION` to find a definition or
+`--callers=MODULE::FUNCTION` to find its direct call sites. Use an unqualified
+name for a function declared outside a named module.
+
+From a checkout, try the [three-file example](../examples/inspect/app.zcr):
+
+```sh
+./bin/zincar inspect examples/inspect/app.zcr \
+  --module-source examples/inspect/reader.zcr \
+  --module-source examples/inspect/fallback.zcr \
+  --callers=reader::next
+```
+
+The result includes the two calls to `reader::next` on the same line in
+`app.zcr`, with separate columns. Change `--callers` to `--symbol` to get the
+declaration and signature. Without either option, the command reports
+whether the source passed frontend checks. A source error includes the first
+diagnostic and its original file location. See the
+[JSON contract](../spec/v0.md#machine-readable-source-inspection).
+
 ## Tests and upgrades
 
 Run `./bin/zincar test docs` on POSIX to check this page. The native

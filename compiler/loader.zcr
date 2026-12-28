@@ -75,6 +75,13 @@ fn ld_is_embedded(pp, pl) i64 {
 // ---------------------------------------------------------------------------
 
 fn ld_fail(l, path, line, msg) {
+    let request = dg_request(ld_map(l));
+    if (request) {
+        dg_json_error(request, "load", "load_error", 0, path, line, 0);
+        dg_message_begin();
+        dg_message(request, msg);
+        dg_message_end(request);
+    }
     zcr_eprint(path);
     zcr_eprint(":");
     zcr_eputn(line);
@@ -378,6 +385,14 @@ fn ld_receive(l, pp, pl, src, n) {
 
 fn ld_unreadable(l, pp, parent, line, column) {
     if (parent != 0) {
+        let request = dg_request(ld_map(l));
+        if (request) {
+            dg_json_error(request, "load", "unreadable_source", 0, parent, line, column);
+            dg_message_begin();
+            dg_message(request, "cannot read file: ");
+            dg_message(request, pp);
+            dg_message_end(request);
+        }
         zcr_eprint(parent);
         zcr_eprint(":");
         zcr_eputn(line);
@@ -776,6 +791,14 @@ fn ld_file(l, pp, pl, parent, line, column) {
             if (ld_inlist(get64(l + 80), get64(l + 88), cp, cn)) {
                 // The cycle must be stopped before expansion: once inside, seen treats the back edge as
                 // "already expanded" and silently returns empty, and the cycle becomes a quiet hole.
+                let request = dg_request(ld_map(l));
+                if (request) {
+                    dg_json_error(request, "load", "circular_include", 0, pp, ln, 0);
+                    dg_message_begin();
+                    dg_message(request, "circular include: ");
+                    dg_message(request, cp + sd_dir_len(cp, cn));
+                    dg_message_end(request);
+                }
                 zcr_eprint(pp);
                 zcr_eprint(":");
                 zcr_eputn(ln);
@@ -823,6 +846,7 @@ fn ld_file(l, pp, pl, parent, line, column) {
 // Call ld_free when no consumer still holds text or map references.
 
 fn ld_init(l) {
+    put64(ld_map(l) + (LD_STATE - 112 - 8), 0);
     put64(l + 144, 0);                   // module selection edges (map +32)
     put64(l + 152, 0);                   // module selection count (map +40)
     put64(l + 0, 0);

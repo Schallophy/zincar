@@ -108,8 +108,8 @@ fn oflush(p) {
 	}
 	return 0;
 }
-fn w(s) { zcr_write_n(2, s, zcr_strlen(s)); }
-fn wn(p, n) { zcr_write_n(2, p, n); }
+fn w(p, s) { dg_message(p_inspect(p), s); }
+fn wn(p, src, n) { dg_message_bytes(p_inspect(p), src, n); }
 // ---------------------------------------------------------------------------
 // Token access
 // ---------------------------------------------------------------------------
@@ -183,15 +183,26 @@ fn at_eof(p) { return tk_kind(tk(p, 0)) == 6; }
 // can fill the whole file), so any fixed buffer would become a "truncation" convention, and the truncation
 // rule would have to be written twice, once in each implementation. Writing in pieces has no length limit, and so no such convention.
 // ---------------------------------------------------------------------------
+fn p_inspect(p) { return dg_request(get64(p + 56)); }
+
 fn perr_begin(p, line, col) {
+	let request = p_inspect(p);
+	if (request) {
+		var phase = "parse";
+		if (get64(request + 16)) { phase = "resolve"; }
+		dg_json_error(request, phase, "syntax_error", get64(p + 56), get64(p + 24), line, col);
+	  dg_message_begin();
+	  return 0;
+	}
 	dg_pos(get64(p + 56), get64(p + 24), line);
-	w(":");
+	w(p, ":");
 	zcr_eputn(col);
-	w(": syntax error: ");
+	w(p, ": syntax error: ");
 	return 0;
 }
-fn perr_end() {
-	w("\n");
+fn perr_end(p) {
+	if (p_inspect(p)) { dg_message_end(p_inspect(p)); }
+	w(p, "\n");
 	sys_exit(1);
 	return 0;
 }
@@ -199,17 +210,17 @@ fn perr_end() {
 // printing it directly would make the two implementations (UTF-8 and raw bytes) diverge, so it is fixed to one sentence.
 fn w_tok(p) {
 	let t = tk(p, 0);
-	w(", actually read '");
+	w(p, ", actually read '");
 	if (tk_kind(t) == 6) {
-		w("end of file");
+		w(p, "end of file");
 	} else if (tk_kind(t) == 2) {
-		w("string literal");
+		w(p, "string literal");
 	} else if (tk_kind(t) == TK_FSTR) {
-		w("f-string");
+		w(p, "f-string");
 	} else {
-		wn(tk_ptr(t), tk_len(t));
+		wn(p, tk_ptr(t), tk_len(t));
 	}
-	w("'");
+	w(p, "'");
 	return 0;
 }
 // Expects 'text'ctx, actually read 'tok'
@@ -219,12 +230,12 @@ fn need_op(p, text, ctx) {
 		return 0;
 	}
 	perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-	w("Expected '");
-	w(text);
-	w("'");
-	w(ctx);
+	w(p, "Expected '");
+	w(p, text);
+	w(p, "'");
+	w(p, ctx);
 	w_tok(p);
-	perr_end();
+	perr_end(p);
 	return 0;
 }
 // Only called after a grammar production already consumed a complete
@@ -240,10 +251,10 @@ fn need_ident(p, ctx) {
 	let t = tk(p, 0);
 	if (tk_kind(t) != 3) {
 		perr_begin(p, tk_line(t), tk_col(t));
-		w("Expect identifier");
-		w(ctx);
+		w(p, "Expect identifier");
+		w(p, ctx);
 		w_tok(p);
-		perr_end();
+		perr_end(p);
 	}
 	adv(p);
 	return t;
@@ -255,7 +266,10 @@ fn need_ident(p, ctx) {
 const AST_CHUNK_LOG = 8;
 const AST_CHUNK_NODES = 1 << AST_CHUNK_LOG;
 const AST_CHUNK_MASK = AST_CHUNK_NODES - 1;
-const AST_CHUNK_BYTES = AST_CHUNK_NODES * AST_NODE_BYTES;
+// Inspect adds private source metadata to parsed nodes only. The ordinary
+// node prefix and all synthetic nodes retain the existing layout.
+fn ast_node_bytes(p) { return AST_NODE_BYTES + 24 * (p_inspect(p) != 0); }
+fn ast_chunk_bytes(p) { return AST_CHUNK_NODES * ast_node_bytes(p); }
 const AST_CONTEXT_BYTES = 168;
 // Grow only the directory of pointers; existing syntax pages never move.
 const AST_DIR_INITIAL = 64;
@@ -296,11 +310,11 @@ fn ast_reserve(p, count) {
 fn ast_error(p, msg) {
 	let t = tk(p, 0);
 	perr_begin(p, tk_line(t), tk_col(t));
-	w(msg);
-	perr_end();
+	w(p, msg);
+	perr_end(p);
 }
 fn ast_grow(p, count) {
-	let mem = sys_mem_alloc(AST_CHUNK_BYTES);
+	let mem = sys_mem_alloc(ast_chunk_bytes(p));
 	if (mem <= 0) { ast_error(p, "cannot allocate AST chunk"); }
 	put64(get64(p + 112) + (count >> AST_CHUNK_LOG) * 8, mem);
 	put64(p + 32, mem);
@@ -310,7 +324,7 @@ fn ast_release(p) {
 	let count = (get64(p + 40) + AST_CHUNK_MASK) >> AST_CHUNK_LOG;
 	let dir = get64(p + 112);
 	for (var i = 0; i < count; i = i + 1) {
-		sys_mem_free(get64(dir + i * 8), AST_CHUNK_BYTES);
+		sys_mem_free(get64(dir + i * 8), ast_chunk_bytes(p));
 	}
 	sys_mem_free(dir, get64(p + 128));
 	if (get64(p + 64) != 0 && sys_mem_free(get64(p + 64), get64(p + 160)) != 0) {
@@ -320,7 +334,7 @@ fn ast_release(p) {
 }
 // The encoding is a node ordinal, independent of memory addresses. A
 // parsed bound usually ends in the current chunk, so probe newest first.
-fn ast_index(p, node) {
+fn ast_find_index(p, node) {
 	let count = get64(p + 40);
 	let dir = get64(p + 112);
 	var i = (count + AST_CHUNK_MASK) >> AST_CHUNK_LOG;
@@ -328,24 +342,29 @@ fn ast_index(p, node) {
 		i = i - 1;
 		let base = get64(dir + i * 8);
 		let off = node - base;
-		if (off >= 0 && off < AST_CHUNK_BYTES && off % AST_NODE_BYTES == 0) {
-			let id = i * AST_CHUNK_NODES + off / AST_NODE_BYTES;
+		if (off >= 0 && off < ast_chunk_bytes(p) && off % ast_node_bytes(p) == 0) {
+			let id = i * AST_CHUNK_NODES + off / ast_node_bytes(p);
 			if (id < count) { return id; }
 		}
 	}
-	ast_error(p, "invalid AST bound node");
+   return -1;
+}
+fn ast_index(p, node) {
+    let id = ast_find_index(p, node);
+    if (id < 0) { ast_error(p, "invalid AST bound node"); }
+    return id;
 }
 fn ast_at(p, id) {
 	if (id < 0 || id >= get64(p + 40)) { ast_error(p, "invalid AST bound index"); }
 	let chunk = get64(get64(p + 112) + (id >> AST_CHUNK_LOG) * 8);
-	return chunk + (id & AST_CHUNK_MASK) * AST_NODE_BYTES;
+	return chunk + (id & AST_CHUNK_MASK) * ast_node_bytes(p);
 }
 fn nd_new(p, kind) {
 	let count = get64(p + 40);
 	if (count >= get64(p + 48)) { ast_reserve(p, count); }
 	if ((count & AST_CHUNK_MASK) == 0) { ast_grow(p, count); }
 	let n = get64(p + 32);
-	put64(p + 32, n + AST_NODE_BYTES);
+	put64(p + 32, n + ast_node_bytes(p));
 	put64(p + 40, count + 1);
 	put64(n + 0, kind);
 	put64(n + 8, 0);
@@ -355,6 +374,7 @@ fn nd_new(p, kind) {
 	put64(n + 40, 0);
 	put64(n + 48, 0);
 	put64(n + 56, 0);
+	if (p_inspect(p)) { zcr_memset(n + 64, 0, 24); }
 	return n;
 }
 fn nd_set_name(n, ptr, len) {
@@ -401,8 +421,8 @@ fn parse_block(p) {
 	while (!at_op(p, "}")) {
 		if (at_eof(p)) {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("Code block is not closed (missing })");
-			perr_end();
+			w(p, "Code block is not closed (missing })");
+			perr_end(p);
 		}
 		tail = nd_append(blk, tail, parse_stmt(p));
 	}
@@ -439,10 +459,10 @@ fn struct_add(p, ptr, len) {
 	let existing = struct_find(p, ptr, len);
 	if (existing >= 0) {
 		perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-		w("struct ");
-		wn(ptr, len);
-		w(" duplicate definition");
-		perr_end();
+		w(p, "struct ");
+		wn(p, ptr, len);
+		w(p, " duplicate definition");
+		perr_end(p);
 	}
 	let n = get64(p + 72);
 	// Declaration nodes encode the named-type identity in their low 32
@@ -530,8 +550,8 @@ fn cfn_intern(p, desc) {
 	let id = get64(p + 144);
 	if (id >= C_FNTYPE_MAX) {
 		perr_begin(p, get64(desc + 8), 1);
-		w("too many distinct C function pointer types (limit 64)");
-		perr_end();
+		w(p, "too many distinct C function pointer types (limit 64)");
+		perr_end(p);
 	}
 	put64(desc + 56, id);
 	put64(desc + 40, get64(p + 136));
@@ -707,8 +727,8 @@ fn enum_arguments(p, t, tc) {
 }
 fn enum_error(p, t, msg) {
 	perr_begin(p, tk_line(t), tk_col(t));
-	w(msg);
-	perr_end();
+	w(p, msg);
+	perr_end(p);
 }
 fn no_enum(p, t, c) {
 	if (is_enum(c)) { enum_error(p, t, "enum cannot be a pointer target, field or element"); }
@@ -741,8 +761,8 @@ fn parse_array_bound(p) {
 		let len = tk_val(nt);
 		if (len < 1 || len > ARRAY_LENGTH_MAX) {
 			perr_begin(p, tk_line(nt), tk_col(nt));
-			w("array length must be positive and representable in the type code");
-			perr_end();
+			w(p, "array length must be positive and representable in the type code");
+			perr_end(p);
 		}
 		adv(p);
 		return len;
@@ -765,14 +785,14 @@ fn parse_view_type(p, b, bt, ro) i64 {
     no_enum(p, bt, b);
     if (b == 0) {
         perr_begin(p, tk_line(bt), tk_col(bt));
-        w("Unknown type ");
-        wn(tk_ptr(bt), tk_len(bt));
-        perr_end();
+        w(p, "Unknown type ");
+        wn(p, tk_ptr(bt), tk_len(bt));
+        perr_end(p);
     }
     if ((b & 15) == 10) {
         perr_begin(p, tk_line(bt), tk_col(bt));
-        w("struct is not yet supported for slice elements");
-        perr_end();
+        w(p, "struct is not yet supported for slice elements");
+        perr_end(p);
     }
     var perm = 0;
     if (ro == 0) { perm = SLICE_RW; }
@@ -785,8 +805,8 @@ fn parse_type(p) {
 		tk_is_text(tk(p, 2), "fn")) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("C declarations require emit-c-abi");
-			perr_end();
+			w(p, "C declarations require emit-c-abi");
+			perr_end(p);
 		}
 		return parse_c_fnptr_type(p);
 	}
@@ -805,14 +825,14 @@ fn parse_type(p) {
         if (at_op1(p, "]")) {
             let old = tk(p, 0);
             perr_begin(p, tk_line(old), tk_col(old));
-            w("slice syntax is T[] or readonly T[]");
-            perr_end();
+            w(p, "slice syntax is T[] or readonly T[]");
+            perr_end(p);
         }
         if (ro) {
             let rt = tk(p, 0);
             perr_begin(p, tk_line(rt), tk_col(rt));
-            w("readonly applies to a view type T[], not a fixed array");
-				perr_end();
+            w(p, "readonly applies to a view type T[], not a fixed array");
+				perr_end(p);
 			}
 			adv(p);
 		let len = parse_array_bound(p);
@@ -820,9 +840,9 @@ fn parse_type(p) {
 		let bt = tk(p, 0);
 		if (tk_kind(bt) != 3) {
 			perr_begin(p, tk_line(bt), tk_col(bt));
-			w("Expected element type name");
+			w(p, "Expected element type name");
 			w_tok(p);
-			perr_end();
+			perr_end(p);
 		}
 		if (tk_is_text(bt, "f32") || tk_is_text(bt, "f64")) {
 			adv(p);
@@ -838,14 +858,14 @@ fn parse_type(p) {
 		no_enum(p, bt, b);
 		if (b == 0) {
 			perr_begin(p, tk_line(bt), tk_col(bt));
-			w("Unknown type ");
-			wn(tk_ptr(bt), tk_len(bt));
-			perr_end();
+			w(p, "Unknown type ");
+			wn(p, tk_ptr(bt), tk_len(bt));
+			perr_end(p);
 		}
 		if ((b & 15) == 10) {
 			perr_begin(p, tk_line(bt), tk_col(bt));
-			w("struct array elements not yet supported (only pointer fields are implemented)");
-			perr_end();
+			w(p, "struct array elements not yet supported (only pointer fields are implemented)");
+			perr_end(p);
 		}
 		adv(p);
 		// The encoding: bit8 = the array flag, bit9+ = the length, the low 4 bits = the element base type.
@@ -858,27 +878,27 @@ fn parse_type(p) {
 	}
 	if (depth > 15) {
 		perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-		w("pointer depth too deep (limit 15)");
-		perr_end();
+		w(p, "pointer depth too deep (limit 15)");
+		perr_end(p);
 	}
     if (ro && depth > 0) {
         let rt = tk(p, 0);
         perr_begin(p, tk_line(rt), tk_col(rt));
-        w("readonly applies to a view type T[], not a pointer");
-        perr_end();
+        w(p, "readonly applies to a view type T[], not a pointer");
+        perr_end(p);
     }
 	let t = tk(p, 0);
 	if (tk_kind(t) != 3) {
 		perr_begin(p, tk_line(t), tk_col(t));
-		w("expected type name");
+		w(p, "expected type name");
 		w_tok(p);
-		perr_end();
+		perr_end(p);
 	}
 	if (tk_is_text(t, "cstr") || tk_is_text(t, "cbytes") || tk_is_text(t, "cstrs")) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(t), tk_col(t));
-			w("C declarations require emit-c-abi");
-			perr_end();
+			w(p, "C declarations require emit-c-abi");
+			perr_end(p);
 		}
         if (depth) {
             param_error(p, t, "C pointer handles do not take *");
@@ -920,8 +940,8 @@ fn parse_type(p) {
 	if (depth >= 1 && (tk_is_text(t, "f32") || tk_is_text(t, "f64")) && !type_base_here(p, t)) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(t), tk_col(t));
-			w("C float pointers require emit-c-abi");
-			perr_end();
+			w(p, "C float pointers require emit-c-abi");
+			perr_end(p);
 		}
 		let is32 = tk_is_text(t, "f32");
 		adv(p);
@@ -937,9 +957,9 @@ fn parse_type(p) {
 	}
 	if (b == 0) {
 		perr_begin(p, tk_line(t), tk_col(t));
-		w("Unknown type ");
-		wn(tk_ptr(t), tk_len(t));
-		perr_end();
+		w(p, "Unknown type ");
+		wn(p, tk_ptr(t), tk_len(t));
+		perr_end(p);
 	}
 	adv(p);
     if (is_enum(b) && enum_binders(p, b)) {
@@ -952,8 +972,8 @@ fn parse_type(p) {
         let lbr = adv(p);
         if (!at_op(p, "]")) {
             perr_begin(p, tk_line(lbr), tk_col(lbr));
-            w("view type suffix must be []");
-            perr_end();
+            w(p, "view type suffix must be []");
+            perr_end(p);
         }
         adv(p);
         return parse_view_type(p, b, t, ro);
@@ -961,8 +981,8 @@ fn parse_type(p) {
     if (ro) {
         let rt = tk(p, 0);
         perr_begin(p, tk_line(rt), tk_col(rt));
-        w("readonly requires a view type T[]");
-        perr_end();
+        w(p, "readonly requires a view type T[]");
+        perr_end(p);
     }
     if (depth > 0) {
         no_enum(p, t, b);
@@ -976,8 +996,8 @@ fn parse_initializer(p, ann) {
 	let t = adv(p);
 	if (is_named(ann) || (ann & 256) == 0 || (ann >> 9) == 0) {
 		perr_begin(p, tk_line(t), tk_col(t));
-		w("array initializer requires an explicit [N]T binding");
-		perr_end();
+		w(p, "array initializer requires an explicit [N]T binding");
+		perr_end(p);
 	}
 	let init = nd_new(p, 35);
 	put64(init + 8, tk_line(t));
@@ -997,12 +1017,12 @@ const AST_TRY_BIND = 48;
 const AST_METHOD = 54;
 fn short_binding_error(p, name, colon) {
     perr_begin(p, tk_line(colon), tk_col(colon));
-    w("short ':=' declaration is no longer supported; use 'let ");
-    wn(tk_ptr(name), tk_len(name));
-    w(" = ...;' for an immutable binding or 'var ");
-    wn(tk_ptr(name), tk_len(name));
-    w(" = ...;' for a mutable local");
-    perr_end();
+    w(p, "short ':=' declaration is no longer supported; use 'let ");
+    wn(p, tk_ptr(name), tk_len(name));
+    w(p, " = ...;' for an immutable binding or 'var ");
+    wn(p, tk_ptr(name), tk_len(name));
+    w(p, " = ...;' for a mutable local");
+    perr_end(p);
     return 0;
 }
 fn parse_binding(p) {
@@ -1096,9 +1116,9 @@ const AST_FOR_RANGE = 52;
 fn range_syntax_error(p, msg) {
 	let t = tk(p, 0);
 	perr_begin(p, tk_line(t), tk_col(t));
-	w(msg);
+	w(p, msg);
 	w_tok(p);
-	perr_end();
+	perr_end(p);
 }
 fn parse_for_range(p, line) {
 	let name = need_ident(p, "(range loop index)");
@@ -1155,8 +1175,8 @@ fn parse_for(p) {
 		}
 		if (get64(init) == AST_TRY_BIND) {
 			perr_begin(p, tk_line(initializer), tk_col(initializer));
-			w("? is not allowed in a for initializer");
-			perr_end();
+			w(p, "? is not allowed in a for initializer");
+			perr_end(p);
 		}
 	}
 	var cond = 0;
@@ -1178,9 +1198,9 @@ fn parse_for(p) {
 		let lhs = parse_expr(p);
 		if (!is_chain_assign(p, lhs)) {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("for step must be an assignment (e.g. i = i + 1)");
+			w(p, "for step must be an assignment (e.g. i = i + 1)");
 			w_tok(p);
-			perr_end();
+			perr_end(p);
 		}
 		step = parse_chain_assign(p, lhs, 0);
 	}
@@ -1210,15 +1230,15 @@ fn parse_switch(p) {
 	while (!at_op(p, "}")) {
 		if (at_eof(p)) {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("switch is not closed (missing })");
-			perr_end();
+			w(p, "switch is not closed (missing })");
+			perr_end(p);
 		}
 		if (at_kw(p, "case")) {
 			let ck = adv(p);
 			if (seen_def != 0) {
 				perr_begin(p, tk_line(ck), tk_col(ck));
-				w("default must be the last branch");
-				perr_end();
+				w(p, "default must be the last branch");
+				perr_end(p);
 			}
 			let cv = parse_expr(p);
 			let c = nd_new(p, 30);
@@ -1236,8 +1256,8 @@ fn parse_switch(p) {
 			let dk = adv(p);
 			if (seen_def != 0) {
 				perr_begin(p, tk_line(dk), tk_col(dk));
-				w("duplicate default");
-				perr_end();
+				w(p, "duplicate default");
+				perr_end(p);
 			}
 			let blk = parse_block(p);
 			let d = nd_new(p, 31);
@@ -1247,16 +1267,16 @@ fn parse_switch(p) {
 			seen_def = 1;
 		} else {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("only case or default is allowed in switch");
+			w(p, "only case or default is allowed in switch");
 			w_tok(p);
-			perr_end();
+			perr_end(p);
 		}
 	}
 	need_op(p, "}", "(switch body)");
 	if (ncase == 0) {
 		perr_begin(p, tk_line(kw), tk_col(kw));
-		w("switch requires at least one case");
-		perr_end();
+		w(p, "switch requires at least one case");
+		perr_end(p);
 	}
 	return n;
 }
@@ -1380,9 +1400,9 @@ fn parse_assign(p, semi) {
 			base = m;
 			if (!at_op(p, ".")) {
 				perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-				w("expected '=' (field assignment)");
+				w(p, "expected '=' (field assignment)");
 				w_tok(p);
-				perr_end();
+				perr_end(p);
 			}
 		}
 	}
@@ -1426,8 +1446,8 @@ fn parse_stmt(p) {
 		let ut = adv(p);
 		if (!at_op(p, "{")) {
 			perr_begin(p, tk_line(ut), tk_col(ut));
-			w("unsafe must be followed by a block { ... }");
-			perr_end();
+			w(p, "unsafe must be followed by a block { ... }");
+			perr_end(p);
 		}
 		let blk = parse_block(p);
 		put64(blk + 48, 1);          // the unsafe block flag, used by codegen to switch the context
@@ -1500,8 +1520,8 @@ fn parse_stmt(p) {
 	let e = parse_expr(p);
 	if (get64(e) == AST_METHOD && (at_op(p, "=") || compound_op(p) != 0)) {
 		perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-		w("method call is not an assignable lvalue");
-		perr_end();
+		w(p, "method call is not an assignable lvalue");
+		perr_end(p);
 	}
 	if (is_chain_assign(p, e)) { return parse_chain_assign(p, e, 1); }
 	end_stmt(p, "(end of expression statement)");
@@ -1547,10 +1567,10 @@ fn parse_lit_signed_fits(suf, v) {
 }
 fn parse_lit_range_error(p, t) {
 	perr_begin(p, tk_line(t), tk_col(t));
-	w("integer literal ");
-	wn(tk_ptr(t), tk_len(t));
-	w(" is out of range");
-	perr_end();
+	w(p, "integer literal ");
+	wn(p, tk_ptr(t), tk_len(t));
+	w(p, " is out of range");
+	perr_end(p);
 	return 0;
 }
 fn parse_lit_prefix(p, i0, npre, primtok, base) i64 {
@@ -1636,15 +1656,15 @@ fn parse_expr(p) {
 	if (at_kw(p, "if")) {
 		let at = tk(p, 0);
 		perr_begin(p, tk_line(at), tk_col(at));
-		w("conditional expression condition cannot contain another unparenthesized conditional; parenthesize it");
-		perr_end();
+		w(p, "conditional expression condition cannot contain another unparenthesized conditional; parenthesize it");
+		perr_end(p);
 	}
 	if (!at_kw(p, "else")) {
 		let at = tk(p, 0);
 		perr_begin(p, tk_line(at), tk_col(at));
-		w("conditional expression requires 'else' after its condition");
+		w(p, "conditional expression requires 'else' after its condition");
 		w_tok(p);
-		perr_end();
+		perr_end(p);
 	}
 	adv(p);
 	let other = parse_expr(p);
@@ -1717,8 +1737,8 @@ fn parse_fstring(p, start) {
 		let ft = tk(p, 0);
 		if (tk_kind(ft) != TK_FSTR) {
 			perr_begin(p, tk_line(ft), tk_col(ft));
-			w("Expected f-string text");
-			perr_end();
+			w(p, "Expected f-string text");
+			perr_end(p);
 		}
 		adv(p);
 		let blen = get64(ft + 56);
@@ -1733,42 +1753,42 @@ fn parse_fstring(p, start) {
 		let open = tk(p, 0);
 		if (tk_kind(open) != 5 || !tk_is_text(open, "{")) {
 			perr_begin(p, tk_line(open), tk_col(open));
-			w("Expected '{' after f-string text");
-			perr_end();
+			w(p, "Expected '{' after f-string text");
+			perr_end(p);
 		}
 		adv(p);
 		let close = tk(p, 0);
 		if (tk_kind(close) == 5 && tk_is_text(close, "}")) {
 			perr_begin(p, tk_line(open), tk_col(open));
-			w("f-string placeholder must contain an expression");
-			perr_end();
+			w(p, "f-string placeholder must contain an expression");
+			perr_end(p);
 		}
 		let expr = parse_expr(p);
 		let at = tk(p, 0);
 		if (tk_kind(at) == 5 && tk_is_text(at, ":")) {
 			perr_begin(p, tk_line(at), tk_col(at));
-			w("format specifiers are not supported in f-strings");
-			perr_end();
+			w(p, "format specifiers are not supported in f-strings");
+			perr_end(p);
 		}
 		if (tk_kind(at) == 5 && tk_is_text(at, "!")) {
 			perr_begin(p, tk_line(at), tk_col(at));
-			w("format conversions are not supported in f-strings");
-			perr_end();
+			w(p, "format conversions are not supported in f-strings");
+			perr_end(p);
 		}
 		if (tk_kind(at) != 5 || !tk_is_text(at, "}")) {
 			perr_begin(p, tk_line(at), tk_col(at));
-			w("Expected '}' to close f-string placeholder");
+			w(p, "Expected '}' to close f-string placeholder");
 			w_tok(p);
-			perr_end();
+			perr_end(p);
 		}
 		adv(p);
 		tail = nd_append(node, tail, expr);
 		let next = tk(p, 0);
 		if (tk_kind(next) != TK_FSTR) {
 			perr_begin(p, tk_line(next), tk_col(next));
-			w("Expected f-string text after '}'");
+			w(p, "Expected f-string text after '}'");
 			w_tok(p);
-			perr_end();
+			perr_end(p);
 		}
 	}
 	return node;
@@ -2062,8 +2082,8 @@ fn parse_primary(p, bare_cond) {
 	} else if (k == TK_FLOAT) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(t), tk_col(t));
-			w("float literals require emit-c-abi");
-			perr_end();
+			w(p, "float literals require emit-c-abi");
+			perr_end(p);
 		}
 		adv(p);
 		let n = nd_new(p, AST_FLOAT);
@@ -2084,8 +2104,8 @@ fn parse_primary(p, bare_cond) {
 		(tk_is_text(t, "alignof") || tk_is_text(t, "_Alignof")) && at_op1(p, "(")) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(t), tk_col(t));
-			w("C layout queries require emit-c-abi");
-			perr_end();
+			w(p, "C layout queries require emit-c-abi");
+			perr_end(p);
 		}
 		adv(p);
 		need_op(p, "(", "(type of alignof)");
@@ -2098,8 +2118,8 @@ fn parse_primary(p, bare_cond) {
 	} else if (k == 3 && tk_is_text(t, "offsetof") && at_op1(p, "(")) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(t), tk_col(t));
-			w("C layout queries require emit-c-abi");
-			perr_end();
+			w(p, "C layout queries require emit-c-abi");
+			perr_end(p);
 		}
 		adv(p);
 		need_op(p, "(", "(type of offsetof)");
@@ -2118,8 +2138,8 @@ fn parse_primary(p, bare_cond) {
 	} else if (k == 3 && tk_is_text(t, "c_fncast") && at_op1(p, "(")) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(t), tk_col(t));
-			w("C function-pointer casts require emit-c-abi");
-			perr_end();
+			w(p, "C function-pointer casts require emit-c-abi");
+			perr_end(p);
 		}
 		adv(p);
 		need_op(p, "(", "(C function-pointer cast arguments)");
@@ -2138,8 +2158,8 @@ fn parse_primary(p, bare_cond) {
 	} else if (k == 3 && tk_is_text(t, "c_ptrcast") && at_op1(p, "(")) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(t), tk_col(t));
-			w("C pointer casts require emit-c-abi");
-			perr_end();
+			w(p, "C pointer casts require emit-c-abi");
+			perr_end(p);
 		}
 		adv(p);
 		need_op(p, "(", "(C pointer cast arguments)");
@@ -2178,6 +2198,7 @@ fn parse_primary(p, bare_cond) {
 			need_op(p, "(", "(arguments)");
 			let call = nd_new(p, kind);
 			put64(call + 8, tk_line(t));
+			if (p_inspect(p)) { put64(call + 64, tk_col(t)); }
 			put64(call + 48, tc);
 			nd_set_name(call, tk_ptr(name), tk_len(name));
 			if (!at_op(p, ")")) {
@@ -2223,8 +2244,8 @@ fn parse_primary(p, bare_cond) {
 		while (!at_op(p, "]")) {
 			if (at_eof(p)) {
 				perr_begin(p, tk_line(lb), tk_col(lb));
-				w("array initializer not closed (missing ])");
-				perr_end();
+				w(p, "array initializer not closed (missing ])");
+				perr_end(p);
 			}
 			nd_child(init, parse_expr(p));
 			if (eat_op(p, ",") == 0) { break; }
@@ -2237,9 +2258,9 @@ fn parse_primary(p, bare_cond) {
 		need_op(p, ")", "(parenthesized expression)");
 	} else {
 		perr_begin(p, tk_line(t), tk_col(t));
-		w("Expected expression");
+		w(p, "Expected expression");
 		w_tok(p);
-		perr_end();
+		perr_end(p);
 		return 0;
 	}
 	// The postfix chain applies to every primary expression: `.field` / `[index]` / `[a..b]`.
@@ -2255,6 +2276,7 @@ fn parse_primary(p, bare_cond) {
 			if (at_op(p, "(")) {
 				let m = nd_new(p, AST_METHOD);
 				put64(m + 8, tk_line(ft));
+				if (p_inspect(p)) { put64(m + 64, tk_col(ft)); }
 				nd_set_name(m, tk_ptr(ft), tk_len(ft));
 				nd_child(m, base);
 				adv(p);
@@ -2335,8 +2357,8 @@ fn cft_intern(p, line, elem, raw) {
 	let id = get64(prog + 24);
 	if (id >= C_CFT_MAX) {
 		perr_begin(p, line, 1);
-		w("too many C array field types (limit 256)");
-		perr_end();
+		w(p, "too many C array field types (limit 256)");
+		perr_end(p);
 	}
 	let n = nd_new(p, AST_C_FARRAY);
 	put64(n + 8, id);
@@ -2419,9 +2441,9 @@ fn parse_c_field_element(p, owner) {
 	}
 	if (tk_kind(t) != 3) {
 		perr_begin(p, tk_line(t), tk_col(t));
-		w("Expected C field type name");
+		w(p, "Expected C field type name");
 		w_tok(p);
-		perr_end();
+		perr_end(p);
 	}
 	if (tk_is_text(t, "f32") || tk_is_text(t, "f64")) {
 		adv(p);
@@ -2442,9 +2464,9 @@ fn parse_c_field_element(p, owner) {
 	let b = type_base(p, t);
 	if (b == 0) {
 		perr_begin(p, tk_line(t), tk_col(t));
-		w("Unknown C field type ");
-		wn(tk_ptr(t), tk_len(t));
-		perr_end();
+		w(p, "Unknown C field type ");
+		wn(p, tk_ptr(t), tk_len(t));
+		perr_end(p);
 	}
 	if (is_enum(b)) { param_error(p, t, "C aggregate fields cannot use enum types"); }
 	adv(p);
@@ -2571,10 +2593,10 @@ fn parse_c_field(p, s, sid, is_union) i64 {
 	}
 	if (param_dup(get64(s + 32), tk_ptr(ft), tk_len(ft))) {
 		perr_begin(p, tk_line(ft), tk_col(ft));
-		w("field ");
-		wn(tk_ptr(ft), tk_len(ft));
-		w(" duplicate");
-		perr_end();
+		w(p, "field ");
+		wn(p, tk_ptr(ft), tk_len(ft));
+		w(p, " duplicate");
+		perr_end(p);
 	}
 	need_op(p, ":", "(C field type)");
 	let tc = parse_c_field_type(p, sid);
@@ -2588,9 +2610,9 @@ fn parse_c_field(p, s, sid, is_union) i64 {
 		adv(p);
 	} else if (!at_op(p, "}")) {
 		perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-		w("A ',' or ';' is required between C fields");
+		w(p, "A ',' or ';' is required between C fields");
 		w_tok(p);
-		perr_end();
+		perr_end(p);
 	}
 	let f = nd_new(p, 23);
 	put64(f + 8, tk_line(ft));
@@ -2636,8 +2658,8 @@ fn parse_c_aggregate(p, tag, kw, is_union, init_flags) {
 		}
 		if (at_eof(p)) {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("C aggregate field table not closed (missing })");
-			perr_end();
+			w(p, "C aggregate field table not closed (missing })");
+			perr_end(p);
 		}
 		flex_seen = parse_c_field(p, s, sid, is_union);
 		count = count + 1;
@@ -2673,8 +2695,8 @@ fn parse_c_enum(p, tag) {
 	while (!at_op(p, "}")) {
 		if (at_eof(p)) {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("C enum constant list not closed (missing })");
-			perr_end();
+			w(p, "C enum constant list not closed (missing })");
+			perr_end(p);
 		}
 		let vt = need_ident(p, "(C enum constant)");
 		if (param_dup(get64(n + 32), tk_ptr(vt), tk_len(vt))) {
@@ -2703,14 +2725,14 @@ fn parse_c_decl(p, hosted) {
 	let tag = adv(p);
 	if (!hosted) {
 		perr_begin(p, tk_line(tag), tk_col(tag));
-		w("C declarations require emit-c-abi");
-		perr_end();
+		w(p, "C declarations require emit-c-abi");
+		perr_end(p);
 	}
 	let abi = adv(p);
 	if (tk_kind(abi) != 2 || !tk_is_text(abi, "C")) {
 		perr_begin(p, tk_line(abi), tk_col(abi));
-		w("expected the C ABI string followed by fn or unsafe fn");
-		perr_end();
+		w(p, "expected the C ABI string followed by fn or unsafe fn");
+		perr_end(p);
 	}
 	var lead_attrs = parse_c_attrs(p, 0);
 	if (at_kw(p, "struct")) {
@@ -2729,8 +2751,8 @@ fn parse_c_decl(p, hosted) {
 	if (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "opaque")) {
 		if (!tk_is_text(tag, "extern")) {
 			perr_begin(p, tk_line(tag), tk_col(tag));
-			w("opaque C types are declared with extern, not export");
-			perr_end();
+			w(p, "opaque C types are declared with extern, not export");
+			perr_end(p);
 		}
 		adv(p);
 		let nt = need_ident(p, "(opaque type name)");
@@ -2746,8 +2768,8 @@ fn parse_c_decl(p, hosted) {
 	if (explicit) { adv(p); }
 	if (!at_kw(p, "fn")) {
 		perr_begin(p, tk_line(abi), tk_col(abi));
-		w("expected the C ABI string followed by fn or unsafe fn");
-		perr_end();
+		w(p, "expected the C ABI string followed by fn or unsafe fn");
+		perr_end(p);
 	}
 	// Legacy scalar imports are internally unsafe without a keyword (2).
 	if (tk_is_text(tag, "extern")) {
@@ -2761,8 +2783,8 @@ const FN_TEMPLATE = 43;
 const TYPE_PARAM = 12;
 fn param_error(p, token, msg) {
 	perr_begin(p, tk_line(token), tk_col(token));
-	w(msg);
-	perr_end();
+	w(p, msg);
+	perr_end(p);
 }
 fn signature_type(p, binder) {
 	let t = tk(p, 0);
@@ -2944,10 +2966,10 @@ fn parse_mutable_value(p, fnode) {
 	if (tk_is_text(t, "mut")) { param_error(p, t, "repeated mut parameter prefix"); }
 	if (param_dup(get64(fnode + 32), tk_ptr(t), tk_len(t))) {
 		perr_begin(p, tk_line(t), tk_col(t));
-		w("parameter ");
-		wn(tk_ptr(t), tk_len(t));
-		w(" duplicate");
-		perr_end();
+		w(p, "parameter ");
+		wn(p, tk_ptr(t), tk_len(t));
+		w(p, " duplicate");
+		perr_end(p);
 	}
 	if (!eat_op(p, ":")) { param_error(p, t, "mutable value parameter requires an explicit integer scalar type"); }
 	let at = tk(p, 0);
@@ -2956,16 +2978,16 @@ fn parse_mutable_value(p, fnode) {
 	if (tk_kind(at) != 3 || tc < 1 || tc > 8) {
 		if (tk_kind(at) == 3 && is_record(tc)) {
 			perr_begin(p, tk_line(at), tk_col(at));
-			w("'mut name: Type' declares a mutable value parameter (a local copy, integer scalar only); record type '");
-			wn(tk_ptr(at), tk_len(at));
-			w("' is not allowed there. To borrow a record, write '");
-			wn(tk_ptr(t), tk_len(t));
-			w(": mut ");
-			wn(tk_ptr(at), tk_len(at));
-			w("' and pass 'mut ");
-			wn(tk_ptr(t), tk_len(t));
-			w("' at the call site");
-			perr_end();
+			w(p, "'mut name: Type' declares a mutable value parameter (a local copy, integer scalar only); record type '");
+			wn(p, tk_ptr(at), tk_len(at));
+			w(p, "' is not allowed there. To borrow a record, write '");
+			wn(p, tk_ptr(t), tk_len(t));
+			w(p, ": mut ");
+			wn(p, tk_ptr(at), tk_len(at));
+			w(p, "' and pass 'mut ");
+			wn(p, tk_ptr(t), tk_len(t));
+			w(p, "' at the call site");
+			perr_end(p);
 		}
 		param_error(p, at, "mutable value parameter requires an explicit integer scalar type");
 	}
@@ -3033,10 +3055,10 @@ fn parse_fn(p, uns, decl_kind) {
 			let pt = need_ident(p, "(parameter name)");
 			if (param_dup(get64(fnode + 32), tk_ptr(pt), tk_len(pt))) {
 				perr_begin(p, tk_line(pt), tk_col(pt));
-				w("parameter ");
-				wn(tk_ptr(pt), tk_len(pt));
-				w(" duplicate");
-				perr_end();
+				w(p, "parameter ");
+				wn(p, tk_ptr(pt), tk_len(pt));
+				w(p, " duplicate");
+				perr_end(p);
 			}
 			let pn = nd_new(p, 3);
 			put64(pn + 8, tk_line(pt));
@@ -3088,16 +3110,22 @@ fn parse_fn(p, uns, decl_kind) {
 	// Top bit marks unsafe, next bit marks a standard std.io module function;
 	// the return type is always read through fn_ret.
 	put64(fnode + 48, rt | (get64(fnode + 48) & (1 << 61)) | (stdio << 62) | (u << 63));
+	if (p_inspect(p)) {
+		put64(fnode + 64, tk_col(kw) | (((tk_suffix(nt) & 255) == 2) << 32));
+		put64(fnode + 72, tk_ptr(kw));
+		let after = tk(p, 0);
+		put64(fnode + 80, tk_ptr(after));
+	}
 	if (kind == AST_C_IMPORT) {
 		end_stmt(p, "(external C declaration has no body)");
 		return fnode;
 	}
 	if (!at_op(p, "{")) {
 		perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-		w("function ");
-		wn(tk_ptr(nt), tk_len(nt));
-		w(" Missing function body { ... }");
-		perr_end();
+		w(p, "function ");
+		wn(p, tk_ptr(nt), tk_len(nt));
+		w(p, " Missing function body { ... }");
+		perr_end(p);
 	}
 	put64(fnode + 56, parse_block(p));
 	put64(p + 104, 0);
@@ -3162,8 +3190,8 @@ fn parse_struct(p) {
 	while (!at_op(p, "}")) {
 		if (at_eof(p)) {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("Struct field table not closed (missing })");
-			perr_end();
+			w(p, "Struct field table not closed (missing })");
+			perr_end(p);
 		}
 		let ft = need_ident(p, "(field name)");
 		var q = get64(s + 32);
@@ -3171,10 +3199,10 @@ fn parse_struct(p) {
 			if (get64(q + 24) == tk_len(ft) &&
 				zcr_strncmp(get64(q + 16), tk_ptr(ft), tk_len(ft)) == 0) {
 				perr_begin(p, tk_line(ft), tk_col(ft));
-				w("field ");
-				wn(tk_ptr(ft), tk_len(ft));
-				w(" duplicate");
-				perr_end();
+				w(p, "field ");
+				wn(p, tk_ptr(ft), tk_len(ft));
+				w(p, " duplicate");
+				perr_end(p);
 			}
 			q = get64(q + 40);
 		}
@@ -3197,9 +3225,9 @@ fn parse_struct(p) {
 			adv(p);
 		} else if (!at_op(p, "}")) {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("A ',' or ';' is required between fields");
+			w(p, "A ',' or ';' is required between fields");
 			w_tok(p);
-			perr_end();
+			perr_end(p);
 		}
 		let f = nd_new(p, 23);
 		put64(f + 8, tk_line(ft));
@@ -3413,23 +3441,23 @@ fn parse_program(p, hosted) {
 			let ut = adv(p);
 			if (!at_kw(p, "fn")) {
 				perr_begin(p, tk_line(ut), tk_col(ut));
-				w("The token after 'unsafe' must be 'fn'");
-				perr_end();
+				w(p, "The token after 'unsafe' must be 'fn'");
+				perr_end(p);
 			}
 			tail = nd_append(prog, tail, parse_fn(p, 1, 2));
 		} else if (at_kw(p, "fn")) {
 			tail = nd_append(prog, tail, parse_fn(p, tk_val(tk(p, 0)) != 0, 2));
 		} else {
 			perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-			w("Top level allows only struct / fn / unsafe fn and const / var");
+			w(p, "Top level allows only struct / fn / unsafe fn and const / var");
 			w_tok(p);
-			perr_end();
+			perr_end(p);
 		}
 	}
 	if (get64(prog + 32) == 0) {
 		perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-		w("The file contains no functions");
-		perr_end();
+		w(p, "The file contains no functions");
+		perr_end(p);
 	}
 	return prog;
 }

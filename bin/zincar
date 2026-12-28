@@ -1670,6 +1670,7 @@ usage: zincar <file.zcr> [-o out] [--target=T] [--no-opt] [--safe|--raw] [--back
        zincar run <file.zcr> [--no-opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; optimized by default, writes no cache)
        zincar run --cache [--cache-dir=DIR] <file.zcr> [...] -- [args...]         (opt-in repeat-run cache; standalone native driver only)
        zincar run --native [file] [--target=T] [--no-opt] [--safe|--raw] -- [args...]     (legacy native build + exec)
+       zincar inspect FILE [--symbol=NAME | --callers=NAME] [--module-source PATH]
        zincar check [file] [--target=T] [--no-opt] [--safe|--raw]
        zincar emit-macho-asm [file] [--target=macos-aarch64] [--no-opt] > file.s
        zincar emit-elf-asm [file] [--target=linux-x86_64] [--no-opt] > file.s
@@ -1709,6 +1710,7 @@ $1"
 parse_cli() {
     pc_cmd=$1
     shift
+    P_QUERY=
     P_SRC=
     P_SRC_SET=0
     P_OUT=
@@ -1758,6 +1760,10 @@ parse_cli() {
                 pc_value=${pc_arg#--module-source=}
                 [ -n "$pc_value" ] || usage_launcher 2
                 append_module_path "$pc_value"
+                ;;
+            --symbol=*|--callers=*)
+                [ "$pc_cmd" = inspect ] && [ -z "$P_QUERY" ] || usage_launcher 2
+                P_QUERY=$pc_arg
                 ;;
             --opt)
                 P_OPT=1
@@ -1887,16 +1893,16 @@ parse_cli() {
     fi
     if [ -n "$P_MODULES" ]; then
         case "$pc_cmd" in
-            build|check|emit-c-abi)
+            build|check|inspect|emit-c-abi)
                 ;;
             run)
                 [ "$P_NATIVE_RUN" = 1 ] || {
-                    printf '%s\n' 'zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
+                    printf '%s\n' 'zincar: --module-source requires build, check, inspect, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
                     exit 2
                 }
                 ;;
             *)
-                printf '%s\n' 'zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
+                printf '%s\n' 'zincar: --module-source requires build, check, inspect, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
                 exit 2
                 ;;
         esac
@@ -2120,7 +2126,7 @@ apply_manifest_values() {
         P_SRC=$PM_ENTRY
         P_SRC_SET=1
     fi
-    if [ "$P_HAS_OUT" = 0 ] && [ -n "$PM_OUT" ]; then
+    if [ "$cmd" != inspect ] && [ "$P_HAS_OUT" = 0 ] && [ -n "$PM_OUT" ]; then
         P_OUT=$PM_OUT
         P_HAS_OUT=1
     fi
@@ -2219,6 +2225,7 @@ run_legacy_native_command() {
 
 driver_build_check() {
     dbc_q="$(quote_arg "$NATIVE_DRIVER") $(quote_arg "$cmd")"
+    if [ -n "$P_QUERY" ]; then dbc_q="$dbc_q $(quote_arg "$P_QUERY")"; fi
     if [ "$cmd" = build ] && [ "$P_HAS_OUT" = 1 ]; then
         dbc_q="$dbc_q -o $(quote_arg "$P_OUT")"
     fi
@@ -2289,9 +2296,16 @@ EOF
 source_check_command() {
     ensure_host_tools || exit 1
     source_flags_q
-    sck_q="$(quote_arg "$NATIVE_C1") $(quote_arg "$P_SRC") --emit=ir $(quote_arg "--target=$P_TARGET") $(quote_arg "--source-cwd=$(pwd -P)") $(quote_arg "--stdlib-root=$ROOT/lib") $SOURCE_FLAGS_Q"
+    sck_mode=--emit=ir
+    if [ "$cmd" = inspect ]; then sck_mode=--inspect; fi
+    sck_q="$(quote_arg "$NATIVE_C1") $(quote_arg "$P_SRC") $sck_mode $(quote_arg "--target=$P_TARGET") $(quote_arg "--source-cwd=$(pwd -P)") $(quote_arg "--stdlib-root=$ROOT/lib") $SOURCE_FLAGS_Q"
     sck_rc=0
-    eval "$sck_q >/dev/null" || sck_rc=$?
+    if [ "$cmd" = inspect ]; then
+        if [ -n "$P_QUERY" ]; then sck_q="$sck_q $(quote_arg "$P_QUERY")"; fi
+        eval "$sck_q" || sck_rc=$?
+    else
+        eval "$sck_q >/dev/null" || sck_rc=$?
+    fi
     exit "$sck_rc"
 }
 
@@ -2652,7 +2666,7 @@ case "$1" in
 esac
 cmd=build
 case "$1" in
-    build|run|check|stack-report|emit-elf-asm|emit-macho-asm|emit-coff-asm|emit-c-abi|test|rebootstrap)
+    build|run|check|inspect|stack-report|emit-elf-asm|emit-macho-asm|emit-coff-asm|emit-c-abi|test|rebootstrap)
         cmd=$1
         shift
         ;;
@@ -2696,13 +2710,13 @@ fi
 
 # Second module-source check after manifest defaults.
 if [ -n "$P_MODULES" ]; then
-    if [ "$cmd" != build ] && [ "$cmd" != check ] && [ "$cmd" != emit-c-abi ] &&
+    if [ "$cmd" != build ] && [ "$cmd" != check ] && [ "$cmd" != inspect ] && [ "$cmd" != emit-c-abi ] &&
         ! { [ "$cmd" = run ] && [ "$P_NATIVE_RUN" = 1 ]; }; then
-        printf '%s\n' 'zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
+        printf '%s\n' 'zincar: --module-source requires build, check, inspect, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
         exit 2
     fi
     if [ "$P_SRC_SET" = 0 ] || [ "$P_TARGET" = windows-aarch64 ]; then
-        printf '%s\n' 'zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
+        printf '%s\n' 'zincar: --module-source requires build, check, inspect, emit-c-abi or run --native of an explicit entry (not Windows ARM64)' >&2
         exit 2
     fi
 fi
@@ -2711,8 +2725,12 @@ if [ "$P_SRC_SET" = 0 ]; then
 fi
 
 finish_target
+if [ "$cmd" = inspect ] && { [ "$P_HAS_OUT" = 1 ] || [ "$P_BACKEND" != native ] ||
+    [ -n "$P_STACK" ] || [ "$P_STACK_GUARD" = 1 ] || [ -n "$P_LLVM_O" ]; }; then
+    usage_launcher 2
+fi
 
-if [ "$P_TARGET" = windows-aarch64 ] && [ "$cmd" != check ]; then
+if [ "$P_TARGET" = windows-aarch64 ] && [ "$cmd" != check ] && [ "$cmd" != inspect ]; then
     if { [ "$cmd" != build ] && [ "$cmd" != emit-coff-asm ]; } ||
         [ "$P_BACKEND" != native ] || [ -n "$P_STACK" ] || [ "$P_STACK_GUARD" = 1 ] ||
         [ -n "$P_LLVM_O" ]; then
@@ -2816,7 +2834,7 @@ if [ "$P_BACKEND" = llvm ]; then
             exit 2
             ;;
     esac
-    if [ "$P_TARGET" = linux-x86_64 ] && [ "$HOST" != linux-x86_64 ] && [ "$cmd" != check ]; then
+    if [ "$P_TARGET" = linux-x86_64 ] && [ "$HOST" != linux-x86_64 ] && [ "$cmd" != check ] && [ "$cmd" != inspect ]; then
         printf '%s\n' 'zincar: LLVM linux-x86_64 must be linked on a Linux host; use zincar1 --backend=llvm to emit .ll' >&2
         exit 2
     fi
@@ -2859,7 +2877,7 @@ case "$cmd" in
         fi
         source_build_command
         ;;
-    check)
+    check|inspect)
         if [ "$P_BACKEND" = native ] && [ "$BOOTSTRAP_EXPLICIT" != 1 ] && [ "$P_TARGET" = "$HOST" ]; then
             case "$HOST" in
                 linux-x86_64|macos-aarch64|macos-x86_64)
